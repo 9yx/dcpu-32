@@ -1455,12 +1455,66 @@ $ exit 0
 console: stopped
 """
 
+sccs_layout_script = br"""set -e
+cd /tmp
+/bin/mkdir -p repo/src/history repo/src/SCCS elsewhere/src/SCCS
+echo initial > initial
+echo project-default > other
+/bin/sccs -d repo -p history admin -iinitial src/widget
+/bin/sccs -d repo admin -iother src/widget
+/bin/sccs -d elsewhere admin -iother src/widget
+test -e repo/src/history/s.widget
+test -e repo/src/SCCS/s.widget
+PROJECTDIR=/tmp/elsewhere /bin/sccs -d /tmp/repo -p history get -sp src/widget
+PROJECTDIR=/tmp/repo /bin/sccs get -sp src/widget
+PROJECTDIR=repo /bin/sccs get -sp src/widget
+PROJECTDIR=builder /bin/sccs get -sp widget
+/bin/sccs -d repo -p history get -sp src/history/s.widget
+/bin/sccs -d elsewhere get -sp /tmp/repo/src/history/s.widget
+/bin/sccs -rp/tmp/repo/src/history/s. get -sp widget
+/bin/sccs -d repo -p history edit -s src/widget
+test -f widget
+test -f repo/src/history/p.widget
+/bin/sccs -d repo -p history sact src/widget > pending
+test -s pending
+echo updated > widget
+/bin/sccs -d repo -p history delta -syupdated src/widget
+test ! -e repo/src/history/p.widget
+/bin/sccs -d repo -p history print -d ':I: :C:' src/widget
+/bin/sccs -d repo prs -d ':I:' src/history
+/bin/sccs -d repo -p history edit -s src/widget
+/bin/printf '%s\n' src/history/s.widget | /bin/sccs -d repo unget -s -
+test ! -e widget
+test ! -e repo/src/history/p.widget
+/bin/printf '%s\n' '-r1.2 src/widget' | /bin/sccs -d repo -p history val -
+echo '@(#)widget-build' > image
+/bin/sccs -d elsewhere what -s image
+echo sccs-layout-ok
+"""
+sccs_layout_expected = b"""$ /bin/sh /sccs-layout-checks
+initial
+project-default
+project-default
+project-default
+initial
+initial
+initial
+1.2 updated
+
+1.2
+image:
+\twidget-build
+sccs-layout-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
     events = directory / "uart.events"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for directory_name in ("bin", "rules"):
+        for directory_name in ("bin", "rules", "etc"):
             entry = tarfile.TarInfo(directory_name)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -1489,6 +1543,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-layout-checks", sccs_layout_script),
+            ("etc/passwd", b"builder:x:900:900:Builder:/tmp/repo:/bin/sh\n"),
             ("sccs-prs-checks", sccs_prs_script), ("s.prs", sccs_prs_history),
             ("expected-prs-weave", sccs_prs_payload.split(b"\x01T\n", 1)[1] + b"\n"),
             ("expected-prs-binary", binary_first + b"\n"),
@@ -1559,6 +1615,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-layout-checks\nexit 0\n", sccs_layout_expected),
         (b"/bin/sh /sccs-prs-checks\nexit 0\n", sccs_prs_expected),
         (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),
         (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),

@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::{diagnostic, input, write_all};
 use dcpu32_user::{
     ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, R_OK, access, close,
-    dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFDIR, S_IFMT, S_IFREG, Stat}, unlink,
+    dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFMT, S_IFREG, Stat}, unlink,
 };
 
-use super::{edit, history::{Selection, full_sid}, joined, paths, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
+use super::{edit, history::{Selection, full_sid}, joined, Layout, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
 
 pub(super) struct Checkout<'a> {
     pub base: &'a [u8],
@@ -62,7 +62,7 @@ fn parse(line: &[u8]) -> Result<Checkout<'_>, Error> {
     Ok(Checkout { base, next, author, date, time, selection, line })
 }
 
-pub(super) fn sact<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn sact<'a>(layout: Layout<'_>, mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let first = args.next();
     let end_options = first == Some(b"--".as_slice());
     let paths = if end_options {
@@ -73,10 +73,10 @@ pub(super) fn sact<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
     if paths.is_empty() || (!end_options && paths.iter().any(|path| path.starts_with(b"-") && path.len() > 1)) {
         return usage(b"usage: sccs sact file...");
     }
-    visit(&paths, list)
+    visit(layout, &paths, list)
 }
 
-pub(super) fn unget<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn unget<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     const USAGE: &[u8] = b"usage: sccs unget [-ns] [-r sid] file...";
     let mut args = args.peekable();
     let mut quiet = false;
@@ -108,8 +108,8 @@ pub(super) fn unget<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
             return 1;
         }
     };
-    visit(&paths, |path, heading| {
-        let cancelled = cancel(path, &author, requested, keep)?;
+    visit(layout, &paths, |layout, path, heading| {
+        let cancelled = cancel(layout, path, &author, requested, keep)?;
         if !quiet {
             if heading { print(&[b"\n", path, b":\n"])?; }
             print(&[&cancelled, b"\n"])?;
@@ -127,8 +127,8 @@ fn print(parts: &[&[u8]]) -> Result<(), Error> {
     parts.iter().try_for_each(|part| write_all(1, part)).map_err(|_| b"cannot write checkout information".as_slice())
 }
 
-fn list(path: &[u8], heading: bool) -> Result<(), Error> {
-    let (history, _, _) = paths(path)?;
+fn list(layout: Layout<'_>, path: &[u8], heading: bool) -> Result<(), Error> {
+    let (history, _, _) = layout.paths(path)?;
     access(&history, R_OK).map_err(|_| b"cannot read SCCS history".as_slice())?;
     let pending = edit::auxiliary(&history, b"p.")?;
     match lstat(&pending) {
@@ -145,8 +145,8 @@ fn list(path: &[u8], heading: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> Result<Vec<u8>, Error> {
-    let (history, working, _) = paths(path)?;
+fn cancel(layout: Layout<'_>, path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> Result<Vec<u8>, Error> {
+    let (history, working, _) = layout.paths(path)?;
     access(&history, R_OK).map_err(|_| b"cannot read SCCS history".as_slice())?;
     edit::locked(&history, || {
         let pending = edit::auxiliary(&history, b"p.")?;
@@ -181,10 +181,12 @@ fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> R
     })
 }
 
-pub(super) fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Result<(), Error>) -> i32 {
+pub(super) fn visit(
+    layout: Layout<'_>, paths: &[&[u8]], mut action: impl FnMut(Layout<'_>, &[u8], bool) -> Result<(), Error>,
+) -> i32 {
     let mut failed = false;
-    let mut invoke = |path: &[u8], heading: bool| {
-        if let Err(message) = action(path, heading) {
+    let mut invoke = |layout, path: &[u8], heading: bool| {
+        if let Err(message) = action(layout, path, heading) {
             diagnostic(NAME, path, message);
             true
         } else {
@@ -199,15 +201,17 @@ pub(super) fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Resu
                 return 1;
             }
         };
-        for path in bytes.split(|&byte| byte == b'\n').filter(|path| readable_history(path)) {
-            failed |= invoke(path, true);
+        for path in bytes.split(|&byte| byte == b'\n').filter(|path| !path.is_empty()) {
+            let rooted = layout.rooted(path);
+            if readable_history(&rooted) { failed |= invoke(Layout::DEFAULT, &rooted, true); }
         }
     } else {
         for &path in paths {
-            if stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR) {
-                match directory_histories(path) {
+            let rooted = layout.rooted(path);
+            if super::layout::is_directory(&rooted) {
+                match directory_histories(&rooted) {
                     Ok(histories) => {
-                        for path in histories { failed |= invoke(&path, true); }
+                        for path in histories { failed |= invoke(Layout::DEFAULT, &path, true); }
                     }
                     Err(message) => {
                         diagnostic(NAME, path, message);
@@ -215,7 +219,7 @@ pub(super) fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Resu
                     }
                 }
             } else {
-                failed |= invoke(path, paths.len() > 1);
+                failed |= invoke(layout, path, paths.len() > 1);
             }
         }
     }

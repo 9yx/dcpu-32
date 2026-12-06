@@ -44,6 +44,8 @@ exit
 
 XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时恢复缺失或过时的源文件。工作副本上的任意写权限位都会阻止替换。内置配方会调用客户机的 `sccs` 命令，也可以在 makefile 中提供自定义配方。未指定 `-f` 且普通 makefile 不存在时，`make` 依次查找 `s.makefile`、`SCCS/s.makefile`、`s.Makefile` 和 `SCCS/s.Makefile`，并从 `sccs get -s -p` 的输出读取所选版本。
 
+`sccs -d 根目录 -p 目录 命令 ...` 指定项目根目录以及历史目录。省略 `-d` 时使用 `PROJECTDIR`。`edit` 签出可编辑的工作副本，`print` 等同于 `prs`，`what` 查找工作文件中的标识字符串。
+
 `sccs get [-bekps] [-r sid] [-i list] [-x list] 文件...` 从 SCCS v4 历史中提取文本或二进制修订版。`-p` 写入标准输出，`-s` 省略修订标识，`-k` 保留关键字原文。未指定 `-p` 时，工作文件默认只读；使用 `-k` 或 `-e` 时所有者可写。提取时遵循历史中的增量包含、排除和忽略记录。UU 编码的修订版按原字节恢复。目前未支持 SCCS v6 格式。[命令](src/bin/sccs.rs) · 目前支持展开 `I R L B S M Y Q Z W` 关键字。 使用 `-i 列表` 或 `-x 列表` 显式包含或排除增量。列表接受完整 SID 和包含两端的祖先范围，各项以逗号分隔。 [历史解码器](src/bin/sccs/history.rs) · [客户机测试](../tests/make.py)
 
 `sccs get -e` 在 p 文件中预留下一 SID，生成所有者可写的副本并保留关键字原文。不同基础修订可以同时签出。使用 `admin -fj` 创建历史可允许同一基础修订的多个签出。显式指定 `s.` 路径时，工作文件位于当前目录。多个签出匹配时可用 `delta -r` 或 `unget -r` 选择待处理的 SID。

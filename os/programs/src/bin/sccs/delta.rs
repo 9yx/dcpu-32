@@ -4,7 +4,7 @@ use alloc::{format, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
-use super::{edit, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, paths, publish_file, render, same_file, snapshot, Error, NAME};
+use super::{edit, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, Layout, publish_file, render, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -17,7 +17,7 @@ struct Options<'a> {
     requests: Option<&'a [u8]>,
 }
 
-pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut options = Options::default();
     while let Some(option) = args.next_if(|arg| arg.starts_with(b"-") && arg.len() > 1) {
@@ -47,7 +47,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
     if args.peek().is_none() { return usage(); }
     let mut failed = false;
     for path in args {
-        if let Err(message) = record(start, path, &options) {
+        if let Err(message) = record(start, layout, path, &options) {
             diagnostic(NAME, path, message);
             failed = true;
         }
@@ -60,8 +60,8 @@ fn usage() -> i32 {
     2
 }
 
-fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
-    let (archive_path, working_path, _) = paths(path)?;
+fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+    let (archive_path, working_path, _) = layout.paths(path)?;
     edit::locked(&archive_path, || {
         let author = edit::identity()?;
         let timestamp = edit::timestamp(start)?;

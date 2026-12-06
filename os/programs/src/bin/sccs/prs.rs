@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::{diagnostic, write_all};
 use dcpu32_user::{PATH_MAX, realpath};
 
-use super::{history::{full_sid, report::{self, Date, Direction, Options}}, paths, pending, snapshot, split_path, NAME};
+use super::{history::{full_sid, report::{self, Date, Direction, Options}}, Layout, pending, snapshot, split_path, NAME};
 
-pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut options = Options::default();
     while let Some(arg) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -47,8 +47,8 @@ pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
     if files.is_empty() || (options.cutoff.is_some() && (options.explicit_revision || options.direction == Direction::Exact)) {
         return usage();
     }
-    pending::visit(&files, |file, _| {
-        let (path, _, module) = paths(file)?;
+    pending::visit(layout, &files, |layout, file, _| {
+        let (path, _, module) = layout.paths(file)?;
         let (_, archive) = snapshot(&path)?;
         let (_, name) = split_path(&path);
         let mut resolved = [0; PATH_MAX];

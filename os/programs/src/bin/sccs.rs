@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "sccs/admin.rs"]
 mod admin;
+#[path = "common/what.rs"]
+mod what;
 #[path = "diff/changes.rs"]
 mod changes;
 #[path = "common/lines.rs"]
@@ -23,6 +25,8 @@ mod prs;
 mod rmdel;
 #[path = "sccs/pending.rs"]
 mod pending;
+#[path = "sccs/layout.rs"]
+mod layout;
 #[path = "sccs/val.rs"]
 mod val;
 #[path = "sccs/mr.rs"]
@@ -34,8 +38,9 @@ mod history;
 mod uu;
 
 use alloc::vec::Vec;
+use layout::Layout;
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{ENOENT, NGROUPS_MAX, close, fchmod, getgid, getgroups, link, lstat, read, rename, unlink};
+use dcpu32_user::{ENOENT, NGROUPS_MAX, close, fchmod, getgid, getgroups, getresgid, getresuid, link, lstat, read, rename, setresgid, setresuid, unlink};
 use dcpu32_user::{stat::{S_IFMT, S_IFREG, Stat}, temporary::mkstemp};
 
 dcpu32_programs::entry!(run);
@@ -57,26 +62,77 @@ struct Options<'a> {
 }
 
 fn run(start: &Startup<'_>) -> i32 {
-    let mut args = start.operands();
-    match args.next() {
-        Some(b"get") => run_get(start, args),
-        Some(b"admin") => admin::run(start, args),
-        Some(b"delta") => delta::run(start, args),
-        Some(b"prs") => prs::run(args),
-        Some(b"rmdel") => rmdel::run(args),
-        Some(b"sact") => pending::sact(args),
-        Some(b"unget") => pending::unget(args),
-        Some(b"val") => val::run(args),
-        _ => {
-            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|prs|rmdel|sact|unget|val} ...");
-            2
+    let mut args = start.operands().peekable();
+    let mut explicit_root = None;
+    let mut directory = None;
+    let mut real_user = false;
+    while let Some(arg) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
+        if arg == b"--" { break; }
+        let mut flags = &arg[1..];
+        while let Some((&flag, rest)) = flags.split_first() {
+            flags = rest;
+            let value = match flag {
+                b'r' => { real_user = true; continue; }
+                b'd' => &mut explicit_root,
+                b'p' => &mut directory,
+                _ => return front_usage(),
+            };
+            *value = if rest.is_empty() { args.next() } else { Some(rest) };
+            if value.is_none() { return front_usage(); }
+            break;
         }
+    }
+    let Some(command) = args.next() else { return front_usage(); };
+    if (real_user || matches!(command, b"admin" | b"rmdel")) && drop_effective_credentials().is_err() {
+        diagnostic(NAME, b"", b"cannot switch to real user and group IDs");
+        return 1;
+    }
+    if command == b"what" { return what::run(args); }
+    let project;
+    let root = if let Some(root) = explicit_root {
+        root
+    } else {
+        let value = start.environment_value(c"PROJECTDIR").map_or(b"".as_slice(), |value| value.to_bytes());
+        project = match layout::project_root(value) {
+            Ok(project) => project,
+            Err(message) => { diagnostic(NAME, value, message); return 1; }
+        };
+        &project
+    };
+    let layout = Layout {
+        root,
+        directory: directory.unwrap_or(Layout::DEFAULT.directory),
+        configured: !root.is_empty() || directory.is_some(),
+    };
+    match command {
+        b"get" | b"edit" => run_get(start, layout, args, command == b"edit"),
+        b"admin" => admin::run(start, layout, args),
+        b"delta" => delta::run(start, layout, args),
+        b"prs" | b"print" => prs::run(layout, args),
+        b"rmdel" => rmdel::run(layout, args),
+        b"sact" => pending::sact(layout, args),
+        b"unget" => pending::unget(layout, args),
+        b"val" => val::run(layout, args),
+        _ => front_usage(),
     }
 }
 
-fn run_get<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
+fn front_usage() -> i32 {
+    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|delta|edit|get|print|prs|rmdel|sact|unget|val|what} ...");
+    2
+}
+
+fn drop_effective_credentials() -> Result<(), u32> {
+    let [group, effective, saved] = getresgid()?;
+    if group != effective || group != saved { setresgid(group, group, group)?; }
+    let [user, effective, saved] = getresuid()?;
+    if user != effective || user != saved { setresuid(user, user, user)?; }
+    Ok(())
+}
+
+fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>, edit: bool) -> i32 {
     let mut args = args.peekable();
-    let mut options = Options::default();
+    let mut options = Options { edit, ..Options::default() };
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
         if option == b"--" { break; }
         let mut flags = &option[1..];
@@ -107,7 +163,7 @@ fn run_get<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32
     if args.peek().is_none() { return usage(); }
     let mut failed = false;
     for name in args {
-        if let Err(message) = get(start, name, &options) {
+        if let Err(message) = get(start, layout, name, &options) {
             diagnostic(NAME, name, message);
             failed = true;
         }
@@ -120,20 +176,9 @@ fn usage() -> i32 {
     2
 }
 
-fn get(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
-    let (history_path, working_path, module) = paths(path)?;
+fn get(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+    let (history_path, working_path, module) = layout.paths(path)?;
     retrieve(start, &history_path, &working_path, module, options)
-}
-
-fn paths(path: &[u8]) -> Result<(Vec<u8>, Vec<u8>, &[u8]), Error> {
-    let (_, name) = split_path(path);
-    let (history_path, working_path, module) = if let Some(module) = name.strip_prefix(b"s.") {
-        (path.to_vec(), module.to_vec(), module)
-    } else {
-        (history_path(path), path.to_vec(), name)
-    };
-    if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
-    Ok((history_path, working_path, module))
 }
 
 fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
@@ -238,14 +283,6 @@ fn snapshot(path: &[u8]) -> Result<(Stat, Vec<u8>), Error> {
     let bytes = input(path, read_file).map_err(|_| b"cannot read SCCS file".as_slice())?;
     if !same_file(path, info) { return Err(b"SCCS file changed while reading"); }
     Ok((info, bytes))
-}
-
-fn history_path(path: &[u8]) -> Vec<u8> {
-    let (parent, name) = split_path(path);
-    if name.starts_with(b"s.") { return path.to_vec(); }
-    let mut history = joined(parent, b"SCCS/s.");
-    history.extend_from_slice(name);
-    history
 }
 
 fn split_path(path: &[u8]) -> (&[u8], &[u8]) {

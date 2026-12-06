@@ -2,7 +2,7 @@
 
 use dcpu32_programs::io::{input, write_all};
 
-use super::{history, paths, read_file, snapshot};
+use super::{history, Layout, read_file, snapshot};
 
 const NO_FILE: i32 = 0x80;
 const BAD_OPTION: i32 = 0x40;
@@ -21,7 +21,7 @@ struct Options<'a> {
     kind: Option<&'a [u8]>,
 }
 
-pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     if let Some(first) = args.next_if_eq(&b"-".as_slice()) {
         if args.peek().is_none() {
@@ -29,15 +29,15 @@ pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
             return bytes.split_inclusive(|&byte| byte == b'\n').fold(0, |status, line| {
                 let line = line.strip_suffix(b"\n").unwrap_or(line);
                 let words = line.split(|&byte| matches!(byte, b' ' | b'\t')).filter(|word| !word.is_empty());
-                status | command(words, Some(line))
+                status | command(layout, words, Some(line))
             });
         }
-        return command(core::iter::once(first).chain(args), None);
+        return command(layout, core::iter::once(first).chain(args), None);
     }
-    command(args, None)
+    command(layout, args, None)
 }
 
-fn command<'a>(args: impl Iterator<Item = &'a [u8]>, mut line: Option<&[u8]>) -> i32 {
+fn command<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>, mut line: Option<&[u8]>) -> i32 {
     let mut args = args.peekable();
     let batch = line.is_some();
     let mut options = Options::default();
@@ -67,7 +67,7 @@ fn command<'a>(args: impl Iterator<Item = &'a [u8]>, mut line: Option<&[u8]>) ->
 
     if args.peek().is_none() { return status | NO_FILE; }
     for path in args {
-        let errors = check(path, &options);
+        let errors = check(layout, path, &options);
         status |= errors;
         if errors != 0 && !options.quiet {
             if let Some(input) = line.take() {
@@ -79,8 +79,8 @@ fn command<'a>(args: impl Iterator<Item = &'a [u8]>, mut line: Option<&[u8]>) ->
     status
 }
 
-fn check(path: &[u8], options: &Options<'_>) -> i32 {
-    let Ok((path, _, default_module)) = paths(path) else { return UNREADABLE; };
+fn check(layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> i32 {
+    let Ok((path, _, default_module)) = layout.paths(path) else { return UNREADABLE; };
     let Ok((_, archive)) = snapshot(&path) else { return UNREADABLE; };
     if !archive.starts_with(b"\x01h") { return UNREADABLE; }
     let Ok(history) = history::inspect(&archive) else { return CORRUPT; };

@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::diagnostic;
 use dcpu32_user::{getuid, stat};
 
-use super::{edit, history, paths, pending, publish_file, snapshot, split_path, Error, NAME};
+use super::{edit, history, Layout, pending, publish_file, snapshot, split_path, Error, NAME};
 
-pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut revision = None;
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -32,7 +32,7 @@ pub(super) fn run<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
             return 1;
         }
     };
-    pending::visit(&files, |path, _| remove(path, revision, uid, &author))
+    pending::visit(layout, &files, |layout, path, _| remove(layout, path, revision, uid, &author))
 }
 
 fn usage() -> i32 {
@@ -40,8 +40,8 @@ fn usage() -> i32 {
     2
 }
 
-fn remove(path: &[u8], revision: &[u8], uid: u32, author: &[u8]) -> Result<(), Error> {
-    let (path, _, _) = paths(path)?;
+fn remove(layout: Layout<'_>, path: &[u8], revision: &[u8], uid: u32, author: &[u8]) -> Result<(), Error> {
+    let (path, _, _) = layout.paths(path)?;
     edit::locked(&path, || {
         let reservation = edit::auxiliary(&path, b"p.")?;
         let (_, reservations) = pending::snapshot_if_present(&reservation)?;
