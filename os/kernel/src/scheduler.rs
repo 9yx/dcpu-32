@@ -500,7 +500,9 @@ impl Kernel {
     ) {
         self.tasks[self.current].frame = frame;
         self.syscall(copy, exec, transfer, virtual_memory);
-        self.rotate();
+        if !self.has_sporadic_syscall_charge() {
+            self.rotate();
+        }
     }
 
     pub fn interrupt_trap(&mut self, frame: Context) {

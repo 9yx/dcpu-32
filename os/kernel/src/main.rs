@@ -100,7 +100,12 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     }
     // Apply limits to the process billed for the trap before choosing what
     // to resume, including a process that just entered a blocking syscall.
-    kernel.account_kernel(entered, interrupts::now_low());
+    let finished = if kernel.has_sporadic_syscall_charge() {
+        interrupts::now()
+    } else {
+        u64::from(interrupts::now_low())
+    };
+    kernel.account_kernel(entered, finished);
     let selected = kernel.selected(write_user);
     let selected = finish_memory_events(kernel, unsafe { &mut *memory }, selected);
     if timer_irq || kernel.dispatch_quantum() != quantum || kernel.has_sporadic() || (changes_timer && kernel.has_deadlines()) {

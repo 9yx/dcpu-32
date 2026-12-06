@@ -46,7 +46,7 @@ struct CpuLimit {
 #[derive(Clone, Copy)]
 pub(super) enum SystemCharge {
     UserSlice(usize),
-    Process { leader: usize, thread: usize },
+    Process { leader: usize, thread: usize, sporadic_user_us: Option<u32> },
     ReapedChildOf(usize),
 }
 
@@ -63,17 +63,24 @@ impl Kernel {
         let client = self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner));
         let thread = client.unwrap_or(running);
         let bill = self.tasks[thread].leader_slot();
-        let elapsed = now.wrapping_sub(self.dispatched_at);
-        self.charge_round_robin(running, elapsed);
-        self.charge_sporadic(running, elapsed);
-        self.groups.charge(self.tasks[bill].cgroup,u64::from(elapsed));
-        let elapsed = u64::from(elapsed);
+        let user_us = now.wrapping_sub(self.dispatched_at);
+        self.charge_round_robin(running, user_us);
+        let defer_sporadic = syscall && client.is_none() && self.tasks[running].scheduling.has_nominal_budget();
+        if !defer_sporadic {
+            self.charge_sporadic(running, u64::from(user_us));
+        }
+        self.groups.charge(self.tasks[bill].cgroup,u64::from(user_us));
+        let elapsed = u64::from(user_us);
         self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
         let times = &mut self.tasks[bill].cpu_times;
         let charged = if client.is_some() { &mut times.system } else { &mut times.user };
         *charged = charged.saturating_add(elapsed);
         self.system_charge = if syscall {
-            Some(SystemCharge::Process { leader: bill, thread })
+            Some(SystemCharge::Process {
+                leader: bill,
+                thread,
+                sporadic_user_us: defer_sporadic.then_some(user_us),
+            })
         } else if times.limit.soft != RLIM_INFINITY || self.timers.has_cpu_deadlines(bill) {
             Some(SystemCharge::UserSlice(bill))
         } else {
@@ -81,17 +88,32 @@ impl Kernel {
         };
     }
 
-    pub fn account_kernel(&mut self, entered: u32, now: u32) {
+    pub fn has_sporadic_syscall_charge(&self) -> bool {
+        matches!(self.system_charge, Some(SystemCharge::Process { sporadic_user_us: Some(_), .. }))
+    }
+
+    pub(super) fn discard_replaced_sporadic_charge(&mut self, slot: usize) {
+        if let Some(SystemCharge::Process { thread, sporadic_user_us, .. }) = &mut self.system_charge {
+            if *thread == slot {
+                *sporadic_user_us = None;
+            }
+        }
+    }
+
+    pub fn account_kernel(&mut self, entered: u32, now: u64) {
         let Some(charge) = self.system_charge.take() else {
             return;
         };
-        let elapsed = u64::from(now.wrapping_sub(entered));
-        if let SystemCharge::Process { thread, .. } = charge {
+        let elapsed = u64::from((now as u32).wrapping_sub(entered));
+        let sporadic = if let SystemCharge::Process { thread, sporadic_user_us, .. } = charge {
             let task = &mut self.tasks[thread];
             if task.thread_alive() {
                 task.thread_cpu_us = task.thread_cpu_us.saturating_add(elapsed);
             }
-        }
+            sporadic_user_us.map(|user_us| (thread, u64::from(user_us) + elapsed))
+        } else {
+            None
+        };
         let (slot, system, charge_child) = match charge {
             SystemCharge::UserSlice(slot) => (slot, false, false),
             SystemCharge::Process { leader, .. } => (leader, true, false),
@@ -104,8 +126,11 @@ impl Kernel {
             let charged = if charge_child { &mut time.children_system } else { &mut time.system };
             *charged = charged.saturating_add(elapsed);
         }
-        if !charge_child && task.alive() {
-            if task.cpu_times.limit.soft != RLIM_INFINITY {
+        if let Some((thread, executed)) = sporadic {
+            self.finish_sporadic_syscall(thread, executed, now);
+        }
+        if !charge_child && self.tasks[slot].alive() {
+            if self.tasks[slot].cpu_times.limit.soft != RLIM_INFINITY {
                 self.check_cpu_limit(slot);
             }
             if self.timers.has_cpu_deadlines(slot) {

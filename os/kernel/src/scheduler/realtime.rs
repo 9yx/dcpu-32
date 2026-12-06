@@ -50,6 +50,10 @@ impl Scheduling {
         }
     }
 
+    pub fn has_nominal_budget(&self) -> bool {
+        self.sporadic.as_ref().is_some_and(|(_, budget)| budget.nominal_capacity() != 0)
+    }
+
     pub fn with_sporadic_priority(mut self, priority: i32) -> Option<Self> {
         let (low, _) = self.sporadic.as_ref()?;
         if !(i32::from(*low) + 1..=SCHED_RT_MAX).contains(&priority) {
@@ -140,6 +144,9 @@ impl Kernel {
         } else {
             scheduling
         };
+        if !change_priority_only {
+            self.discard_replaced_sporadic_charge(slot);
+        }
         self.tasks[slot].scheduling = scheduling;
         self.track_sporadic(slot);
         if scheduling.priority == 0 {
@@ -233,13 +240,34 @@ impl Kernel {
         }
     }
 
-    pub(super) fn charge_sporadic(&mut self, slot: usize, elapsed: u32) {
+    pub(super) fn charge_sporadic(&mut self, slot: usize, elapsed: u64) {
         let scheduling = &mut self.tasks[slot].scheduling;
         if let Some((_, budget)) = scheduling.sporadic.as_mut() {
-            if budget.charge(u64::from(elapsed)) {
+            if budget.charge(elapsed) {
                 self.realtime_tail(slot);
             }
         }
+    }
+
+    pub(super) fn finish_sporadic_syscall(&mut self, slot: usize, elapsed: u64, now: u64) {
+        let mut blocked = false;
+        if self.tasks[slot].thread_alive() {
+            self.charge_sporadic(slot, elapsed);
+            let task = &mut self.tasks[slot];
+            // End the activation before advancing the clock, which can wake
+            // a thread whose blocking syscall has already passed its deadline.
+            if !task.runnable() {
+                if let Some((_, budget)) = task.scheduling.sporadic.as_mut() {
+                    budget.end_activation();
+                    blocked = true;
+                }
+            }
+        }
+        self.sample_clock(now);
+        if blocked && self.tasks[slot].runnable() {
+            self.realtime_tail(slot);
+        }
+        self.rotate();
     }
 
     pub(super) fn charge_round_robin(&mut self, slot: usize, elapsed: u32) {
@@ -456,5 +484,85 @@ mod tests {
         });
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SCHED_SPORADIC as u32, 10]);
+    }
+
+    fn sporadic_syscall_kernel() -> Kernel {
+        let mut kernel = boot();
+        kernel.sample_clock(100);
+        let config = SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 15, period_us: 40 };
+        kernel.set_scheduling(CLIENT, Scheduling::sporadic(10, config).unwrap(), false);
+        kernel.set_scheduling(3, Scheduling::new(SCHED_FIFO, 5).unwrap(), false);
+        kernel.rotate();
+        assert_eq!(kernel.current, CLIENT);
+        kernel.account_dispatch(100);
+        kernel
+    }
+
+    #[test]
+    fn syscall_system_time_can_exhaust_a_sporadic_budget() {
+        use crate::scheduler::EX;
+
+        let mut kernel = sporadic_syscall_kernel();
+        kernel.account_trap(104, true);
+        kernel.sample_clock(104);
+        let mut frame = kernel.tasks[CLIENT].frame;
+        frame.regs[EX] = dcpu32_os_abi::CLOCK_MONOTONIC_US;
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        kernel.account_kernel(104, 115);
+
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.tasks[CLIENT].scheduling.assigned_priority(), 2);
+        assert_eq!(kernel.current, 3);
+        assert_eq!(kernel.sporadic_delay(), Some(25));
+    }
+
+    #[test]
+    fn blocking_syscall_charges_system_time_before_closing_the_activation() {
+        use crate::scheduler::{B, EX};
+
+        let mut kernel = sporadic_syscall_kernel();
+        kernel.account_trap(104, true);
+        kernel.sample_clock(104);
+        let mut frame = kernel.tasks[CLIENT].frame;
+        frame.regs[EX] = dcpu32_os_abi::CLOCK_SLEEP_US;
+        frame.regs[A] = 0;
+        frame.regs[B..B + 4].copy_from_slice(&[20, 0, 0, 0]);
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].state, State::Sleeping);
+        kernel.account_kernel(104, 112);
+        assert_eq!(kernel.current, 3);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 12);
+
+        kernel.sample_clock(124);
+        kernel.rotate();
+        assert_eq!(kernel.current, CLIENT);
+        assert_eq!(kernel.dispatch_quantum(), 3);
+        kernel.sample_clock(140);
+        kernel.rotate();
+        assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn replacing_sporadic_parameters_starts_with_a_fresh_budget() {
+        use crate::scheduler::{BufferOperation, B, EX};
+        use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_PROCESS_SET};
+
+        let mut kernel = sporadic_syscall_kernel();
+        kernel.account_trap(104, true);
+        kernel.sample_clock(104);
+        let mut frame = kernel.tasks[CLIENT].frame;
+        frame.regs[EX] = SCHEDULING_INFO;
+        frame.regs[A] = 0;
+        frame.regs[B..B + 4].copy_from_slice(&[SCHED_PROCESS_SET, SCHED_SPORADIC as u32, 10, 0x20_000]);
+        let params = SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 20, period_us: 40 };
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::ReadUser { output, .. } = op else { unreachable!() };
+            output.copy_from_slice(&params.encode());
+            Ok(())
+        });
+        kernel.account_kernel(104, 115);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.current, CLIENT);
+        assert_eq!(kernel.dispatch_quantum(), 20);
     }
 }
