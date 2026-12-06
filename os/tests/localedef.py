@@ -11,6 +11,17 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
 
 script = b"""set -e
+localedef -i /join-collation /tmp/join-test
+LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-left >/tmp/join-left
+LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-right >/tmp/join-right
+LOCPATH=/tmp LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
+LC_ALL=C sort -b -k 1,1 /join-left >/tmp/join-left
+LC_ALL=C sort -b -k 1,1 /join-right >/tmp/join-right
+LOCPATH=/tmp LC_ALL=C LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
+unlink /tmp/join-left
+unlink /tmp/join-right
+unlink /tmp/join-test/LC_COLLATE
+rmdir /tmp/join-test
 mkdir /tmp/public
 (
     umask 077
@@ -274,16 +285,18 @@ LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
-localedef -i /join-collation /tmp/join-test
-LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-left >/tmp/join-left
-LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-right >/tmp/join-right
-LOCPATH=/tmp LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
-LC_ALL=C sort -b -k 1,1 /join-left >/tmp/join-left
-LC_ALL=C sort -b -k 1,1 /join-right >/tmp/join-right
-LOCPATH=/tmp LC_ALL=C LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
 echo localedef-ok
 """
 expected = b"""$ sh /checks
+LC_COLLATE
+b L0 R0
+a L1 R1
+a L1 R2
+A L2 R1
+A L2 R2
+A L2 R1
+a L1 R2
+b L0 R0
 LC_NUMERIC
 LC_MESSAGES
 decimal_point=":"
@@ -649,15 +662,6 @@ noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
 yesexpr="^[yY]"
 noexpr="^[nN]"
-LC_COLLATE
-b L0 R0
-a L1 R1
-a L1 R2
-A L2 R1
-A L2 R2
-A L2 R1
-a L1 R2
-b L0 R0
 localedef-ok
 $ exit 0
 console: stopped
