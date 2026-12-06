@@ -102,10 +102,24 @@ impl<D: BlockDevice> Server<'_, D> {
             for m in &mut self.fs_groups.members {if m.tid!=0 && m.table==slot {m.table=peer;}}
         }else{self.release_fs(slot);}
     }
-    pub(super) fn reset_fs_members(&mut self, pid: u32, keep_leader: bool) {
+    pub(super) fn reset_fs_members(&mut self, pid: u32, survivor: Option<u32>) {
+        let worker = survivor.filter(|&tid| tid != pid);
+        if let Some(tid) = worker {
+            self.unshare_fs(tid, pid);
+            self.restore_fs();
+        }
         for slot in 0..MAX_TASKS {
-            let m=self.fs_groups.members[slot];
-            if m.process==pid && (!keep_leader || m.tid!=pid) {self.remove_fs_member(slot);}
+            let member = self.fs_groups.members[slot];
+            if member.process == pid && Some(member.tid) != survivor {
+                self.remove_fs_member(slot);
+            }
+        }
+        if let Some(tid) = worker {
+            let slot = task_slot(pid).unwrap();
+            let table = self.fs_groups.logical(tid, pid);
+            self.swap_fs(slot, table);
+            self.fs_groups.members[task_slot(tid).unwrap()] = Default::default();
+            self.fs_groups.register(pid, pid, slot);
         }
     }
 }

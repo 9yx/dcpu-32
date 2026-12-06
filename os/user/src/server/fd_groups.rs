@@ -163,18 +163,26 @@ impl<D: BlockDevice> Server<'_, D> {
             self.processes[slot].descriptors.close_slots(&mut self.files);
         }
     }
-    pub(super) fn reset_fd_members(&mut self, pid: u32, keep_leader: bool) {
-        if keep_leader {
-            // Linux exec creates a private descriptor table before honoring FD_CLOEXEC.
-            self.unshare_fds(pid,pid);
+    pub(super) fn reset_fd_members(&mut self, pid: u32, survivor: Option<u32>) {
+        if let Some(tid) = survivor {
+            // Exec creates a private table before honoring FD_CLOEXEC.
+            self.unshare_fds(tid, pid);
             self.restore_fds();
         }
         for slot in 0..MAX_TASKS {
-            let m=self.fd_groups.members[slot];
-            if m.process==pid && (!keep_leader || m.tid!=pid) {self.remove_fd_member(slot);}
+            let member = self.fd_groups.members[slot];
+            if member.process == pid && Some(member.tid) != survivor {
+                self.remove_fd_member(slot);
+            }
         }
-        if keep_leader {
-            let slot=task_slot(pid).unwrap();
+        if let Some(tid) = survivor {
+            let slot = task_slot(pid).unwrap();
+            if tid != pid {
+                let table = self.fd_groups.logical(tid, pid);
+                self.swap_fd_storage(slot, table);
+                self.fd_groups.members[task_slot(tid).unwrap()] = Member::default();
+                self.fd_groups.register(pid, pid, slot);
+            }
             self.processes[slot].descriptors.set_caller(pid);
             self.processes[slot].descriptors.close_on_exec(&mut self.files);
         }

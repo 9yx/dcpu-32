@@ -361,7 +361,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                     return 1;
                 }
                 let sent = match response {
-                    Some(words) => match server.reply_credentials(caller, request, words) {
+                    Some(words) => match server.reply_credentials_for_process(caller, process, request, words) {
                         Some(ids) => reply_with_credentials(caller, ids),
                         None => reply_to_client(caller, words),
                     },

@@ -518,10 +518,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let exec = self.shared_exec_prepared.take() == Some(caller);
         if reply[0] == 0 {
             if exec {
-                self.reset_process_transfers(caller);
-                self.reset_fd_members(caller, true);
-                self.reset_fs_members(caller,true);
-                self.uts.reset(caller,true); self.fs.mounts.reset(caller, true);
+                self.reset_process_transfers(process);
+                self.reset_fd_members(process, Some(caller));
+                self.reset_fs_members(process, Some(caller));
+                if caller != process {
+                    self.uts.inherit(caller, process, process);
+                    self.fs.mounts.inherit(caller, process, process);
+                }
+                self.uts.reset(process, true);
+                self.fs.mounts.reset(process, true);
                 self.finish_file_releases();
             }
             if let Some(queues) = &mut self.named_queues {
@@ -529,7 +534,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 if request[0] == FORK {
                     queues.inherit(slot, task_slot(reply[1]).ok_or(EINVAL)?)?;
                 } else if exec {
-                    queues.close_all(slot, caller);
+                    queues.close_all(slot, process);
                 }
             }
         }
@@ -538,8 +543,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             if request[0] == FORK {
                 service.inherit(process, reply[1], request[1] & crate::linux_process::CLONE_VM != 0)?;
             } else if exec {
-                let slot = task_slot(caller).ok_or(EINVAL)?;
-                service.address_space_released(caller, self.processes[slot].credentials);
+                let slot = task_slot(process).ok_or(EINVAL)?;
+                service.address_space_released(process, self.processes[slot].credentials);
             }
         }
         Ok(())
@@ -711,14 +716,26 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     /// Snapshot to publish before a successful credential-changing call resumes.
     pub fn reply_credentials(&self, caller: u32, request: Message, reply: Message) -> Option<dcpu32_os_abi::process::CredentialIds> {
+        self.reply_credentials_for_process(caller, caller, request, reply)
+    }
+
+    /// The process and caller identities come from the authenticated IPC event.
+    pub fn reply_credentials_for_process(
+        &self, caller: u32, process: u32, request: Message, reply: Message,
+    ) -> Option<dcpu32_os_abi::process::CredentialIds> {
         let operation = request[0] & 0xffff;
+        if caller != process && (!matches!(operation, EXEC_ARGS | FEXECVE)
+            || self.shared_exec_prepared != Some(caller))
+        {
+            return None;
+        }
         if reply[0] != 0 || !matches!(operation,
             SETUID | SETEUID | SETREUID | SETRESUID | SETGID | SETEGID | SETREGID | SETRESGID | EXEC_ARGS | FEXECVE
         ) {
             return None;
         }
-        let process = &self.processes[task_slot(caller)?];
-        (process.pid == caller).then(|| process.credentials.ids())
+        let state = &self.processes[task_slot(process)?];
+        (state.pid == process).then(|| state.credentials.ids())
     }
 
     fn dispatch_request(
@@ -864,6 +881,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation)
             && !SemaphoreSetService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH | GETRLIMIT
+            | EXEC_BEGIN | EXEC_PATH | EXEC_ARGS | FEXECVE
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
@@ -1592,9 +1610,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some(slot) = task_slot(pid) {
             if self.processes[slot].pid == pid {
                 self.reset_process_transfers(pid);
-                self.reset_fd_members(pid, false);
+                self.reset_fd_members(pid, None);
                 self.files.locks.clear_process(pid);
-                self.reset_fs_members(pid,false);
+                self.reset_fs_members(pid, None);
                 self.uts.reset(pid,false); self.fs.mounts.reset(pid, false);
             }
             let process = &mut self.processes[slot];
@@ -5318,6 +5336,34 @@ mod tests {
         assert!(!server.cancel_io(3));
         assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]), Some([0, 1, 0, 0]));
         assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(call(&mut server, 1, [READ | 1 << 16, 3, 0, 0]), Some([0, READ_PIPE | 1, 42, 0]));
+    }
+
+    #[test]
+    fn worker_exec_moves_its_private_descriptor_table_back_to_the_process() {
+        let mut server = Server::new();
+        let call = |server: &mut Server<'_>, endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!())
+        };
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
+        server.start_fd_member(1, 3, 1);
+        server.unshare_fds(3, 1);
+        server.restore_fds();
+        assert_eq!(call(&mut server, 3, [DUP3, 4, 5, 0]), Some([0, 5, 0, 0]));
+        assert_eq!(call(&mut server, 3, [DUP3, 4, 6, crate::O_CLOEXEC]), Some([0, 6, 0, 0]));
+        assert_eq!(call(&mut server, 1, [FCNTL, 5, crate::F_GETFD, 0]), Some([EBADF, 0, 0, 0]));
+
+        let request = [EXEC_ARGS, 0, 0, 0];
+        let reply = [0; 4];
+        assert!(server.reply_credentials_for_process(3, 1, request, reply).is_none());
+        server.shared_exec_prepared = Some(3);
+        assert!(server.reply_credentials_for_process(3, 1, request, reply).is_some());
+        assert!(server.reply_credentials_for_process(3, 1, [SETEUID, 0, 0, 0], reply).is_none());
+        server.complete_shared_memory_reply(3, 1, request, reply).unwrap();
+
+        assert_eq!(call(&mut server, 1, [FCNTL, 5, crate::F_GETFD, 0]), Some([0; 4]));
+        assert_eq!(call(&mut server, 1, [FCNTL, 6, crate::F_GETFD, 0]), Some([EBADF, 0, 0, 0]));
+        assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 5, 42, 0]), Some([0, 1, 0, 0]));
         assert_eq!(call(&mut server, 1, [READ | 1 << 16, 3, 0, 0]), Some([0, READ_PIPE | 1, 42, 0]));
     }
 

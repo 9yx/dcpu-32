@@ -871,13 +871,41 @@ impl Kernel {
         owner
     }
 
+    fn prepare_exec_survivor(&mut self, caller: usize) -> usize {
+        let leader = self.tasks[caller].leader_slot();
+        self.delete_task_timers(leader);
+        if caller != leader {
+            // Keep the process identity and scheduling in the leader slot.
+            // Any IPC issued by the old leader must end with the old image.
+            let pid = self.tasks[leader].pid;
+            self.clear_delay(leader);
+            self.deferred_interrupts &= !(1 << leader);
+            self.finish_deferred_cpu_client(pid);
+            self.close_calls(leader, pid);
+            self.wake_robust_waiters(pid);
+
+            let [leader, caller] = self.tasks.get_disjoint_mut([leader, caller]).expect("different task slots");
+            leader.signals.inherit_exec_thread(&caller.signals);
+            leader.no_new_privs = caller.no_new_privs;
+            leader.filter = caller.filter;
+            leader.capabilities = caller.capabilities;
+            leader.user_namespace = caller.user_namespace;
+            leader.user_ids = caller.user_ids;
+            leader.group_ids = caller.group_ids;
+        }
+        self.retire_sibling_tasks(leader, true);
+        let task = &mut self.tasks[leader];
+        task.join = JoinStatus::Joinable;
+        task.stack_mapping = None;
+        task.interrupted = InterruptedCall::None;
+        task.vector = VectorGrant::EMPTY;
+        leader
+    }
+
     fn exec_caller(&mut self, mut load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
         let Some(caller) = self.transaction_owner() else {
             return;
         };
-        if self.tasks[caller].pid != self.tasks[caller].process_id {
-            return self.tasks[SERVER].error(EPERM);
-        }
         let server = &self.tasks[SERVER].frame;
         let [image, image_len, args, args_len] = server.payload();
         let request = ExecRequest {
@@ -1313,6 +1341,7 @@ impl Kernel {
         }
         self.reply_owner[server] = None;
         let prepared = if server == SERVER { self.prepared.take() } else { None };
+        let mut resumed = slot;
         match prepared {
             None if server == SERVER && words[0] == RESTART_DEFERRED => {
                 // The server performed no operation. Retain the original
@@ -1345,8 +1374,8 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
-                self.delete_task_timers(slot);
-                self.retire_sibling_tasks(slot, true);
+                let slot = self.prepare_exec_survivor(slot);
+                resumed = slot;
                 self.priority_ceiling.clear(slot);
                 self.retire_task(slot);
                 self.reset_exec_thread_clock(slot);
@@ -1369,7 +1398,7 @@ impl Kernel {
             }
             _ => self.tasks[slot].frame.complete(0, self.tasks[server].pid, words),
         }
-        self.tasks[slot].state = State::Ready;
+        self.tasks[resumed].state = State::Ready;
         self.tasks[server].frame.complete(0, 0, [0; 4]);
     }
 
@@ -5424,6 +5453,53 @@ mod tests {
         let mut retired = std::vec::Vec::new();
         k.release_retired(|address| retired.push(address));
         assert_eq!(retired, [root]);
+    }
+
+    #[test]
+    fn worker_exec_publishes_the_image_under_the_process_pid() {
+        use dcpu32_os_abi::{process::SCHED_FIFO, signal::{signal_bit, SIG_SETMASK, SIGUSR1}};
+
+        let mut kernel = boot();
+        let process = kernel.tasks[CLIENT].pid;
+        let (worker, endpoint) = fork(&mut kernel, CLIENT);
+        let old_root = kernel.tasks[CLIENT].frame.root;
+        kernel.tasks[worker].process_id = process;
+        kernel.tasks[worker].frame.root = old_root;
+        kernel.tasks[worker].no_new_privs = true;
+        kernel.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 10).unwrap(), false);
+        let mask = signal_bit(SIGUSR1).unwrap();
+        run(&mut kernel, worker, SIGMASK, SIG_SETMASK, [mask, 1, 0, 0]);
+
+        kernel.current = SERVER;
+        kernel.service_signal(process, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, worker, 1, SERVER_PID, [88; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, endpoint, |_| Err(EINVAL));
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+        run(&mut kernel, SERVER, 3, endpoint, [EINVAL, 0, 0, 0]);
+        assert_eq!(kernel.tasks[worker].frame.root, old_root);
+        assert_eq!(kernel.tasks[CLIENT].frame.root, old_root);
+        assert!(!kernel.tasks[CLIENT].no_new_privs);
+
+        run(&mut kernel, worker, 1, SERVER_PID, [88; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, endpoint, |_| Ok(NEW_IMAGE));
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, 3, endpoint, [0; 4]);
+
+        assert_eq!(kernel.tasks[CLIENT].pid, process);
+        assert_eq!(kernel.tasks[CLIENT].frame.root, NEW_IMAGE.root);
+        assert_eq!(kernel.tasks[CLIENT].state, State::Ready);
+        assert_eq!(kernel.tasks[CLIENT].scheduling.policy, SCHED_FIFO);
+        assert_eq!(kernel.tasks[CLIENT].scheduling.priority, 10);
+        assert!(kernel.tasks[CLIENT].no_new_privs);
+        assert_eq!(kernel.tasks[worker].state, State::Dead);
+        kernel.current = SERVER;
+        kernel.service_signal(process, [u32::MAX, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, CLIENT, SIGMASK, SIG_SETMASK, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], mask);
     }
 
     #[test]

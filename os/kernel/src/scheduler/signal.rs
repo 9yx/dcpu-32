@@ -274,6 +274,14 @@ impl Signals {
         self
     }
 
+    pub(super) fn inherit_exec_thread(&mut self, caller: &Self) {
+        // Process notifications and reservations still belong to the leader.
+        self.mask = caller.mask;
+        self.pending = caller.pending;
+        self.origins = caller.origins;
+        self.exchange_mask = None;
+    }
+
     pub(super) fn exec(&mut self) {
         self.queued.aio_reserved = 0;
         for action in &mut self.actions {
