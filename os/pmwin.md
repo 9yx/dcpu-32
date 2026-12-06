@@ -30,6 +30,10 @@ EngSetProcessControl updates display output, model bounds, correlation and scree
 
 EngSetFillColor selects the color and restores a solid pattern. EngSetFillPattern selects bitmap set 64. Repeated calls keep its first bitmap binding, and a null bitmap returns zero while preserving the previous pattern. EngSetPointer sets or clears the device’s monochrome pointer with a hotspot through the 9P graphics service. WinQueryPointer continues to report the window manager’s pointer handle.
 
+In the reference build, WinResetHang, WinQuitApp, DebugInput, DebugOutput, DebugCurPos and DebugCls return success directly. WinDebugBreak delivers a POSIX SIGTRAP to the calling guest thread.
+
+WinSyncStartPgm executes the supplied path through the POSIX namespace, passes the specified argument and environment vectors, and waits for the child to terminate. It returns success after a successful launch even when the child exits with a nonzero status.
+
 The graphics service allocates HWNDs for object windows via `/dev/pmqueue` and associates them with the HMQ. The application registers a private class via WinRegisterClass and reads its description via WinQueryClassInfo. WinCreateWindow creates an object window from the registered class and calls its window procedure with WM_CREATE and WM_ADJUSTWINDOWPOS. WinQueryWindowPos returns the resulting geometry. WinDispatchMsg passes a message from the QMSG to the window procedure and returns its result. WinDestroyWindow notifies the parent and children via WM_DESTROY. The service revokes the HWNDs of the subtree and deletes messages addressed to it.
 
 WinPostMsg directs a message to the window's queue, and with a zero HWND uses the current thread's queue. WinGetMsg and WinPeekMsg select messages of the specified window and its child windows. WinCreateWindow supports private classes without additional class data, object windows, desktop windows and child windows in the same thread.

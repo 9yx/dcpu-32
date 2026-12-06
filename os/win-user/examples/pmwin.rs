@@ -24,6 +24,54 @@ unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;
 }
 
+#[link_section = ".text.os2.197"]
+#[no_mangle]
+pub extern "C" fn WINSYNCSTARTPGM(program: &dcpu32_win_user::pmwin::SyncProgram<'_>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.sync_start_program)(program) }
+}
+
+#[link_section = ".text.os2.199"]
+#[no_mangle]
+pub extern "C" fn WINRESETHANG() -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.201"]
+#[no_mangle]
+pub extern "C" fn WINQUITAPP(_app: u32) -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.510"]
+#[no_mangle]
+pub extern "C" fn DEBUGINPUT(_buffer: *mut u8) -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.511"]
+#[no_mangle]
+pub extern "C" fn DEBUGOUTPUT() -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.512"]
+#[no_mangle]
+pub extern "C" fn DEBUGCURPOS() -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.513"]
+#[no_mangle]
+pub extern "C" fn DEBUGCLS(_reserved: u32) -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.514"]
+#[no_mangle]
+pub extern "C" fn WINDEBUGBREAK() {
+    unsafe { (DCPU32_PMWIN_QUEUE.debug_break)() }
+}
+
 #[link_section = ".text.os2.1"]
 #[no_mangle]
 pub extern "C" fn WINQUERYDESKTOPWINDOW(thread: &Thread<'_>, anchor: u32, device: u32) -> u32 {

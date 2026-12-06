@@ -209,7 +209,10 @@ pmwin-root:
 pmwin-check: boot-9p-binaries image-tool pmwin-root
 	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin pmwin-probe --bin hgc-server
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pmwin-probe" "$(BINS)/posix-server-9p" "$(OUT)/pmwin.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
-	DCPU32_PMWIN_IMAGE="$(OUT)/pmwin.bin" DCPU32_PMWIN_ARCHIVE="$(OUT)/pmwin.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test pmwin -- --ignored
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/pmwin-check.ustar" -C "$(OUT)/pmwin-modules" native
+	tar --format=ustar --numeric-owner --owner=0 --group=0 --mode=0755 -rf "$(OUT)/pmwin-check.ustar" \
+	    --transform 's|^pmwin-probe$$|native/pmwin-sync-probe|' -C "$(BINS)" pmwin-probe
+	DCPU32_PMWIN_IMAGE="$(OUT)/pmwin.bin" DCPU32_PMWIN_ARCHIVE="$(OUT)/pmwin-check.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test pmwin -- --ignored
 
 .PHONY: user-window-binaries
 user-window-binaries:

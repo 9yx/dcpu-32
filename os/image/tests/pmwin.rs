@@ -202,6 +202,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
         }
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted && hit_test && sizing_pointer && sizing_client && desktop_motion);
+            let child = b"native PMWIN sync child exited\n";
+            assert!(output.windows(child.len()).any(|line| line == child));
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);

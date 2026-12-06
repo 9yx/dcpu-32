@@ -5972,6 +5972,8 @@ fn check_window_state(
     check_engine_bitmap(&entry)?;
     check_engine_blits(&entry)?;
     check_engine_fill(&entry)?;
+    check_legacy_debug(&entry)?;
+    check_sync_program(&entry)?;
     check_engine_dc(&entry, dc_api.open, child)?;
     check_engine_origin(&entry, dc_api.open, child)?;
     check_scroll_children(&entry, thread, root, child)?;
@@ -8500,6 +8502,56 @@ fn check_engine_fill(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> R
 }
 
 #[inline(never)]
+fn check_sync_program(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::SyncProgram;
+
+    let start: extern "C" fn(&SyncProgram<'_>) -> u32 =
+        unsafe { core::mem::transmute(entry(197, b"WINSYNCSTARTPGM")?) };
+    let absent = SyncProgram { path: b"/native/nonexistent-pmwin-sync", arguments: &[], environment: &[] };
+    if start(&absent) != 0 { return Err(line!()); }
+    let child = SyncProgram {
+        path: b"/native/pmwin-sync-probe",
+        arguments: &[b"pmwin-sync-probe", b"--pmwin-sync-child"],
+        environment: &[b"PMWIN_SYNC=child"],
+    };
+    if start(&child) != 1 || dcpu32_user::waitpid(-1, dcpu32_user::WNOHANG) != Err(dcpu32_user::ECHILD) {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_legacy_debug(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_user::signal::{sigaction, SigAction, SIGTRAP};
+
+    static TRAPS: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn trapped(signal: i32) {
+        if signal == SIGTRAP { TRAPS.fetch_add(1, Relaxed); }
+    }
+
+    let reset: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry(199, b"WINRESETHANG")?) };
+    let quit: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(entry(201, b"WINQUITAPP")?) };
+    let input: extern "C" fn(*mut u8) -> u32 = unsafe { core::mem::transmute(entry(510, b"DEBUGINPUT")?) };
+    let output: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry(511, b"DEBUGOUTPUT")?) };
+    let position: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry(512, b"DEBUGCURPOS")?) };
+    let clear: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(entry(513, b"DEBUGCLS")?) };
+    let interrupt: extern "C" fn() = unsafe { core::mem::transmute(entry(514, b"WINDEBUGBREAK")?) };
+    let mut buffer = 0x7d;
+    if reset() != 1 || quit(u32::MAX) != 1 || input(&mut buffer) != 1 || buffer != 0x7d
+        || output() != 1 || position() != 1 || clear(0) != 1
+    {
+        return Err(line!());
+    }
+
+    TRAPS.store(0, Relaxed);
+    let previous = sigaction(SIGTRAP, Some(SigAction::handler(trapped, 0, 0))).map_err(|_| line!())?;
+    interrupt();
+    sigaction(SIGTRAP, Some(previous)).map_err(|_| line!())?;
+    if TRAPS.load(Relaxed) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
 fn check_engine_dc(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, open: OpenWindowDc, hwnd: u32,
 ) -> Result<(), u32> {
@@ -9034,7 +9086,13 @@ fn check_rects(
     Ok(())
 }
 
-fn run(_: &Startup<'_>) -> i32 {
+fn run(start: &Startup<'_>) -> i32 {
+    if start.operands().next() == Some(b"--pmwin-sync-child") {
+        if start.environment_value(c"PMWIN_SYNC") == Some(c"child") {
+            let _ = write_all(1, b"native PMWIN sync child exited\n");
+        }
+        return 127;
+    }
     let failure = match NativeModule::open(b"PMWIN", b"/native") {
         Ok(dll) => match check(&dll) {
             Ok(()) => return i32::from(write_all(1, b"native PMWIN queue passed\n").is_err()),

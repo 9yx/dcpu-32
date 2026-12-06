@@ -32,6 +32,10 @@ EngSetProcessControl はマスクに従って表示出力、モデル境界、�
 
 EngSetFillColor は色を設定し、単色塗りつぶしに戻します。EngSetFillPattern はビットマップのパターンセット 64 を選択します。繰り返し呼び出すと最初のビットマップとの関連付けが残り、NULL を渡すと 0 を返して現在のパターンを維持します。EngSetPointer は 9P グラフィックスサービスを介して、ホットスポット付きのデバイスのモノクロポインターを設定または消去します。WinQueryPointer は引き続きウィンドウマネージャーのポインターハンドルを返します。
 
+参照ビルドでは WinResetHang、WinQuitApp、DebugInput、DebugOutput、DebugCurPos、DebugCls は直ちに成功を返します。WinDebugBreak は呼び出し元のゲストスレッドに POSIX の SIGTRAP を送ります。
+
+WinSyncStartPgm は POSIX 名前空間で指定パスのプログラムを起動し、引数と環境変数を渡して子プロセスの終了を待ちます。起動に成功した場合は、子プロセスの終了ステータスがゼロ以外でも成功を返します。
+
 グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。

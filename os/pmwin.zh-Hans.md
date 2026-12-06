@@ -32,6 +32,10 @@ EngSetProcessControl 根据掩码设置显示输出、模型边界、命中关�
 
 EngSetFillColor 设置颜色并恢复实心填充。EngSetFillPattern 选择位图图案集 64。重复调用保留最先绑定的位图，传入空位图时返回 0 并保留当前图案。EngSetPointer 通过 9P 图形服务设置或清除带热点的设备单色指针。WinQueryPointer 仍返回窗口管理器的指针句柄。
 
+参考版本中的 WinResetHang、WinQuitApp、DebugInput、DebugOutput、DebugCurPos 和 DebugCls 直接返回成功。WinDebugBreak 向调用它的客户机线程发送 POSIX SIGTRAP。
+
+WinSyncStartPgm 通过 POSIX 命名空间执行指定路径，传递参数和环境变量向量，并等待子进程终止。只要启动成功，即使子进程以非零状态退出，函数仍返回成功。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

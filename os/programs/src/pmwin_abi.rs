@@ -247,6 +247,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_fill_pattern,
     engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
+    sync_start_program,
+    debug_break,
     engine_process_control,
 };
 
@@ -394,6 +396,45 @@ extern "C" fn engine_take_bounds(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {
 
 extern "C" fn engine_process_control(ps: &mut Gpi<'_>, mask: u32, flags: u32) -> i32 {
     i32::from(dcpu32_gpi::pmgre::set_process_control(ps, mask, flags).is_ok())
+}
+
+extern "C" fn sync_start_program(program: &dcpu32_win_user::pmwin::SyncProgram<'_>) -> u32 {
+    let arguments = if program.arguments.is_empty() { core::slice::from_ref(&program.path) } else { program.arguments };
+    let Ok((reader, reporter)) = dcpu32_user::pipe2(O_CLOEXEC) else { return 0; };
+    let pid = match dcpu32_user::fork() {
+        Ok(0) => {
+            let _ = close(reader);
+            let _ = dcpu32_user::execve(program.path, arguments, program.environment);
+            while write(reporter, &[1]) == Err(EINTR) {}
+            dcpu32_user::exit(127);
+        }
+        Ok(pid) => pid,
+        Err(_) => {
+            let _ = close(reader);
+            let _ = close(reporter);
+            return 0;
+        }
+    };
+    let _ = close(reporter);
+    // Successful exec closes the child's writer. A failed exec reports one byte.
+    let launched = loop {
+        match read(reader, &mut [0]) {
+            Err(EINTR) => (),
+            result => break result == Ok(0),
+        }
+    };
+    let _ = close(reader);
+    loop {
+        match dcpu32_user::waitpid(pid, 0) {
+            Ok(_) => return u32::from(launched),
+            Err(EINTR) => (),
+            Err(_) => return 0,
+        }
+    }
+}
+
+extern "C" fn debug_break() {
+    let _ = dcpu32_user::signal::raise(dcpu32_user::signal::SIGTRAP);
 }
 
 fn device_rect(rect: RectL) -> Rect {
