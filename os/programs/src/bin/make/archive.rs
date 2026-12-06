@@ -1,7 +1,18 @@
-//! POSIX file adapter for the archive member timestamps used by make.
+//! POSIX file adapter for make archive member targets.
 #[path = "../common/ar_archive.rs"]
 #[allow(dead_code)]
 mod ar_archive;
+#[path = "../common/ar_encode.rs"]
+mod ar_encode;
+#[path = "../common/ar_file.rs"]
+mod ar_file;
+#[path = "../common/atomic_file.rs"]
+mod atomic_file;
+#[path = "../common/elf32.rs"]
+#[allow(dead_code)]
+mod elf32;
+#[path = "../common/object_file.rs"]
+mod object_file;
 
 use alloc::format;
 use dcpu32_user::{close, fstat, open, pread, pwrite, time::{clock_gettime, CLOCK_REALTIME}, EINTR, ENOENT, O_RDONLY, O_RDWR};
@@ -31,6 +42,20 @@ pub(super) fn touch(path: &[u8], name: &[u8]) -> Result<(), ()> {
         }
         Ok(())
     })?.ok_or(())
+}
+
+pub(super) fn remove_changed(path: &[u8], name: &[u8], original: Option<Timestamp>) -> Result<bool, &'static [u8]> {
+    let (source, info) = match object_file::load(path) {
+        Ok(file) => file,
+        Err(ENOENT) => return Ok(false),
+        Err(_) => return Err(b"cannot read archive for interrupted target"),
+    };
+    let mut members = ar_archive::decode(&source).ok_or(b"invalid archive for interrupted target".as_slice())?;
+    let Some(index) = members.iter().position(|member| member.name == name) else { return Ok(false); };
+    if original == Some((members[index].metadata.mtime, 0)) { return Ok(false); }
+    members.remove(index);
+    ar_file::publish(path, Some(info.st_mode & 0o777), &members)?;
+    Ok(true)
 }
 
 fn with_member<T>(

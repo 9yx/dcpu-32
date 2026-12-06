@@ -411,15 +411,15 @@ impl Port for Guest<'_> {
     }
 
     fn remove_interrupted(&mut self, target: &[u8], original: Option<Timestamp>) {
-        if !self.remove_targets || archive_member(target).is_some() { return; }
-        let Ok(current) = stat(target) else { return; };
-        if current.st_mode & S_IFMT == S_IFDIR || original == Some((current.st_mtim.tv_sec, current.st_mtim.tv_nsec)) {
-            return;
-        }
-        match unlink(target) {
-            Ok(()) => self.diagnostic(target, b"removed incomplete target after interruption"),
-            Err(ENOENT) => return,
-            Err(_) => self.diagnostic(target, b"cannot remove incomplete target after interruption"),
+        if !self.remove_targets { return; }
+        let removed = match archive_member(target) {
+            Some((path, member)) => archive::remove_changed(path, member, original),
+            None => remove_changed_file(target, original),
+        };
+        match removed {
+            Ok(true) => self.diagnostic(target, b"removed incomplete target after interruption"),
+            Ok(false) => return,
+            Err(message) => self.diagnostic(target, message),
         }
         self.reported_interrupt = true;
     }
@@ -452,5 +452,18 @@ impl Port for Guest<'_> {
 
     fn diagnostic(&mut self, target: &[u8], message: &[u8]) {
         diagnostic(NAME, target, message);
+    }
+}
+
+
+fn remove_changed_file(target: &[u8], original: Option<Timestamp>) -> Result<bool, &'static [u8]> {
+    let Ok(current) = stat(target) else { return Ok(false); };
+    if current.st_mode & S_IFMT == S_IFDIR || original == Some((current.st_mtim.tv_sec, current.st_mtim.tv_nsec)) {
+        return Ok(false);
+    }
+    match unlink(target) {
+        Ok(()) => Ok(true),
+        Err(ENOENT) => Ok(false),
+        Err(_) => Err(b"cannot remove incomplete target after interruption"),
     }
 }

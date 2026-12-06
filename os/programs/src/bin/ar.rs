@@ -7,6 +7,8 @@ extern crate alloc;
 mod ar_archive;
 #[path = "common/ar_encode.rs"]
 mod ar_encode;
+#[path = "common/ar_file.rs"]
+mod ar_file;
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
 #[path = "common/object_file.rs"]
@@ -21,7 +23,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    EINVAL, ENAMETOOLONG, ENOENT, PATH_MAX, getcwd, realpath_allow_missing, stat,
+    EINVAL, ENAMETOOLONG, ENOENT, PATH_MAX, getcwd, stat,
 };
 use ar_archive::{Member, Metadata};
 use object_file::load;
@@ -75,16 +77,8 @@ fn run(start: &Startup<'_>) -> i32 {
         if status != 0 { return status; }
     }
     if modifies || request.rebuild {
-        let data = match ar_encode::encode(&members) {
-            Ok(data) => data,
-            Err(error) => return fail(archive_name, error),
-        };
-        let mut path = [0; PATH_MAX];
-        let Ok(resolved) = realpath_allow_missing(archive_name, &mut path) else {
-            return fail(archive_name, b"cannot resolve archive path");
-        };
-        if atomic_file::publish(resolved, mode, &data, b".ar.XXXXXX").is_err() {
-            return fail(archive_name, b"cannot publish archive");
+        if let Err(message) = ar_file::publish(archive_name, mode, &members) {
+            return fail(archive_name, message);
         }
         if created && !request.quiet {
             diagnostic(NAME, archive_name, b"creating archive");

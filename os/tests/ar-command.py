@@ -36,6 +36,20 @@ ar -t /bsd.a
 ar -p /bsd.a
 ar -r -c lib.a /long-object-file-name.o
 ar -ts lib.a
+ar -r lib.a /old/interrupted.o
+make -s -f /interrupt.mk 'lib.a(interrupted.o)' &
+runner=$!
+while ! test -f /tmp/archive-ready; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 93; else test "$?" -eq 2; fi
+ar -t lib.a
+ar -rc damaged.a /old/interrupted.o
+make -s -f /interrupt.mk 'damaged.a(interrupted.o)' &
+runner=$!
+while ! test -f /tmp/damaged-ready; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 94; else test "$?" -eq 2; fi
+cmp damaged.a /damaged-bytes
 printf 'ARCHIVE_START\\n'
 cat lib.a
 printf 'ARCHIVE_END\\n'
@@ -65,6 +79,9 @@ ar: /unsafe.a: invalid regular ar archive
 bsd-long-file-name
 bsd bytes
 long-object-file-name.o
+make: lib.a(interrupted.o): removed incomplete target after interruption
+long-object-file-name.o
+make: damaged.a(interrupted.o): invalid archive for interrupted target
 """
 after = b"""ar passed
 $ exit
@@ -108,6 +125,7 @@ def relocatable():
 
 
 object_data = relocatable()
+interrupted_object = object_data.replace(b"\0answer\0", b"\0broken\0")
 fixtures = {
     "checks": script,
     "first": b"one\n",
@@ -117,6 +135,15 @@ fixtures = {
     "extra": b"three\n",
     "long-name-for-an-archive-member": b"long file\n",
     "long-object-file-name.o": object_data,
+    "old/interrupted.o": interrupted_object,
+    "interrupted.o": interrupted_object,
+    "damaged-bytes": b"broken archive\n",
+    "interrupt.mk": b""".POSIX:
+lib.a(interrupted.o): /interrupted.o
+	@/bin/ar -r $@ $<; : > /tmp/archive-ready; while test -f /tmp/archive-ready; do :; done
+damaged.a(interrupted.o): /interrupted.o
+	@/bin/cat /damaged-bytes > $@; : > /tmp/damaged-ready; while test -f /tmp/damaged-ready; do :; done
+""",
     "unsafe.a": b"!<arch>\n" + archive_member("#1/9", b"../escape" + b"bad"),
     "bsd.a": b"!<arch>\n" + archive_member("#1/18", b"bsd-long-file-name" + b"bsd bytes\n"),
 }
@@ -125,7 +152,7 @@ fixtures = {
 def add(archive, name, data, mode=0o644):
     entry = tarfile.TarInfo(name)
     entry.size, entry.mode = len(data), mode
-    entry.mtime = 20 if name == "first" else 0
+    entry.mtime = 20 if name in ("first", "interrupted.o") else 0
     archive.addfile(entry, BytesIO(data))
 
 
@@ -166,7 +193,7 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("old")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "ar", "mkdir", "cmp", "cat", "printf"):
+        for name in ("sh", "ar", "make", "mkdir", "cmp", "cat", "printf"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in fixtures.items():
             add(archive, name, data)
@@ -183,4 +210,4 @@ with TemporaryDirectory() as directory:
         assert separator and end == after, (image, end, after)
         inspect(data, work / "guest.a")
 
-print("POSIX ar operations and GNU ELF symbol indexing passed in both guest profiles")
+print("POSIX ar operations, interrupted make archive targets and GNU ELF symbol indexing passed in both guest profiles")
