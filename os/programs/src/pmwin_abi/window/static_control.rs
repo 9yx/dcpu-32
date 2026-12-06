@@ -1,14 +1,14 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource}, Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, Paint, RectL, Thread, DB_INTERIOR, DT_BOTTOM, DT_CENTER, DT_ERASERECT,
+    ClassInfo, CreateWindow, Paint, RectL, Thread, DB_INTERIOR, DT_BOTTOM, DT_CENTER, DT_ERASERECT,
     DT_EXTERNALLEADING, DT_HALFTONE, DT_MNEMONIC, DT_RIGHT, DT_VCENTER, DT_WORDBREAK,
     PointerImage, WindowPos, HWND_DESKTOP, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CHAR,
-    WM_ENABLE, WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE,
+    WM_CREATE, WM_ENABLE, WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE,
 };
 
 use super::{alloc::boxed::Box, begin_paint, control_bitmap::{ControlBitmap, ResourceBitmap},
     dialog, end_paint, frame, invalidate_rect, is_window_enabled, pointer,
-    query_window_rect, query_window_ulong, with_title, WINDOWS};
+    query_window_rect, query_window_ulong, store_title, with_title, WINDOWS};
 use super::super::{draw_border, draw_text, fill_rect};
 
 const SS_TEXT: u32 = 1;
@@ -38,10 +38,10 @@ pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0,
 fn kind(style: u32) -> u32 { style & 0x007f }
 
 pub(super) fn local_pointer_message(message: u32) -> bool {
-    matches!(message, SM_SETHANDLE | SM_QUERYHANDLE)
+    matches!(message, WM_CREATE | SM_SETHANDLE | SM_QUERYHANDLE)
 }
 
-fn image_style(style: u32) -> bool {
+pub(super) fn image_style(style: u32) -> bool {
     matches!(kind(style), SS_ICON | SS_BITMAP | SS_SYSICON)
 }
 
@@ -108,6 +108,9 @@ fn install_image(hwnd: u32, image: Option<Image>) -> bool {
 pub(super) fn initialize_image(hwnd: u32, style: u32, module: Option<&[u8]>) -> bool {
     if !image_style(style) { return true; }
     let Some(id) = with_title(hwnd, |text| {
+        if let [0xff, low, high] = text {
+            return Some(u16::from_le_bytes([*low, *high]));
+        }
         let number = text.strip_prefix(b"#").filter(|s| s.iter().all(u8::is_ascii_digit))?;
         core::str::from_utf8(number).ok()?.parse::<u16>().ok()
     }) else { return false; };
@@ -162,6 +165,16 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
 ) -> usize {
     match message {
         WM_PAINT => paint(thread, hwnd),
+        WM_CREATE => {
+            let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
+            if image_style(create.style) && !create.text.is_null() && unsafe { create.text.read() } == 0xff {
+                // The native static-image title starts with a three-byte resource ID.
+                // The dialog adapter checks the counted title before invoking this call.
+                let resource = unsafe { core::slice::from_raw_parts(create.text, 3) };
+                return usize::from(!store_title(hwnd, resource));
+            }
+            dialog::control_text(thread, hwnd, message, first, second)
+        }
         SM_QUERYHANDLE if image_style(query_window_ulong(thread, hwnd, -2)) => {
             with_image(hwnd, Image::handle).unwrap_or_default()
         }

@@ -1358,15 +1358,15 @@ fn check_static_images(
         unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
     let system: extern "C" fn(u32, i16, u32) -> u32 =
         unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
-    let create = |thread: &mut Thread<'_>, style: u32, id, x, text: &core::ffi::CStr| unsafe {
+    let create = |thread: &mut Thread<'_>, style: u32, id, x, text: *const u8| unsafe {
         (api.create_window)(thread, &CreateWindow {
             presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_TOP,
             owner, height: 12, width: 20, y: 80, x,
-            style: 0x8000_0000 | style, text: text.as_ptr().cast(),
+            style: 0x8000_0000 | style, text,
             class: 0xffff_0005usize as *const u8, parent: HWND_DESKTOP,
         })
     };
-    let window = create(thread, 4, 48, 90, c"");
+    let window = create(thread, 4, 48, 90, c"".as_ptr().cast());
     let bitmap = Bitmap::new(BitmapInfo { width: 2, height: 1, bits: 1 }, &[], &[0x80, 0, 0, 0])
         .map_err(|_| line!())?;
     let handle = &bitmap as *const Bitmap<'_> as usize;
@@ -1391,12 +1391,13 @@ fn check_static_images(
         return Err(line!());
     }
 
-    let icon = create(thread, 11, 49, 145, c"#1");
+    let icon_name = [0xff, 1, 0];
+    let icon = create(thread, 11, 49, 145, icon_name.as_ptr());
     let handle = system(HWND_DESKTOP, 1, 0) as usize;
     if icon == 0 || handle == 0 || send(thread, icon, 0x101, 0, 0) != handle
         || query(thread, icon, Some(&mut position)) != 1
         || position.width <= 0 || position.width != position.height
-        || destroy(thread, icon) != 1 || create(thread, 11, 49, 145, c"#32767") != 0
+        || destroy(thread, icon) != 1 || create(thread, 11, 49, 145, c"#32767".as_ptr().cast()) != 0
     {
         return Err(line!());
     }
@@ -3273,13 +3274,16 @@ fn check_dialog_construction(
             return Err(line!());
         }
         word(&mut module, 240, 5);
+        word(&mut module, 242, 3);
         module[246..250].copy_from_slice(&0x8000_0004_u32.to_le_bytes());
         word(&mut module, 254, 38);
+        module[269..272].copy_from_slice(&[0xff, 1, 0]);
         if lseek(fd, 0, SEEK_SET) != Ok(0) { return Err(line!()); }
         write_all(fd, &module).map_err(|_| line!())?;
         let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
         let bitmap = find(thread, loaded, 14);
         if loaded == 0 || bitmap == 0 { return Err(line!()); }
+        if (api.post)(thread, bitmap, WM_CREATE as u16, 0, 0) != 0 { return Err(line!()); }
         let handle = send(thread, bitmap, 0x101, 0, 0) as *const dcpu32_gpi::bitmap::Bitmap<'_>;
         let info = unsafe { handle.as_ref() }.ok_or(line!())?.parameters();
         if (info.width, info.height) != (2, 1) || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) {
@@ -3287,6 +3291,13 @@ fn check_dialog_construction(
         }
         check_control_bitmap(entry, thread, bitmap)?;
         if destroy(thread, loaded) != 1 { return Err(line!()); }
+        word(&mut module, 242, 2);
+        if lseek(fd, 0, SEEK_SET) != Ok(0) { return Err(line!()); }
+        write_all(fd, &module).map_err(|_| line!())?;
+        if load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234) != 0 {
+            return Err(line!());
+        }
+        module[269..271].copy_from_slice(b"#1");
         module[246..250].copy_from_slice(&0x8000_0003_u32.to_le_bytes());
         word(&mut module, 148, 1);
         let image = &mut module[320..];

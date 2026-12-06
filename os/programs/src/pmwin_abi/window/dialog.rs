@@ -12,7 +12,7 @@ use super::{
     button, call_local_window, create_window_with_resources, destroy_window, dispatch_message, enable_window,
     enum_dialog_item, frame, is_child, is_window_enabled, is_window_visible, query_focus, query_window,
     query_window_ulong, read_resource_module,
-    register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
+    register_dialog, set_focus, show_window, static_control, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
@@ -334,7 +334,11 @@ fn create_item(
     let origin = dialog_point(Point::new(x, y), true);
     let size = dialog_point(Point::new(width, height), true);
     if i16::try_from(origin.x).is_err() || i16::try_from(size.x).is_err() { return 0; }
-    let Some(text) = item_text(thread, dialog, item.text) else { return 0; };
+    let packed_image = matches!(item.class, DialogClass::System(5) | DialogClass::Named(b"#5"))
+        && static_control::image_style(item.style) && item.text.starts_with(&[0xff]);
+    if packed_image && item.text.len() < 3 { return 0; }
+    let text_owner = if packed_image { 0 } else { dialog };
+    let Some(text) = item_text(thread, text_owner, item.text) else { return 0; };
     if dialog != 0 && thread.window_proc(dialog).is_none() { return 0; }
 
     let frame_data;

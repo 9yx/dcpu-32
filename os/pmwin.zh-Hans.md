@@ -122,6 +122,8 @@ WinStaticWndProc 绘制格式化文本、助记符、分组框、填充矩形、
 
 静态图像控件显示 WinLoadDlg 从 NE 资源加载的位图和图标，也可以按资源编号显示系统图标。SM_SETHANDLE 和 SM_QUERYHANDLE 同步使用进程本地句柄。WM_ADJUSTWINDOWPOS 根据图像调整控件大小。
 
+在对话框模板中，图像资源 ID 可以写成 `#` 加十进制数字，也可以编码成 `0xff` 加两个小端序 ID 字节。 WinCreateWindow 对系统图标接受这两种格式。SM_SETHANDLE 成功时返回传入的句柄。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。
