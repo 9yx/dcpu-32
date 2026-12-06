@@ -1197,3 +1197,15 @@ pub unsafe extern "C" fn WINSUBSTITUTESTRINGS(
 ) -> i16 {
     unsafe { (DCPU32_PMWIN_QUEUE.substitute_strings)(thread, hwnd, source, capacity, output) }
 }
+
+#[link_section = ".text.os2.242"]
+#[no_mangle]
+pub extern "C" fn WINSETLASTERROR(thread: &Thread<'_>, anchor: u32, error: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_last_error)(thread, anchor, error) }
+}
+
+#[link_section = ".text.os2.243"]
+#[no_mangle]
+pub extern "C" fn WINGETLASTERROR(thread: &Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_last_error)(thread, anchor) }
+}

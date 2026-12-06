@@ -70,6 +70,8 @@ WinLoadString and WinLoadMessage read RT_STRING and RT_MESSAGE from an OS/2 NE f
 
 WinSubstituteStrings expands %0 through %9 by sending WM_SUBSTITUTESTRING, with the digit as the first parameter. A null result keeps the placeholder, an empty string removes it, and %% produces a single percent sign. The result is truncated to leave room for a null byte. Across message queues, the graphics 9P service copies the replacement bytes from the receiving process.
 
+WinSetLastError replaces the presentation thread’s 32-bit error ID and returns the previous value. WinGetLastError returns that value and clears it. These calls use the calling thread even when HAB is zero. WinQueryWindowPos records PMERR_INVALID_HWND with error severity when the window handle is invalid.
+
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.
 
 WinCalcFrameRect sends WM_CALCFRAMERECT to the target window procedure to convert a frame rectangle to a client rectangle or back. Between message queues, the graphics 9P service copies the rectangle into the receiver and returns any edits even when the procedure returns FALSE.

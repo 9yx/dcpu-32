@@ -837,7 +837,10 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(parent != 0 && hwnd != 0 && parent != hwnd);
     PARENT_WINDOW.store(parent, Relaxed);
     let mut position = WindowPos::default();
+    let get_last_error: GetLastError = unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
+    expect!(query_window_pos(&thread, 0, Some(&mut position)) == 0);
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 1);
+    expect!(get_last_error(&thread, anchor) == 0x0008_1001 && get_last_error(&thread, 0) == 0);
     expect!((position.x, position.y, position.width, position.height) == (-2, 8, 30, 20));
     expect!(position.flags == 0x1017 && position.window == hwnd && position.reserved == [0; 2]);
     expect!(create_hwnd(&mut thread, HWND_OBJECT, 99) == 0);
@@ -970,6 +973,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
 
 type Initialize = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 type CreateQueue = extern "C" fn(&mut Thread<'_>, u32, i32) -> u32;
+type SetLastError = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+type GetLastError = extern "C" fn(&Thread<'_>, u32) -> u32;
 type CreateHwnd = unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32;
 type PostWindow = extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32;
 type GetMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32;
@@ -983,6 +988,8 @@ struct SendTest {
     post: PostWindow,
     get: GetMsg,
     peek: PeekMsg,
+    set_last_error: SetLastError,
+    get_last_error: GetLastError,
     report: i32,
 }
 
@@ -1007,6 +1014,10 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
     let test = unsafe { *arg.cast::<SendTest>() };
     let mut buffer = [];
     let mut thread = Thread::new(&mut buffer);
+    let error_isolated = (test.get_last_error)(&thread, 0) == 0
+        && (test.set_last_error)(&thread, 0, 0x0002_1003) == 0
+        && (test.get_last_error)(&thread, 0) == 0x0002_1003
+        && (test.get_last_error)(&thread, 0) == 0;
     let (hab, hmq, hwnd) = test.create_object(&mut thread);
     let extra = test.new_object(&mut thread);
     let mut handles = [0; 12];
@@ -1023,7 +1034,7 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
         && (message.param1, message.param2) == (7, 8)
         && dcpu32_user::write(test.report, &[1]) == Ok(1)
         && (test.get)(&mut thread, hab, Some(&mut message), hwnd, 0x501, 0x501) == 0;
-    usize::from(!passed) as *mut core::ffi::c_void
+    usize::from(!(passed && error_isolated)) as *mut core::ffi::c_void
 }
 
 fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
@@ -1035,6 +1046,8 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         post: unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) },
         get: unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) },
         peek: unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) },
+        set_last_error: unsafe { core::mem::transmute(entry(242, b"WINSETLASTERROR")?) },
+        get_last_error: unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) },
         report,
     };
     let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
@@ -1052,6 +1065,14 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
+    (test.get_last_error)(&thread, hab);
+    if (test.set_last_error)(&thread, hab, 0x0008_1001) != 0
+        || (test.set_last_error)(&thread, 0, 0x0002_1003) != 0x0008_1001
+        || (test.set_last_error)(&thread, hab, 0) != 0x0002_1003
+        || (test.set_last_error)(&thread, 0, 0x0008_1001) != 0
+    {
+        return Err(line!());
+    }
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1060,6 +1081,9 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     }
     let mut handles = [0; 12];
     if dcpu32_user::read(input, &mut handles) != Ok(handles.len()) { return Err(line!()); }
+    if (test.get_last_error)(&thread, 0) != 0x0008_1001 || (test.get_last_error)(&thread, hab) != 0 {
+        return Err(line!());
+    }
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..8].try_into().unwrap());
     let remote_child = u32::from_le_bytes(handles[8..].try_into().unwrap());

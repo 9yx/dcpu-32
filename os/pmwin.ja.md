@@ -72,6 +72,8 @@ WinLoadString と WinLoadMessage は、借用した POSIX ファイル記述子�
 
 WinSubstituteStrings は数字を第 1 引数とする WM_SUBSTITUTESTRING を送り、%0 から %9 を展開します。ヌルポインターはプレースホルダーを保持し、空文字列は削除し、%% は 1 個のパーセント記号になります。結果は終端のヌルバイト用の領域を残して切り詰めます。メッセージキューをまたぐ場合は、グラフィックス 9P サービスが受信側プロセスから置換バイト列をコピーします。
 
+WinSetLastError は PM スレッドの 32 ビットエラー ID を置き換え、以前の値を返します。WinGetLastError は保存された値を返して消去します。HAB がゼロの場合も、どちらの呼び出しも現在のスレッドを対象とします。WinQueryWindowPos は無効な HWND に対して、重大度をエラーとして PMERR_INVALID_HWND を記録します。
+
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。
 
 WinCalcFrameRect は対象のウィンドウプロシージャに WM_CALCFRAMERECT を送り、フレーム矩形とクライアント矩形を相互変換する。キューをまたぐ場合はグラフィックス 9P サービスが矩形のコピーを渡し、プロシージャが FALSE を返した場合も変更を呼び出し側に返す。

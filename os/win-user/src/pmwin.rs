@@ -1,5 +1,7 @@
 //! Thread-owned Presentation Manager anchor and posted-message queue.
 
+use core::cell::Cell;
+
 use crate::Point;
 
 mod rect;
@@ -151,6 +153,7 @@ pub struct Thread<'a> {
     messages: &'a mut [Message],
     last_handle: u32,
     anchor: u32,
+    last_error: Cell<u32>,
     queue: u32,
     queue_accelerator: u32,
     capacity: usize,
@@ -167,7 +170,7 @@ pub struct Thread<'a> {
 impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
-            messages, last_handle: 0, anchor: 0, queue: 0, queue_accelerator: 0,
+            messages, last_handle: 0, anchor: 0, last_error: Cell::new(0), queue: 0, queue_accelerator: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
             windows: window::Windows::new(), resolve_window_proc: None,
@@ -192,6 +195,16 @@ impl<'a> Thread<'a> {
     pub fn terminate(&self, _anchor: u32) -> bool {
         // Build 4.99 reports success and leaves the queue available to its thread.
         true
+    }
+
+    /// Replace the thread's error ID and return its previous value.
+    pub fn set_last_error(&self, error: u32) -> u32 {
+        self.last_error.replace(error)
+    }
+
+    /// Return and clear the thread's error ID.
+    pub fn take_last_error(&self) -> u32 {
+        self.set_last_error(0)
     }
 
     pub fn valid_anchor(&self, anchor: u32) -> bool {
@@ -498,4 +511,6 @@ pub struct QueueApi {
     pub load_string: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
     pub load_message: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
     pub substitute_strings: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, i16, *mut u8) -> i16,
+    pub set_last_error: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub get_last_error: extern "C" fn(&Thread<'_>, u32) -> u32,
 }

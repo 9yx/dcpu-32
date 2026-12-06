@@ -159,6 +159,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     load_string: window::text_resource::load_string,
     load_message: window::text_resource::load_message,
     substitute_strings: window::text_resource::substitute_strings,
+    set_last_error,
+    get_last_error,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -195,6 +197,14 @@ fn write_record(fd: i32, record: &[u8]) -> Result<(), u32> {
             Ok(_) => return Err(EIO),
         }
     }
+}
+
+extern "C" fn set_last_error(thread: &Thread<'_>, _anchor: u32, error: u32) -> u32 {
+    thread.set_last_error(error)
+}
+
+extern "C" fn get_last_error(thread: &Thread<'_>, _anchor: u32) -> u32 {
+    thread.take_last_error()
 }
 
 extern "C" fn initialize(thread: &mut Thread<'_>, options: u32) -> u32 {
