@@ -1,8 +1,20 @@
-//! C-locale tab stops and whitespace conversion for guest text utilities.
+//! Tab stops and whitespace conversion for guest text utilities.
 
 use core::num::NonZeroUsize;
 
 pub(crate) const DEFAULT_TAB_WIDTH: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+#[derive(Clone, Copy)]
+pub struct Character {
+    pub bytes: usize,
+    pub columns: usize,
+    pub blank: bool,
+}
+
+impl Character {
+    /// An input byte which the current encoding cannot decode.
+    pub const UNDECODED: Self = Self { bytes: 1, columns: 1, blank: false };
+}
 
 pub(crate) fn tab_padding(column: usize, width: NonZeroUsize) -> usize {
     let width = width.get();
@@ -70,11 +82,11 @@ impl<'a> TabStops<'a> {
     }
 }
 
-fn advance(column: usize, byte: u8) -> usize {
+fn advance(column: usize, byte: u8, character: Character) -> usize {
     if byte == b'\x08' {
         column.saturating_sub(1)
     } else {
-        column.saturating_add(1)
+        column.saturating_add(character.columns)
     }
 }
 
@@ -91,11 +103,14 @@ fn spaces<E>(mut count: usize, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) ->
 pub fn expand_line<E>(
     line: &[u8],
     stops: &TabStops<'_>,
+    decode: impl Fn(&[u8]) -> Option<Character>,
     mut emit: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut column = 0;
     let mut copied = 0;
-    for (index, &byte) in line.iter().enumerate() {
+    let mut index = 0;
+    while let Some(&byte) = line.get(index) {
+        let character = decode(&line[index..]).unwrap_or(Character::UNDECODED);
         if byte == b'\t' {
             let next = stops.next(column).unwrap_or(column.saturating_add(1));
             emit(&line[copied..index])?;
@@ -103,8 +118,9 @@ pub fn expand_line<E>(
             column = next;
             copied = index + 1;
         } else {
-            column = advance(column, byte);
+            column = advance(column, byte, character);
         }
+        index += character.bytes;
     }
     emit(&line[copied..])
 }
@@ -113,56 +129,70 @@ pub fn unexpand_line<E>(
     mut line: &[u8],
     stops: &TabStops<'_>,
     all: bool,
+    decode: impl Fn(&[u8]) -> Option<Character>,
     mut emit: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut column = 0;
     let mut leading = true;
     while !line.is_empty() {
-        let blanks = line.iter().take_while(|&&byte| matches!(byte, b' ' | b'\t')).count();
-        let (blank, rest) = line.split_at(blanks);
-        column = compress(blank, column, leading, stops, &mut emit)?;
-        let text = rest.iter().take_while(|&&byte| !matches!(byte, b' ' | b'\t')).count();
-        let (plain, rest) = rest.split_at(text);
-        emit(plain)?;
+        let (used, next) = compress(line, column, leading, stops, &decode, &mut emit)?;
+        line = &line[used..];
         if !all {
-            return emit(rest);
+            return emit(line);
         }
-        for &byte in plain {
-            column = advance(column, byte);
+        column = next;
+        let mut used = 0;
+        while let Some(&byte) = line.get(used) {
+            let character = decode(&line[used..]).unwrap_or(Character::UNDECODED);
+            if character.blank { break; }
+            column = advance(column, byte, character);
+            used += character.bytes;
         }
+        emit(&line[..used])?;
+        line = &line[used..];
         leading = false;
-        line = rest;
     }
     Ok(())
 }
 
 fn compress<E>(
-    blank: &[u8],
+    line: &[u8],
     start: usize,
     leading: bool,
     stops: &TabStops<'_>,
+    decode: &impl Fn(&[u8]) -> Option<Character>,
     emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
-) -> Result<usize, E> {
+) -> Result<(usize, usize), E> {
     let mut end = start;
-    let mut converted = 0;
-    for &byte in blank {
-        let Some(next) = stops.next(end) else { break };
-        end = if byte == b'\t' { next } else { end + 1 };
-        converted += 1;
+    let mut used = 0;
+    let mut active_bytes = 0;
+    let mut active_count = 0;
+    let mut active_end = start;
+    while let Some(&byte) = line.get(used) {
+        let character = decode(&line[used..]).unwrap_or(Character::UNDECODED);
+        if !character.blank { break; }
+        let next = stops.next(end);
+        end = if byte == b'\t' { next.unwrap_or(end.saturating_add(1)) }
+            else { advance(end, byte, character) };
+        used += character.bytes;
+        if next.is_some() {
+            active_bytes = used;
+            active_count += 1;
+            active_end = end;
+        }
     }
-    let (active, rest) = blank.split_at(converted);
-    if leading || active.len() > 1 {
+    if leading || active_count > 1 && stops.next(start).is_some_and(|next| next <= active_end) {
         let mut column = start;
-        while let Some(next) = stops.next(column).filter(|&next| next <= end) {
+        while let Some(next) = stops.next(column).filter(|&next| next <= active_end) {
             emit(b"\t")?;
             column = next;
         }
-        spaces(end - column, emit)?;
+        spaces(active_end - column, emit)?;
     } else {
-        emit(active)?;
+        emit(&line[..active_bytes])?;
     }
-    emit(rest)?;
-    Ok(end.saturating_add(rest.len()))
+    emit(&line[active_bytes..used])?;
+    Ok((used, end))
 }
 
 #[cfg(test)]
@@ -184,9 +214,13 @@ mod tests {
             result.extend_from_slice(bytes);
             Ok::<(), Infallible>(())
         };
+        let decode = |bytes: &[u8]| Some(Character {
+            blank: matches!(bytes[0], b' ' | b'\t'),
+            ..Character::UNDECODED
+        });
         match all {
-            Some(all) => unexpand_line(line, &stops, all, emit),
-            None => expand_line(line, &stops, emit),
+            Some(all) => unexpand_line(line, &stops, all, decode, emit),
+            None => expand_line(line, &stops, decode, emit),
         }.unwrap();
         result
     }

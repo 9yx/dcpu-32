@@ -8,6 +8,9 @@ use dcpu32_programs::{
 };
 use super::lines::{BufferedOutput, LineReader};
 
+#[path = "display.rs"]
+mod display;
+
 pub fn run(start: &Startup<'_>, compress: bool) -> i32 {
     let name = if compress { b"unexpand".as_slice() } else { b"expand" };
     let mut args = start.operands().peekable();
@@ -41,6 +44,7 @@ pub fn run(start: &Startup<'_>, compress: bool) -> i32 {
     }
 
     let stops = TabStops::from_positions(&positions).unwrap_or_default();
+    let decode = display::from_environment(true, compress);
     let default = args.peek().is_none();
     let mut output = BufferedOutput::new(1);
     let mut output_failed = false;
@@ -51,9 +55,9 @@ pub fn run(start: &Startup<'_>, compress: bool) -> i32 {
             let mut reader = LineReader::new();
             while let Some((line, terminated)) = reader.next_record(fd)? {
                 if compress {
-                    unexpand_line(line, &stops, all, &mut emit)?;
+                    unexpand_line(line, &stops, all, &decode, &mut emit)?;
                 } else {
-                    expand_line(line, &stops, &mut emit)?;
+                    expand_line(line, &stops, &decode, &mut emit)?;
                 }
                 if terminated {
                     emit(b"\n")?;

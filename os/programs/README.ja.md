@@ -291,7 +291,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `expr 2 + 3 '*' 4` は `14` を出力し、`expr root:0 : '\([a-z]*\)'` は BRE を用いて文字列の先頭から `root` を抽出する。算術は符号付き 64 ビット数を使用し、文字列比較と正規表現は C ロケールを使用する。`getconf EXPR_NEST_MAX` は許容される括弧の深さ（32）を示す。リターンコード 0 と 1 は非ゼロの結果をゼロまたは空文字列と区別する。コード 2 は式エラー、コード 3 はオーバーフローまたは実行エラーを意味する。[エントリポイント](src/bin/expr.rs) · [評価](src/expr.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expr.html)
 
-`expand -t '4,8,16' file` は指定された位置のタブをスペースに置き換える。デフォルトのステップは 8 桁である。`unexpand file` はインデントを圧縮し、`-a` と `-t` は行内の適切なスペースの変換を有効にする。両方のコマンドは C ロケールでファイルと stdin を扱う。[コード](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
+`expand -t '4,8,16' file` は指定された位置のタブをスペースに置き換える。デフォルトのステップは 8 桁である。`unexpand file` はインデントを圧縮し、`-a` と `-t` は行内の適切なスペースの変換を有効にする。両方のコマンドはファイルまたは標準入力を読み、`LC_CTYPE` の文字表示幅を使う。`unexpand` は同じロケールの空白クラスも使う。[コード](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
 
 `tabs` は stdout 端末上の VT510 および xterm のハードウェアタブストップを設定する。引数なしのコマンドは 8 位置ごとにタブを設定し、`tabs -0` はそれらをクリアする。`tabs '1,10 +10 +10'` は絶対位置と増分を設定する。XSI テンプレートと `-T` または `TERM` による端末選択がサポートされる。リストは制御シーケンスが送信される前に端末幅を考慮して完全に検証される。[コード](src/bin/tabs.rs) · [ゲストチェック](../tests/tabs-command.py) · [POSIX tabs](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tabs.html)
 

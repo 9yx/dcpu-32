@@ -5,13 +5,12 @@ extern crate alloc;
 
 #[path = "common/lines.rs"]
 mod lines;
+#[path = "common/display.rs"]
+mod display;
 
 use core::num::NonZeroUsize;
-use dcpu32_programs::{fold::{Character, Fold}, io::{diagnostic, input}, startup::Startup};
-use dcpu32_user::{
-    ffi::{__dcpu_mb_cur_max, btowc, iswblank, mbrtowc, select_environment_ctype, wcwidth, MbState},
-    read,
-};
+use dcpu32_programs::{fold::Fold, io::{diagnostic, input}, startup::Startup};
+use dcpu32_user::read;
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -43,25 +42,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
 
-    let _ = unsafe { select_environment_ctype() };
-    let multibyte = __dcpu_mb_cur_max() > 1;
-    let single_byte = core::array::from_fn::<_, 256, _>(|byte| {
-        character(btowc(byte as i32), 1, options)
-    });
-    let decode = |input: &[u8]| {
-        let byte = input[0];
-        if !multibyte || byte.is_ascii() {
-            return Some(single_byte[usize::from(byte)]);
-        }
-        let mut value = 0;
-        let mut state = MbState::default();
-        let width = unsafe { mbrtowc(&mut value, input.as_ptr().cast(), input.len(), &mut state) };
-        match width {
-            n if n == usize::MAX - 1 => None,
-            usize::MAX => Some(Character::UNDECODED),
-            width => Some(character(value as u32, width, options)),
-        }
-    };
+    let decode = display::from_environment(!options.bytes, options.spaces);
 
     let default = args.peek().is_none();
     let mut output = BufferedOutput::new(1);
@@ -117,14 +98,6 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     }
     i32::from(failed)
-}
-
-fn character(value: u32, bytes: usize, options: Fold) -> Character {
-    Character {
-        bytes,
-        columns: if options.bytes { 0 } else { usize::try_from(wcwidth(value as i32)).unwrap_or(1) },
-        blank: options.spaces && iswblank(value) != 0,
-    }
 }
 
 fn emit(output: &mut BufferedOutput, failed: &mut bool, bytes: &[u8]) -> Result<(), u32> {

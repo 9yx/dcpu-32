@@ -291,7 +291,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `expr 2 + 3 '*' 4` 打印 `14`，而 `expr root:0 : '\([a-z]*\)'` 使用 BRE 从字符串开头提取 `root`。算术使用有符号 64 位数字，字符串比较和正则表达式使用 C 区域设置。`getconf EXPR_NEST_MAX` 显示允许的括号深度（32）。返回代码 0 和 1 区分非零结果与零或空字符串。代码 2 表示表达式错误，代码 3 表示溢出或执行错误。[入口点](src/bin/expr.rs) · [求值](src/expr.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expr.html)
 
-`expand -t '4,8,16' file` 在指定位置将制表符替换为空格。默认步长为八列。`unexpand file` 压缩缩进，而 `-a` 和 `-t` 启用行内合适空格的转换。两个命令都在 C 区域设置下处理文件和 stdin。[代码](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
+`expand -t '4,8,16' file` 在指定位置将制表符替换为空格。默认步长为八列。`unexpand file` 压缩缩进，而 `-a` 和 `-t` 启用行内合适空格的转换。两个命令都可读取文件或标准输入，并按 `LC_CTYPE` 计算字符显示宽度。`unexpand` 也使用同一区域设置的空白字符类。[代码](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
 
 `tabs` 在 stdout 终端上配置 VT510 和 xterm 的硬件制表位。不带参数的命令每八个位置设置制表符，而 `tabs -0` 清除它们。`tabs '1,10 +10 +10'` 设置绝对位置和增量。支持 XSI 模板以及通过 `-T` 或 `TERM` 选择终端。在发送控制序列之前，会考虑终端宽度对列表进行全面验证。[代码](src/bin/tabs.rs) · [客户机检查](../tests/tabs-command.py) · [POSIX tabs](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tabs.html)
 

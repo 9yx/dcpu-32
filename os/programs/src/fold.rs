@@ -2,25 +2,13 @@
 
 use core::num::NonZeroUsize;
 
-use crate::tabs::{DEFAULT_TAB_WIDTH, tab_padding};
+use crate::tabs::{Character, DEFAULT_TAB_WIDTH, tab_padding};
 
 #[derive(Clone, Copy)]
 pub struct Fold {
     pub width: NonZeroUsize,
     pub bytes: bool,
     pub spaces: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct Character {
-    pub bytes: usize,
-    pub columns: usize,
-    pub blank: bool,
-}
-
-impl Character {
-    /// An input byte which the current encoding cannot decode.
-    pub const UNDECODED: Self = Self { bytes: 1, columns: 1, blank: false };
 }
 
 impl Fold {

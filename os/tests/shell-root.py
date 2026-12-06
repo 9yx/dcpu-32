@@ -186,6 +186,23 @@ unexpand_cases = (
     (rb"printf 'x      \t y' | unexpand -t2,4", b"x\t\t   \t y"),
     (rb"printf '1234567 x  y\n' | unexpand -a", b"1234567 x  y\n"),
 )
+expand_locale_cases = (
+    (rb"printf '\347\225\214\tX\n' | LC_ALL=C.UTF-8 expand -t4", "界  X\n".encode()),
+    (rb"printf 'a\314\201\tX\n' | LC_ALL=C.UTF-8 expand -t4", "a\u0301   X\n".encode()),
+    (rb"printf '\347\225\214\tX\n' | LC_ALL=C LC_CTYPE=C.UTF-8 expand -t4", "界 X\n".encode()),
+)
+unexpand_locale_cases = (
+    (rb"printf '\347\225\214  X\n' | LC_ALL=C.UTF-8 unexpand -t4", "界\tX\n".encode()),
+    (rb"printf 'a\314\201   X\n' | LC_ALL=C.UTF-8 unexpand -t4 | LC_ALL=C.UTF-8 expand -t4",
+     "a\u0301   X\n".encode()),
+    (rb"printf 'ab\342\200\203 X\n' | LC_ALL=C.UTF-8 unexpand -t4", b"ab\tX\n"),
+)
+unexpand_locale_limits = (
+    (rb"printf '\342\200\203\342\200\203X\n' | LC_ALL=C.UTF-8 unexpand -t2", b"\tX\n"),
+    (rb"printf 'ab\342\200\203X\n' | LC_ALL=C.UTF-8 unexpand -t3", "ab\u2003X\n".encode()),
+    (rb"printf '\347\225\214\tX\342\200\203\342\200\203Y\n' | LC_ALL=C.UTF-8 unexpand -t2,4",
+     "界\tX\u2003\u2003Y\n".encode()),
+)
 
 join_cases = (
     (rb"printf 'a x\na y\nb q\nd w\n' >/tmp/a; printf 'a 1\na 2\nc 3\nd 4\n' >/tmp/b", b""),
@@ -357,6 +374,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(fold_control_cases), command_session(fold_locale_cases), command_session(fold_long_cases),
                                command_session(fold_locale_break_cases), command_session(fold_boundary_cases),
                                command_session(expand_cases), command_session(unexpand_cases),
+                               command_session(expand_locale_cases), command_session(unexpand_locale_cases),
+                               command_session(unexpand_locale_limits),
                                command_session(join_cases), command_session(join_pipe_cases),
                                command_session(tr_cases), command_session(tr_binary_cases),
                                command_session(od_cases), command_session(od_pipe_cases),
