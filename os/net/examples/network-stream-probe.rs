@@ -174,8 +174,11 @@ mod guest {
         assert_eq!(&marker[..4], b"erse");
         write(1, b"POSIX vector timeout complete\n").unwrap();
         close(stream).unwrap();
-        ready[0] = PollFd::new(alias, POLLIN | POLLOUT);
+        // Wait for the peer FIN even if the locally shut down writer is ready to return EPIPE.
+        ready[0] = PollFd::new(alias, POLLIN);
         assert_eq!(poll(&mut ready, -1), Ok(1));
+        ready[0] = PollFd::new(alias, POLLIN | POLLOUT);
+        assert_eq!(poll(&mut ready, 0), Ok(1));
         assert_eq!(ready[0].revents, POLLIN | POLLHUP);
         assert_eq!(read(alias, &mut marker), Ok(0));
         close(alias).unwrap();
