@@ -48,7 +48,7 @@ WinGetMinPosition 通过一次图形 9P 请求在同一父窗口的框架之间�
 
 WinSetWindowPos 和 WinSetMultWindowPos 支持标准框架的 SWP_MAXIMIZE 和 SWP_RESTORE。最大化时将常规矩形保存到 QWS 恢复字段，并使用 WinGetMaxPosition 计算新位置。恢复时读取这些字段，包括应用程序所做的修改。显式指定 SWP_MOVE 或 SWP_SIZE 时，使用传入的位置或尺寸。WM_MINMAXFRAME 处理程序可以取消默认操作。图形 9P 服务在应用位置和框架状态前验证整批记录。
 
-SWP_MINIMIZE 通过同一批处理应用图标位置，并沿用 WinGetMinPosition 的预留位置。最小化时，框架绘制指定图标或默认图标以及标题，并隐藏子窗口。恢复后，子窗口按各自的可见性设置显示。
+SWP_MINIMIZE 通过同一批处理应用图标位置，并沿用 WinGetMinPosition 的预留位置。最小化时，框架绘制指定图标或默认图标，并隐藏子窗口。WinIconTextWndProc（序号 196）在框架拥有的独立窗口中绘制标题。图标标题最多取标题的前 80 字节，在父窗口范围内居中置于图标下方。标题变化时，窗口会重新调整大小。最小化时，WinFlashWindow 会使图标标题闪烁。还原框架会隐藏标题，并恢复子窗口此前的可见状态。销毁框架也会销毁其标题窗口。 图形服务在绘制各个 PM 窗口时分配对应的像素存储。
 
 WinCreatePointer 将单色 GPI 位图复制到进程拥有的 HPOINTER 句柄。位图下半部分是 AND 掩码，上半部分是 XOR 掩码。两个掩码缩放到系统指针或图标的尺寸。WinDrawPointer 在设备坐标中合成掩码，并遵守呈现空间的裁剪区域。标准框架通过 WM_SETICON 接收句柄，通过 WM_QUERYICON 返回句柄，并在更换图标时重绘已最小化的框架。向 WM_SETICON 传入零可恢复默认图标。WinDestroyPointer 释放进程的句柄。
 

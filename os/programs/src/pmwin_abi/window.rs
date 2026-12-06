@@ -24,6 +24,7 @@ pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
 pub(super) mod entry_field;
+pub(super) mod icon_text;
 pub(super) mod list_box;
 pub(super) mod scrollbar;
 pub(super) mod titlebar;
@@ -89,6 +90,7 @@ struct WindowProcedure {
     static_image: Option<static_control::Image>,
     entry_field: Option<entry_field::EntryField>,
     list_box: Option<list_box::State>,
+    icon_text: u32,
     scrollbar: Option<scrollbar::ScrollBar>,
     title_highlighted: Option<bool>,
     size_border: Option<size_border::SizeBorder>,
@@ -215,6 +217,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             static_image: None,
             entry_field: None,
             list_box: None,
+            icon_text: 0,
             scrollbar: None,
             title_highlighted: None,
             size_border: None,
@@ -243,7 +246,7 @@ fn with_dialog<T>(hwnd: u32, action: impl FnOnce(&mut dialog::DialogState) -> T)
     }).flatten()
 }
 
-fn forget_window_proc(hwnd: u32, submenus: &mut [u32]) {
+fn forget_window_proc(hwnd: u32, owned_windows: &mut [u32]) {
     WINDOWS.with_table(|table| {
         let entry = table.procedures.iter_mut()
             .find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd))
@@ -253,11 +256,15 @@ fn forget_window_proc(hwnd: u32, submenus: &mut [u32]) {
         {
             table.pointers.retain(|(id, _)| *id != handle);
         }
-        if let Some(items) = entry.and_then(|entry| entry.menu) {
-            let children = items.iter().map(|item| item.submenu()).filter(|&window| window != 0);
-            for (slot, child) in submenus.iter_mut().filter(|slot| **slot == 0).zip(children) {
+        if let Some(entry) = entry {
+            let menus = entry.menu.iter().flatten().map(|item| item.submenu());
+            let children = core::iter::once(entry.icon_text).chain(menus).filter(|&window| window != 0);
+            for (slot, child) in owned_windows.iter_mut().filter(|slot| **slot == 0).zip(children) {
                 *slot = child;
             }
+        }
+        for entry in table.procedures.iter_mut().flatten().filter(|entry| entry.icon_text == hwnd) {
+            entry.icon_text = 0;
         }
         for items in table.procedures.iter_mut().flatten().filter_map(|entry| entry.menu.as_mut()) {
             for item in items {
@@ -852,7 +859,8 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#7" | b"#8" | b"#9" | b"#10") { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#7" | b"#8" | b"#9" | b"#10")
+        || name == icon_text::CLASS_NAME { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -878,6 +886,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
         0xffff_0008 => Some(b"#8"),
         0xffff_0009 => Some(b"#9"),
         0xffff_000a => Some(b"#10"),
+        dcpu32_win_user::pmwin::WC_ICONTEXT => Some(icon_text::CLASS_NAME),
         _ => None,
     }
 }
@@ -900,6 +909,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#8" => return Some(scrollbar::CLASS),
         b"#9" => return Some(titlebar::CLASS),
         b"#10" => return Some(size_border::CLASS),
+        icon_text::CLASS_NAME => return Some(icon_text::CLASS),
         _ => (),
     }
     private_class(name)
@@ -1108,6 +1118,9 @@ fn run_window_params(
     thread: &mut Thread<'_>, hwnd: u32, message: u32, params: &mut dcpu32_win_user::pmwin::WindowParams, sent: bool,
 ) -> usize {
     if let Some(result) = frame::title_params(thread, hwnd, message, params) {
+        if result && message == dcpu32_win_user::pmwin::WM_SETWINDOWPARAMS && icon_text::caption(hwnd) != 0 {
+            icon_text::sync(thread, hwnd);
+        }
         return usize::from(result);
     }
     let parameter = params as *mut _ as usize;
@@ -1222,19 +1235,19 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     // The callback can destroy the queue and release its server HWNDs.
     let still_owned = queue_descriptor(thread) == Some(queue);
     let removed = !still_owned || wait_for_destroy(queue.1, hwnd);
-    let mut submenus = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
+    let mut owned_windows = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
     if removed {
         let mut previous = 0;
         while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
-            forget_window_proc(window, &mut submenus);
+            forget_window_proc(window, &mut owned_windows);
             previous = window;
         }
     } else {
         cancel();
     }
     thread.end_window_destruction(hwnd, removed);
-    for submenu in submenus.into_iter().take_while(|&window| window != 0) {
-        release_window(thread, submenu, notify);
+    for window in owned_windows.into_iter().take_while(|&window| window != 0) {
+        release_window(thread, window, notify);
     }
     removed
 }
@@ -1251,11 +1264,11 @@ fn dispatch_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> bool {
 pub(super) fn receive_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     if !thread.mark_window_destruction(hwnd, &[hwnd]) { return 0; }
     dispatch_window_destroy(thread, hwnd);
-    let mut submenus = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
-    forget_window_proc(hwnd, &mut submenus);
+    let mut owned_windows = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
+    forget_window_proc(hwnd, &mut owned_windows);
     thread.end_window_destruction(hwnd, true);
-    for submenu in submenus.into_iter().take_while(|&window| window != 0) {
-        destroy_window(thread, submenu);
+    for window in owned_windows.into_iter().take_while(|&window| window != 0) {
+        destroy_window(thread, window);
     }
     1
 }
@@ -2289,7 +2302,7 @@ pub(super) fn local_frame_message(id: u32) -> bool {
 pub(super) fn local_control_message(id: u32) -> bool {
     use dcpu32_win_user::pmwin::{WM_QUERYWINDOWPARAMS, WM_SETWINDOWPARAMS};
     matches!(id, WM_QUERYWINDOWPARAMS | WM_SETWINDOWPARAMS)
-        || id == size_border::QUERY_SIZE || menu::local_pointer_message(id)
+        || id == size_border::QUERY_SIZE || id == icon_text::ADJUST_POSITION || menu::local_pointer_message(id)
         || static_control::local_pointer_message(id) || list_box::local_pointer_message(id)
 }
 

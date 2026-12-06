@@ -1,7 +1,10 @@
+extern crate alloc;
+
+use alloc::vec::Vec;
 use super::graphics::{FrameSink, HGC_FRAME_BYTES, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH};
-use crate::session_windows::{PmSurfacePlacement, PmWindowDcGeometry, SessionWindows, PM_HWND};
+use crate::session_windows::{PmSurfacePlacement, PmWindowDcGeometry, SessionWindows, MAX_WINDOWS, PM_HWND};
 use crate::session_calls::{USER_BASE_COVERAGE_LIMIT, USER_CLIENT_BOUNDS_RECORD_BYTES};
-use crate::{EINVAL, ENOSPC, EPERM};
+use crate::{EINVAL, ENOMEM, ENOSPC, EPERM};
 #[cfg(test)]
 use crate::{EBADF, EBUSY, EOVERFLOW};
 use crate::{SharedRam, sysmem::{Layout, MONO1}};
@@ -9,7 +12,9 @@ use crate::{SharedRam, sysmem::{Layout, MONO1}};
 pub const USER_CHILD_LAYER_HEADER_BYTES: usize = 20;
 pub const USER_CHILD_LAYER_MASKED_HEADER_BYTES: usize = 24;
 pub const USER_CHILD_LAYER_MASKED: u32 = 1;
-const LAYER_LIMIT: usize = 4;
+const FOREIGN_LAYER_LIMIT: usize = 4;
+const PM_LAYER_LIMIT: usize = MAX_WINDOWS + 1;
+const LAYER_LIMIT: usize = FOREIGN_LAYER_LIMIT + PM_LAYER_LIMIT;
 // Allocated PM handles start above PM_HWND. The desktop has no Window slot.
 const PM_DESKTOP_SURFACE: u32 = PM_HWND;
 const SCREEN: [i32; 4] = [0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32];
@@ -86,7 +91,9 @@ struct PlacedPmSurface {
 
 pub struct ChildLayers {
     surfaces: [Option<Surface>; LAYER_LIMIT],
-    pixels: [[u8; 2 * HGC_FRAME_BYTES]; LAYER_LIMIT],
+    surface_end: usize,
+    pixels: [Vec<u8>; LAYER_LIMIT],
+    pm_scratch: [u8; HGC_FRAME_BYTES],
     #[cfg(test)]
     staging: [u8; 2 * HGC_FRAME_BYTES],
     base: [[u8; HGC_FRAME_BYTES]; 2],
@@ -104,7 +111,9 @@ impl ChildLayers {
     pub const fn new() -> Self {
         Self {
             surfaces: [None; LAYER_LIMIT],
-            pixels: [[0; 2 * HGC_FRAME_BYTES]; LAYER_LIMIT],
+            surface_end: FOREIGN_LAYER_LIMIT,
+            pixels: [const { Vec::new() }; LAYER_LIMIT],
+            pm_scratch: [0; HGC_FRAME_BYTES],
             #[cfg(test)]
             staging: [0; 2 * HGC_FRAME_BYTES],
             base: [[0; HGC_FRAME_BYTES]; 2],
@@ -117,6 +126,36 @@ impl ChildLayers {
             #[cfg(test)]
             next_lease: 1,
         }
+    }
+
+    fn install_surface(&mut self, slot: usize, surface: Surface) {
+        self.surfaces[slot] = Some(surface);
+        self.surface_end = self.surface_end.max(slot + 1);
+    }
+
+    fn trim_surface_end(&mut self) {
+        let pm = &self.surfaces[FOREIGN_LAYER_LIMIT..self.surface_end];
+        self.surface_end = FOREIGN_LAYER_LIMIT + pm.iter().rposition(Option::is_some).map_or(0, |slot| slot + 1);
+    }
+
+    fn resize_pixels(pixels: &mut Vec<u8>, len: usize) -> Result<(), u32> {
+        pixels.try_reserve_exact(len.saturating_sub(pixels.len())).map_err(|_| ENOMEM)?;
+        pixels.resize(len, 0);
+        Ok(())
+    }
+
+    fn surface_slots(pm: bool) -> core::ops::Range<usize> {
+        if pm { FOREIGN_LAYER_LIMIT..LAYER_LIMIT } else { 0..FOREIGN_LAYER_LIMIT }
+    }
+
+    fn available_slot(
+        surfaces: &[Option<Surface>; LAYER_LIMIT], slots: core::ops::Range<usize>, window: u32,
+    ) -> Result<usize, u32> {
+        let start = slots.start;
+        let surfaces = &surfaces[slots];
+        surfaces.iter().position(|entry| entry.is_some_and(|surface| surface.window == window))
+            .or_else(|| surfaces.iter().position(Option::is_none))
+            .map(|slot| start + slot).ok_or(ENOSPC)
     }
 
     #[cfg(test)]
@@ -153,16 +192,15 @@ impl ChildLayers {
                 return Err(EINVAL);
             }
             let (window, surface) = Self::surface(upload.owner, bytes, windows)?;
-            if surface.is_none() {
+            let Some(surface) = surface else {
                 upload.complete = true;
                 return Ok((bytes.len(), self.remove_window(window)));
-            }
-            if self.surfaces.iter().flatten().all(|surface| surface.window != window)
-                && self.surfaces.iter().all(Option::is_some)
-            {
+            };
+            let slots = Self::surface_slots(surface.pm);
+            if self.surfaces[slots].iter().all(|slot| slot.is_some_and(|entry| entry.window != window)) {
                 return Err(ENOSPC);
             }
-            upload.surface = surface;
+            upload.surface = Some(surface);
             return Ok((bytes.len(), false));
         }
         let surface = upload.surface.unwrap();
@@ -176,13 +214,16 @@ impl ChildLayers {
             return Err(EPERM);
         }
         self.staging[upload.received..end].copy_from_slice(&bytes[..count]);
-        upload.received = end;
         if complete {
-            let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == surface.window))
-                .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
-            self.pixels[slot][..end].copy_from_slice(&self.staging[..end]);
-            self.surfaces[slot] = Some(surface);
+            let slots = Self::surface_slots(surface.pm);
+            let slot = Self::available_slot(&self.surfaces, slots, surface.window)?;
+            Self::resize_pixels(&mut self.pixels[slot], end)?;
+            self.pixels[slot].copy_from_slice(&self.staging[..end]);
+            upload.received = end;
             upload.complete = true;
+            self.install_surface(slot, surface);
+        } else {
+            upload.received = end;
         }
         Ok((count, complete))
     }
@@ -236,8 +277,7 @@ impl ChildLayers {
         if surface.pm && windows.pm_output_locked(window) {
             return Ok(false);
         }
-        let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
-            .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        let slot = Self::available_slot(&self.surfaces, Self::surface_slots(surface.pm), window)?;
         if surface.pm {
             let [_, _, width, height] = windows.pm_desktop_surface(owner, window).ok_or(EPERM)?;
             let bounds = [0, 0, width, height];
@@ -246,7 +286,8 @@ impl ChildLayers {
             }
             let canvas = Surface { bounds, ..surface };
             if self.surfaces[slot].is_none_or(|old| old.bounds != bounds) {
-                self.pixels[slot][..canvas.len()].fill(0);
+                Self::resize_pixels(&mut self.pixels[slot], canvas.len())?;
+                self.pixels[slot].fill(0);
             }
             let [left, top, right, bottom] = surface.bounds;
             let mut row = [0; HGC_STRIDE];
@@ -259,16 +300,17 @@ impl ChildLayers {
                     write_bit(target, x as usize, bit_is_set(&row, (x - left) as usize));
                 }
             }
-            self.surfaces[slot] = Some(canvas);
+            self.install_surface(slot, canvas);
             self.pm_output = true;
             return Ok(true);
         }
         let len = surface.len();
+        Self::resize_pixels(&mut self.pixels[slot], len * (1 + usize::from(surface.masked)))?;
         ram.read(0, &mut self.pixels[slot][..len]);
         if surface.masked {
             ram.read(layout.buffer_pitch as usize, &mut self.pixels[slot][len..2 * len]);
         }
-        self.surfaces[slot] = Some(surface);
+        self.install_surface(slot, surface);
         Ok(true)
     }
 
@@ -312,7 +354,7 @@ impl ChildLayers {
         };
         let row_number = HGC_HEIGHT - 1 - screen_y as usize;
         let mut covered = [0; HGC_STRIDE];
-        for surface in self.surfaces.iter().flatten().filter_map(|&surface| Self::place_pm_surface(surface, windows)) {
+        for surface in self.surfaces[..self.surface_end].iter().flatten().filter_map(|&surface| Self::place_pm_surface(surface, windows)) {
             let [left, top, right, bottom] = surface.bounds;
             if (top..bottom).contains(&(row_number as i32))
                 && depth.is_some_and(|depth| windows.compare_pm_surfaces((surface.window, surface.depth), (window, depth)).is_gt())
@@ -370,14 +412,13 @@ impl ChildLayers {
             let row = |edge: i32| height - edge.saturating_sub(oy).clamp(0, height);
             [x(clip_bounds.left), row(clip_bounds.bottom), x(clip_bounds.right), row(clip_bounds.top)]
         };
-        let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
-            .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        let slot = Self::available_slot(&self.surfaces, Self::surface_slots(true), window)?;
         let canvas = Surface { owner: process, window, bounds, masked: false, pm: true };
         let old = self.surfaces[slot];
         let recompose = old.is_none_or(|old| old.bounds != bounds);
         if recompose {
-            let (current, scratch) = self.pixels[slot].split_at_mut(HGC_FRAME_BYTES);
-            let fresh = &mut scratch[..canvas.len()];
+            let current = &mut self.pixels[slot];
+            let fresh = &mut self.pm_scratch[..canvas.len()];
             fresh.fill(0);
             if let Some(old) = old {
                 let [left, top, right, bottom] = intersect(old.bounds, bounds);
@@ -390,7 +431,8 @@ impl ChildLayers {
                     }
                 }
             }
-            current[..canvas.len()].copy_from_slice(fresh);
+            Self::resize_pixels(current, canvas.len())?;
+            current.copy_from_slice(fresh);
         }
         let start = (height - 1 - y - bounds[1]) as usize * canvas.stride();
         let row = &mut self.pixels[slot][start..start + canvas.stride()];
@@ -400,12 +442,12 @@ impl ChildLayers {
                 write_bit(row, (column - bounds[0]) as usize, pel != 0);
             }
         }
-        self.surfaces[slot] = Some(canvas);
+        self.install_surface(slot, canvas);
         Ok(recompose)
     }
 
     pub(super) fn has_layers(&self) -> bool {
-        self.surfaces.iter().any(Option::is_some)
+        self.surfaces[..self.surface_end].iter().any(Option::is_some)
     }
 
     /// Opaque layers and windows without a layer use their published pointer bounds.
@@ -417,7 +459,7 @@ impl ChildLayers {
     }
 
     fn masked_surface(&self, identity: (u32, u32)) -> Option<(usize, Surface)> {
-        self.surfaces.iter().enumerate().find_map(|(slot, &surface)| {
+        self.surfaces[..FOREIGN_LAYER_LIMIT].iter().enumerate().find_map(|(slot, &surface)| {
             surface.filter(|surface| surface.masked && (surface.owner, surface.window) == identity)
                 .map(|surface| (slot, surface))
         })
@@ -428,27 +470,31 @@ impl ChildLayers {
         if self.upload.as_ref().is_some_and(|upload| upload.surface.is_some_and(|surface| surface.window == window)) {
             self.upload = None;
         }
-        let Some(slot) = self.surfaces.iter_mut().find(|entry| entry.is_some_and(|entry| entry.window == window))
+        let Some(slot) = self.surfaces[..self.surface_end].iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
         else { return false };
-        *slot = None;
+        self.surfaces[slot] = None;
+        self.pixels[slot] = Vec::new();
+        self.trim_surface_end();
         true
     }
 
     pub(super) fn remove_closed_pm_windows(&mut self, windows: &SessionWindows) -> bool {
         let mut removed = false;
-        for entry in &mut self.surfaces {
+        for (entry, pixels) in self.surfaces[..self.surface_end].iter_mut().zip(&mut self.pixels) {
             if entry.is_some_and(|surface| surface.pm && surface.window != PM_DESKTOP_SURFACE
                 && windows.pm_queue(surface.window).is_none()) {
                 *entry = None;
+                *pixels = Vec::new();
                 removed = true;
             }
         }
+        if removed { self.trim_surface_end(); }
         removed
     }
 
     pub(super) fn pm_scroll_backing(&self, window: u32, height: i32) -> dcpu32_gdi::Rect {
         let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
-        let Some(surface) = self.surfaces.iter().flatten().find(|surface| surface.window == window && surface.pm)
+        let Some(surface) = self.surfaces[..self.surface_end].iter().flatten().find(|surface| surface.window == window && surface.pm)
         else { return dcpu32_gdi::Rect::default(); };
         let [left, top, right, bottom] = surface.bounds;
         dcpu32_gdi::Rect::new(left, height.saturating_sub(bottom), right, height.saturating_sub(top))
@@ -460,11 +506,12 @@ impl ChildLayers {
     ) {
         if copied.rectangles().is_empty() { return; }
         let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
-        let Some(slot) = self.surfaces.iter().position(|entry| entry.is_some_and(|surface| surface.window == window && surface.pm))
+        let Some(slot) = self.surfaces[..self.surface_end].iter().position(|entry| entry.is_some_and(|surface| surface.window == window && surface.pm))
         else { return; };
         let surface = self.surfaces[slot].unwrap();
-        let (pixels, scratch) = self.pixels[slot].split_at_mut(HGC_FRAME_BYTES);
-        scratch[..surface.len()].copy_from_slice(&pixels[..surface.len()]);
+        let pixels = &mut self.pixels[slot];
+        let scratch = &mut self.pm_scratch[..surface.len()];
+        scratch.copy_from_slice(pixels);
         let [left, top, _, _] = surface.bounds;
         let row = |y: i32| (height - 1 - y - top) as usize * surface.stride();
         for rect in copied.rectangles() {
@@ -484,20 +531,21 @@ impl ChildLayers {
         if self.upload.as_ref().is_some_and(|upload| upload.owner == owner) {
             self.upload = None;
         }
-        for entry in &mut self.surfaces {
+        for (entry, pixels) in self.surfaces[..self.surface_end].iter_mut().zip(&mut self.pixels) {
             if entry.is_some_and(|entry| entry.owner == owner) {
                 *entry = None;
+                *pixels = Vec::new();
             }
         }
+        self.trim_surface_end();
     }
 
     pub(super) fn reset_display(&mut self) {
         self.visible_base = None;
         self.base_coverage_count = [0; 2];
-        for entry in &mut self.surfaces {
-            if entry.is_some_and(|surface| !surface.pm) {
-                *entry = None;
-            }
+        for (entry, pixels) in self.surfaces[..FOREIGN_LAYER_LIMIT].iter_mut().zip(&mut self.pixels) {
+            *entry = None;
+            *pixels = Vec::new();
         }
         #[cfg(test)]
         { self.upload = None; }
@@ -594,11 +642,11 @@ impl ChildLayers {
     pub(super) fn present(&self, windows: &SessionWindows, display: &mut impl FrameSink) {
         let base = self.visible_base.map(|index| &self.base[index]);
         if base.is_none() && !self.pm_output { return }
-        let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); LAYER_LIMIT];
+        let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); FOREIGN_LAYER_LIMIT];
         let mut count = 0;
-        let mut pm_order = [(0, PlacedPmSurface::default()); LAYER_LIMIT];
+        let mut pm_order = [(0, PlacedPmSurface::default()); PM_LAYER_LIMIT];
         let mut pm_count = 0;
-        for (slot, &surface) in self.surfaces.iter().enumerate() {
+        for (slot, &surface) in self.surfaces[..self.surface_end].iter().enumerate() {
             let Some(surface) = surface else { continue };
             if surface.pm {
                 if let Some(placed) = Self::place_pm_surface(surface, windows) {
@@ -638,7 +686,7 @@ impl ChildLayers {
             ))
         });
         let base_coverage = self.visible_base_coverage();
-        let mut blockers = [0u64; LAYER_LIMIT];
+        let mut blockers = [0u64; FOREIGN_LAYER_LIMIT];
         for (cover_index, cover) in base_coverage.iter().enumerate() {
             let Ok((root, depth, _)) = cover.tree(windows) else { continue };
             if empty(cover.bounds) {
@@ -666,7 +714,7 @@ impl ChildLayers {
                 let offset = (y - surface.bounds[1]) as usize * surface.stride();
                 let source = &self.pixels[slot][offset..];
                 let coverage = surface.coverage_row(&self.pixels[slot], y);
-                let masks = core::array::from_fn::<_, LAYER_LIMIT, _>(|slot| {
+                let masks = core::array::from_fn::<_, FOREIGN_LAYER_LIMIT, _>(|slot| {
                     let ancestor = self.surfaces[slot].filter(|_| ancestor_masks & (1 << slot) != 0)?;
                     ancestor.coverage_row(&self.pixels[slot], y).map(|row| (ancestor.bounds[0], row))
                 });

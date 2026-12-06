@@ -4279,6 +4279,7 @@ fn check_frame_min_position(
     hab: u32, frame: u32, client: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::{CreateStdWindow, SWP_MINIMIZE, SWP_RESTORE};
+    const FCF_TITLEBAR: u32 = 1;
     let get: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>, Option<&Point>) -> u32 =
         unsafe { core::mem::transmute(entry(146, b"WINGETMINPOSITION")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
@@ -4298,8 +4299,8 @@ fn check_frame_min_position(
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let sibling = unsafe { create(thread, &CreateStdWindow {
-        parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
-        title: core::ptr::null(), client_style: 0, module: 0, id: 75, client: core::ptr::null_mut(),
+        parent: HWND_DESKTOP, style: 0x8000_0000, flags: &FCF_TITLEBAR, client_class: core::ptr::null(),
+        title: c"Sibling".as_ptr().cast(), client_style: 0, module: 0, id: 75, client: core::ptr::null_mut(),
     }) };
     let mut before = WindowPos::default();
     let initial = WindowPos { flags: SWP_NOADJUST, behind: HWND_TOP, window: frame, reserved: [31, 32],
@@ -4338,16 +4339,104 @@ fn check_frame_min_position(
     {
         return Err(line!());
     }
-    check_minimized_paint(entry, thread, frame, Point::new(after.x, after.y))?;
+    let caption = find_icon_caption(entry, thread, frame)?;
+    let sibling_caption = find_icon_caption(entry, thread, sibling)?;
+    let caption_position = check_icon_text(entry, thread, caption, after)?;
+    check_minimized_paint(entry, thread, frame, Point::new(after.x, after.y), caption_position)?;
+    let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let set_text: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    let mut previous_caption = WindowPos::default();
+    let mut shorter_caption = WindowPos::default();
+    if query(thread, sibling_caption, Some(&mut previous_caption)) != 1
+        || unsafe { set_text(thread, sibling, c"Short".as_ptr().cast()) } != 1
+        || query(thread, sibling_caption, Some(&mut shorter_caption)) != 1
+        || shorter_caption.width >= previous_caption.width
+    {
+        return Err(line!());
+    }
     if query(thread, sibling, Some(&mut after)) != 1 || after.flags & SWP_MINIMIZE == 0
         || (after.x, after.y, after.width, after.height) != (204, 114, 32, 32)
         || set(thread, &WindowPos { window: frame, flags: SWP_RESTORE | SWP_NOADJUST, ..WindowPos::default() }) != 1
         || query(thread, frame, Some(&mut after)) != 1 || after != before || visible(thread, client) != 1
-        || destroy(thread, sibling) != 1
+        || visible(thread, caption) != 0
+        || destroy(thread, sibling) != 1 || is_window(thread, hab, sibling_caption) != 0
     {
         return Err(line!());
     }
     Ok(())
+}
+
+fn find_icon_caption(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, frame: u32,
+) -> Result<u32, u32> {
+    use dcpu32_win_user::pmwin::{QW_OWNER, WINDOW_CAPACITY};
+    type Enumerate = extern "C" fn(&Thread<'_>, u32) -> u32;
+    let begin: Enumerate = unsafe { core::mem::transmute(entry(32, b"WINBEGINENUMWINDOWS")?) };
+    let next: Enumerate = unsafe { core::mem::transmute(entry(33, b"WINGETNEXTWINDOW")?) };
+    let end: Enumerate = unsafe { core::mem::transmute(entry(34, b"WINENDENUMWINDOWS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let class: unsafe extern "C" fn(&Thread<'_>, u32, i16, *mut u8) -> u32 =
+        unsafe { core::mem::transmute(entry(4, b"WINQUERYCLASSNAME")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let enumeration = begin(thread, HWND_DESKTOP);
+    if enumeration == 0 { return Err(line!()); }
+    let mut caption = 0;
+    for _ in 0..WINDOW_CAPACITY {
+        let hwnd = next(thread, enumeration);
+        if hwnd == 0 { break; }
+        let mut name = [0; 7];
+        let matches = query(thread, hwnd, QW_OWNER, 0) == frame
+            && unsafe { class(thread, hwnd, 7, name.as_mut_ptr()) } == 6
+            && &name == b"#32765\0";
+        if lock(thread, hwnd, 0) != hwnd {
+            end(thread, enumeration);
+            return Err(line!());
+        }
+        if matches {
+            caption = hwnd;
+            break;
+        }
+    }
+    if end(thread, enumeration) == 0 || caption == 0 { Err(line!()) } else { Ok(caption) }
+}
+
+#[inline(never)]
+fn check_icon_text(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, caption: u32,
+    icon: WindowPos,
+) -> Result<WindowPos, u32> {
+    use dcpu32_win_user::pmwin::{SWP_HIDE, SWP_MINIMIZE, SWP_MOVE, SWP_SHOW, SWP_SIZE};
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(196, b"WINICONTEXTWNDPROC")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let mut bounds = WindowPos::default();
+    let mut output = WindowPos::default();
+    if query(thread, caption, Some(&mut bounds)) != 1 || bounds.flags & SWP_SHOW == 0
+        || bounds.width <= icon.width || bounds.y + bounds.height != icon.y
+        || (bounds.x + bounds.width / 2 - icon.x - icon.width / 2).abs() > 1
+        || standard(thread, caption, 0x52, core::ptr::from_mut(&mut output) as usize,
+            core::ptr::from_ref(&icon) as usize) != 1
+        || output.window != caption || output.flags & (SWP_MOVE | SWP_SIZE | SWP_SHOW) != (SWP_MOVE | SWP_SIZE | SWP_SHOW)
+        || (output.x, output.y, output.width, output.height) != (bounds.x, bounds.y, bounds.width, bounds.height)
+    {
+        return Err(line!());
+    }
+    let invalid = WindowPos { flags: 0, ..icon };
+    if icon.flags & SWP_MINIMIZE == 0
+        || standard(thread, caption, 0x52, core::ptr::from_mut(&mut output) as usize,
+            core::ptr::from_ref(&invalid) as usize) != 1
+        || output.flags != SWP_HIDE
+        || standard(thread, caption, 0x71, 0, 0) != 1
+        || standard(thread, caption, 0x74, 0, 0) != 1
+        || standard(thread, caption, 0x77, 0, 0) != 1
+        || standard(thread, 0, 0x71, 0, 0) != 0
+    {
+        return Err(line!());
+    }
+    Ok(bounds)
 }
 
 static MINIMIZE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -4370,7 +4459,7 @@ extern "C" fn observe_minimize(
 #[inline(never)]
 fn check_minimized_paint(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
-    frame: u32, origin: Point,
+    frame: u32, origin: Point, caption: WindowPos,
 ) -> Result<(), u32> {
     use dcpu32_gpi::device::CachedWindowPs;
     let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
@@ -4385,25 +4474,25 @@ fn check_minimized_paint(
     let mut pixels = || {
         let screen = get(HWND_DESKTOP, Some(&mut slot));
         let ps = slot.presentation().ok_or(line!())?;
-        let samples = [(1, 0), (8, 18), (12, 18)].map(|(x, y)| {
-            ps.pel_at(dcpu32_gpi::Point::new(origin.x + x, origin.y + y))
+        let samples = [(caption.x + 2, caption.y + 2), (origin.x + 8, origin.y + 18), (origin.x + 12, origin.y + 18)].map(|(x, y)| {
+            ps.pel_at(dcpu32_gpi::Point::new(x, y))
         });
         if screen.is_null() || release(screen, Some(&mut slot)) != 1 || samples.iter().any(Result::is_err) {
             return Err(line!());
         }
         Ok(samples)
     };
-    if update(thread, frame) != 1 { return Err(line!()); }
+    if update(thread, frame) != 1 || update(thread, caption.window) != 1 { return Err(line!()); }
     let before = pixels()?;
-    if before[1] == before[2] || flash(thread, frame, 1) != 1 || update(thread, frame) != 1 {
+    if before[1] == before[2] || flash(thread, frame, 1) != 1 || update(thread, caption.window) != 1 {
         return Err(line!());
     }
     let during = pixels()?;
-    if during[0] == before[0] || during[1..] != before[1..]
-        || flash(thread, frame, 0) != 1 || update(thread, frame) != 1 || pixels()? != before
-    {
-        return Err(line!());
-    }
+    if during[0] == before[0] { return Err(line!()); }
+    if during[1..] != before[1..] { return Err(line!()); }
+    if flash(thread, frame, 0) != 1 { return Err(line!()); }
+    if update(thread, caption.window) != 1 { return Err(line!()); }
+    if pixels()? != before { return Err(line!()); }
     use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, Gpi};
     use dcpu32_win_user::pmwin::{DP_NORMAL, WM_QUERYICON, WM_SETICON};
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };

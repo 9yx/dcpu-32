@@ -660,4 +660,5 @@ pub struct QueueApi {
     pub message_box_proc: WindowProc,
     pub menu_proc: WindowProc,
     pub list_box_proc: WindowProc,
+    pub icon_text_proc: WindowProc,
 }

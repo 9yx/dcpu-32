@@ -1491,3 +1491,15 @@ pub extern "C" fn WINLISTBOXWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.list_box_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.196"]
+#[no_mangle]
+pub extern "C" fn WINICONTEXTWNDPROC(
+    thread: &mut Thread<'_>,
+    hwnd: u32,
+    message: u32,
+    first: usize,
+    second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.icon_text_proc)(thread, hwnd, message, first, second) }
+}

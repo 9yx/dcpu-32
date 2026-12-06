@@ -46,7 +46,12 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let Some(params) = (unsafe { (first as *mut WindowParams).as_mut() }) else { return 0; };
             if message == WM_SETWINDOWPARAMS {
                 if params.status != WPM_TEXT { return 0; }
-                return usize::from(frame::control_text_params(thread, hwnd, message, params).unwrap_or(false));
+                let changed = frame::control_text_params(thread, hwnd, message, params).unwrap_or(false);
+                let frame = query_window(thread, hwnd, QW_PARENT, 0);
+                if changed && super::icon_text::caption(frame) != 0 {
+                    super::icon_text::sync(thread, frame);
+                }
+                return usize::from(changed);
             }
             let result = frame::control_text_params(thread, hwnd, message, params).unwrap_or(false);
             if params.status & WPM_CTLDATA != 0 { return 0; }

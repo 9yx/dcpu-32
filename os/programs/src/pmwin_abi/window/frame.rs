@@ -6,7 +6,7 @@ use dcpu32_win_user::pmwin::{
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
     DP_NORMAL, QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, TBM_SETHILITE,
     TF_MOVE, TrackInfo, WM_FLASHWINDOW, WM_MINMAXFRAME, WM_QUERYICON, WM_QUERYTRACKINFO, WM_SETICON, WM_SETWINDOWPARAMS,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_TRACKFRAME, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_TRACKFRAME, WM_UPDATEFRAME, WM_WINDOWPOSCHANGED, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_user::ninep::pm_queue::PmFramePlacement;
 use dcpu32_win_user::Point;
@@ -131,6 +131,12 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if client != 0 { super::super::send_window(thread, client, message as u16, first, second); }
             0
         }
+        WM_WINDOWPOSCHANGED => {
+            if minimized(thread, hwnd) || super::icon_text::caption(hwnd) != 0 {
+                super::icon_text::sync(thread, hwnd);
+            }
+            0
+        }
         WM_SIZE if frame_flags(thread, hwnd).is_some() => {
             reformat_frame(thread, hwnd);
             0
@@ -169,8 +175,11 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         WM_PAINT => {
             let iconic = minimized(thread, hwnd);
             let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
-            let inverted = (iconic || title == 0) && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
-            paint_control(thread, hwnd, iconic.then_some(if title == 0 { hwnd } else { title }), inverted, iconic, -14)
+            let separate_caption = iconic && super::icon_text::visible_caption(thread, hwnd) != 0;
+            let inverted = !separate_caption && (iconic || title == 0)
+                && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
+            let inline_title = (iconic && !separate_caption).then_some(if title == 0 { hwnd } else { title });
+            paint_control(thread, hwnd, inline_title, inverted, iconic, -14)
         }
         id if id == u32::from(dcpu32_user::ninep::pm_queue::WM_MOUSEMOVE)
             || id == dcpu32_win_user::pmwin::WM_CONTROLPOINTER =>
@@ -230,8 +239,9 @@ fn set_flashing(thread: &Thread<'_>, frame: u32, start: bool) -> bool {
 
 fn paint_flash_phase(thread: &Thread<'_>, frame: u32, phase: u16) -> bool {
     if set_window_ushort(thread, frame, FLASH_PHASE_OFFSET, phase) == 0 { return false; }
-    let title = window_from_id(thread, frame, FID_SYSMENU + 1);
-    super::invalidate_rect(thread, if title == 0 || minimized(thread, frame) { frame } else { title }, None, 0);
+    let title = if minimized(thread, frame) { super::icon_text::visible_caption(thread, frame) }
+        else { window_from_id(thread, frame, FID_SYSMENU + 1) };
+    super::invalidate_rect(thread, if title == 0 { frame } else { title }, None, 0);
     if phase % 2 != 0 && phase < AUDIBLE_FLASH_PHASES {
         super::alarm(HWND_DESKTOP, 1);
     }
