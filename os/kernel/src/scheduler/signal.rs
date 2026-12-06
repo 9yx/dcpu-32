@@ -237,6 +237,8 @@ pub(super) struct Signals {
     mask: u32,
     pending: u32,
     origins: [SignalOrigin; SIGNALS],
+    process_pending: u32,
+    process_origins: [SignalOrigin; SIGNALS],
     queued: SignalQueue,
     exchange_mask: Option<u32>,
     alt_stack: AltStack,
@@ -248,6 +250,7 @@ impl Signals {
     pub(super) const EMPTY: Self = Self {
         actions: [Action::DEFAULT; SIGNALS], frames: [Saved::EMPTY; NESTING],
         depth: 0, mask: 0, pending: 0, origins: [SignalOrigin::KERNEL; SIGNALS], exchange_mask: None,
+        process_pending: 0, process_origins: [SignalOrigin::KERNEL; SIGNALS],
         queued: SignalQueue::EMPTY,
         alt_stack: AltStack::DISABLED, alt_depth: 0,
     };
@@ -262,6 +265,7 @@ impl Signals {
             frame.context.root = root;
         }
         self.pending = 0;
+        self.process_pending = 0;
         self.queued.len = 0;
         self.queued.mask = 0;
         self.queued.reserved = 0;
@@ -341,10 +345,22 @@ impl Signals {
     }
 
     fn raise(&mut self, number: i32, origin: SignalOrigin) -> Result<(), u32> {
+        self.raise_scoped(number, origin, false)
+    }
+
+    fn raise_scoped(&mut self, number: i32, origin: SignalOrigin, process: bool) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
-        if self.pending() & bit == 0 && self.accepts(number, bit) {
-            self.origins[number as usize - 1] = origin;
-            self.pending |= bit;
+        if self.queued.mask & bit != 0 || !self.accepts(number, bit) {
+            return Ok(());
+        }
+        let (pending, origins) = if process {
+            (&mut self.process_pending, &mut self.process_origins)
+        } else {
+            (&mut self.pending, &mut self.origins)
+        };
+        if *pending & bit == 0 {
+            origins[number as usize - 1] = origin;
+            *pending |= bit;
         }
         Ok(())
     }
@@ -360,7 +376,7 @@ impl Signals {
     }
 
     fn pending(&self) -> u32 {
-        self.pending | self.queued.mask
+        self.pending | self.process_pending | self.queued.mask
     }
 
     fn take_pending(&mut self, index: usize) -> SignalOrigin {
@@ -368,6 +384,9 @@ impl Signals {
         if self.pending & bit != 0 {
             self.pending &= !bit;
             self.origins[index]
+        } else if self.process_pending & bit != 0 {
+            self.process_pending &= !bit;
+            self.process_origins[index]
         } else {
             self.queued.pop(bit)
         }
@@ -375,6 +394,7 @@ impl Signals {
 
     fn discard_pending(&mut self, bits: u32) {
         self.pending &= !bits;
+        self.process_pending &= !bits;
         self.queued.discard(bits);
     }
 
@@ -394,7 +414,7 @@ impl Signals {
     pub(super) fn child_notification(&mut self, job_change: bool, origin: SignalOrigin) {
         let action = self.child_action();
         if !job_change || action.flags & SA_NOCLDSTOP == 0 {
-            self.raise(SIGCHLD, origin).expect("valid child signal");
+            self.raise_scoped(SIGCHLD, origin, true).expect("valid child signal");
         }
     }
 
@@ -404,13 +424,13 @@ impl Signals {
     }
 
     pub(super) fn blocked_child_signal(&self) -> bool {
-        self.pending & self.mask & CHILD_BIT != 0
+        self.process_pending & self.mask & CHILD_BIT != 0
     }
 
     pub(super) fn clear_child_signal(&mut self) {
-        let code = self.origins[SIGCHLD as usize - 1].code;
+        let code = self.process_origins[SIGCHLD as usize - 1].code;
         if (CLD_EXITED as i32..=CLD_CONTINUED as i32).contains(&code) {
-            self.pending &= !CHILD_BIT;
+            self.process_pending &= !CHILD_BIT;
         }
     }
 
@@ -800,7 +820,8 @@ impl Kernel {
             }
             result = Ok(());
             if number != 0 && task.alive() {
-                self.queue_signal_from(slot, number, origin).expect("validated signal");
+                let recipient = self.process_signal_recipient(slot, signal_bit(number).expect("validated signal"));
+                self.queue_signal_scoped(recipient, number, origin, true).expect("validated signal");
             }
         }
         if self.deferred_interrupts != 0 {
@@ -827,19 +848,24 @@ impl Kernel {
         slot
     }
 
-    // sigqueue, message queues and POSIX timers target the process. Preserve
-    // their pending notifications when the receiving thread exits.
-    pub(super) fn move_process_queue(&mut self, from: usize, to: usize) -> bool {
-        let queue = &mut self.tasks[from].signals.queued;
-        let len = queue.len;
-        if len == 0 { return false; }
-        let entries = queue.entries;
-        queue.len = 0;
-        queue.mask = 0;
-        for event in &entries[..len] {
-            self.tasks[to].signals.queued.push(event.bit, event.origin, event.sender_endpoint);
+    pub(super) fn move_process_signals(&mut self, from: usize, to: usize) -> bool {
+        let [source, target] = self.tasks.get_disjoint_mut([from, to]).expect("different task slots");
+        let source = &mut source.signals;
+        let target = &mut target.signals;
+        let moved = source.process_pending != 0 || source.queued.len != 0;
+        let mut pending = core::mem::take(&mut source.process_pending) & !target.process_pending;
+        target.process_pending |= pending;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            target.process_origins[index] = source.process_origins[index];
         }
-        true
+        for event in &source.queued.entries[..source.queued.len] {
+            target.queued.push(event.bit, event.origin, event.sender_endpoint);
+        }
+        source.queued.len = 0;
+        source.queued.mask = 0;
+        moved
     }
 
     fn signal_thread(&mut self, id: u32, number: i32) -> Result<(), u32> {
@@ -925,15 +951,20 @@ impl Kernel {
         if bit == 0 {
             return Ok(());
         }
-        let recipient = self.tasks[..self.slot_end].iter().position(|task| {
+        let recipient = self.process_signal_recipient(leader, bit);
+        self.queue_signal_from(recipient, operation as i32, origin)
+    }
+
+    fn process_signal_recipient(&self, leader: usize, bit: u32) -> usize {
+        let pid = self.tasks[leader].process_id;
+        self.tasks[..self.slot_end].iter().position(|task| {
             task.process_id == pid && task.thread_alive()
                 && matches!(task.state, State::WaitingSignal(SignalWait::Accept { set, .. }) if set & bit != 0)
         }).or_else(|| {
             self.tasks[..self.slot_end].iter().position(|task| {
                 task.process_id == pid && task.thread_alive() && task.signals.mask & bit == 0
             })
-        }).unwrap_or(leader);
-        self.queue_signal_from(recipient, operation as i32, origin)
+        }).unwrap_or(leader)
     }
 
     pub(super) fn service_signal(&mut self, pid: u32, [operation, value, source, uid]: [u32; 4]) {
@@ -964,7 +995,11 @@ impl Kernel {
         }
     }
 
-    pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, mut origin: SignalOrigin) -> Result<(), u32> {
+    pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
+        self.queue_signal_scoped(slot, number, origin, false)
+    }
+
+    fn queue_signal_scoped(&mut self, slot: usize, number: i32, mut origin: SignalOrigin, process: bool) -> Result<(), u32> {
         let slot = self.live_recipient(slot);
         let sender_endpoint = origin.pid;
         // Timer notifications carry the timer identifier in this field.
@@ -1003,6 +1038,8 @@ impl Kernel {
             if signals.accepts(number, bit) {
                 signals.queued.push(bit, origin, sender_endpoint);
             }
+        } else if process {
+            signals.raise_scoped(number, origin, true)?;
         } else {
             signals.raise(number, origin)?;
         }
@@ -1152,6 +1189,8 @@ impl Kernel {
             signals.take_pending(index)
         } else if signals.pending & bit != 0 {
             signals.origins[index]
+        } else if signals.process_pending & bit != 0 {
+            signals.process_origins[index]
         } else {
             signals.queued.entries[..signals.queued.len]
                 .iter()
