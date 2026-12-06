@@ -1184,6 +1184,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_static_images(&entry, test, &mut thread, local)?;
     check_static_pointer(&entry, test, &mut thread, hab, local)?;
     check_entry_field(&entry, test, &mut thread, local)?;
+    check_list_box(&entry, test, &mut thread, hab, local)?;
     check_scrollbar(&entry, test, &mut thread, hab, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
@@ -1546,6 +1547,162 @@ fn check_entry_field(
         || unsafe { query(thread, other, 12, buffer.as_mut_ptr()) } != 4 || &buffer[..5] != b"XYZC\0"
         || set_value(HWND_DESKTOP, SV_INSERTMODE, 1) != 1
         || destroy(thread, other) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_list_box(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, owner: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::*;
+
+    static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+    static SELECTED: AtomicU32 = AtomicU32::new(0);
+    static ENTERED: AtomicU32 = AtomicU32::new(0);
+    static MEASURED: AtomicU32 = AtomicU32::new(0);
+    static DRAWN: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn owner_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usize, second: usize) -> usize {
+        match (msg, first as u16) {
+            (0x30, 65) => match (first >> 16) as u16 {
+                LN_SELECT => { SELECTED.store(second as u32, Relaxed); return 0; }
+                LN_ENTER => { ENTERED.store(second as u32, Relaxed); return 0; }
+                _ => (),
+            },
+            (WM_MEASUREITEM, 66) if second == 0 => {
+                MEASURED.fetch_add(1, Relaxed);
+                return 16;
+            }
+            (WM_DRAWITEM, 66) if second != 0 => {
+                let item = unsafe { &*(second as *const OwnerItem) };
+                if item.id == 0 && item.handle == 0x8765_4321 && item.state == 1
+                    && item.rect.top - item.rect.bottom == 16 && !item.presentation_space.is_null()
+                {
+                    DRAWN.store(item.window, Relaxed);
+                }
+                return 0;
+            }
+            _ => (),
+        }
+        let previous: WindowProc = unsafe { core::mem::transmute(PREVIOUS.load(Relaxed)) };
+        previous(thread, hwnd, msg, first, second)
+    }
+
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(191, b"WINLISTBOXWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let query_class: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(5, b"WINQUERYCLASSINFO")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let window_from_id: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+
+    let class = WC_LISTBOX as *const u8;
+    let mut info = ClassInfo { proc: None, style: 0, window_data: 0 };
+    if unsafe { query_class(thread, hab, class, Some(&mut info)) } != 1 || info.proc.is_none() {
+        return Err(line!());
+    }
+    let previous = subclass(owner, Some(owner_proc)).ok_or(line!())?;
+    PREVIOUS.store(previous as usize, Relaxed);
+    SELECTED.store(0, Relaxed);
+    ENTERED.store(0, Relaxed);
+    MEASURED.store(0, Relaxed);
+    DRAWN.store(0, Relaxed);
+
+    let create = CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 65, behind: HWND_TOP,
+        owner, height: 45, width: 110, y: 120, x: 80, style: 0x8000_0000 | LS_HORZSCROLL,
+        text: core::ptr::null(), class, parent: HWND_DESKTOP,
+    };
+    let list = unsafe { (api.create_window)(thread, &create) };
+    let call = |thread: &mut Thread<'_>, msg: u32, first, second| send(thread, list, msg as u16, first, second);
+    let insert = |thread: &mut Thread<'_>, index: i16, text: &core::ffi::CStr| {
+        call(thread, LM_INSERTITEM, index as u16 as usize, text.as_ptr() as usize) as i16
+    };
+    if list == 0
+        || standard(thread, list, LM_QUERYITEMCOUNT, 0, 0) != 0
+        || call(thread, LM_QUERYTOPINDEX, 0, 0) as i16 != LIT_NONE
+        || insert(thread, LIT_SORTASCENDING, c"pear") != 0
+        || insert(thread, LIT_SORTASCENDING, c"Banana") != 0
+        || insert(thread, LIT_SORTASCENDING, c"apple") != 1
+        || insert(thread, LIT_SORTASCENDING, c"apple") != 2
+        || insert(thread, 99, c"invalid") != LIT_ERROR
+        || call(thread, LM_INSERTITEM, 1, 0) as i16 != LIT_ERROR
+        || call(thread, LM_QUERYITEMCOUNT, 0, 0) != 4
+        || call(thread, LM_SETITEMHANDLE, 2, 0x9876_5432) != 1
+        || call(thread, LM_SELECTITEM, 2, 1) != 1
+        || SELECTED.load(Relaxed) != list
+        || call(thread, LM_QUERYSELECTION, 9, 0) != 2
+        || call(thread, LM_DELETEITEM, 0, 0) != 3
+        || call(thread, LM_QUERYITEMHANDLE, 1, 0) != 0x9876_5432
+        || call(thread, LM_QUERYSELECTION, 0, 0) != 1
+    {
+        return Err(line!());
+    }
+
+    let mut text = [0x55_u8; 8];
+    let search = |thread: &mut Thread<'_>, start: i16, mode: u16, text: &core::ffi::CStr| {
+        call(thread, LM_SEARCHSTRING, ((start as u16 as usize) << 16) | mode as usize, text.as_ptr() as usize) as i16
+    };
+    if call(thread, LM_SETITEMTEXT, 0, c"Apricot".as_ptr() as usize) != 1
+        || call(thread, LM_QUERYITEMTEXTLENGTH, 0, 0) != 7
+        || call(thread, LM_QUERYITEMTEXT, 4 << 16, text.as_mut_ptr() as usize) != 3
+        || text != [b'A', b'p', b'r', 0, 0x55, 0x55, 0x55, 0x55]
+        || search(thread, 2, LSS_PREFIX, c"aPR") != 0
+        || search(thread, 2, LSS_SUBSTRING, c"PPL") != 1
+        || search(thread, LIT_FIRST, LSS_CASESENSITIVE, c"apricot") != LIT_NONE
+        || search(thread, LIT_FIRST, 0, c"Apricot") != 0
+        || insert(thread, LIT_END, c"A very wide list item with room to scroll") != 3
+        || call(thread, LM_SETTOPINDEX, 1, 0) != 1
+        || call(thread, LM_QUERYTOPINDEX, 0, 0) != 1
+        || window_from_id(thread, list, 0xc001) == 0
+        || window_from_id(thread, list, 0xc002) == 0
+    {
+        return Err(line!());
+    }
+    SELECTED.store(0, Relaxed);
+    if standard(thread, list, WM_CHAR, 2, 0x18 << 16) != 0
+        || call(thread, LM_QUERYSELECTION, 0, 0) != 2
+        || SELECTED.load(Relaxed) != list
+        || standard(thread, list, WM_CHAR, 2, 0x1e << 16) != 0
+        || ENTERED.load(Relaxed) != list
+        || standard(thread, list, WM_CHAR, 1, b'a' as usize) != 0
+        || call(thread, LM_QUERYSELECTION, 0, 0) != 3
+        || call(thread, LM_SELECTITEM, 0xffff, 0) != 1
+        || call(thread, LM_QUERYSELECTION, 0, 0) as i16 != LIT_NONE
+        || call(thread, LM_DELETEALL, 0, 0) != 1
+        || call(thread, LM_QUERYTOPINDEX, 0, 0) as i16 != LIT_NONE
+        || destroy(thread, list) != 1
+    {
+        return Err(line!());
+    }
+    let multi = unsafe { (api.create_window)(thread, &CreateWindow {
+        id: 66, style: 0x8000_0000 | LS_MULTIPLESEL | LS_OWNERDRAW | LS_NOADJUSTPOS, ..create
+    }) };
+    let call = |thread: &mut Thread<'_>, msg: u32, first, second| send(thread, multi, msg as u16, first, second);
+    if multi == 0 || MEASURED.load(Relaxed) != 1
+        || call(thread, LM_INSERTITEM, 0, c"first".as_ptr() as usize) != 0
+        || call(thread, LM_INSERTITEM, 1, c"second".as_ptr() as usize) != 1
+        || call(thread, LM_SETITEMHEIGHT, 0, 0) != 0
+        || call(thread, LM_SETITEMHEIGHT, 16, 0) != 1
+        || call(thread, LM_SETITEMHANDLE, 0, 0x8765_4321) != 1
+        || call(thread, LM_SELECTITEM, 0, 1) != 1
+        || call(thread, LM_SELECTITEM, 1, 1) != 1
+        || call(thread, LM_QUERYSELECTION, 0xffff, 0) != 0
+        || call(thread, LM_QUERYSELECTION, 0, 0) != 1
+        || call(thread, LM_QUERYSELECTION, 1, 0) as i16 != LIT_NONE
+        || update(thread, multi) != 1 || DRAWN.load(Relaxed) != multi
+        || call(thread, LM_SELECTITEM, 0, 0) != 1
+        || call(thread, LM_QUERYSELECTION, 0xffff, 0) != 1
+        || destroy(thread, multi) != 1
+        || subclass(owner, Some(previous)).is_none()
     {
         return Err(line!());
     }

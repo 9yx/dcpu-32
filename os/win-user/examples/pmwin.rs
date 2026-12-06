@@ -1479,3 +1479,15 @@ pub extern "C" fn MUWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.menu_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.191"]
+#[no_mangle]
+pub extern "C" fn WINLISTBOXWNDPROC(
+    thread: &mut Thread<'_>,
+    hwnd: u32,
+    message: u32,
+    first: usize,
+    second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.list_box_proc)(thread, hwnd, message, first, second) }
+}

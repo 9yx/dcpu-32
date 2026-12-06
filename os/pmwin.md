@@ -134,6 +134,8 @@ The focused field uses the session's flashing caret. The caret changes shape for
 
 Entry fields share the session's SV_INSERTMODE setting. EM_SETINSERTMODE returns the previous mode, and the Insert key toggles the setting.
 
+WC_LISTBOX uses WinListBoxWndProc (ordinal 191). The LM messages manage item text and handles, single or multiple selection, search, item height and the top index. Text pointers are accepted only in synchronous calls on the local thread. Case-insensitive search folds ASCII letters. The control reuses PM scroll bars and paints through the window presentation space. Keyboard and pointer input notify the owner through WM_CONTROL. Owner-drawn lists use WM_MEASUREITEM and WM_DRAWITEM.
+
 WC_SCROLLBAR uses WinScrollBarWndProc for standalone horizontal or vertical controls and the scroll bars in a standard frame. The control accepts SBCDATA, SBMs for the range and slider position, and SBM_SETTHUMBSIZE for proportional sizing. It draws through the window presentation space and posts WM_HSCROLL or WM_VSCROLL through the PM queue. Arrow and page clicks repeat using the session's scroll timing values.
 
 WM_QUERYWINDOWPARAMS reads SBCDATA through WNDPARAMS. WPM_CBCTLDATA reports 10 bytes for a standard control and 14 bytes for SBS_THUMBSIZE. WPM_CTLDATA copies up to the supplied capacity. WM_SETWINDOWPARAMS updates the range and position and accepts the extended thumb fields for SBS_THUMBSIZE. WinStaticWndProc2, WinButtonWndProc2 and WinScrollBarWndProc2 enter the same native procedures as their corresponding exports.

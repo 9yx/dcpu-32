@@ -31,6 +31,8 @@ mod error;
 pub use error::ErrorInfo;
 mod dialog;
 pub use dialog::{dialog_point, DialogClass, DialogItem, DialogTemplate};
+mod list_box;
+pub use list_box::*;
 mod menu;
 pub use menu::{
     MenuItem, MenuItemInfo, MenuTemplate, OwnerItem, MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ISITEMVALID, MM_ITEMIDFROMPOSITION,
@@ -657,4 +659,5 @@ pub struct QueueApi {
     pub desktop_proc: WindowProc,
     pub message_box_proc: WindowProc,
     pub menu_proc: WindowProc,
+    pub list_box_proc: WindowProc,
 }

@@ -136,6 +136,8 @@ WC_ENTRYFIELD は WinEditWndProc で 1 行のテキストを編集する。ENTRY
 
 入力欄はセッションの SV_INSERTMODE 設定を共有する。EM_SETINSERTMODE は変更前のモードを返し、Insert キーはモードを切り替える。
 
+WC_LISTBOX は WinListBoxWndProc（序数 191）を使います。LM メッセージは項目のテキストとハンドル、単一選択と複数選択、検索、行の高さ、先頭項目のインデックスを扱います。テキストへのポインターは同じスレッドでの同期呼び出しで使用できます。大文字と小文字を区別しない検索では ASCII の英字を照合します。コントロールは PM のスクロールバーを再利用し、ウィンドウの表示空間に描画します。キーボードとマウス入力は WM_CONTROL でオーナーに通知されます。オーナー描画のリストは WM_MEASUREITEM と WM_DRAWITEM を使います。
+
 WC_SCROLLBAR は、単独の水平・垂直スクロールバーと標準フレームのスクロールバーの両方で WinScrollBarWndProc を使う。初期値は SBCDATA から取得し、範囲とつまみの位置は SBM メッセージで設定する。SBM_SETTHUMBSIZE は表示部分に比例するつまみの大きさを設定する。描画にはウィンドウのプレゼンテーション・スペースを使い、WM_HSCROLL または WM_VSCROLL を PM キューにポストする。矢印やトラック上でボタンを押し続けた場合の反復間隔はセッション設定に従う。
 
 WM_QUERYWINDOWPARAMS は WNDPARAMS 経由で SBCDATA を取得する。WPM_CBCTLDATA が返すサイズは標準のスクロールバーで 10 バイト、SBS_THUMBSIZE で 14 バイトとなる。WPM_CTLDATA は指定されたバッファー容量の範囲でデータをコピーする。WM_SETWINDOWPARAMS は範囲とつまみの位置を更新し、SBS_THUMBSIZE の場合はサイズの追加フィールドも受け取る。WinStaticWndProc2、WinButtonWndProc2、WinScrollBarWndProc2 は、それぞれ対応するエクスポートと同じネイティブ手続きを呼び出す。

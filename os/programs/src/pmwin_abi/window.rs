@@ -24,6 +24,7 @@ pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
 pub(super) mod entry_field;
+pub(super) mod list_box;
 pub(super) mod scrollbar;
 pub(super) mod titlebar;
 pub(super) mod size_border;
@@ -87,6 +88,7 @@ struct WindowProcedure {
     button_image: Option<button::Image>,
     static_image: Option<static_control::Image>,
     entry_field: Option<entry_field::EntryField>,
+    list_box: Option<list_box::State>,
     scrollbar: Option<scrollbar::ScrollBar>,
     title_highlighted: Option<bool>,
     size_border: Option<size_border::SizeBorder>,
@@ -212,6 +214,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             button_image: None,
             static_image: None,
             entry_field: None,
+            list_box: None,
             scrollbar: None,
             title_highlighted: None,
             size_border: None,
@@ -849,7 +852,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#8" | b"#9" | b"#10") { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#7" | b"#8" | b"#9" | b"#10") { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -871,6 +874,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
         0xffff_0004 => Some(menu::CLASS_NAME),
         0xffff_0005 => Some(b"#5"),
         0xffff_0006 => Some(b"#6"),
+        dcpu32_win_user::pmwin::WC_LISTBOX => Some(b"#7"),
         0xffff_0008 => Some(b"#8"),
         0xffff_0009 => Some(b"#9"),
         0xffff_000a => Some(b"#10"),
@@ -892,6 +896,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#4" => return Some(menu::CLASS),
         b"#5" => return Some(static_control::CLASS),
         b"#6" => return Some(entry_field::CLASS),
+        b"#7" => return Some(list_box::CLASS),
         b"#8" => return Some(scrollbar::CLASS),
         b"#9" => return Some(titlebar::CLASS),
         b"#10" => return Some(size_border::CLASS),
@@ -2284,7 +2289,8 @@ pub(super) fn local_frame_message(id: u32) -> bool {
 pub(super) fn local_control_message(id: u32) -> bool {
     use dcpu32_win_user::pmwin::{WM_QUERYWINDOWPARAMS, WM_SETWINDOWPARAMS};
     matches!(id, WM_QUERYWINDOWPARAMS | WM_SETWINDOWPARAMS)
-        || id == size_border::QUERY_SIZE || menu::local_pointer_message(id) || static_control::local_pointer_message(id)
+        || id == size_border::QUERY_SIZE || menu::local_pointer_message(id)
+        || static_control::local_pointer_message(id) || list_box::local_pointer_message(id)
 }
 
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

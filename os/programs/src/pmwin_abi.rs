@@ -198,6 +198,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     desktop_proc: window::desktop::procedure,
     message_box_proc: window::message_box::box_proc,
     menu_proc: window::menu::procedure,
+    list_box_proc: window::list_box::procedure,
 };
 
 fn device_rect(rect: RectL) -> Rect {

@@ -136,6 +136,8 @@ WC_ENTRYFIELD 使用 WinEditWndProc 编辑单行文本。ENTRYFDATA 设置文本
 
 输入字段共享会话的 SV_INSERTMODE 设置。EM_SETINSERTMODE 返回先前的模式，Insert 键用于切换模式。
 
+WC_LISTBOX 使用 WinListBoxWndProc（序号 191）。LM 消息管理列表项的文本和句柄、单选、多选、搜索、行高及顶部项索引。文本指针只可用于同一线程内的同步调用。忽略大小写的搜索对 ASCII 字母进行大小写折叠。控件重用 PM 滚动条，并通过窗口的表示空间绘制。键盘和鼠标输入通过 WM_CONTROL 通知所有者。所有者绘制的列表使用 WM_MEASUREITEM 和 WM_DRAWITEM。
+
 独立的水平、垂直滚动条以及标准框架中的滚动条均由 WC_SCROLLBAR 使用 WinScrollBarWndProc 处理。SBCDATA 提供初始参数，SBM 消息设置滚动范围和滑块位置，SBM_SETTHUMBSIZE 设置滑块的比例大小。控件通过窗口的表示空间绘制，并向 PM 队列投递 WM_HSCROLL 或 WM_VSCROLL。按住箭头或轨道时，重复滚动使用会话设置的延时。
 
 WM_QUERYWINDOWPARAMS 通过 WNDPARAMS 读取 SBCDATA。WPM_CBCTLDATA 为普通滚动条返回 10 字节，为 SBS_THUMBSIZE 返回 14 字节。WPM_CTLDATA 按提供的缓冲区容量复制数据。WM_SETWINDOWPARAMS 更新范围和滑块位置，并接受 SBS_THUMBSIZE 的扩展大小字段。WinStaticWndProc2、WinButtonWndProc2 和 WinScrollBarWndProc2 与各自对应的导出函数调用相同的原生过程。
