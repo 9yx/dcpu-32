@@ -2,9 +2,9 @@
 use alloc::{format, vec::Vec};
 
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, lstat, read, stat::{S_IFMT, S_IFREG, Stat}, unlink};
+use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
-use super::{edit, history::{self, Edit, NewDelta, Selection}, paths, publish_file, read_file, same_file, Error, NAME};
+use super::{edit, history::{self, Edit, NewDelta}, pending, paths, publish_file, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -63,14 +63,21 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
 
         let pending_path = edit::auxiliary(&archive_path, b"p.")?;
         let (pending_stat, pending) = snapshot(&pending_path).map_err(|_| b"cannot read checkout reservation".as_slice())?;
-        let (base, id) = pending_delta(&pending, &author, options.revision)?;
+        let mut records = pending::records(&pending);
+        let checkout = records.next().ok_or(b"missing SCCS checkout reservation".as_slice())??;
+        if records.next().is_some() { return Err(b"multiple pending SCCS checkouts are unsupported"); }
+        if checkout.author != author { return Err(b"SCCS checkout belongs to another user"); }
+        if options.revision.is_some_and(|id| id != checkout.base && id != checkout.next) {
+            return Err(b"no SCCS checkout with the requested SID");
+        }
+        let id = checkout.next;
         let (source_stat, source) = snapshot(&working_path)?;
         let (archive_stat, archive) = snapshot(&archive_path)?;
         let comment = match options.comment {
             Some(comment) => comment.to_vec(),
             None => read_comment()?,
         };
-        let update = history::commit(&archive, &base, NewDelta {
+        let update = history::commit(&archive, &checkout.selection, NewDelta {
             id, source: &source, author: &author, timestamp: &timestamp, comment: &comment,
         }, &editor)?;
         if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
@@ -88,37 +95,6 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         }
         Ok(())
     })
-}
-
-fn pending_delta<'a>(bytes: &'a [u8], author: &[u8], requested: Option<&[u8]>) -> Result<(Selection<'a>, &'a [u8]), Error> {
-    const INVALID: Error = b"invalid SCCS checkout reservation";
-    let line = bytes.strip_suffix(b"\n").ok_or(INVALID)?;
-    if line.contains(&b'\n') { return Err(b"multiple pending SCCS checkouts are unsupported"); }
-    let mut fields = line.split(|byte| matches!(byte, b' ' | b'\t')).filter(|field| !field.is_empty());
-    let base = fields.next().ok_or(INVALID)?;
-    let next = fields.next().ok_or(INVALID)?;
-    let user = fields.next().ok_or(INVALID)?;
-    if user != author { return Err(b"SCCS checkout belongs to another user"); }
-    if requested.is_some_and(|id| id != base && id != next) { return Err(b"no SCCS checkout with the requested SID"); }
-    fields.next().ok_or(INVALID)?;
-    fields.next().ok_or(INVALID)?;
-    let mut selection = Selection { revision: Some(base), ..Selection::default() };
-    for field in fields {
-        match field {
-            [b'-', b'i', list @ ..] if !list.is_empty() => selection.include = Some(list),
-            [b'-', b'x', list @ ..] if !list.is_empty() => selection.exclude = Some(list),
-            _ => return Err(INVALID),
-        }
-    }
-    Ok((selection, next))
-}
-
-fn snapshot(path: &[u8]) -> Result<(Stat, Vec<u8>), Error> {
-    let info = lstat(path).map_err(|_| b"cannot stat SCCS file".as_slice())?;
-    if info.st_mode & S_IFMT != S_IFREG { return Err(b"SCCS delta requires regular files"); }
-    let bytes = input(path, read_file).map_err(|_| b"cannot read SCCS file".as_slice())?;
-    if !same_file(path, info) { return Err(b"SCCS file changed while reading"); }
-    Ok((info, bytes))
 }
 
 fn read_comment() -> Result<Vec<u8>, Error> {

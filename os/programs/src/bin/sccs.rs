@@ -11,6 +11,8 @@ mod changes;
 mod delta;
 #[path = "sccs/edit.rs"]
 mod edit;
+#[path = "sccs/pending.rs"]
+mod pending;
 #[path = "sccs/history.rs"]
 mod history;
 #[path = "common/uu.rs"]
@@ -46,8 +48,10 @@ fn run(start: &Startup<'_>) -> i32 {
         Some(b"get") => run_get(start, args),
         Some(b"admin") => admin::run(start, args),
         Some(b"delta") => delta::run(start, args),
+        Some(b"sact") => pending::sact(args),
+        Some(b"unget") => pending::unget(args),
         _ => {
-            diagnostic(NAME, b"", b"usage: sccs get ... | sccs admin ... | sccs delta ...");
+            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|sact|unget} ...");
             2
         }
     }
@@ -208,6 +212,14 @@ fn same_file(path: &[u8], before: Stat) -> bool {
         (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtim, before.st_ctim)
             == (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtim, after.st_ctim)
     })
+}
+
+fn snapshot(path: &[u8]) -> Result<(Stat, Vec<u8>), Error> {
+    let info = lstat(path).map_err(|_| b"cannot stat SCCS file".as_slice())?;
+    if info.st_mode & S_IFMT != S_IFREG { return Err(b"SCCS operation requires regular files"); }
+    let bytes = input(path, read_file).map_err(|_| b"cannot read SCCS file".as_slice())?;
+    if !same_file(path, info) { return Err(b"SCCS file changed while reading"); }
+    Ok((info, bytes))
 }
 
 fn history_path(path: &[u8]) -> Vec<u8> {

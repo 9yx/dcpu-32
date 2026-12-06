@@ -1,0 +1,241 @@
+//! Inspect and cancel SCCS checkout reservations.
+use alloc::vec::Vec;
+
+use dcpu32_programs::io::{diagnostic, input, write_all};
+use dcpu32_user::{
+    ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, R_OK, access, close,
+    dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFDIR, S_IFMT, S_IFREG}, unlink,
+};
+
+use super::{edit, history::{Selection, full_sid}, joined, paths, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
+
+pub(super) struct Checkout<'a> {
+    pub base: &'a [u8],
+    pub next: &'a [u8],
+    pub author: &'a [u8],
+    pub selection: Selection<'a>,
+    date: &'a [u8],
+    time: &'a [u8],
+    line: &'a [u8],
+}
+
+pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = Result<Checkout<'_>, Error>> {
+    bytes.split_inclusive(|&byte| byte == b'\n').map(parse)
+}
+
+fn parse(line: &[u8]) -> Result<Checkout<'_>, Error> {
+    const INVALID: Error = b"invalid SCCS checkout reservation";
+    let contents = line.strip_suffix(b"\n").ok_or(INVALID)?;
+    if contents.contains(&0) { return Err(INVALID); }
+    let mut fields = contents.split(|byte| matches!(byte, b' ' | b'\t')).filter(|field| !field.is_empty());
+    let base = fields.next().filter(|id| full_sid(id)).ok_or(INVALID)?;
+    let next = fields.next().filter(|id| full_sid(id)).ok_or(INVALID)?;
+    let author = fields.next().ok_or(INVALID)?;
+    let date = fields.next().ok_or(INVALID)?;
+    let time = fields.next().ok_or(INVALID)?;
+    let mut selection = Selection { revision: Some(base), ..Selection::default() };
+    for field in fields {
+        match field {
+            [b'-', b'i', list @ ..] if !list.is_empty() => selection.include = Some(list),
+            [b'-', b'x', list @ ..] if !list.is_empty() => selection.exclude = Some(list),
+            _ => return Err(INVALID),
+        }
+    }
+    Ok(Checkout { base, next, author, date, time, selection, line })
+}
+
+pub(super) fn sact<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    let first = args.next();
+    let end_options = first == Some(b"--".as_slice());
+    let paths = if end_options {
+        args.collect::<Vec<_>>()
+    } else {
+        first.into_iter().chain(args).collect()
+    };
+    if paths.is_empty() || (!end_options && paths.iter().any(|path| path.starts_with(b"-") && path.len() > 1)) {
+        return usage(b"usage: sccs sact file...");
+    }
+    visit(&paths, list)
+}
+
+pub(super) fn unget<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    const USAGE: &[u8] = b"usage: sccs unget [-ns] [-r sid] file...";
+    let mut args = args.peekable();
+    let mut quiet = false;
+    let mut keep = false;
+    let mut requested = None;
+    while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
+        if option == b"--" { break; }
+        let mut flags = &option[1..];
+        while let Some((&flag, rest)) = flags.split_first() {
+            flags = rest;
+            match flag {
+                b'n' => keep = true,
+                b's' => quiet = true,
+                b'r' => {
+                    requested = if rest.is_empty() { args.next() } else { Some(rest) };
+                    if requested.is_none_or(|sid| !full_sid(sid)) { return usage(USAGE); }
+                    break;
+                }
+                _ => return usage(USAGE),
+            }
+        }
+    }
+    let paths: Vec<_> = args.collect();
+    if paths.is_empty() { return usage(USAGE); }
+    let author = match edit::identity() {
+        Ok(author) => author,
+        Err(message) => {
+            diagnostic(NAME, b"", message);
+            return 1;
+        }
+    };
+    visit(&paths, |path, heading| {
+        let cancelled = cancel(path, &author, requested, keep)?;
+        if !quiet {
+            if heading { print(&[b"\n", path, b":\n"])?; }
+            print(&[&cancelled, b"\n"])?;
+        }
+        Ok(())
+    })
+}
+
+fn usage(message: &[u8]) -> i32 {
+    diagnostic(NAME, b"", message);
+    2
+}
+
+fn print(parts: &[&[u8]]) -> Result<(), Error> {
+    parts.iter().try_for_each(|part| write_all(1, part)).map_err(|_| b"cannot write checkout information".as_slice())
+}
+
+fn list(path: &[u8], heading: bool) -> Result<(), Error> {
+    let (history, _, _) = paths(path)?;
+    access(&history, R_OK).map_err(|_| b"cannot read SCCS history".as_slice())?;
+    let pending = edit::auxiliary(&history, b"p.")?;
+    match lstat(&pending) {
+        Err(ENOENT) => return Ok(()),
+        Err(_) => return Err(b"cannot stat SCCS checkout reservations"),
+        Ok(_) => (),
+    }
+    let (_, bytes) = snapshot(&pending)?;
+    let checkouts: Vec<_> = records(&bytes).collect::<Result<_, _>>()?;
+    if heading && !checkouts.is_empty() { print(&[b"\n", path, b":\n"])?; }
+    for checkout in checkouts {
+        print(&[checkout.base, b" ", checkout.next, b" ", checkout.author, b" ", checkout.date, b" ", checkout.time, b"\n"])?;
+    }
+    Ok(())
+}
+
+fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> Result<Vec<u8>, Error> {
+    let (history, working, _) = paths(path)?;
+    access(&history, R_OK).map_err(|_| b"cannot read SCCS history".as_slice())?;
+    edit::locked(&history, || {
+        let pending = edit::auxiliary(&history, b"p.")?;
+        let (original, bytes) = snapshot(&pending).map_err(|_| b"cannot read checkout reservation".as_slice())?;
+        let mut remaining = Vec::new();
+        let mut cancelled = None;
+        for checkout in records(&bytes) {
+            let checkout = checkout?;
+            if checkout.author == author && requested.is_none_or(|sid| sid == checkout.next) {
+                if cancelled.replace(checkout.next.to_vec()).is_some() { return Err(b"multiple matching SCCS checkouts; specify the new SID"); }
+            } else {
+                remaining.extend_from_slice(checkout.line);
+            }
+        }
+        let cancelled = cancelled.ok_or(b"no matching SCCS checkout belongs to the current user".as_slice())?;
+        // A shared working pathname may still be needed by another reservation.
+        let working_info = if keep || !remaining.is_empty() {
+            None
+        } else {
+            match lstat(&working) {
+                Ok(info) if info.st_mode & S_IFMT == S_IFREG => Some(info),
+                Ok(_) => return Err(b"refusing to remove a non-regular SCCS working file"),
+                Err(ENOENT) => None,
+                Err(_) => return Err(b"cannot stat SCCS working file"),
+            }
+        };
+        if !same_file(&pending, original) { return Err(b"checkout reservations changed during SCCS cancellation"); }
+        if remaining.is_empty() {
+            unlink(&pending).map_err(|_| b"cannot remove SCCS checkout reservation".as_slice())?;
+        } else {
+            publish_file(&pending, &remaining, Some(original), original.st_mode & 0o777)?;
+        }
+        if let Some(info) = working_info {
+            if !same_file(&working, info) { return Err(b"checkout cancelled but working file changed"); }
+            unlink(&working).map_err(|_| b"checkout cancelled but working file could not be removed".as_slice())?;
+        }
+        Ok(cancelled)
+    })
+}
+
+fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Result<(), Error>) -> i32 {
+    let mut failed = false;
+    let mut invoke = |path: &[u8], heading: bool| {
+        if let Err(message) = action(path, heading) {
+            diagnostic(NAME, path, message);
+            true
+        } else {
+            false
+        }
+    };
+    if paths == [b"-".as_slice()] {
+        let bytes = match input(b"-", read_file) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                diagnostic(NAME, b"-", b"cannot read SCCS history names");
+                return 1;
+            }
+        };
+        for path in bytes.split(|&byte| byte == b'\n').filter(|path| readable_history(path)) {
+            failed |= invoke(path, true);
+        }
+    } else {
+        for &path in paths {
+            if stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR) {
+                match directory_histories(path) {
+                    Ok(histories) => {
+                        for path in histories { failed |= invoke(&path, true); }
+                    }
+                    Err(message) => {
+                        diagnostic(NAME, path, message);
+                        failed = true;
+                    }
+                }
+            } else {
+                failed |= invoke(path, paths.len() > 1);
+            }
+        }
+    }
+    i32::from(failed)
+}
+
+fn readable_history(path: &[u8]) -> bool {
+    let (_, name) = split_path(path);
+    name.starts_with(b"s.") && name.len() > 2
+        && stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFREG) && access(path, R_OK).is_ok()
+}
+
+fn directory_histories(path: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC).map_err(|_| b"cannot open SCCS directory".as_slice())?;
+    let result = (|| {
+        let parent = if path.ends_with(b"/") { path.to_vec() } else { joined(path, b"/") };
+        let mut batch = [DirEntry::EMPTY; 4];
+        let mut histories = Vec::new();
+        loop {
+            let count = read_dir(fd, &mut batch, 0).map_err(|_| b"cannot read SCCS directory".as_slice())?;
+            if count == 0 { break; }
+            for entry in &batch[..count] {
+                let name = entry.name();
+                if name.starts_with(b"s.") && !name.contains(&b'/') {
+                    let path = joined(&parent, name);
+                    if readable_history(&path) { histories.push(path); }
+                }
+            }
+        }
+        histories.sort_unstable();
+        Ok(histories)
+    })();
+    let closed = close(fd).map_err(|_| b"cannot close SCCS directory".as_slice());
+    result.and_then(|histories| closed.map(|()| histories))
+}

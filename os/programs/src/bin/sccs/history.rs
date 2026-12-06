@@ -153,6 +153,10 @@ fn sid(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
     Ok((fields, count))
 }
 
+pub(super) fn full_sid(bytes: &[u8]) -> bool {
+    sid(bytes).is_ok_and(|(_, count)| matches!(count, 2 | 4))
+}
+
 fn words(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|byte| byte.is_ascii_whitespace()).filter(|field| !field.is_empty())
 }

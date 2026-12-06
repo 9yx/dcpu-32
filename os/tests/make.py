@@ -1075,6 +1075,51 @@ $ exit 0
 console: stopped
 """
 
+sccs_unget_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS
+/bin/cp /history-upper SCCS/s.file
+/bin/sccs sact file > none
+test ! -s none
+/bin/sccs get -es file
+echo 'unfinished change' > file
+/bin/sccs sact file > active
+/bin/cmp active SCCS/p.file
+if /bin/sccs unget -sn -r1.2 file 2>/dev/null; then exit 62; fi
+/bin/cmp active SCCS/p.file
+/bin/sccs unget -nr1.3 file
+test ! -e SCCS/p.file
+test ! -e SCCS/z.file
+test "$(/bin/cat file)" = 'unfinished change'
+/bin/cp /history-upper SCCS/s.cancel
+/bin/sccs get -es cancel
+/bin/sccs unget -s cancel
+test ! -e cancel
+test ! -e SCCS/p.cancel
+/bin/cp /history-upper SCCS/s.shared
+/bin/sccs get -es shared
+/bin/cp SCCS/p.shared shared-active
+echo '1.2 1.4 other 26/01/01 00:00:00 -i1.1' >> SCCS/p.shared
+/bin/sccs sact SCCS > directory-output
+/bin/printf '\\nSCCS/s.shared:\\n' > directory-expected
+/bin/cat shared-active >> directory-expected
+/bin/printf '%s\\n' '1.2 1.4 other 26/01/01 00:00:00' >> directory-expected
+/bin/cmp directory-output directory-expected
+/bin/printf '%s\\n' not-a-history SCCS/s.shared | /bin/sccs unget -s -
+test -f shared
+test ! -e SCCS/z.shared
+test "$(/bin/cat SCCS/p.shared)" = '1.2 1.4 other 26/01/01 00:00:00 -i1.1'
+if /bin/sccs unget -s -r1.4 shared 2>/dev/null; then exit 63; fi
+test -f shared
+echo sccs-unget-ok
+"""
+sccs_unget_expected = b"""$ /bin/sh /sccs-unget-checks
+1.3
+sccs-unget-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1107,6 +1152,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
+            ("sccs-unget-checks", sccs_unget_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1163,6 +1209,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
+        (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
