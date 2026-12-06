@@ -135,6 +135,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_active_window: window::query_active_window,
     is_thread_active: window::is_thread_active,
     flash_window: window::flash_window,
+    get_max_position: window::get_max_position,
     def_window_proc: window::def_window_proc,
     frame_window_proc: window::frame_window_proc,
     focus_change: window::focus_change,

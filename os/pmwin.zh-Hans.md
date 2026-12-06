@@ -42,6 +42,8 @@ WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。�
 
 WinFlashWindow 同步发送 WM_FLASHWINDOW，并返回窗口过程的结果。标准框架使用间隔为 500 毫秒的 PM 队列定时器反转标题栏，无标题栏时反转框架的可见区域。前五次闪烁请求桌面提示音。停止时取消定时器并恢复正常绘制。最小化图标文字闪烁依赖于最小化窗口的绘制支持。
 
+WinGetMaxPosition 通过图形 9P 服务读取父窗口的当前大小，并在四周各扩展一个标准边框的宽度。调用向已有标志添加 SWP_MOVE 和 SWP_SIZE，填入位置和尺寸字段，保持窗口的实际几何位置和大小不变。
+
 WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。
 
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。

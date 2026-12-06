@@ -119,6 +119,7 @@ pub const BEGIN_ACTIVATION: u32 = 107;
 pub const APPLY_FRAME_FOCUS: u32 = 108;
 pub const SCROLL_WINDOW: u32 = 109;
 pub const SCROLL_PAINT_SCOPE: u32 = 110;
+pub const QUERY_PARENT_SIZE: u32 = 111;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;

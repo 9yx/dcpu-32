@@ -40,6 +40,8 @@ WinIsThreadActive returns true when the active frame belongs to the thread ident
 
 WinFlashWindow sends WM_FLASHWINDOW synchronously and returns the window procedure’s result. The standard frame alternates its title bar, or the exposed frame area if it has no title bar, on a 500 ms PM queue timer and requests the desktop alarm for the first five flashes. Stopping cancels the timer and restores ordinary painting. Flashing minimized icon text requires minimized-window rendering.
 
+WinGetMaxPosition reads the current parent size from the graphics 9P service and expands it by the standard frame border on each side. It adds SWP_MOVE and SWP_SIZE to the supplied flags and fills in the position and size fields. The call leaves the frame geometry as it was.
+
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.

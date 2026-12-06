@@ -18,7 +18,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
-pub(super) use frame::{create_frame_controls, create_std_window, format_frame, procedure as frame_window_proc};
+pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn flash_window(thread: &mut Thread<'_>, hwnd: u32, flash: u32) -> u32 {
     super::send_window(

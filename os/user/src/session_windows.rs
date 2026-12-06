@@ -740,6 +740,10 @@ impl SessionWindows {
         }
     }
 
+    pub(crate) fn pm_parent_size(&self, hwnd: u32, desktop: [i32; 2]) -> Option<[i32; 2]> {
+        self.pm_client_size(self.pm_window(hwnd)?.parent, desktop)
+    }
+
     fn pm_children(&self, parent: u32) -> impl Iterator<Item = (&Window, PmWindow)> {
         self.windows.iter().flatten().filter_map(move |window| {
             let pm = window.pm.filter(|pm| pm.parent == parent)?;

@@ -2115,7 +2115,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     return Ok(record.len());
                 }
                 if matches!(operation, pm_queue::IS_WINDOW | pm_queue::IS_CHILD | pm_queue::MAP_OFFSET
-                    | pm_queue::LOCK_WINDOW | pm_queue::QUERY_LOCK_COUNT | pm_queue::QUERY_WINDOW)
+                    | pm_queue::LOCK_WINDOW | pm_queue::QUERY_LOCK_COUNT | pm_queue::QUERY_WINDOW | pm_queue::QUERY_PARENT_SIZE)
                 {
                     let process = self.pm_queues.query_process(queue)?;
                     let related = u32::from_le_bytes(range);
@@ -2129,6 +2129,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         pm_queue::MAP_OFFSET => {
                             let point = self.windows.pm_map_offset(window, related).ok_or(ENOENT)?;
                             self.pm_queues.set_pair_reply(queue, point.map(|coord| coord as u32));
+                        }
+                        pm_queue::QUERY_PARENT_SIZE if related == 0 => {
+                            let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+                            let size = self.windows.pm_parent_size(window, screen).ok_or(ENOENT)?;
+                            self.pm_queues.set_pair_reply(queue, size.map(|value| value as u32));
                         }
                         pm_queue::LOCK_WINDOW if related <= 1 => {
                             self.lock_pm_window(process, window, related != 0)?;

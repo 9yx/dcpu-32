@@ -51,6 +51,12 @@ pub extern "C" fn WINCALCFRAMERECT(thread: &mut Thread<'_>, hwnd: u32, rect: Opt
     unsafe { (DCPU32_PMWIN_QUEUE.calc_frame_rect)(thread, hwnd, rect, client) }
 }
 
+#[link_section = ".text.os2.147"]
+#[no_mangle]
+pub extern "C" fn WINGETMAXPOSITION(thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_max_position)(thread, hwnd, output) }
+}
+
 /// # Safety
 /// The rectangle pointers and the output array must be valid for the provided lengths.
 #[link_section = ".text.os2.142"]

@@ -4,7 +4,7 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    QW_PARENT, WM_FLASHWINDOW, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    QW_PARENT, SWP_MOVE, SWP_SIZE, WM_FLASHWINDOW, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_win_user::Point;
 
@@ -177,6 +177,29 @@ fn frame_border(style: u32, flags: Option<u32>) -> [i32; 2] {
     } else {
         extra
     }
+}
+
+pub(in crate::pmwin_abi) extern "C" fn get_max_position(
+    thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>,
+) -> u32 {
+    use dcpu32_user::ninep::pm_queue as wire;
+    let Some(output) = output else { return 0; };
+    if class_prefix(thread, hwnd) != *b"#1\0\0" { return 0; }
+    let request = wire::window_request(0, 0, wire::QUERY_PARENT_SIZE, hwnd);
+    let Some(size) = super::window_query::<8>(thread, &request) else { return 0; };
+    let [width, height] = size.as_chunks::<4>().0 else { unreachable!() };
+    let Some(style) = query_window_data(thread, hwnd, -2, 4) else { return 0; };
+    let [x, y] = frame_border(style, frame_flags(thread, hwnd)).map(|border| border.max(0));
+    let (Some(width), Some(height)) = (
+        x.checked_mul(2).and_then(|border| i32::from_le_bytes(*width).checked_add(border)),
+        y.checked_mul(2).and_then(|border| i32::from_le_bytes(*height).checked_add(border)),
+    ) else { return 0; };
+    output.x = -x;
+    output.y = -y;
+    output.width = width;
+    output.height = height;
+    output.flags |= SWP_MOVE | SWP_SIZE;
+    1
 }
 
 fn class_prefix(thread: &Thread<'_>, hwnd: u32) -> [u8; 4] {

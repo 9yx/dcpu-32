@@ -1393,6 +1393,7 @@ fn check_standard_window(
     check_frame_update(entry, thread, frame, client, horizontal)?;
     check_frame_layout_messages(entry, thread, frame, client)?;
     check_flash_window(entry, api, thread, hab, frame, title)?;
+    check_frame_max_position(entry, thread, frame, client)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1403,6 +1404,56 @@ fn check_standard_window(
     request.client_class = core::ptr::null();
     let frame = unsafe { create(thread, &request) };
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_max_position(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    frame: u32, parent: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+    use dcpu32_win_user::pmwin::CreateStdWindow;
+    let get: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(147, b"WINGETMAXPOSITION")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let initial = WindowPos {
+        flags: SWP_NOADJUST, height: 7, width: 9, y: 1, x: 2,
+        behind: HWND_TOP, window: frame, reserved: [31, 32],
+    };
+    let mut output = initial;
+    let mut before = WindowPos::default();
+    if query(thread, frame, Some(&mut before)) != 1
+        || get(thread, frame, None) != 0
+        || get(thread, 0, Some(&mut output)) != 0
+        || get(thread, parent, Some(&mut output)) != 0
+        || output != initial
+        || get(thread, frame, Some(&mut output)) != 1
+        || output != (WindowPos {
+            flags: SWP_NOADJUST | SWP_MOVE | SWP_SIZE,
+            x: -4, y: -4, width: HGC_WIDTH as i32 + 8, height: HGC_HEIGHT as i32 + 8, ..initial
+        })
+    {
+        return Err(line!());
+    }
+    let mut after = WindowPos::default();
+    if query(thread, frame, Some(&mut after)) != 1 || after != before { return Err(line!()); }
+
+    let nested = unsafe { create(thread, &CreateStdWindow {
+        parent, style: 0, flags: &0x08, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 74, client: core::ptr::null_mut(),
+    }) };
+    if nested == 0 || query(thread, parent, Some(&mut before)) != 1
+        || get(thread, nested, Some(&mut output)) != 1
+        || (output.x, output.y, output.width, output.height) != (-4, -4, before.width + 8, before.height + 8)
+        || destroy(thread, nested) != 1
+    {
         return Err(line!());
     }
     Ok(())
