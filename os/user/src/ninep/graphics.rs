@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 mod pointer;
-use pointer::PointerOverlay;
+use pointer::{DesktopPointer, PointerOverlay};
 use dcpu32_gdi::Rect;
 
 use super::{
@@ -423,6 +423,7 @@ pub struct GraphicsExport<'a, D> {
     pm_cursor_clip: dcpu32_gdi::Region,
     pm_cursor_deadline: Option<u64>,
     pm_pointer_level: Option<u32>,
+    pm_pointer: DesktopPointer,
     pm_pointer_managed: bool,
     pm_pointer_overlay: Option<PointerOverlay>,
     pm_text_transfers: [Option<PmTextTransfer>; CALL_SLOTS],
@@ -833,6 +834,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pm_cursor_clip: dcpu32_gdi::Region::EMPTY,
             pm_cursor_deadline: None,
             pm_pointer_level: None,
+            pm_pointer: DesktopPointer::new(),
             pm_pointer_managed: false,
             pm_pointer_overlay: None,
             pm_text_transfers: [const { None }; CALL_SLOTS],
@@ -907,7 +909,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pm_pointer_managed = managed;
         }
         if managed && self.pm_pointer_level == Some(0) && self.pm_pointer_overlay.is_none() {
-            self.pm_pointer_overlay = PointerOverlay::compose(&mut self.display, self.pointer);
+            self.pm_pointer_overlay = self.pm_pointer.shape()
+                .and_then(|shape| PointerOverlay::compose(&mut self.display, self.pointer, &shape));
         }
     }
 
@@ -1134,6 +1137,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     pub fn reset_process(&mut self, process: u32) {
+        self.pm_pointer.detach(process);
         if let Some(segments) = self.gre_segments.as_mut() {
             segments.reset_process(process);
         }
@@ -2843,6 +2847,17 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         true
     }
 
+    fn set_pm_pointer(&mut self, slot: u8, handle: u32, shape: Option<pm_queue::pointer::PointerShape>) -> Result<(), u32> {
+        let (process, _) = self.calls.sender(slot)?;
+        self.calls.notify(slot, None, 0)?;
+        if let Err(error) = self.pm_pointer.set(process, handle, shape) {
+            self.calls.consume_immediate_result(slot)?;
+            return Err(error);
+        }
+        self.pm_pointer_level = Some(self.pointer_level());
+        self.calls.replace_local_result(slot, 1)
+    }
+
     fn pm_set_sys_value(&mut self, index: i16, value: i32) -> Result<bool, u32> {
         if self.session_ended { return Err(EBADF); }
         match index {
@@ -4309,6 +4324,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 if self.pm_text_transfers[usize::from(slot)].as_ref().is_some_and(|transfer| !transfer.query && transfer.received < transfer.length) {
                     return self.upload_pm_window_text(slot, bytes);
                 }
+                if bytes.len() == pm_queue::pointer::SET_POINTER_BYTES
+                    && bytes[4..8] == pm_queue::SET_POINTER.to_le_bytes()
+                {
+                    if offset != 0 || bytes[8..12] != 1u32.to_le_bytes() { return Err(EINVAL); }
+                    let handle = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    let shape = pm_queue::pointer::PointerShape::decode(bytes[12..].try_into().unwrap()).ok_or(EINVAL)?;
+                    self.set_pm_pointer(slot, handle, Some(shape))?;
+                    return Ok(bytes.len());
+                }
                 if let Ok(request) = <&[u8; pm_queue::FRAME_RECT_REQUEST_BYTES]>::try_from(bytes) {
                     let (header, rect) = request.split_first_chunk::<16>().unwrap();
                     let [source, operation, window, client] = header.as_chunks::<4>().0 else { unreachable!() };
@@ -4428,6 +4452,20 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             self.calls.notify(slot, None, 0)?;
                             let changed = self.show_pm_pointer(show != 0);
                             self.calls.replace_local_result(slot, i32::from(changed))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::SET_POINTER if u32::from_le_bytes(*window) == 1 => {
+                            self.set_pm_pointer(slot, u32::from_le_bytes(*source), None)?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::QUERY_POINTER if u32::from_le_bytes(*window) == 1 && *source == [0; 4] => {
+                            let (process, _) = self.calls.sender(slot)?;
+                            self.calls.notify(slot, None, self.pm_pointer.handle(process) as i32)?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::QUERY_POINTER_SHAPE if u32::from_le_bytes(*window) == 1 => {
+                            let shape = self.pm_pointer.shared_shape(u32::from_le_bytes(*source)).ok_or(ENOENT)?;
+                            self.calls.answer_words(slot, SessionMessage::EMPTY, shape.words())?;
                             return Ok(request.len());
                         }
                         pm_queue::DESKTOP_ALARM if u32::from_le_bytes(*window) == 1 => {
@@ -5412,6 +5450,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     self.caret_blink_time = 500;
                     self.pm_cursor = Cursor::new();
                     self.pm_pointer_level = None;
+                    self.pm_pointer.reset();
                     self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
                     self.caret_blink_changed_at = ((self.message_clock)().unwrap_or_default() / 1_000) as u32;
                     while let Some(process) = self.windows.first_process() {
@@ -5859,6 +5898,62 @@ mod tests {
         }
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::QUERY_POINTER_POS, 0)), Err(EINVAL));
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::SET_POINTER_POS, pm_queue::HWND_OBJECT)), Err(EINVAL));
+    }
+
+    #[test]
+    fn pm_pointer_selection_keeps_a_desktop_copy_and_qualifies_process_handles() {
+        use pm_queue::pointer::{PointerShape, POINTER_SHAPE_BYTES, SHARED_POINTER, SYSTEM_POINTER};
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        fn request<D: FrameSink, const N: usize>(export: &mut GraphicsExport<'_, D>, owner: u32,
+            bytes: &[u8]) -> Result<[u8; N], u32>
+        {
+            let fd = export.open_io(GraphicsNode::PmSend, O_RDWR, owner)?;
+            let result = export.write(fd, 0, bytes).and_then(|_| {
+                let mut reply = [0; N];
+                assert_eq!(export.read(fd, 0, &mut reply), Ok(N));
+                assert_eq!(reply[..4], [0; 4]);
+                Ok(reply)
+            });
+            export.close(fd);
+            result
+        }
+        let get = pm_queue::window_relation(pm_queue::QUERY_POINTER, 1, 0);
+        let query = |export: &mut GraphicsExport<'_, Probe<'_>>, owner| {
+            let result = request::<_, 8>(export, owner, &get).unwrap();
+            u32::from_le_bytes(result[4..8].try_into().unwrap())
+        };
+        assert_eq!(query(&mut export, 10), SYSTEM_POINTER | 1);
+        let mut shape = PointerShape::system(2).unwrap();
+        shape.hotspot = [-3, 5];
+        let upload = shape.set_request(1, 7);
+        assert!(request::<_, 8>(&mut export, 10, &upload).is_ok());
+        assert_eq!(query(&mut export, 10), 7);
+        let shared = query(&mut export, 20);
+        assert_eq!(shared & SHARED_POINTER, SHARED_POINTER);
+        assert!(request::<_, 8>(&mut export, 10, &upload).is_ok());
+        assert_eq!(query(&mut export, 20), shared);
+        let foreign = pm_queue::window_relation(pm_queue::QUERY_POINTER_SHAPE, 1, 7);
+        assert_eq!(request::<_, 8>(&mut export, 20, &foreign), Err(ENOENT));
+        let read_shape = pm_queue::window_relation(pm_queue::QUERY_POINTER_SHAPE, 1, shared);
+        let mut copied = request::<_, {8 + POINTER_SHAPE_BYTES}>(&mut export, 20, &read_shape).unwrap();
+        assert!(PointerShape::decode(copied[8..].try_into().unwrap()) == Some(shape));
+        let alias = pm_queue::window_relation(pm_queue::SET_POINTER, 1, shared);
+        assert!(request::<_, 8>(&mut export, 10, &alias).is_ok());
+        assert_eq!(query(&mut export, 10), 7);
+        export.reset_process(10);
+        assert_eq!(query(&mut export, 10), shared);
+        copied = request::<_, {8 + POINTER_SHAPE_BYTES}>(&mut export, 10, &read_shape).unwrap();
+        assert!(PointerShape::decode(copied[8..].try_into().unwrap()) == Some(shape));
+        let clear = pm_queue::window_relation(pm_queue::SET_POINTER, 1, 0);
+        assert!(request::<_, 8>(&mut export, 20, &clear).is_ok());
+        assert_eq!(query(&mut export, 20), 0);
+        assert_eq!(request::<_, 8>(&mut export, 20, &read_shape), Err(ENOENT));
+        let reselect = pm_queue::window_relation(pm_queue::SET_POINTER, 1, shared);
+        assert_eq!(request::<_, 8>(&mut export, 20, &reselect), Err(EINVAL));
     }
 
     #[test]

@@ -58,7 +58,9 @@ WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐�
 
 WinQuerySysPointer 接受 PM Build 4.99 的 19 个 SPTR 标识符。当 fLoad 为 FALSE 时，它返回共享句柄。当 fLoad 为 TRUE 时，它返回进程拥有的副本。WinDestroyPointer 释放副本。两种句柄均可用于 WinQueryPointerInfo、WinDrawPointer 和 WM_SETICON。内置单色形状采用桌面的指针或图标尺寸。
 
-WinShowPointer 通过图形 9P 服务更改桌面共享的指针可见级别。隐藏会增加级别，显示会降低级别。在级别为零时再次调用显示会返回 FALSE，级别仍为零。桌面上的各个进程通过 WinQuerySysValue 和 SV_POINTERLEVEL 读取同一数值。在 Hercules 上，首次成功更改级别后由服务接管桌面指针。服务在级别为零时绘制箭头，并在处理输入、绘图或读取屏幕前恢复下方的像素。当客体负责指针且 SDL Hercules 监视器具有鼠标焦点时，监视器会隐藏宿主指针。
+WinShowPointer 通过图形 9P 服务更改桌面共享的指针可见级别。隐藏会增加级别，显示会降低级别。在级别为零时再次调用显示会返回 FALSE，级别仍为零。桌面上的各个进程通过 WinQuerySysValue 和 SV_POINTERLEVEL 读取同一数值。在 Hercules 上，首次成功更改级别或选择指针后，服务接管桌面指针。服务在级别为零时绘制选定的指针，并在处理输入、绘图或读取屏幕前恢复下方的像素。当客体负责指针且 SDL Hercules 监视器具有鼠标焦点时，监视器会隐藏宿主指针。
+
+WinSetPointer 为桌面选择系统指针或应用程序指针。图形 9P 服务保存所选形状的掩码和热点，因此释放应用程序的句柄后，当前选择仍保留至下一次切换。即使指针已隐藏，WinQueryPointer 也会返回所选句柄。对于应用程序指针，原进程取得自己的句柄，其他进程取得当前选择有效的共享句柄。向 WinSetPointer 传入零会清除选择，且保持可见级别。
 
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 

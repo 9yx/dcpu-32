@@ -90,6 +90,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             &b"native PMWIN pointer hidden\n"[..],
             &b"native PMWIN pointer visible\n"[..],
             &b"native PMWIN pointer moved\n"[..],
+            &b"native PMWIN pointer custom\n"[..],
             &b"native PMWIN pointer restored\n"[..],
         ].get(pointer_samples.len()) {
             if output.windows(marker.len()).any(|line| line == *marker) {
@@ -106,13 +107,16 @@ fn loads_presentation_manager_queue_api_over_9p() {
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
             assert_eq!(cursor_samples.len(), 3);
-            let [hidden, shown, moved, restored] = pointer_samples.as_slice() else {
-                panic!("expected four desktop pointer samples");
+            let [hidden, shown, moved, custom, restored] = pointer_samples.as_slice() else {
+                panic!("expected five desktop pointer samples");
             };
             assert_ne!(hidden[0], shown[0]);
             assert_eq!(hidden[1], shown[1]);
             assert_eq!(hidden[0], moved[0]);
             assert_ne!(hidden[1], moved[1]);
+            assert_eq!(hidden[0], custom[0]);
+            assert_ne!(moved[1], custom[1]);
+            assert_ne!(hidden[1], custom[1]);
             assert_eq!(hidden, restored);
             assert!(flashed);
             let frame = machine.bus.hgc().unwrap().frame();

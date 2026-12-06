@@ -1,5 +1,7 @@
 //! Presentation Manager queue records carried by the graphics 9P export.
 
+pub mod pointer;
+
 pub const PATH: &[u8] = b"/dev/pmqueue";
 pub const SEND_PATH: &[u8] = b"/dev/pmsend";
 pub const CLIPBOARD_PATH: &[u8] = b"/dev/pmclipboard";
@@ -129,6 +131,9 @@ pub const QUERY_APPLIED_PLACEMENT: u32 = 114;
 pub const APPLIED_PLACEMENT_BYTES: usize = 20;
 pub const PREVIEW_ICON_POSITION: u32 = 115;
 pub const SHOW_POINTER: u32 = 116;
+pub const SET_POINTER: u32 = 117;
+pub const QUERY_POINTER: u32 = 118;
+pub const QUERY_POINTER_SHAPE: u32 = 119;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;

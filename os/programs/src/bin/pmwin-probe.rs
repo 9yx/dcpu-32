@@ -2664,8 +2664,22 @@ fn check_pointer_position(
 fn check_pointer_visibility(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
 ) -> Result<(), u32> {
+    use dcpu32_gpi::bitmap::{Bitmap, BitmapInfo};
+    use dcpu32_win_user::pmwin::{PointerImage, SPTR_ARROW};
     let show: extern "C" fn(u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(94, b"WINSHOWPOINTER")?) };
+    let set_pointer: extern "C" fn(u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(92, b"WINSETPOINTER")?) };
+    let current: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(93, b"WINQUERYPOINTER")?) };
+    let system_pointer: extern "C" fn(u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
+    let create: extern "C" fn(u32, Option<&Bitmap<'_>>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(88, b"WINCREATEPOINTER")?) };
+    let info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32 =
+        unsafe { core::mem::transmute(entry(90, b"WINQUERYPOINTERINFO")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(89, b"WINDESTROYPOINTER")?) };
     let system: extern "C" fn(u32, i16) -> i32 =
         unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
     let position: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
@@ -2673,8 +2687,11 @@ fn check_pointer_visibility(
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
         unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
     let level = || system(HWND_DESKTOP, 44);
+    let arrow = system_pointer(HWND_DESKTOP, SPTR_ARROW, 0);
     let mut previous = Point::default();
     if query(thread, HWND_DESKTOP, Some(&mut previous)) != 1
+        || arrow == 0 || current(DESKTOP_WINDOW) != arrow || current(HWND_OBJECT) != 0
+        || set_pointer(HWND_OBJECT, 0) != 0 || set_pointer(HWND_DESKTOP, u32::MAX) != 0
         || level() != 0 || show(HWND_OBJECT, 0) != 0 || show(HWND_DESKTOP, 1) != 0 || level() != 0
         || show(DESKTOP_WINDOW, 0) != 1 || show(HWND_DESKTOP, 0) != 1 || level() != 2
         || show(HWND_DESKTOP, 1) != 1 || level() != 1
@@ -2687,9 +2704,28 @@ fn check_pointer_visibility(
     write_all(1, b"native PMWIN pointer visible\n").map_err(|_| line!())?;
     if position(thread, HWND_DESKTOP, 630, 100) != 1 { return Err(line!()); }
     write_all(1, b"native PMWIN pointer moved\n").map_err(|_| line!())?;
-    if show(HWND_DESKTOP, 0) != 1 || level() != 1 { return Err(line!()); }
+    let bitmap = Bitmap::new(BitmapInfo { width: 4, height: 2, bits: 1 }, &[],
+        &[0, 0, 0, 0, 0xf0, 0, 0, 0]).map_err(|_| line!())?;
+    let custom = create(HWND_DESKTOP, Some(&bitmap), 1, 4, 26);
+    let mut image = PointerImage::default();
+    if custom == 0 || set_pointer(DESKTOP_WINDOW, custom) != 1 || current(HWND_DESKTOP) != custom
+        || info(custom, Some(&mut image)) != 1 || image.hotspot != dcpu32_gpi::Point::new(4, 26)
+        || destroy(custom) != 1 || current(HWND_DESKTOP) != custom
+        || info(custom, Some(&mut image)) != 0
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN pointer custom\n").map_err(|_| line!())?;
+    if set_pointer(HWND_DESKTOP, 0) != 1 || show(HWND_DESKTOP, 1) != 0
+        || current(HWND_DESKTOP) != 0 || level() != 0
+        || info(custom, Some(&mut image)) != 0 || set_pointer(HWND_DESKTOP, custom) != 0
+    {
+        return Err(line!());
+    }
     write_all(1, b"native PMWIN pointer restored\n").map_err(|_| line!())?;
-    if position(thread, HWND_DESKTOP, previous.x as i16, previous.y as i16) != 1 {
+    if show(HWND_DESKTOP, 0) != 1 || level() != 1 || set_pointer(HWND_DESKTOP, arrow) != 1
+        || current(HWND_DESKTOP) != arrow || position(thread, HWND_DESKTOP, previous.x as i16, previous.y as i16) != 1
+    {
         return Err(line!());
     }
     Ok(())

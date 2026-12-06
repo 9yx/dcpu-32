@@ -275,8 +275,12 @@ fn run() -> i32 {
         session.export_mut().attach_color(gpu, |bytes| dcpu32_user::SharedRam::allocate_dma(
             dcpu32_user::sysmem::GPU_FRAME_ADDRESS, bytes));
     }
-    let mut input = [0; IO_BUFFER_MAX];
-    let mut output = [0; IO_BUFFER_MAX];
+    // The single service loop owns these buffers. Keep the stack available for
+    // nested 9P requests that calculate window geometry.
+    static mut INPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+    static mut OUTPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+    let input = unsafe { &mut *core::ptr::addr_of_mut!(INPUT) };
+    let output = unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) };
     loop {
         let event = match session.export_mut().pm_cursor_deadline() {
             Some(deadline) => receive_event_until(false, Some(deadline)),

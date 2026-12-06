@@ -319,6 +319,14 @@ pub(super) fn session_window(hwnd: u32) -> u32 {
     }
 }
 
+fn desktop_record<const N: usize>(request: &[u8]) -> Option<[u8; N]> {
+    let descriptor = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let result = queue_record::<N>(descriptor, request);
+    let _ = close(descriptor);
+    let reply = result?;
+    (reply[..4] == [0; 4]).then_some(reply)
+}
+
 fn desktop_result(request: &[u8]) -> Option<u32> {
     let descriptor = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok()?;
     let result = queue_record::<{wire::SEND_RESULT_BYTES}>(descriptor, request);
