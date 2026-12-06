@@ -1,6 +1,8 @@
 //! SCCS v4 text history decoding. This module has no filesystem dependencies.
 use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 
+use super::uu::decode_historical;
+
 type DecodeError = &'static [u8];
 const FORMAT: DecodeError = b"invalid SCCS v4 history";
 type Sid = [u32; 4];
@@ -176,6 +178,7 @@ pub(super) fn decode<'a>(
     let mut module = module;
     let mut kind = b"".as_slice();
     let mut custom = b"".as_slice();
+    let mut encoded = false;
     loop {
         let line = lines.next().ok_or(FORMAT)?;
         if control(line, b't') == Some(b"") { break; }
@@ -186,7 +189,11 @@ pub(super) fn decode<'a>(
             Some(b'm') => module = value,
             Some(b't') => kind = value,
             Some(b'q') => custom = value,
-            Some(b'e') if value != b"0" => return Err(b"encoded SCCS history is unsupported"),
+            Some(b'e') => match value {
+                b"0" => encoded = false,
+                b"1" => encoded = true,
+                _ => return Err(b"invalid SCCS encoding flag"),
+            },
             _ => (),
         }
     }
@@ -228,12 +235,30 @@ pub(super) fn decode<'a>(
     }
     if !open.is_empty() { return Err(FORMAT); }
 
-    let text = if keywords {
+    let text = if encoded {
+        decode_binary(&raw)?
+    } else if keywords {
         expand_keywords(&raw, delta.name, module, kind, custom)
     } else {
         raw
     };
     Ok(Revision { id: delta.name, text })
+}
+
+fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    const INVALID: DecodeError = b"invalid SCCS binary revision";
+    let mut lines = raw.split_inclusive(|&byte| byte == b'\n');
+    let mut output = Vec::new();
+    let mut chunk = [0; 45];
+    for line in lines.by_ref() {
+        let line = line.strip_suffix(b"\n").ok_or(INVALID)?;
+        let count = decode_historical(line, &mut chunk).ok_or(INVALID)?;
+        if count == 0 {
+            return if lines.next().is_none() { Ok(output) } else { Err(INVALID) };
+        }
+        output.extend_from_slice(&chunk[..count]);
+    }
+    Err(INVALID)
 }
 
 fn expand_keywords(raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) -> Vec<u8> {

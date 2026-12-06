@@ -461,7 +461,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 	python3 tests/df.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/df" "$(BINS)/echo" "$(OUT)/df-recovery.bin" "$(OUT)/df-device.bin"
 	python3 tests/du.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/du" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/cksum.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/cksum" "$(BINS)/cat" "$(BINS)/echo"
-	python3 tests/make.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/make" "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/touch" "$(BINS)/echo" "$(BINS)/cp" "$(BINS)/chmod" "$(BINS)/ar" "$(BINS)/printf" "$(BINS)/mkdir" "$(BINS)/sccs"
+	python3 tests/make.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/make" "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/touch" "$(BINS)/echo" "$(BINS)/cp" "$(BINS)/chmod" "$(BINS)/ar" "$(BINS)/printf" "$(BINS)/mkdir" "$(BINS)/sccs" "$(BINS)/cmp"
 	python3 tests/cmp.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/realpath.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/realpath" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/readlink.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/readlink" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"

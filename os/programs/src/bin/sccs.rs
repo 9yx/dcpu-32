@@ -5,6 +5,9 @@ extern crate alloc;
 
 #[path = "sccs/history.rs"]
 mod history;
+#[path = "common/uu.rs"]
+#[allow(dead_code)]
+mod uu;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};

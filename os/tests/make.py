@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs, cmp = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -904,6 +904,57 @@ $ exit 0
 console: stopped
 """
 
+# GNU CSSC generated this encoded weave from binary_first and binary_second.
+binary_first = b"\x00\x01\xff%I%\n" + bytes(range(1, 49)) + b"plain"
+binary_second = b"\x01\x00\xfe%I%\r\n" + bytes(range(49, 0, -1)) + b"\x00"
+binary_weave = (
+    b'\x01s 00002/00002/00001\n'
+    b'\x01d D 1.2 26/01/01 00:00:00 test 2 1\n'
+    b'\x01c binary\n'
+    b'\x01e\n'
+    b'\x01s 00003/00000/00000\n'
+    b'\x01d D 1.1 26/01/01 00:00:00 test 1 0\n'
+    b'\x01c initial\n'
+    b'\x01e\n'
+    b'\x01u\n'
+    b'\x01U\n'
+    b'\x01f e 1\n'
+    b'\x01t\n'
+    b'\x01T\n'
+    b'\x01I 1\n'
+    b'\x01D 2\n'
+    b'M  \'_)4DE"@$" P0%!@<("0H+# T.#Q 1$A,4%187&!D:&QP=\'A\\@(2(C)"4F\n'
+    b"/)R@I*BLL+2XO,'!L86EN\n"
+    b'\x01E 2\n'
+    b'\x01I 2\n'
+    b'M 0#^)4DE#0HQ,"\\N+2PK*BDH)R8E)",B(2 ?\'AT<&QH9&!<6%103$A$0#PX-\n'
+    b'-# L*"0@\'!@4$ P(!    \n'
+    b'\x01E 2\n'
+    b' \n'
+    b'\x01E 1\n'
+)
+binary_history = b"\x01h%05d\n" % (sum(binary_weave) & 0xFFFF) + binary_weave
+binary_unterminated = binary_weave.replace(b"\n \n\x01E 1\n", b"\n\x01E 1\n")
+binary_unterminated = b"\x01h%05d\n" % (sum(binary_unterminated) & 0xFFFF) + binary_unterminated
+sccs_binary_script = b"""set -e
+cd /tmp
+/bin/sccs get -sp -r1.1 /s.binary > first
+/bin/cmp first /binary-first
+/bin/sccs get -sp /s.binary > second
+/bin/cmp second /binary-second
+/bin/cp /s.binary s.binary
+/bin/sccs get -s s.binary
+/bin/cmp binary /binary-second
+if /bin/sccs get -sp /s.unterminated 2>/dev/null > bad; then exit 57; fi
+test ! -s bad
+echo sccs-binary-ok
+"""
+sccs_binary_expected = b"""$ /bin/sh /sccs-binary-checks
+sccs-binary-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -916,7 +967,7 @@ with TemporaryDirectory() as temporary:
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
                            ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir),
-                           ("sccs", sccs)):
+                           ("sccs", sccs), ("cmp", cmp)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -932,6 +983,9 @@ with TemporaryDirectory() as temporary:
             ("sccs.mk", sccs_rules), ("sccs-checks", sccs_script),
             ("sccs-default-checks", sccs_default_script),
             ("sccs-selection-checks", sccs_selection_script),
+            ("sccs-binary-checks", sccs_binary_script),
+            ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
+            ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
             ("history-upper", sccs_history(b"history-upper")),
             ("local-history-upper", sccs_history(b"local-history-upper")),
@@ -982,6 +1036,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-checks\nexit 0\n", sccs_expected),
         (b"/bin/sh /sccs-default-checks\nexit 0\n", sccs_default_expected),
         (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
+        (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
