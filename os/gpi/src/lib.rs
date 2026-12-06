@@ -476,8 +476,10 @@ struct SavedState<'a> {
     line_joint: Option<Point>,
     arc: arc::ArcParams,
     clip: Rect,
+    clip_default: bool,
     field: Rect,
     device_field: Rect,
+    field_default: bool,
     limits: Option<Rect>,
     device_limits: Option<[Point; 4]>,
     region: Option<ClipRegion<'a>>,
@@ -527,8 +529,10 @@ impl SavedState<'_> {
             line_joint: None,
             arc: arc::ArcParams::CIRCLE,
             clip,
+            clip_default: true,
             field: clip,
             device_field: clip,
+            field_default: true,
             limits: None,
             device_limits: None,
             region: None,
@@ -665,13 +669,46 @@ impl<'a> Gpi<'a> {
         pmgre::gre_entry5_query_bounds(self, 0, 0, pmgre::QUERY_BOUNDS)
     }
 
-    fn include_model_bounds(&mut self, rect: Rect) {
-        self.boundary = self.boundary.enclosing(rect);
+    pub fn take_user_bounds(&mut self) -> Rect {
+        core::mem::replace(&mut self.surface.user_bounds, EMPTY_BOUNDARY)
+    }
+
+    fn measure_boundaries(&self) -> bool {
+        self.picking.is_none() && (self.boundary_enabled || self.surface.user_bounds_enabled)
+    }
+
+    fn include_user_device_bounds(&mut self, rect: Rect) -> GpiResult<()> {
+        if self.surface.user_bounds_enabled && rect.left <= rect.right && rect.bottom <= rect.top {
+            let screen = self.surface.screen_rect(rect)?;
+            self.surface.user_bounds = self.surface.user_bounds.enclosing(screen);
+        }
+        Ok(())
+    }
+
+    fn include_user_model_bounds(&mut self, rect: Rect) -> GpiResult<()> {
+        use transform::Space;
+        if self.surface.user_bounds_enabled && rect.left <= rect.right && rect.bottom <= rect.top {
+            let mut corners = [
+                Point::new(rect.left, rect.bottom), Point::new(rect.left, rect.top),
+                Point::new(rect.right, rect.bottom), Point::new(rect.right, rect.top),
+            ];
+            self.convert(Space::Model, Space::Device, &mut corners)?;
+            self.include_user_device_bounds(point_bounds(&corners))?;
+        }
+        Ok(())
+    }
+
+    fn include_model_bounds(&mut self, rect: Rect) -> GpiResult<()> {
+        self.include_user_model_bounds(rect)?;
+        if self.boundary_enabled {
+            self.boundary = self.boundary.enclosing(rect);
+        }
+        Ok(())
     }
 
     fn include_world_points(&mut self, points: &[Point]) -> GpiResult<()> {
-        if self.boundary_enabled && self.picking.is_none() {
-            self.include_model_bounds(self.world_bounds(points)?);
+        if self.measure_boundaries() {
+            self.include_model_bounds(self.world_bounds(points)?)?;
         }
         Ok(())
     }
@@ -1139,6 +1176,7 @@ impl<'a> Gpi<'a> {
         }
         self.state.device_field = projected;
         self.state.field = field;
+        self.state.field_default = false;
         Ok(())
     }
 
@@ -1161,19 +1199,27 @@ impl<'a> Gpi<'a> {
     }
 
     fn drawable_bounds(&self) -> Rect {
-        self.state
-            .clip
-            .intersection(self.state.device_field)
+        self.active_device_clip()
+            .intersection(self.active_device_field())
             .and_then(|r| r.intersection(self.surface.raster_bounds()))
             .unwrap_or_default()
     }
 
     pub fn clip(&self) -> Rect {
+        let clip = self.active_device_clip();
         #[cfg(feature = "pm-paint")]
         if self.surface.window.is_some() {
-            return self.state.clip.intersection(self.surface.raster_bounds()).unwrap_or_default();
+            return clip.intersection(self.surface.raster_bounds()).unwrap_or_default();
         }
-        self.state.clip
+        clip
+    }
+
+    fn active_device_clip(&self) -> Rect {
+        if self.state.clip_default { self.surface.virtual_rect(self.state.clip) } else { self.state.clip }
+    }
+
+    fn active_device_field(&self) -> Rect {
+        if self.state.field_default { self.surface.virtual_rect(self.state.device_field) } else { self.state.device_field }
     }
 
     /// Restrict drawing to `rect`, intersected with the current clip and the
@@ -1183,9 +1229,10 @@ impl<'a> Gpi<'a> {
         let surface = self.surface.attribute_clip_extent();
         let bounded = rect
             .intersection(surface)
-            .and_then(|rect| rect.intersection(self.state.clip))
+            .and_then(|rect| rect.intersection(self.active_device_clip()))
             .unwrap_or(Rect::default());
         self.state.clip = bounded;
+        self.state.clip_default = false;
         Ok(())
     }
 
@@ -1194,6 +1241,7 @@ impl<'a> Gpi<'a> {
         self.surface.refresh_window()?;
         let surface = self.surface.attribute_clip_extent();
         self.state.clip = rect.intersection(surface).unwrap_or(Rect::default());
+        self.state.clip_default = false;
         Ok(())
     }
 
@@ -1265,8 +1313,8 @@ impl<'a> Gpi<'a> {
     fn device_visible(&self, point: Point) -> bool {
         self.surface.raster_bounds().contains(point)
             && self.surface.window_contains(point)
-            && self.state.device_field.contains(point)
-            && self.state.clip.contains(point)
+            && self.active_device_field().contains(point)
+            && self.active_device_clip().contains(point)
             && self.paint_damage_clip().is_none_or(|region| region.contains(point))
             && ClipRegion::with_region(self.state.region, |region| region.is_none_or(|r| r.contains(point)))
             && self.inside_clip_shapes(point)
@@ -1723,7 +1771,7 @@ impl<'a> Gpi<'a> {
             let cursor = self.path.cursor();
             let result = (|| {
                 let measures_path = self.path.capturing();
-                let geometry = if measures_path || self.boundary_enabled && self.picking.is_none() {
+                let geometry = if measures_path || self.measure_boundaries() {
                     let [a, b, c, d] = [origin, curve[0], curve[1], curve[2]]
                         .map(|p| self.state.model.convert(p));
                     let points = [a?, b?, c?, d?];
@@ -1762,7 +1810,7 @@ impl<'a> Gpi<'a> {
                     if measures_path {
                         self.path.include_model_geometry(bounds, &points);
                     } else {
-                        self.include_model_bounds(bounds);
+                        self.include_model_bounds(bounds)?;
                     }
                 }
                 Ok(())
@@ -1929,6 +1977,9 @@ impl<'a> DeviceContext<'a> {
             queued_metafile: matches!(kind, SurfaceKind::QueuedMetafile),
             recorder: None,
             hercules_display: matches!(kind, SurfaceKind::Hercules),
+            dc_origin: Point::default(),
+            user_bounds_enabled: false,
+            user_bounds: EMPTY_BOUNDARY,
             pixels,
             printer: None,
             width,

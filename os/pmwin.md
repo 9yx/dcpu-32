@@ -24,6 +24,10 @@ EngBitBlt copies from a source context in device coordinates using the requested
 
 EngCreateDC opens the display raster through the desktop’s 9P endpoint. A live reference device selects a memory context backed by caller storage. EngDeleteDC closes the owned context and returns any selected bitmap through the supplied slot. EngGetVisRgn copies the graphics service’s window visibility into a caller-owned region. EngSetVisRgn and EngSetDCState follow the original return-only behavior.
 
+EngSetDCOrg sets the device origin and EngGetDCOrg returns it. The origin translates drawing into the backing raster. Engine clip coordinates and application regions stay in device coordinates. Window reads and writes translate through the same 9P raster port.
+
+EngSetProcessControl updates display output, model bounds, correlation and screen bounds according to a mask. EngGetDCBounds returns the accumulated inclusive screen rectangle and resets it to the empty-bounds sentinel. Screen bounds use the requested geometry before clipping and still accumulate with display output disabled.
+
 The graphics service allocates HWNDs for object windows via `/dev/pmqueue` and associates them with the HMQ. The application registers a private class via WinRegisterClass and reads its description via WinQueryClassInfo. WinCreateWindow creates an object window from the registered class and calls its window procedure with WM_CREATE and WM_ADJUSTWINDOWPOS. WinQueryWindowPos returns the resulting geometry. WinDispatchMsg passes a message from the QMSG to the window procedure and returns its result. WinDestroyWindow notifies the parent and children via WM_DESTROY. The service revokes the HWNDs of the subtree and deletes messages addressed to it.
 
 WinPostMsg directs a message to the window's queue, and with a zero HWND uses the current thread's queue. WinGetMsg and WinPeekMsg select messages of the specified window and its child windows. WinCreateWindow supports private classes without additional class data, object windows, desktop windows and child windows in the same thread.

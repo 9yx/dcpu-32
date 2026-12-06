@@ -1,6 +1,18 @@
 use super::DCPU32_PMWIN_QUEUE;
-use dcpu32_gpi::{bitmap::Bitmap, device::{DeviceOpen, NativeDc, NativeDevice}, region::RegionHandle, Gpi};
+use dcpu32_gpi::{bitmap::Bitmap, device::{DeviceOpen, NativeDc, NativeDevice}, region::RegionHandle, Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::EngineString;
+
+#[link_section = ".text.os2.517"]
+#[no_mangle]
+pub extern "C" fn ENGSETDCORG(ps: &mut Gpi<'_>, origin: &Point) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_set_origin)(ps, origin) }
+}
+
+#[link_section = ".text.os2.525"]
+#[no_mangle]
+pub extern "C" fn ENGGETDCORG(ps: &Gpi<'_>, origin: &mut Point) {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_query_origin)(ps, origin) }
+}
 
 #[link_section = ".text.os2.526"]
 #[no_mangle]
@@ -32,4 +44,16 @@ pub extern "C" fn ENGDELETEDC<'a>(
     dc: &mut NativeDevice<'a, '_>, handle: *const (), released: &mut Option<Bitmap<'a>>,
 ) -> i32 {
     unsafe { (DCPU32_PMWIN_QUEUE.engine_delete_dc)(dc, handle, released) }
+}
+
+#[link_section = ".text.os2.548"]
+#[no_mangle]
+pub extern "C" fn ENGGETDCBOUNDS(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_take_bounds)(ps, out) }
+}
+
+#[link_section = ".text.os2.551"]
+#[no_mangle]
+pub extern "C" fn ENGSETPROCESSCONTROL(ps: &mut Gpi<'_>, mask: u32, flags: u32) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_process_control)(ps, mask, flags) }
 }

@@ -2378,8 +2378,7 @@ impl<'a> SegmentStore<'a> {
         let saved = ps.state;
         let result = (|| {
             ps.set_pick_aperture_position(center)?;
-            let clip = saved
-                .clip
+            let clip = ps.active_device_clip()
                 .intersection(ps.device_aperture()?)
                 .unwrap_or_default();
             for &slot in slots {
@@ -2388,6 +2387,7 @@ impl<'a> SegmentStore<'a> {
                 }
                 ps.state = saved;
                 ps.state.clip = clip;
+                ps.state.clip_default = false;
                 ps.picking = Some(false);
                 ps.with_attribute_frame(false, |ps| self.pick_segment(slot, 0, 0, &mut pick, ps))?;
             }

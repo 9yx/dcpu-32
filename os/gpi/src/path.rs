@@ -753,7 +753,7 @@ impl Gpi<'_> {
             Bracket::Ready => {
                 let region = self.path.interior(mode)?;
                 self.paint_rectangles(region.rectangles().iter().copied().map(Rect::from))?;
-                self.include_path_output_bounds(self.path.model_bounds);
+                self.include_path_output_bounds(self.path.model_bounds)?;
             }
             _ => return Err(GpiError::INVALID_PARAMETER),
         }
@@ -816,7 +816,7 @@ impl Gpi<'_> {
                 next = next.max(end);
             }
         }
-        self.include_path_output_bounds(self.path.filled_bounds());
+        self.include_path_output_bounds(self.path.filled_bounds())?;
         Ok(())
     }
 
@@ -909,9 +909,9 @@ impl Gpi<'_> {
                 }
             }
         }
-        if self.boundary_enabled && self.picking.is_none() {
+        if self.measure_boundaries() {
             if let Some(bounds) = stroke_bounds::model_bounds(self, outline.unwrap_or(&self.path), stroke) {
-                self.include_model_bounds(bounds);
+                self.include_model_bounds(bounds)?;
             }
         }
         Ok(())
@@ -955,7 +955,7 @@ impl Gpi<'_> {
                 self.device_line(self.path.vertices[i], self.path.vertices[next])?;
             }
         }
-        self.include_path_output_bounds(self.path.model_bounds);
+        self.include_path_output_bounds(self.path.model_bounds)?;
         if !self.path.new_figure {
             self.state.position = self.path.start_world;
         }
@@ -963,10 +963,11 @@ impl Gpi<'_> {
         Ok(())
     }
 
-    fn include_path_output_bounds(&mut self, bounds: Rect) {
-        if self.boundary_enabled && self.picking.is_none() {
-            self.include_model_bounds(bounds);
+    fn include_path_output_bounds(&mut self, bounds: Rect) -> GpiResult<()> {
+        if self.measure_boundaries() {
+            self.include_model_bounds(bounds)?;
         }
+        Ok(())
     }
 
     pub fn paint_region(&mut self, region: &crate::region::Region) -> GpiResult<()> {

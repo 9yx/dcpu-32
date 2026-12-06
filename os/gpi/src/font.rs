@@ -1184,6 +1184,7 @@ impl<'a> Gpi<'a> {
         }
         let clip = rect.filter(|_| flags & CHS_CLIP != 0);
         let measure_bounds = self.boundary_enabled && self.picking.is_none();
+        let measure_user = self.surface.user_bounds_enabled && self.picking.is_none();
         let end = font.layout(
             self.text_code_page(),
             self.text_baseline(font),
@@ -1199,6 +1200,17 @@ impl<'a> Gpi<'a> {
                 }
                 let top = p.y.checked_add(ascent).ok_or(INVALID)?;
                 let left = p.x.checked_add(glyph.left).ok_or(INVALID)?;
+                if measure_user && glyph.width != 0 && glyph.height != 0 {
+                    use crate::transform::Space;
+                    let right = left.checked_add(i32::from(glyph.width) - 1).ok_or(INVALID)?;
+                    let bottom = top.checked_sub(i32::from(glyph.height) - 1).ok_or(INVALID)?;
+                    let mut corners = [
+                        Point::new(left, bottom), Point::new(left, top),
+                        Point::new(right, bottom), Point::new(right, top),
+                    ];
+                    self.convert(Space::World, Space::Device, &mut corners)?;
+                    self.include_user_device_bounds(crate::point_bounds(&corners))?;
+                }
                 for row in 0..glyph.height {
                     for col in 0..glyph.width {
                         let foreground = glyph.pixel(col, row);

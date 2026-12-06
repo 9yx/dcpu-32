@@ -746,6 +746,10 @@ pub struct QueueApi {
     pub engine_delete_dc: for<'a> extern "C" fn(
         &mut dcpu32_gpi::device::NativeDevice<'a, '_>, *const (), &mut Option<dcpu32_gpi::bitmap::Bitmap<'a>>,
     ) -> i32,
+    pub engine_set_origin: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &dcpu32_gpi::Point) -> i32,
+    pub engine_query_origin: extern "C" fn(&dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Point),
+    pub engine_take_bounds: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Rect) -> i32,
+    pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,
 }
 
 #[repr(C)]

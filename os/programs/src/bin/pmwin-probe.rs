@@ -5972,6 +5972,7 @@ fn check_window_state(
     check_engine_bitmap(&entry)?;
     check_engine_blits(&entry)?;
     check_engine_dc(&entry, dc_api.open, child)?;
+    check_engine_origin(&entry, dc_api.open, child)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8540,6 +8541,122 @@ fn check_engine_dc(
             return Err(line!());
         }
         Ok(())
+    })
+}
+
+#[inline(never)]
+fn check_engine_origin(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, open: OpenWindowDc, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        region::RegionHandle, DeviceContext, Gpi, Point, Rect, Rgb,
+    };
+
+    let set_origin: extern "C" fn(&mut Gpi<'_>, &Point) -> i32 =
+        unsafe { core::mem::transmute(entry(517, b"ENGSETDCORG")?) };
+    let get_origin: extern "C" fn(&Gpi<'_>, &mut Point) =
+        unsafe { core::mem::transmute(entry(525, b"ENGGETDCORG")?) };
+    let control: extern "C" fn(&mut Gpi<'_>, u32, u32) -> i32 =
+        unsafe { core::mem::transmute(entry(551, b"ENGSETPROCESSCONTROL")?) };
+    let take_bounds: extern "C" fn(&mut Gpi<'_>, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(548, b"ENGGETDCBOUNDS")?) };
+    let clip_box: extern "C" fn(&mut Gpi<'_>, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(518, b"ENGGETCLIPBOX")?) };
+    let select: for<'a> extern "C" fn(&mut Gpi<'a>, Option<&'a RegionHandle>) -> i32 =
+        unsafe { core::mem::transmute(entry(529, b"ENGSETCLIPRGN")?) };
+    let pattern: extern "C" fn(&mut Gpi<'_>, &Rect, u8) -> i32 =
+        unsafe { core::mem::transmute(entry(540, b"ENGPATBLT")?) };
+
+    run_engine_probe(move || {
+        with_window_raster(open, hwnd, |ps| {
+            let mut first = None;
+            ps.visit_device_clip(|rect| {
+                first.get_or_insert(Point::new(rect.left, rect.bottom));
+                Ok(())
+            }).map_err(|_| line!())?;
+            let first = first.ok_or(line!())?;
+            let pixel = ps.pel_at(first).map_err(|_| line!())?;
+            let mut before = Rect::default();
+            let kind = clip_box(ps, &mut before);
+            let offset = Point::new(2, 3);
+            let shifted = Point::new(first.x - offset.x, first.y - offset.y);
+            let pel = Rect::new(shifted.x, shifted.y, shifted.x + 1, shifted.y + 1);
+            let mut after = Rect::default();
+            if kind < 2 || set_origin(ps, &offset) != 1
+                || clip_box(ps, &mut after) != kind
+                || after != Rect::new(before.left - 2, before.bottom - 3, before.right - 2, before.top - 3)
+                || ps.pel_at(shifted) != Ok(pixel)
+                || pattern(ps, &pel, 0x55) != 1 || ps.pel_at(shifted) == Ok(pixel)
+                || pattern(ps, &pel, 0x55) != 1 || ps.pel_at(shifted) != Ok(pixel)
+            {
+                return Err(line!());
+            }
+            if control(ps, 9, 8) != 1 || pattern(ps, &pel, 0xff) != 1
+                || take_bounds(ps, &mut after) != 1
+                || after != Rect::new(first.x + 19, first.y + 30, first.x + 19, first.y + 30)
+                || ps.pel_at(shifted) != Ok(pixel)
+            {
+                return Err(line!());
+            }
+            Ok(())
+        })?;
+
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let mut pixels = [0; 32 * 16];
+        let mut bitmap_bytes = [0; 4 * 16];
+        let mut bitmap_colors = [Rgb::BLACK; 2];
+        let mut region = Box::write(Box::new_uninit(), None);
+        let mut storage = paint_storage();
+        let dc = NativeDc::default();
+        let context = DeviceContext::memory(&mut pixels, 32, 16, &colors).map_err(|_| line!())?;
+        let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
+        let ps = device.create(Point::new(32, 16), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let format = BitmapInfo { width: 32, height: 16, bits: 1 };
+        let mut bitmap = Some(ps.create_bitmap(format, None, &mut bitmap_bytes, &mut bitmap_colors).map_err(|_| line!())?);
+        ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+        let mut origin = Point::new(-1, -1);
+        let mut out = Rect::default();
+        let mut palette = colors;
+        let mut scan = [0; 4];
+        let empty = Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        if take_bounds(ps, &mut out) != 1 || out != empty
+            || control(ps, 9, 8) != 1 || pattern(ps, &Rect::new(30, 14, 35, 19), 0xff) != 1
+            || take_bounds(ps, &mut out) != 1 || out != Rect::new(30, 14, 34, 18)
+            || take_bounds(ps, &mut out) != 1 || out != empty
+            || ps.query_boundary_data() != Ok(empty)
+            || ps.query_bitmap_bits(14, 1, 1, &mut palette, &mut scan) != Ok(1) || scan != [0; 4]
+            || control(ps, 1, 1) != 1
+        {
+            return Err(line!());
+        }
+        get_origin(ps, &mut origin);
+        if origin != Point::default() || set_origin(ps, &Point::new(4, 5)) != 1
+            || clip_box(ps, &mut out) != 2 || out != Rect::new(-4, -5, 27, 10)
+            || pattern(ps, &Rect::new(5, 6, 6, 7), 0xff) != 1
+            || ps.query_bitmap_bits(11, 1, 1, &mut palette, &mut scan) != Ok(1)
+            || scan != [0, 0x40, 0, 0]
+            || take_bounds(ps, &mut out) != 1 || out != Rect::new(9, 11, 9, 11)
+        {
+            return Err(line!());
+        }
+        *region = Some(ps.create_region(&[Rect::new(10, 6, 20, 10)]).map_err(|_| line!())?);
+        let region = region.as_ref().as_ref().ok_or(line!())?;
+        if select(ps, Some(region)) != 2 || set_origin(ps, &Point::new(7, 4)) != 1
+            || set_origin(ps, &Point::new(i32::MIN, 4)) != 0
+            || clip_box(ps, &mut out) != 2 || out != Rect::new(10, 6, 19, 9)
+            || select(ps, None) != 2 || clip_box(ps, &mut out) != 2 || out != Rect::new(-7, -4, 24, 11)
+        {
+            return Err(line!());
+        }
+        get_origin(ps, &mut origin);
+        if origin != Point::new(7, 4) || set_origin(ps, &Point::new(-2, -3)) != 1
+            || ps.pel_at(Point::new(11, 14)) != Ok(Rgb::WHITE)
+        {
+            return Err(line!());
+        }
+        ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+        device.destroy(None).map_err(|_| line!())
     })
 }
 

@@ -417,6 +417,7 @@ impl Gpi<'_> {
         i32::from(self.display_enabled)
             | (i32::from(self.boundary_enabled) << 1)
             | (i32::from(self.correlate_enabled) << 2)
+            | (i32::from(self.surface.user_bounds_enabled) << 3)
     }
 }
 
@@ -476,21 +477,36 @@ pub fn gre_entry5_draw_control(
     if selector != SET_DRAW_CONTROL || !matches!(mask, 1 | 2 | 4) {
         return Err(GpiError::UNSUPPORTED);
     }
-    if mask == 1 {
-        let enabled = value != 0;
+    set_process_control(ps, mask, if value == 0 { 0 } else { mask })?;
+    Ok(1)
+}
+
+/// Update the writable engine process flags selected by the mask.
+pub fn set_process_control(ps: &mut Gpi<'_>, mask: u32, value: u32) -> GpiResult<()> {
+    if mask & !0x0f != 0 {
+        return Err(GpiError::UNSUPPORTED);
+    }
+    if mask & 1 != 0 {
+        let enabled = value & 1 != 0;
         if let Some(recorder) = ps.surface.metafile_recorder() {
             recorder.set_display(enabled)?;
         }
         ps.display_enabled = enabled;
-    } else if mask == 2 {
-        if !ps.boundary_enabled && value != 0 {
+    }
+    if mask & 2 != 0 {
+        let enabled = value & 2 != 0;
+        if !ps.boundary_enabled && enabled {
             ps.boundary = crate::EMPTY_BOUNDARY;
         }
-        ps.boundary_enabled = value != 0;
-    } else {
-        ps.correlate_enabled = value != 0;
+        ps.boundary_enabled = enabled;
     }
-    Ok(1)
+    if mask & 4 != 0 {
+        ps.correlate_enabled = value & 4 != 0;
+    }
+    if mask & 8 != 0 {
+        ps.surface.user_bounds_enabled = value & 8 != 0;
+    }
+    Ok(())
 }
 
 /// Native counterpart of GREENTRY4. The PS and point replace the original
@@ -831,6 +847,9 @@ pub(super) fn query_pel(ps: &Gpi<'_>, point: Point) -> GpiResult<i32> {
 /// Native device context for the associated indexed raster surface.
 pub struct DeviceContext<'a> {
     pub(super) hercules_display: bool,
+    pub(super) dc_origin: Point,
+    pub(super) user_bounds_enabled: bool,
+    pub(super) user_bounds: crate::Rect,
     pub(super) memory_extent: Option<Point>,
     #[cfg(feature = "pm-paint")]
     pub(super) window: Option<alloc::rc::Rc<crate::window_raster::WindowTarget>>,
@@ -876,9 +895,36 @@ impl DeviceContext<'_> {
     }
 
     pub(super) fn raster_bounds(&self) -> crate::Rect {
+        self.virtual_rect(self.physical_raster_bounds())
+    }
+
+    fn physical_raster_bounds(&self) -> crate::Rect {
         #[cfg(feature = "pm-paint")]
         if let Some(window) = &self.window { return window.bounds(); }
         crate::Rect::new(0, 0, self.width, self.height)
+    }
+
+    pub(super) fn virtual_rect(&self, physical: crate::Rect) -> crate::Rect {
+        let Point { x, y } = self.dc_origin;
+        crate::Rect::new(
+            physical.left.saturating_sub(x), physical.bottom.saturating_sub(y),
+            physical.right.saturating_sub(x), physical.top.saturating_sub(y),
+        )
+    }
+
+    #[cfg(feature = "pm-paint")]
+    pub(super) fn physical_rect(&self, rect: crate::Rect) -> crate::Rect {
+        let Point { x, y } = self.dc_origin;
+        crate::Rect::new(
+            rect.left.saturating_add(x), rect.bottom.saturating_add(y),
+            rect.right.saturating_add(x), rect.top.saturating_add(y),
+        )
+    }
+
+    pub(super) fn check_raster_origin(bounds: crate::Rect, origin: Point) -> GpiResult<()> {
+        let horizontal = [bounds.left, bounds.right].into_iter().all(|edge| edge.checked_sub(origin.x).is_some());
+        let vertical = [bounds.bottom, bounds.top].into_iter().all(|edge| edge.checked_sub(origin.y).is_some());
+        if horizontal && vertical { Ok(()) } else { Err(GpiError::INVALID_PARAMETER) }
     }
 
     pub(super) fn is_cached_window(&self) -> bool {
@@ -889,7 +935,11 @@ impl DeviceContext<'_> {
     }
 
     pub(super) fn attribute_clip_extent(&self) -> crate::Rect {
-        if self.is_cached_window() { return self.raster_bounds(); }
+        self.virtual_rect(self.nominal_clip_extent())
+    }
+
+    fn nominal_clip_extent(&self) -> crate::Rect {
+        if self.is_cached_window() { return self.physical_raster_bounds(); }
         let extent = self.device_extent();
         crate::Rect::new(0, 0, extent.x, extent.y)
     }
@@ -900,18 +950,46 @@ impl DeviceContext<'_> {
             let min = if window.is_cached() { i32::MIN } else { 0 };
             return crate::Rect::new(min, min, i32::MAX, i32::MAX);
         }
-        self.attribute_clip_extent()
+        self.nominal_clip_extent()
     }
 
     pub(super) fn refresh_window(&self) -> GpiResult<()> {
         #[cfg(feature = "pm-paint")]
-        if let Some(window) = &self.window { return window.refresh(); }
+        if let Some(window) = &self.window {
+            window.refresh()?;
+            Self::check_raster_origin(window.bounds(), self.dc_origin)?;
+        }
         Ok(())
+    }
+
+    pub(super) fn set_dc_origin(&mut self, origin: Point) -> GpiResult<()> {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window { window.refresh()?; }
+        Self::check_raster_origin(self.physical_raster_bounds(), origin)?;
+        self.dc_origin = origin;
+        Ok(())
+    }
+
+    pub(super) fn screen_rect(&self, rect: crate::Rect) -> GpiResult<crate::Rect> {
+        #[cfg(feature = "pm-paint")]
+        let window = self.window.as_ref().map_or_else(Point::default, |window| window.screen_origin());
+        #[cfg(not(feature = "pm-paint"))]
+        let window = Point::default();
+        let horizontal = i64::from(self.dc_origin.x) + i64::from(window.x);
+        let vertical = i64::from(self.dc_origin.y) + i64::from(window.y);
+        let shift = |edge, offset| i32::try_from(i64::from(edge) + offset).map_err(|_| GpiError::INVALID_PARAMETER);
+        Ok(crate::Rect::new(
+            shift(rect.left, horizontal)?, shift(rect.bottom, vertical)?,
+            shift(rect.right, horizontal)?, shift(rect.top, vertical)?,
+        ))
     }
 
     pub(super) fn window_contains(&self, _point: Point) -> bool {
         #[cfg(feature = "pm-paint")]
-        if let Some(window) = &self.window { return window.contains(_point); }
+        if let Some(window) = &self.window {
+            let Point { x, y } = self.dc_origin;
+            return window.contains(Point::new(_point.x.saturating_add(x), _point.y.saturating_add(y)));
+        }
         true
     }
 
@@ -969,7 +1047,7 @@ impl DeviceContext<'_> {
 
     #[cfg(feature = "pm-paint")]
     fn raster_point(&self, index: usize) -> Point {
-        let bounds = self.raster_bounds();
+        let bounds = self.physical_raster_bounds();
         let width = (bounds.right - bounds.left) as usize;
         Point::new(bounds.left + (index % width) as i32, bounds.top - 1 - (index / width) as i32)
     }

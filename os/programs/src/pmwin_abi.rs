@@ -241,6 +241,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_visible_region,
     engine_create_dc,
     engine_delete_dc,
+    engine_set_origin,
+    engine_query_origin,
+    engine_take_bounds,
+    engine_process_control,
 };
 
 extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {
@@ -362,6 +366,23 @@ extern "C" fn engine_delete_dc<'a>(
     dc: &mut NativeDevice<'a, '_>, handle: *const (), released: &mut Option<Bitmap<'a>>,
 ) -> i32 {
     i32::from(dc.close_engine_dc(handle, released).is_ok())
+}
+
+extern "C" fn engine_set_origin(ps: &mut Gpi<'_>, origin: &dcpu32_gpi::Point) -> i32 {
+    i32::from(ps.set_dc_origin(*origin).is_ok())
+}
+
+extern "C" fn engine_query_origin(ps: &Gpi<'_>, out: &mut dcpu32_gpi::Point) {
+    *out = ps.dc_origin();
+}
+
+extern "C" fn engine_take_bounds(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {
+    *out = ps.take_user_bounds();
+    1
+}
+
+extern "C" fn engine_process_control(ps: &mut Gpi<'_>, mask: u32, flags: u32) -> i32 {
+    i32::from(dcpu32_gpi::pmgre::set_process_control(ps, mask, flags).is_ok())
 }
 
 fn device_rect(rect: RectL) -> Rect {

@@ -528,7 +528,10 @@ impl<'a> Gpi<'a> {
     ) -> GpiResult<()> {
         #[cfg(feature = "pm-paint")]
         if let Some(window) = &self.surface.window {
-            return window.for_visible_parts(rect, |part| self.visible_damage_spans(part, span));
+            let Some(rect) = rect.intersection(self.surface.raster_bounds()) else { return Ok(()); };
+            return window.for_visible_parts(self.surface.physical_rect(rect), |part| {
+                self.visible_damage_spans(self.surface.virtual_rect(part), span)
+            });
         }
         self.visible_damage_spans(rect, span)
     }
@@ -640,7 +643,7 @@ impl<'a> Gpi<'a> {
         };
         window.refresh()?;
         let mut region = self.create_region(&[])?;
-        window.copy_visibility(region.region.get_mut());
+        window.copy_visibility(region.region.get_mut(), |part| self.surface.virtual_rect(part))?;
         Ok(Some(region))
     }
 
@@ -672,7 +675,7 @@ impl<'a> Gpi<'a> {
             }
             Ok(())
         } else {
-            self.visible_spans(self.state.clip, span)
+            self.visible_spans(self.active_device_clip(), span)
         }
     }
 

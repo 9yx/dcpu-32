@@ -30,7 +30,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut sizing_client = false;
     let mut desktop_motion = false;
     // Include the software pointer overlay during the control and painting round trips.
-    for _ in 0..1_500_000 {
+    for _ in 0..2_000_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let sizing = b"native PMWIN sizing border\n";
@@ -235,5 +235,5 @@ fn loads_presentation_manager_queue_api_over_9p() {
             idle = 0;
         }
     }
-    panic!("guest output: {}", String::from_utf8_lossy(&output));
+    panic!("guest idle polls: {idle}. Output: {}", String::from_utf8_lossy(&output));
 }

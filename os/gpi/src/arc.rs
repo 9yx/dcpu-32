@@ -447,7 +447,7 @@ impl Gpi<'_> {
         &mut self, center: Point, scale: i32, start: i32, sweep: i32,
     ) -> GpiResult<()> {
         let start = start % TURN;
-        let bounds = if sweep > 0 && self.boundary_enabled && self.picking.is_none() && !self.path.capturing() {
+        let bounds = if sweep > 0 && self.measure_boundaries() && !self.path.capturing() {
             Some(self.state.arc.model_bounds(center, scale, self.state.model, start, sweep)?)
         } else {
             None
@@ -455,7 +455,7 @@ impl Gpi<'_> {
         self.line_with_endpoint(self.state.arc.point(center, scale, start)?, false)?;
         self.trace_arc(center, scale, start, sweep)?;
         if let Some(bounds) = bounds {
-            self.include_model_bounds(bounds);
+            self.include_model_bounds(bounds)?;
         }
         Ok(())
     }
@@ -593,7 +593,7 @@ impl Gpi<'_> {
         if self.path.is_area() && style != BoxStyle::Frame {
             return Err(GpiError::INVALID_PARAMETER);
         }
-        let bounds = if self.boundary_enabled && self.picking.is_none() && !capture {
+        let bounds = if self.measure_boundaries() && !capture {
             Some(self.state.arc.model_bounds(center, scale, self.state.model, 0, TURN)?)
         } else {
             None
@@ -601,7 +601,9 @@ impl Gpi<'_> {
         let fill = !capture && style != BoxStyle::Frame;
         let old_path = fill.then(|| core::mem::replace(&mut self.path, Path::new()));
         let boundary_enabled = self.boundary_enabled;
+        let user_bounds_enabled = self.surface.user_bounds_enabled;
         self.boundary_enabled = false;
+        self.surface.user_bounds_enabled = false;
         let result = (|| {
             if fill {
                 self.begin_area(FillMode::Winding, style == BoxStyle::FrameFill)?;
@@ -614,13 +616,14 @@ impl Gpi<'_> {
             Ok(())
         })();
         self.boundary_enabled = boundary_enabled;
+        self.surface.user_bounds_enabled = user_bounds_enabled;
         if let Some(path) = old_path {
             self.path = path;
         }
         self.set_position(center)?;
         result?;
         if let Some(rect) = bounds {
-            self.include_model_bounds(rect);
+            self.include_model_bounds(rect)?;
         }
         Ok(())
     }

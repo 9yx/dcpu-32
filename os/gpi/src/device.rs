@@ -888,6 +888,14 @@ impl<'a> Gpi<'a> {
         core::ptr::with_exposed_provenance(self.native_hdc)
     }
 
+    pub fn dc_origin(&self) -> Point {
+        self.surface.dc_origin
+    }
+
+    pub fn set_dc_origin(&mut self, origin: Point) -> GpiResult<()> {
+        self.surface.set_dc_origin(origin)
+    }
+
     fn reset_association(&mut self, segments: &mut crate::segments::SegmentStore<'_>, viewport: Rect) {
         let bounds = self.surface.default_clip();
         self.state = crate::SavedState::initial(
@@ -946,8 +954,10 @@ impl<'a> Gpi<'a> {
         }
         if !clear_segments {
             defaults.clip = self.state.clip;
+            defaults.clip_default = self.state.clip_default;
             defaults.field = self.state.field;
             defaults.device_field = self.state.device_field;
+            defaults.field_default = self.state.field_default;
             defaults.region = self.state.region;
             defaults.segment_view = self.state.segment_view;
             if self.open_segment_draw_mode.is_none() {
@@ -959,6 +969,8 @@ impl<'a> Gpi<'a> {
         } else {
             self.boundary_enabled = false;
             self.boundary = crate::EMPTY_BOUNDARY;
+            self.surface.user_bounds_enabled = false;
+            self.surface.user_bounds = crate::EMPTY_BOUNDARY;
             self.erase_before_draw = false;
             self.display_enabled = true;
             self.correlate_enabled = false;
@@ -1008,6 +1020,7 @@ impl<'a> Gpi<'a> {
         self.state.viewport = viewport;
         self.state.field = Rect::new(0, 0, size.x, size.y);
         self.state.device_field = viewport;
+        self.state.field_default = true;
         #[cfg(feature = "pm-paint")]
         if self.surface.window.is_some() { self.state.device_field = self.surface.default_clip(); }
     }

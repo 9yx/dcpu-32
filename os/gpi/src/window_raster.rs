@@ -16,6 +16,8 @@ pub trait WindowRaster {
     /// Window identity of this raster when it belongs to a PM window.
     fn window(&self) -> Option<u32> { None }
 
+    fn screen_origin(&self) -> Point { Point::default() }
+
     /// Replace the clip with the current visible region in client coordinates.
     fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry>;
     fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()>;
@@ -45,6 +47,10 @@ pub(crate) struct WindowTarget {
 impl WindowTarget {
     pub(crate) fn window(&self) -> Option<u32> {
         self.raster.window()
+    }
+
+    pub(crate) fn screen_origin(&self) -> Point {
+        self.raster.screen_origin()
     }
 
     pub(crate) fn new(raster: Rc<dyn WindowRaster>, cache_display: Option<Point>) -> GpiResult<Self> {
@@ -128,8 +134,9 @@ impl WindowTarget {
         Ok(())
     }
 
-    pub(crate) fn copy_visibility(&self, out: &mut Region) {
-        out.clone_from(&self.geometry.borrow());
+    pub(crate) fn copy_visibility(&self, out: &mut Region, translate: impl FnMut(Rect) -> Rect) -> GpiResult<()> {
+        out.load_disjoint_rects(self.geometry.borrow().rectangles().map(translate))
+            .map_err(|_| GpiError::INVALID_SURFACE)
     }
 
     pub(crate) fn begin(&self) -> GpiResult<()> {

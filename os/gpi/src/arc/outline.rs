@@ -111,7 +111,7 @@ impl Gpi<'_> {
             });
             Point::new(x, y)
         };
-        let bounds = if !outline && self.boundary_enabled && self.picking.is_none() {
+        let bounds = if !outline && self.measure_boundaries() {
             // The octant endpoints include the extrema. Invert the entire
             // device rectangle before drawing, even when the curve is clipped.
             let mut device_bounds = crate::EMPTY_BOUNDARY;
@@ -149,7 +149,7 @@ impl Gpi<'_> {
         }
         self.state.position = world[2];
         if let Some(bounds) = bounds {
-            self.include_model_bounds(bounds);
+            self.include_model_bounds(bounds)?;
         }
         if !outline && (!self.display_enabled || self.picking.is_some()) {
             self.state.line_joint = None;

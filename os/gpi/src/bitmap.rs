@@ -368,13 +368,14 @@ impl Gpi<'_> {
     }
 
     fn include_blt_bounds(&mut self, device: Rect, model: Option<Rect>, rop: Rop3) -> GpiResult<()> {
-        if !self.boundary_enabled
-            || self.picking.is_some()
+        if !self.measure_boundaries()
             || device.is_empty()
             || model.is_some() && rop.index() == 0xaa
         {
             return Ok(());
         }
+        self.include_user_device_bounds(Rect::new(device.left, device.bottom, device.right - 1, device.top - 1))?;
+        if !self.boundary_enabled { return Ok(()); }
         let target = model.unwrap_or(device);
         if target.is_empty() {
             return Ok(());
@@ -382,7 +383,7 @@ impl Gpi<'_> {
         // The transfer rectangles are half-open in their respective spaces.
         let pels = Rect::new(target.left, target.bottom, target.right - 1, target.top - 1);
         let bounds = if model.is_some() { pels } else { self.model_bounds_of_device_pels(pels)? };
-        self.include_model_bounds(bounds);
+        self.boundary = self.boundary.enclosing(bounds);
         Ok(())
     }
 
@@ -960,6 +961,10 @@ impl<'a> Gpi<'a> {
                 return Err(GpiError::UNSUPPORTED);
             }
             let info = bitmap.info;
+            DeviceContext::check_raster_origin(
+                Rect::new(0, 0, i32::from(info.width), i32::from(info.height)),
+                self.surface.dc_origin,
+            )?;
             let count = usize::from(info.width) * usize::from(info.height);
             let pixels = self.surface.pixels.get_mut(..count).ok_or(GpiError::CAPACITY)?;
             for (index, pel) in pixels.iter_mut().enumerate() {
@@ -1014,11 +1019,14 @@ impl Gpi<'_> {
         }
         let (ink, background) = self.paint_colors()?;
         let origin = self.to_device(self.position())?;
-        if self.boundary_enabled && self.picking.is_none() {
+        if self.measure_boundaries() {
             let right = origin.x.checked_add(width - 1).ok_or(GpiError::INVALID_PARAMETER)?;
             let bottom = origin.y.checked_sub(height - 1).ok_or(GpiError::INVALID_PARAMETER)?;
             let footprint = Rect::new(origin.x, bottom, right, origin.y);
-            self.include_model_bounds(self.model_bounds_of_device_pels(footprint)?);
+            self.include_user_device_bounds(footprint)?;
+            if self.boundary_enabled {
+                self.boundary = self.boundary.enclosing(self.model_bounds_of_device_pels(footprint)?);
+            }
         }
         let left = i64::from(origin.x);
         let top = i64::from(origin.y);

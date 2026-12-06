@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::RefCell, num::NonZeroU32};
+use core::{cell::{Cell, RefCell}, num::NonZeroU32};
 
 use dcpu32_gpi::{device::{CachedWindowPs, NativeDc}, region::Region, window_raster::{WindowGeometry, WindowRaster}, GpiError, GpiResult, Point, Rect};
 use dcpu32_gpi::{font::ImageFont, logical_font::FontCatalog, Gpi};
@@ -14,6 +14,7 @@ use dcpu32_user::{
 struct WindowDcFile {
     fd: i32,
     hwnd: Option<u32>,
+    origin: Cell<Point>,
     packet: RefCell<Vec<u8>>,
 }
 
@@ -66,6 +67,8 @@ impl WindowDcFile {
 impl WindowRaster for WindowDcFile {
     fn window(&self) -> Option<u32> { self.hwnd }
 
+    fn screen_origin(&self) -> Point { self.origin.get() }
+
     fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry> {
         let mut packet = self.packet.try_borrow_mut().map_err(|_| GpiError::DEVICE_ERROR)?;
         let reply = &mut packet[..wire::GEOMETRY_BYTES];
@@ -87,6 +90,7 @@ impl WindowRaster for WindowDcFile {
         let handle = NonZeroU32::new(u32::from_le_bytes(*handle))
             .filter(|handle| handle.get() % wire::HANDLE_STEP == wire::FIRST_HANDLE.get())
             .ok_or(GpiError::DEVICE_ERROR)?;
+        self.origin.set(Point::new(x, y));
         Ok(WindowGeometry { size: Point::new(i32::from_le_bytes(*w), i32::from_le_bytes(*h)),
             handle: Some(handle) })
     }
@@ -154,5 +158,5 @@ fn open_raster(prefix: &[u8], target: u32, hwnd: Option<u32>) -> GpiResult<Rc<Wi
     packet.try_reserve_exact(packet_size).map_err(|_| GpiError::CAPACITY)?;
     packet.resize(packet_size, 0);
     let fd = open(&path[..length], O_RDWR | O_CLOEXEC).map_err(|_| GpiError::INVALID_HANDLE)?;
-    Ok(Rc::new(WindowDcFile { fd, hwnd, packet: RefCell::new(packet) }))
+    Ok(Rc::new(WindowDcFile { fd, hwnd, origin: Cell::new(Point::default()), packet: RefCell::new(packet) }))
 }
