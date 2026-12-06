@@ -90,6 +90,8 @@ WinSizeWndProc handles the standard frame's sizing border. The inner area is tra
 
 On WM_MOUSEMOVE, WinDefWindowProc selects the standard arrow. Entry fields propose a text pointer and sizing borders propose a resize pointer. A control sends WM_CONTROLPOINTER with its ID and proposed handle so its owner can return a different pointer. The default reply returns the proposed handle.
 
+WinDesktopWndProc and WinDesktopWndProc2 share the desktop procedure. WM_PAINT fills the damaged area with SYSCLR_BACKGROUND. Moving the pointer onto the exposed desktop selects the standard arrow when no window owns the input.
+
 WinFrameWndProc exposes the same procedure used by WC_FRAME. WM_UPDATEFRAME recalculates the placement of existing frame controls and the client after controls are added or removed, then updates pending paint. WM_QUERYBORDERSIZE writes the border dimensions to a POINTL in the current process.
 
 For native frame layout, WM_QUERYFRAMECTLCOUNT supplies capacity for the standard controls and WM_FORMATFRAME writes the actual SWP records, with the client last. The frame offers the client the opportunity to supply the layout. Resizing and WM_UPDATEFRAME apply the returned positions in one 9P batch. The output array and the input rectangle stay in the local window procedure call.

@@ -92,6 +92,8 @@ WinSizeWndProc は標準フレームのサイズ変更用の枠を処理する�
 
 WinDefWindowProc は WM_MOUSEMOVE に対して標準の矢印を選択する。入力欄はテキスト用、サイズ変更枠はサイズ変更用のポインターを提案する。コントロールは WM_CONTROLPOINTER で自身の識別子と候補のハンドルを送り、オーナーは別のポインターを返すことができる。既定の処理は候補のハンドルを返す。
 
+WinDesktopWndProc と WinDesktopWndProc2 はデスクトップのウィンドウプロシージャを共有する。WM_PAINT は更新領域を SYSCLR_BACKGROUND で塗りつぶす。入力を受け取るウィンドウがない場所にポインターを移動すると、標準の矢印が選択される。
+
 WinFrameWndProc は WC_FRAME と同じウィンドウプロシージャを呼び出す。フレームコントロールの追加や削除後、WM_UPDATEFRAME は残っているコントロールとクライアントウィンドウの配置を再計算し、保留中の再描画を処理する。WM_QUERYBORDERSIZE は現在のプロセス内の POINTL に枠の寸法を書き込む。
 
 ネイティブのフレーム配置では、WM_QUERYFRAMECTLCOUNT が標準コントロール用の配列容量を返し、WM_FORMATFRAME が実際の SWP レコードを書き込む。クライアントウィンドウは最後に置かれ、独自の配置を返すこともできる。サイズ変更と WM_UPDATEFRAME では、返された位置を単一の 9P バッチで適用する。配列と矩形はローカルなウィンドウプロシージャ呼び出しで渡す。

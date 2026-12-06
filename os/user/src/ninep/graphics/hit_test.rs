@@ -34,6 +34,17 @@ impl<D: FrameSink> GraphicsExport<'_, D> {
             let Some(window) = self.windows.pm_window_at_point(root, point, true, screen,
                 |candidate| !transparent.contains(&candidate))
             else { return Ok(()); };
+            if window == 1 && route.message.id == u32::from(super::pm_queue::WM_MOUSEMOVE) {
+                let position = [route.message.x, HGC_HEIGHT as i32 - 1 - route.message.y];
+                if self.routed_pointer == position && self.pm_pointer_level.is_some()
+                    && self.pm_track.is_none()
+                    && self.windows.pm_capture().is_none() && self.windows.pm_system_modal().is_none()
+                    && self.pointer_receiver(position[0], position[1], super::NO_POINTER_ATTEMPTS).is_none()
+                {
+                    self.pm_pointer.reset();
+                }
+                return Ok(());
+            }
             let Some(queue) = self.windows.pm_queue(window) else { return Ok(()); };
             let [dx, dy] = self.windows.pm_map_offset(1, window).unwrap_or_default();
             route.queue = queue;

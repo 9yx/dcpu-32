@@ -3921,15 +3921,92 @@ fn check_size_border(
         return Err(line!());
     }
     send(thread, client, 0x70, message.param1 as usize, 0);
-    if get_pointer(HWND_DESKTOP) != system_pointer(HWND_DESKTOP, SPTR_WAIT, 0)
-        || destroy(thread, frame) != 1 || destroy(thread, owner) != 1
-        || warp(thread, HWND_DESKTOP, old_pointer.x as i16, old_pointer.y as i16) != 1
+    let wait = system_pointer(HWND_DESKTOP, SPTR_WAIT, 0);
+    if get_pointer(HWND_DESKTOP) != wait || destroy(thread, frame) != 1 || destroy(thread, owner) != 1 {
+        return Err(line!());
+    }
+    check_desktop_procedure(entry, thread, get_pointer, set_pointer, arrow, wait)?;
+    if warp(thread, HWND_DESKTOP, old_pointer.x as i16, old_pointer.y as i16) != 1
         || set_pointer(HWND_DESKTOP, old_shape) != 1
     {
         return Err(line!());
     }
     while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
     Ok(())
+}
+
+#[inline(never)]
+fn check_desktop_procedure(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    get_pointer: extern "C" fn(u32) -> u32, set_pointer: extern "C" fn(u32, u32) -> u32,
+    arrow: u32, wait: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Gpi, Point as Pel, Rgb};
+    use dcpu32_user::{ninep::pm_queue::WM_MOUSEMOVE, time::{nanosleep, Timespec}};
+    use dcpu32_win_user::pmwin::WM_CONTROLPOINTER;
+
+    let first: WindowProc = unsafe { core::mem::transmute(entry(186, b"WINDESKTOPWNDPROC")?) };
+    let second: WindowProc = unsafe { core::mem::transmute(entry(195, b"WINDESKTOPWNDPROC2")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let query_position: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let query_damage: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let get_screen: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release_screen: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let fill: extern "C" fn(Option<&mut Gpi<'_>>, Option<&RectL>, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(173, b"WINFILLRECT")?) };
+    let damage = RectL::new(694, 324, 706, 336);
+    let marked = RectL::new(692, 324, 708, 336);
+    let mut slot = cached_ps_storage();
+    let hps = get_screen(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    if hps.is_null() || fill(Some(&mut *ps), Some(&marked), -24) != 1 { return Err(line!()); }
+    let background = ps.pel_at(Pel::new(700, 330)).map_err(|_| line!())?;
+    let (mark, color) = if background == Rgb::BLACK { (Rgb::WHITE, -2) } else { (Rgb::BLACK, -1) };
+    if fill(Some(&mut *ps), Some(&marked), color) != 1 || release_screen(hps, Some(&mut slot)) != 1 {
+        return Err(line!());
+    }
+    let mut bounds = RectL::EMPTY;
+    if validate(thread, HWND_DESKTOP, None, 0) != 1
+        || invalidate(thread, HWND_DESKTOP, Some(&damage), 0) != 1
+        || query_damage(thread, HWND_DESKTOP, Some(&mut bounds)) != 1 || bounds != damage
+        || send(thread, DESKTOP_WINDOW, WM_PAINT as u16, 0, 0) != 0
+        || query_damage(thread, HWND_DESKTOP, Some(&mut bounds)) != 0
+        || set_pointer(HWND_DESKTOP, wait) != 1
+        || first(thread, DESKTOP_WINDOW, 0x71, 0, 0) != 0 || get_pointer(HWND_DESKTOP) != wait
+        || first(thread, DESKTOP_WINDOW, u32::from(WM_MOUSEMOVE), 0, 0) != 0
+        || get_pointer(HWND_DESKTOP) != arrow
+        || second(thread, HWND_DESKTOP, WM_CONTROLPOINTER, 0, wait as usize) != wait as usize
+        || set_pointer(HWND_DESKTOP, wait) != 1
+    {
+        return Err(line!());
+    }
+    let hps = get_screen(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    if hps.is_null() || ps.pel_at(Pel::new(700, 330)) != Ok(background)
+        || ps.pel_at(Pel::new(693, 330)) != Ok(mark)
+        || fill(Some(&mut *ps), Some(&marked), -24) != 1 || release_screen(hps, Some(&mut slot)) != 1
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN desktop motion\n").map_err(|_| line!())?;
+    let mut position = Point::default();
+    for _ in 0..100 {
+        if query_position(thread, HWND_DESKTOP, Some(&mut position)) == 1
+            && position == Point::new(700, 330) && get_pointer(HWND_DESKTOP) == arrow
+        {
+            return Ok(());
+        }
+        nanosleep(Timespec::new(0, 5_000_000), None).map_err(|_| line!())?;
+    }
+    Err(line!())
 }
 
 extern "C" fn suppress_frame_state(

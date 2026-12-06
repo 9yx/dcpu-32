@@ -19,6 +19,7 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
 pub(super) mod pointer;
+pub(super) mod desktop;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
@@ -2290,6 +2291,9 @@ pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, 
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
     if local_frame_message(message.id) || local_control_message(message.id) { return 0; }
+    if session_window(message.window) == HWND_DESKTOP {
+        return desktop::procedure(thread, message.window, message.id, message.param1 as usize, message.param2 as usize);
+    }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

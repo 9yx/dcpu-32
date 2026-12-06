@@ -27,6 +27,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut hit_test = false;
     let mut sizing_pointer = false;
     let mut sizing_client = false;
+    let mut desktop_motion = false;
     // Include the software pointer overlay during the control and painting round trips.
     for _ in 0..1_500_000 {
         let (steps, _) = machine.run(2048);
@@ -42,6 +43,12 @@ fn loads_presentation_manager_queue_api_over_9p() {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(370, height - 1 - 185, 0, 0));
             sizing_client = true;
+        }
+        let desktop = b"native PMWIN desktop motion\n";
+        if !desktop_motion && output.windows(desktop.len()).any(|line| line == desktop) {
+            let height = machine.bus.hgc().unwrap().frame().height as u16;
+            assert!(machine.bus.receive_pointer(700, height - 1 - 330, 0, 0));
+            desktop_motion = true;
         }
         let static_pointer = b"native PMWIN static pointer\n";
         if !hit_test && output.windows(static_pointer.len()).any(|line| line == static_pointer) {
@@ -182,7 +189,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             }
         }
         if output.windows(success.len()).any(|line| line == success) {
-            assert!(released && child_painted && hit_test && sizing_pointer && sizing_client);
+            assert!(released && child_painted && hit_test && sizing_pointer && sizing_client && desktop_motion);
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);

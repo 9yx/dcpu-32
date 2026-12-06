@@ -195,6 +195,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     scrollbar_proc: window::scrollbar::procedure,
     titlebar_proc: window::titlebar::procedure,
     size_border_proc: window::size_border::procedure,
+    desktop_proc: window::desktop::procedure,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -415,12 +416,16 @@ extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: us
         param2: second, param1: first, id: u32::from(id), window: hwnd, model: PM_MODEL_2X,
     };
     if thread.has_send_hooks() {
-        let intertask = thread.window_proc(hwnd).is_none();
+        let intertask = window::session_window(hwnd) != dcpu32_win_user::pmwin::HWND_DESKTOP
+            && thread.window_proc(hwnd).is_none();
         if intertask && window::query_window_process(thread, hwnd, None, None) == 0 { return 0; }
         thread.call_send_hooks(&mut message, intertask);
         if window::queue_descriptor(thread) != Some(queue) { return 0; }
     }
     let SendHookMessage { window: hwnd, id, param1: first, param2: second, .. } = message;
+    if window::session_window(hwnd) == dcpu32_win_user::pmwin::HWND_DESKTOP {
+        return window::desktop::procedure(thread, hwnd, id, first, second);
+    }
     if let Some(proc) = thread.window_proc(hwnd) {
         return proc(thread, hwnd, id, first, second);
     }

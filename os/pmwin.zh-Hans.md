@@ -92,6 +92,8 @@ WinSizeWndProc 处理标准框架的尺寸调整边框。边框内部对指针�
 
 收到 WM_MOUSEMOVE 时，WinDefWindowProc 选择标准箭头。输入字段提供文本指针，尺寸调整边框提供调整指针。控件通过 WM_CONTROLPOINTER 发送控件 ID 和建议的句柄，所有者可返回不同的指针。默认处理会返回建议的句柄。
 
+WinDesktopWndProc 和 WinDesktopWndProc2 共用桌面窗口过程。WM_PAINT 使用 SYSCLR_BACKGROUND 填充更新区域。当没有窗口接收输入时，将指针移动到裸露桌面会选择标准箭头。
+
 WinFrameWndProc 提供 WC_FRAME 使用的同一个窗口过程。增删边框控件后，WM_UPDATEFRAME 重新计算现有控件和客户窗口的位置与大小，并处理待执行的重绘。WM_QUERYBORDERSIZE 将边框尺寸写入当前进程的 POINTL。
 
 在原生边框布局中，WM_QUERYFRAMECTLCOUNT 返回标准控件所需的数组容量，WM_FORMATFRAME 写入实际的 SWP 记录，客户窗口排在最后。客户窗口过程可以提供自定义布局。调整窗口大小及处理 WM_UPDATEFRAME 时，返回的位置通过单个 9P 批次应用。输出数组和输入矩形只在本地窗口过程调用中传递。

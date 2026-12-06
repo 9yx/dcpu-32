@@ -689,6 +689,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 action, buttons: self.pointer_buttons, time_us,
                 swapped: self.mouse_button_swap != 0,
             }), physical)?;
+        } else if physical && action == 0 && self.pm_pointer_level.is_some() {
+            self.pm_pointer.reset();
         }
         Ok(())
     }
