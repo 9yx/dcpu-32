@@ -35,6 +35,11 @@ pub use menu::{
 };
 
 pub const PM_REMOVE: u32 = 1;
+pub const DBM_NORMAL: u32 = 0;
+pub const DBM_INVERT: u32 = 1;
+pub const DBM_HALFTONE: u32 = 2;
+pub const DBM_STRETCH: u32 = 4;
+pub const DBM_IMAGEATTRS: u32 = 8;
 pub const BMSG_POST: u16 = 0;
 pub const BMSG_SEND: u16 = 1;
 pub const BMSG_POSTQUEUE: u16 = 2;
@@ -562,4 +567,7 @@ pub struct QueueApi {
     pub def_dialog: WindowProc,
     pub load_menu: extern "C" fn(&mut Thread<'_>, u32, i32, u16) -> u32,
     pub create_menu: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, usize) -> u32,
+    pub draw_bitmap: unsafe extern "C" fn(
+        Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&Bitmap<'_>>, Option<&RectL>, *const Point, i32, i32, u32,
+    ) -> u32,
 }

@@ -96,6 +96,8 @@ Moving, shrinking, hiding or destroying a child window invalidates the exposed p
 
 WinFillRect fills a half-open rectangle with a color from the logical table. WinInvertRect inverts the pixel bits. Both functions work in device coordinates, respect HPS clipping and preserve its attributes.
 
+WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
+
 WinBeginPaint accepts a [Paint](win-user/src/pmwin/paint.rs) with a borrowed GPI presentation space sized to the client area of the desktop window or its descendant. For a memory context, the application first selects a bitmap, as in the [guest example](programs/src/bin/pmwin-probe.rs). Via `/dev/pmqueue`, WinBeginPaint takes the update region and restricts drawing to that region. WinEndPaint restores the GPI state and transfers the changed area via 9P and Sysmem in MONO1 format. New invalidation between calls is preserved for the next WM_PAINT. If the transfer fails, the DLL invalidates the area again.
 
 For a raster HPS, wrap an existing GPI presentation space with `Paint::new`, or pass an empty `CachedWindowPs` to `Paint::cached` to let WinBeginPaint open a temporary window HPS. For an HPS from another window, WinBeginPaint translates damage to that HPS and intersects it with the current clip. Drawing goes through the window raster stream. WinEndPaint restores a supplied HPS and releases a temporary one.

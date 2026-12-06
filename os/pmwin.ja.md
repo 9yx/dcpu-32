@@ -98,6 +98,8 @@ WinMultWindowFromIDs は各 ID について最下位のウィンドウを返し�
 
 WinFillRect は論理テーブルからの色で半開矩形を塗りつぶす。WinInvertRect はピクセルビットを反転する。両関数はデバイス座標で動作し、HPS クリッピングを尊重し、その属性を保持する。
 
+WinDrawBitmap は借用した GPI ビットマップの全体または一部を、デバイス座標で HPS のクリップ領域に描画する。拡大縮小、反転、ハーフトーン、モノクロ画像に対する現在のイメージ色を使用できる。HPS の属性と現在位置は保持される。 元のサイズで描画する場合は POINTL、DBM_STRETCH を使う場合は RECTL を渡す。
+
 WinBeginPaint はデスクトップウィンドウまたはその子孫のクライアント領域にサイズを合わせた借用 GPI プレゼンテーション空間を持つ [Paint](win-user/src/pmwin/paint.rs) を受け入れる。メモリコンテキストの場合、アプリケーションはまず [guest example](programs/src/bin/pmwin-probe.rs) のようにビットマップを選択する。`/dev/pmqueue` を介して、WinBeginPaint は更新領域を取得し、描画をその領域に制限する。WinEndPaint は GPI 状態を復元し、変更された領域を MONO1 形式で 9P と Sysmem を介して転送する。呼び出し間の新しい無効化は次の WM_PAINT のために保持される。転送が失敗した場合、DLL はその領域を再び無効化する。
 
 ラスタ HPS には `Paint::new` で既存の GPI プレゼンテーションスペースを渡すか、`Paint::cached` で空の `CachedWindowPs` を指定して WinBeginPaint に一時 HPS を開かせる。別ウィンドウの HPS を渡した場合、WinBeginPaint は更新領域をその HPS の座標に変換して現在のクリップ領域との交差を取る。描画にはウィンドウのラスタストリームを使う。WinEndPaint は渡された HPS を復元し、一時 HPS を解放する。

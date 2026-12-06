@@ -4,8 +4,9 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_gpi::{Gpi, Rect};
+use dcpu32_gpi::{bitmap::Bitmap, Gpi, Rect};
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
+use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH};
 use dcpu32_win_user::Point;
 
 mod atoms;
@@ -171,6 +172,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     def_dialog: window::dialog::def_proc,
     load_menu: window::menu::load,
     create_menu: window::menu::create,
+    draw_bitmap,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -191,6 +193,36 @@ extern "C" fn invert_rect(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>) -> u32
     let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
     ps.invert_device_rectangle(device_rect(*rect));
     1
+}
+
+unsafe extern "C" fn draw_bitmap(
+    ps: Option<&mut Gpi<'_>>, bitmap: Option<&Bitmap<'_>>, source: Option<&RectL>,
+    destination: *const Point, foreground: i32, background: i32, flags: u32,
+) -> u32 {
+    let (Some(ps), Some(bitmap)) = (ps, bitmap) else { return 0; };
+    if destination.is_null() || flags & !(DBM_INVERT | DBM_HALFTONE | DBM_STRETCH | DBM_IMAGEATTRS) != 0 {
+        return 0;
+    }
+    let info = bitmap.parameters();
+    let source = source.copied().map_or_else(
+        || Rect::new(0, 0, i32::from(info.width), i32::from(info.height)),
+        device_rect,
+    );
+    let destination = if flags & DBM_STRETCH != 0 {
+        device_rect(unsafe { destination.cast::<RectL>().read() })
+    } else {
+        let point = unsafe { destination.read() };
+        let x = i32::from(point.x as i16);
+        let y = i32::from(point.y as i16);
+        Rect::new(x, y, x + source.right - source.left, y + source.top - source.bottom)
+    };
+    let colors = (info.bits == 1 && flags & DBM_IMAGEATTRS == 0).then_some((foreground, background));
+    if colors.is_some() && [foreground, background].iter().any(|color| (-26..=-10).contains(color)) {
+        let Some(colors) = window::system_colors() else { return 0; };
+        ps.set_system_colors(colors);
+    }
+    u32::from(ps.draw_device_bitmap(bitmap, source, destination, colors, flags & DBM_INVERT != 0,
+        flags & DBM_HALFTONE != 0).is_ok())
 }
 
 fn owner() -> Option<(u32, u32)> {

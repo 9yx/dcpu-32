@@ -1606,7 +1606,59 @@ fn check_bitmap_menu_paint(
     let ps = slot.presentation().ok_or(line!())?;
     let bottom = bar.height / 2 - 10;
     let pixels = (ps.pel_at(Point::new(4, bottom)), ps.pel_at(Point::new(4, bottom + 1)));
+    let bitmap_drawing = check_draw_bitmap(entry, ps);
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
+        return Err(line!());
+    }
+    bitmap_drawing
+}
+
+#[inline(never)]
+fn check_draw_bitmap(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, ps: &mut dcpu32_gpi::Gpi<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, Gpi, Point, Rect, Rgb};
+    use dcpu32_win_user::Point as PmPoint;
+    use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_NORMAL, DBM_STRETCH};
+
+    let draw: unsafe extern "C" fn(
+        Option<&mut Gpi<'_>>, Option<&Bitmap<'_>>, Option<&RectL>, *const PmPoint, i32, i32, u32,
+    ) -> u32 = unsafe { core::mem::transmute(entry(268, b"WINDRAWBITMAP")?) };
+    let bitmap = Bitmap::new(BitmapInfo { width: 2, height: 2, bits: 1 }, &[],
+        &[0x80, 0, 0, 0, 0x40, 0, 0, 0]).map_err(|_| line!())?;
+    let at = PmPoint { x: 25, y: 3 };
+    let dest = RectL::new(30, 3, 34, 7);
+    let source = RectL::new(0, 1, 2, 2);
+    let saved_position = Point::new(8, 8);
+    ps.set_position(saved_position).map_err(|_| line!())?;
+    ps.set_foreground(-1).map_err(|_| line!())?;
+    ps.set_background(-2).map_err(|_| line!())?;
+    let sample = |ps: &Gpi<'_>, x, y| ps.pel_at(Point::new(x, y));
+    if unsafe { draw(Some(ps), Some(&bitmap), None, &at, -2, -1, DBM_NORMAL) } != 1
+        || sample(ps, 25, 3) != Ok(Rgb::WHITE) || sample(ps, 26, 3) != Ok(Rgb::BLACK)
+        || sample(ps, 25, 4) != Ok(Rgb::BLACK) || sample(ps, 26, 4) != Ok(Rgb::WHITE)
+    {
+        return Err(line!());
+    }
+
+    let flags = DBM_STRETCH | DBM_IMAGEATTRS | DBM_INVERT;
+    if unsafe { draw(Some(ps), Some(&bitmap), Some(&source), core::ptr::from_ref(&dest).cast(), 0, 0, flags) } != 1
+        || sample(ps, 30, 3) != Ok(Rgb::BLACK) || sample(ps, 31, 6) != Ok(Rgb::BLACK)
+        || sample(ps, 32, 3) != Ok(Rgb::WHITE) || sample(ps, 33, 6) != Ok(Rgb::WHITE)
+    {
+        return Err(line!());
+    }
+
+    let clip = ps.clip();
+    ps.reset_clip(Rect::new(24, 2, 30, 4)).map_err(|_| line!())?;
+    let halftone = unsafe { draw(Some(ps), Some(&bitmap), None, &at, -2, -1, DBM_HALFTONE) };
+    ps.reset_clip(clip).map_err(|_| line!())?;
+    if halftone != 1
+        || sample(ps, 26, 3) != Ok(Rgb::WHITE) || sample(ps, 25, 4) != Ok(Rgb::BLACK)
+        || unsafe { draw(Some(ps), Some(&bitmap), None, &at, -1, -2, 0x10) } != 0
+        || unsafe { draw(Some(ps), Some(&bitmap), None, core::ptr::null(), -1, -2, 0) } != 0
+        || ps.position() != saved_position || (ps.foreground(), ps.background()) != (-1, -2)
+    {
         return Err(line!());
     }
     Ok(())

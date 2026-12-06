@@ -61,29 +61,45 @@ impl Image<'_> {
 
 enum Source<'a> {
     Surface(Image<'a>),
-    Bitmap(&'a Bitmap<'a>),
+    Bitmap(&'a Bitmap<'a>, BitmapStyle),
+}
+
+#[derive(Clone, Copy, Default)]
+struct BitmapStyle {
+    colors: Option<(i32, i32)>,
+    halftone: bool,
 }
 
 impl Source<'_> {
     fn bounds(&self) -> Rect {
         match self {
             Self::Surface(image) => image.bounds,
-            Self::Bitmap(bitmap) => Rect::new(0, 0, i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
+            Self::Bitmap(bitmap, _) => Rect::new(0, 0, i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
+        }
+    }
+
+    fn colors(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::Bitmap(bitmap, style) if bitmap.info.bits == 1 => style.colors,
+            _ => None,
         }
     }
 
     fn sample(&self, x: i32, y: i32, mono: bool, ink: Rgb, paper: Rgb) -> GpiResult<u32> {
         match self {
             Self::Surface(image) => image.sample(x, y, mono, ink, paper),
-            Self::Bitmap(bitmap) => {
+            Self::Bitmap(bitmap, style) => {
                 let row = &bitmap.bytes[y as usize * bitmap.stride..];
+                let force_one = style.halftone && (x ^ y) & 1 != 0;
                 let x = x as usize;
                 let rgb = if bitmap.info.bits == 1 {
-                    if bitmap.info.index(row, x) == 1 {
+                    if force_one || bitmap.info.index(row, x) == 1 {
                         ink
                     } else {
                         paper
                     }
+                } else if force_one {
+                    if bitmap.info.bits == 24 { Rgb::WHITE } else { bitmap.palette[bitmap.info.colors() - 1] }
                 } else {
                     bitmap.info.rgb(row, x, bitmap.palette)
                 };
@@ -218,12 +234,26 @@ impl Gpi<'_> {
             *point = self.viewport_convert(*point, false)?;
         }
         self.blit(
-            bitmap.map(Source::Bitmap),
+            bitmap.map(|bitmap| Source::Bitmap(bitmap, BitmapStyle::default())),
             &points,
             Rop3::from_index(rop),
             compression,
             model_target,
         )
+    }
+
+    /// Copy a bitmap rectangle in device coordinates using PM bitmap drawing options.
+    pub fn draw_device_bitmap(
+        &mut self, bitmap: &Bitmap<'_>, source: Rect, destination: Rect,
+        colors: Option<(i32, i32)>, invert: bool, halftone: bool,
+    ) -> GpiResult<()> {
+        let points = [
+            Point::new(destination.left, destination.bottom), Point::new(destination.right, destination.top),
+            Point::new(source.left, source.bottom), Point::new(source.right, source.top),
+        ];
+        let rop = if invert { 0x33 } else { 0xcc };
+        self.blit(Some(Source::Bitmap(bitmap, BitmapStyle { colors, halftone })), &points,
+            Rop3::from_index(rop), Compression::Ignore, None)
     }
 
     /// Copy within the selected bitmap. The caller supplies one byte per
@@ -360,7 +390,10 @@ impl Gpi<'_> {
         } else {
             None
         };
-        let (foreground, background) = self.paint_colors()?;
+        let (foreground, background) = match source.as_ref().and_then(|(image, ..)| image.colors()) {
+            Some((ink, paper)) => (self.resolve(ink)?, self.resolve_background(paper)?),
+            None => self.paint_colors()?,
+        };
         self.include_blt_bounds(dest, model_target, rop)?;
         let visible_pel = |rect: Rect| {
             (rect.bottom..rect.top).any(|y| {

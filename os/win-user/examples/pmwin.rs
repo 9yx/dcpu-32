@@ -923,6 +923,15 @@ pub extern "C" fn WINFILLRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, co
     unsafe { (DCPU32_PMWIN_QUEUE.fill_rect)(ps, rect, color) }
 }
 
+#[link_section = ".text.os2.268"]
+#[no_mangle]
+pub unsafe extern "C" fn WINDRAWBITMAP(
+    ps: Option<&mut Gpi<'_>>, bitmap: Option<&Bitmap<'_>>, source: Option<&RectL>,
+    destination: *const Point, foreground: i32, background: i32, flags: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.draw_bitmap)(ps, bitmap, source, destination, foreground, background, flags) }
+}
+
 #[link_section = ".text.os2.233"]
 #[no_mangle]
 pub extern "C" fn WINCREATEATOMTABLE(initial_bytes: u16, buckets: u16) -> u32 {
