@@ -94,7 +94,10 @@ pub enum Sort {
 }
 
 impl Sort {
-    pub fn compare(self, time: Timestamp, left: (&[u8], &Stat), right: (&[u8], &Stat)) -> Ordering {
+    pub fn compare(
+        self, time: Timestamp, left: (&[u8], &Stat), right: (&[u8], &Stat),
+        collate: &impl Fn(&[u8], &[u8]) -> Ordering,
+    ) -> Ordering {
         let (left_name, left_info) = left;
         let (right_name, right_info) = right;
         let primary = match self {
@@ -109,7 +112,7 @@ impl Sort {
             }
             Self::DirectoryOrder => return Ordering::Equal,
         };
-        primary.then_with(|| left_name.cmp(right_name))
+        primary.then_with(|| collate(left_name, right_name)).then_with(|| left_name.cmp(right_name))
     }
 }
 
@@ -197,8 +200,9 @@ mod tests {
         let mut later = first;
         first.st_mtim = Timespec::new(10, 1);
         later.st_mtim = Timespec::new(10, 2);
-        assert_eq!(Sort::Time.compare(Timestamp::Modified, (b"a", &first), (b"z", &later)), Ordering::Greater);
-        assert_eq!(Sort::Time.compare(Timestamp::Accessed, (b"a", &first), (b"z", &later)), Ordering::Less);
+        let collate = |_: &[u8], _: &[u8]| Ordering::Equal;
+        assert_eq!(Sort::Time.compare(Timestamp::Modified, (b"a", &first), (b"z", &later), &collate), Ordering::Greater);
+        assert_eq!(Sort::Time.compare(Timestamp::Accessed, (b"a", &first), (b"z", &later), &collate), Ordering::Less);
     }
 
     #[test]

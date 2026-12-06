@@ -3,7 +3,11 @@
 
 extern crate alloc;
 
+#[path = "common/collation.rs"]
+mod collation;
+
 use alloc::{string::String, vec::Vec};
+use core::cmp::Ordering;
 use dcpu32_programs::{
     accounts, calendar_format,
     io::{diagnostic, number, write_all},
@@ -109,16 +113,6 @@ impl Options {
         self.long() || self.blocks || self.mark != Mark::None || self.recursive || self.follow == Follow::All
             || matches!(self.sort, Sort::Size | Sort::Time)
     }
-
-    fn sort_entries(&self, entries: &mut [Entry]) {
-        if matches!(self.sort, Sort::DirectoryOrder) {
-            return;
-        }
-        entries.sort_unstable_by(|left, right| {
-            let order = self.sort.compare(self.time, (&left.name, &left.info), (&right.name, &right.info));
-            if self.reverse { order.reverse() } else { order }
-        });
-    }
 }
 
 struct Entry {
@@ -152,8 +146,10 @@ fn run(start: &Startup<'_>) -> i32 {
     options.quote |= isatty(1).unwrap_or(false);
     let width = if options.layout.uses_width() { output_width(start) } else { 0 };
     let now = if options.long() { clock_gettime(CLOCK_REALTIME).map_or(0, |time| time.tv_sec) } else { 0 };
+    let collate = (!matches!(options.sort, Sort::DirectoryOrder)).then(|| collation::from_environment(start));
     let mut listing = Listing {
         options,
+        collate,
         timezone: start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or(b"UTC0"),
         width,
         now,
@@ -179,8 +175,9 @@ fn output_width(start: &Startup<'_>) -> usize {
         .unwrap_or(80)
 }
 
-struct Listing<'a> {
+struct Listing<'a, C> {
     options: Options,
+    collate: Option<C>,
     timezone: &'a [u8],
     width: usize,
     now: i64,
@@ -194,10 +191,20 @@ enum Visit {
     Leave,
 }
 
-impl Listing<'_> {
+impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
     fn error(&mut self, name: &[u8], message: &[u8]) {
         self.status = 1;
         diagnostic(NAME, name, message);
+    }
+
+    fn sort_entries(&self, entries: &mut [Entry]) {
+        let Some(collate) = &self.collate else { return };
+        entries.sort_unstable_by(|left, right| {
+            let order = self.options.sort.compare(
+                self.options.time, (&left.name, &left.info), (&right.name, &right.info), collate,
+            );
+            if self.options.reverse { order.reverse() } else { order }
+        });
     }
 
     fn operands<'a>(&mut self, names: impl Iterator<Item = &'a [u8]>, multiple: bool) -> Result<(), u32> {
@@ -217,8 +224,8 @@ impl Listing<'_> {
                 Err(_) => self.error(name, b"cannot access"),
             }
         }
-        self.options.sort_entries(&mut files);
-        self.options.sort_entries(&mut directories);
+        self.sort_entries(&mut files);
+        self.sort_entries(&mut directories);
         self.print_entries(AT_FDCWD, &files)?;
         for entry in directories {
             self.walk(entry.name, multiple)?;
@@ -293,7 +300,7 @@ impl Listing<'_> {
             (0, 0)
         };
         let mut entries = self.read_entries(fd)?;
-        self.options.sort_entries(&mut entries);
+        self.sort_entries(&mut entries);
         if heading || self.options.recursive {
             self.line.clear();
             if self.printed { self.line.push(b'\n'); }

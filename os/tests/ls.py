@@ -63,7 +63,12 @@ cases = [
     (b"ls -LR /tree/nested", b"/tree/nested:\nloop\nls: /tree/nested/loop: directory cycle\n", 1),
     (b"ls missing z", b"ls: missing: cannot access\nz\n", 1),
     (b"stty cols 14 && ls -C", b"link    run\nnested  z\n", 0),
+    ("LANG=ru_RU.UTF-8 ls -dt /names/жук /names/ёж /names/е\u0308ж | cat".encode(),
+     "/names/е\u0308ж\n/names/ёж\n/names/жук\n".encode(), 0),
     (b"stty cols 14 && COLUMNS=40 ls -C", b"link    nested  run     z\n", 0),
+    (b"LC_COLLATE=ru_RU.UTF-8 ls /names | cat", "е\u0308ж\nёж\nжук\n".encode(), 0),
+    (b"LC_ALL=C LC_COLLATE=ru_RU.UTF-8 ls /names | cat", "е\u0308ж\nжук\nёж\n".encode(), 0),
+    (b"LC_COLLATE=ru_RU.UTF-8 ls -Sr /names | cat", "жук\nёж\nе\u0308ж\n".encode(), 0),
 ]
 
 with TemporaryDirectory() as directory:
@@ -75,6 +80,7 @@ with TemporaryDirectory() as directory:
         add(archive, "bin/ls", 0o755, data=binary.read_bytes())
         add(archive, "bin/printf", 0o755, data=binary.with_name("printf").read_bytes())
         add(archive, "bin/stty", 0o755, data=binary.with_name("stty").read_bytes())
+        add(archive, "bin/cat", 0o755, data=binary.with_name("cat").read_bytes())
         add(archive, "etc", 0o755)
         add(archive, "etc/passwd", 0o644, data=b"root:x:0:0:root:/:/bin/sh\n")
         add(archive, "etc/group", 0o644, data=b"root:x:0:\n")
@@ -83,6 +89,10 @@ with TemporaryDirectory() as directory:
         add(archive, "blocks/two", 0o644, data=bytes(1025))
         add(archive, "quirks", 0o755)
         add(archive, "quirks/a\x01b", 0o644, data=b"")
+        add(archive, "names", 0o755)
+        add(archive, "names/ёж", 0o644, data=b"")
+        add(archive, "names/жук", 0o644, data=b"")
+        add(archive, "names/е\u0308ж", 0o644, data=b"x")
         add(archive, "tree", 0o755)
         add(archive, "tree/z", 0o644, data=b"0123")
         add(archive, "tree/run", 0o755, data=b"1")
