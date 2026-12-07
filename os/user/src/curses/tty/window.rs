@@ -26,7 +26,7 @@ impl Window {
     }
 
     fn touch(&mut self) {
-        self.dirty = 0..self.grid.rows;
+        self.dirty_lines_mut().fill(true);
     }
 
     fn sync_up(&self) {
@@ -46,7 +46,7 @@ impl Window {
     pub(super) fn sync_down(&mut self) {
         let mut ancestor = self.parent;
         while let Some(window) = unsafe { ancestor.as_ref() } {
-            if !window.dirty.is_empty() {
+            if window.dirty_lines().contains(&true) {
                 self.touch();
                 return;
             }
@@ -82,6 +82,52 @@ pub unsafe extern "C" fn touchwin(window: *mut Window) -> c_int {
     };
     window.touch();
     OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn touchline(window: *mut Window, start: c_int, count: c_int) -> c_int {
+    unsafe { wtouchln(window, start, count, 1) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn untouchwin(window: *mut Window) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.dirty_lines_mut().fill(false);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wtouchln(
+    window: *mut Window, start: c_int, count: c_int, changed: c_int,
+) -> c_int {
+    let (Some(window), Ok(start), Ok(count)) =
+        (unsafe { window.as_mut() }, usize::try_from(start), usize::try_from(count))
+    else {
+        return ERR;
+    };
+    if !matches!(changed, 0 | 1) {
+        return ERR;
+    }
+    let Some(lines) = window.dirty_lines_mut().get_mut(start..start + count) else {
+        return ERR;
+    };
+    lines.fill(changed == 1);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn is_linetouched(window: *mut Window, line: c_int) -> bool {
+    let (Some(window), Ok(line)) = (unsafe { window.as_ref() }, usize::try_from(line)) else {
+        return false;
+    };
+    window.dirty_lines().get(line).copied().unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn is_wintouched(window: *mut Window) -> bool {
+    unsafe { window.as_ref() }.is_some_and(|window| window.dirty_lines().contains(&true))
 }
 
 #[no_mangle]

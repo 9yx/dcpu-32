@@ -38,7 +38,7 @@ impl Screen {
         self.cursor = if pad.leave_cursor { None } else { view.map_cursor(pad.grid) };
         self.clear |= core::mem::take(&mut pad.clear_on_refresh);
         pad.placement = Placement::Pad(Some(view));
-        pad.dirty = 0..0;
+        pad.dirty_lines_mut()[view.source.0..view.source.0 + view.rows].fill(false);
     }
 }
 

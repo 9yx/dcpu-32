@@ -408,6 +408,41 @@ static void check_subwindows(void) {
     check(delwin(leaf) == OK && delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_touched_lines(void) {
+    WINDOW *window = newwin(3, 4, 9, 40);
+    check(window != NULL && is_wintouched(window));
+    check(wrefresh(window) == OK && !is_wintouched(window));
+    check(waddch(window, 'T') == OK);
+    check(wmove(window, 2, 0) == OK && waddch(window, 'B') == OK);
+    check(is_linetouched(window, 0) && !is_linetouched(window, 1) && is_linetouched(window, 2));
+    check(wmove(window, 1, 0) == OK && waddch(window, 'M') == OK);
+    check(wtouchln(window, 1, 1, 0) == OK && !is_linetouched(window, 1));
+    check(wtouchln(window, 2, 2, 0) == ERR && is_linetouched(window, 2));
+    check(wtouchln(window, -1, 1, 1) == ERR && wtouchln(window, 0, -1, 0) == ERR);
+    check(wnoutrefresh(window) == OK && !is_wintouched(window) && doupdate() == OK);
+    check_cell(curscr, 9, 40, L'T', WA_NORMAL);
+    check_cell(curscr, 10, 40, L' ', WA_NORMAL);
+    check_cell(curscr, 11, 40, L'B', WA_NORMAL);
+    check(touchline(window, 1, 1) == OK && is_linetouched(window, 1));
+    check(!is_linetouched(window, 0) && !is_linetouched(window, 2));
+    check(wrefresh(window) == OK && !is_wintouched(window));
+    check_cell(curscr, 10, 40, L'M', WA_NORMAL);
+
+    WINDOW *child = derwin(window, 1, 2, 1, 0);
+    check(child != NULL && is_wintouched(child));
+    check(untouchwin(child) == OK && !is_wintouched(child));
+    check(touchwin(window) == OK && !is_wintouched(child));
+    wsyncdown(child);
+    check(is_wintouched(child) && untouchwin(window) == OK && !is_wintouched(window));
+    check(is_wintouched(child) && delwin(child) == OK && delwin(window) == OK);
+
+    WINDOW *pad = newpad(3, 4);
+    check(pad != NULL && untouchwin(pad) == OK);
+    check(touchwin(pad) == OK && pnoutrefresh(pad, 1, 0, 9, 40, 9, 43) == OK);
+    check(is_linetouched(pad, 0) && !is_linetouched(pad, 1) && is_linetouched(pad, 2));
+    check(delwin(pad) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -453,6 +488,7 @@ void _start(void) {
     check_pads();
     check_subpads();
     check_subwindows();
+    check_touched_lines();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

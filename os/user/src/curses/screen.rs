@@ -193,7 +193,7 @@ impl Grid {
     }
 }
 
-pub(super) fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
+fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
     if dirty.is_empty() {
         *dirty = rows;
     } else {

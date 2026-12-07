@@ -1,5 +1,5 @@
 //! C ABI and POSIX terminal adapter for the byte-cell model.
-use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ptr, slice};
+use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ops::Range, ptr, slice};
 
 use crate::{
     ffi::{free, malloc},
@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap},
-    screen::{mark_dirty, Grid, Viewport, BLANK},
+    screen::{Grid, Viewport, BLANK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
@@ -42,7 +42,7 @@ pub struct Window {
     clear_on_refresh: bool,
     leave_cursor: bool,
     sync_on_change: bool,
-    dirty: core::ops::Range<usize>,
+    dirty: *mut bool,
 }
 
 #[derive(Clone, Copy)]
@@ -68,18 +68,39 @@ impl Window {
         grid: Grid, placement: Placement, cells: *mut u32, parent: *mut Self,
         parent_origin: (usize, usize),
     ) -> *mut Self {
-        let window = malloc(size_of::<Self>()).cast::<Self>();
+        let Some(bytes) = size_of::<Self>().checked_add(grid.rows) else {
+            return ptr::null_mut();
+        };
+        let window = malloc(bytes).cast::<Self>();
         if window.is_null() {
             return window;
         }
         unsafe {
+            // The row flags belong to this window even when its cells are shared.
+            let dirty = window.add(1).cast::<bool>();
+            dirty.write_bytes(1, grid.rows);
             window.write(Self {
                 grid, placement, cells, parent, parent_origin, children: 0, attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
-                leave_cursor: false, sync_on_change: false, dirty: 0..grid.rows,
+                leave_cursor: false, sync_on_change: false, dirty,
             });
         }
         window
+    }
+
+    fn dirty_lines(&self) -> &[bool] {
+        unsafe { slice::from_raw_parts(self.dirty, self.grid.rows) }
+    }
+
+    fn dirty_lines_mut(&mut self) -> &mut [bool] {
+        unsafe { slice::from_raw_parts_mut(self.dirty, self.grid.rows) }
+    }
+
+    fn changed(&mut self, rows: Range<usize>) {
+        if !rows.is_empty() {
+            self.dirty_lines_mut()[rows].fill(true);
+            self.sync_change();
+        }
     }
 
     unsafe fn release(window: *mut Self) {
@@ -97,10 +118,7 @@ impl Window {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         let mut changed = 0..0;
         let ok = self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut changed);
-        if !changed.is_empty() {
-            mark_dirty(&mut self.dirty, changed);
-            self.sync_change();
-        }
+        self.changed(changed);
         status(ok)
     }
 
@@ -115,8 +133,9 @@ impl Window {
         self.attributes &= !(old & ATTRIBUTES);
         if apply {
             let cells = unsafe { cells_mut(self.cells, self.grid) };
-            self.grid.apply_background(cells, old, &mut self.dirty);
-            self.sync_change();
+            let mut changed = 0..0;
+            self.grid.apply_background(cells, old, &mut changed);
+            self.changed(changed);
         }
     }
 }
@@ -342,6 +361,7 @@ impl Screen {
             physical_cursor = cursor;
         }
         output.flush()?;
+        current.dirty_lines_mut().fill(false);
         current.grid.move_to(physical_cursor.0, physical_cursor.1);
         current.clear_on_refresh = false;
         self.clear = false;
@@ -554,8 +574,9 @@ fn clear_from_cursor(window: Option<&mut Window>, to_bottom: bool) -> c_int {
         return ERR;
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
-    window.grid.clear_from_cursor(cells, to_bottom, &mut window.dirty);
-    window.sync_change();
+    let mut changed = 0..0;
+    window.grid.clear_from_cursor(cells, to_bottom, &mut changed);
+    window.changed(changed);
     OK
 }
 
@@ -621,10 +642,9 @@ pub unsafe extern "C" fn wscrl(window: *mut Window, lines: c_int) -> c_int {
         return ERR;
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
-    let ok = window.grid.scroll(cells, lines, &mut window.dirty);
-    if ok && lines != 0 {
-        window.sync_change();
-    }
+    let mut changed = 0..0;
+    let ok = window.grid.scroll(cells, lines, &mut changed);
+    window.changed(changed);
     status(ok)
 }
 
@@ -661,11 +681,14 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
     };
     window.sync_down();
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
-    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.storage_len()) };
-    for offset in core::mem::take(&mut window.dirty) {
-        let line = &cells[window.grid.row_range(offset)];
-        let start = (row + offset) * screen.grid.cols + col;
-        pending[start..start + line.len()].copy_from_slice(line);
+    let grid = window.grid;
+    let cells = unsafe { slice::from_raw_parts(window.cells, grid.storage_len()) };
+    for (offset, dirty) in window.dirty_lines_mut().iter_mut().enumerate() {
+        if core::mem::take(dirty) {
+            let line = &cells[grid.row_range(offset)];
+            let start = (row + offset) * screen.grid.cols + col;
+            pending[start..start + line.len()].copy_from_slice(line);
+        }
     }
     screen.cursor = (!window.leave_cursor).then_some((row + window.grid.row, col + window.grid.col));
     screen.clear |= core::mem::take(&mut window.clear_on_refresh);
