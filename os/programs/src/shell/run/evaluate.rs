@@ -1,14 +1,13 @@
 //! Validate and execute the text constructed by the eval special built-in.
-use super::{CommandInput, Error, Flow, InputPass, Shell, MAX_LINE, MAX_NESTED_EXECUTION_DEPTH};
+use super::{CommandInput, Error, Flow, InputPass, Shell, Vec, MAX_NESTED_EXECUTION_DEPTH};
 
 impl Shell<'_> {
     #[inline(never)]
     pub(super) fn eval<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, interactive: bool, fatal: bool) -> Flow {
-        let mut source = [0; MAX_LINE];
-        let Some(len) = concatenate(args, &mut source) else {
+        let Some(source) = concatenate(args) else {
             return self.eval_limit(!fatal);
         };
-        if source[..len].iter().all(|&byte| byte == b' ') {
+        if source.iter().all(|&byte| byte == b' ') {
             self.status = 0;
             return Flow::Continue;
         }
@@ -16,7 +15,7 @@ impl Shell<'_> {
             return self.eval_limit(!fatal);
         }
 
-        let input = |echo_input| CommandInput::Bytes { bytes: source[..len].iter(), echo_input };
+        let input = |echo_input| CommandInput::Bytes { bytes: source.iter(), echo_input };
         match self.read_input(input(false), false, interactive, InputPass::Validate) {
             Flow::Continue | Flow::Empty => (),
             Flow::Exit if !fatal => return Flow::Continue,
@@ -41,16 +40,15 @@ impl Shell<'_> {
     }
 }
 
-fn concatenate<'a>(args: impl Iterator<Item = &'a [u8]>, output: &mut [u8]) -> Option<usize> {
-    let mut used = 0;
+fn concatenate<'a>(args: impl Iterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
+    let mut source = Vec::new();
     for (index, arg) in args.enumerate() {
-        if index != 0 {
-            *output.get_mut(used)? = b' ';
-            used += 1;
+        let separator = index != 0;
+        source.try_reserve(arg.len().checked_add(usize::from(separator))?).ok()?;
+        if separator {
+            source.push(b' ');
         }
-        let end = used + arg.len();
-        output.get_mut(used..end)?.copy_from_slice(arg);
-        used = end;
+        source.extend_from_slice(arg);
     }
-    Some(used)
+    Some(source)
 }

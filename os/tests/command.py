@@ -288,6 +288,12 @@ case-lazy=0
 for-positional=4097
 here-count=0
 long-delimiter=$literal
+eval-long=4097:yes
+/
+/tools
+sh: syntax error: unexpected end of input
+eval-invalid=2:yes
+eval-no-side-effect=0
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -428,7 +434,15 @@ PATH=/missing
                                       + b": <<END\n$(pwd >>/tmp/ignored-doc)\nEND\n" * 40
                                       + b'fi\ntest ! -e /tmp/ignored-doc; printf "here-count=%s\\n" "$?"\n'
                                       + b"document_fn() { cat 3<<-'" + b"D" * 2048 + b"' <&3; }\n"
-                                      + b"\tlong-delimiter=$literal\n\t" + b"D" * 2048 + b"\ndocument_fn\n", 0o644),
+                                      + b"\tlong-delimiter=$literal\n\t" + b"D" * 2048 + b"\ndocument_fn\n"
+                                      + br'''EVAL_LONG_OK=no
+eval "EVAL_LONG='$PATTERN';" 'test' '"${#EVAL_LONG}"' '-eq' '4097' '&&' 'EVAL_LONG_OK=yes' '&&' 'pwd >>/tmp/here-once'
+printf 'eval-long=%s:%s\n' "${#EVAL_LONG}" "$EVAL_LONG_OK"
+cat /tmp/here-once
+command eval "UNCHANGED='$PATTERN';" 'EVAL_LONG_OK=no; : >/tmp/eval-invalid; if true; then'
+printf 'eval-invalid=%s:%s\n' "$?" "$EVAL_LONG_OK"
+test ! -e /tmp/eval-invalid; printf 'eval-no-side-effect=%s\n' "$?"
+''', 0o644),
                                      ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
