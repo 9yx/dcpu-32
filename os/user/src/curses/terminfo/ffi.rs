@@ -180,6 +180,15 @@ impl Terminal {
         parameter::expand(capability, arguments, &mut self.parameters, output)
     }
 
+    pub(crate) fn expand_label(&mut self, number: i32, text: &[u8], output: &mut [u8]) -> Option<usize> {
+        let index = names::STRINGS.iter().position(|&name| name == b"pln")?;
+        let capability = Self::string_in(&self.description, b"pln", index)?.strip_suffix(&[0])?;
+        let mut arguments = [Value::Number(0); 9];
+        arguments[0] = Value::Number(number);
+        arguments[1] = Value::Text(text);
+        parameter::expand_values(capability, arguments, &mut self.parameters, output)
+    }
+
     pub(crate) fn key_map(&self) -> Option<KeyMap> {
         let Description::File(file) = &self.description else { return None };
         Some(KeyMap::from_capabilities(names::STRINGS, |index| {

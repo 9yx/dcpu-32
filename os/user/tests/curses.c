@@ -139,6 +139,72 @@ static void check_multiple_screens(void) {
     check(write(fileno(b), "z", 1) == 1 && fclose(b) == 0 && close(master_b) == 0);
 }
 
+static int initialize_label_neighbor(WINDOW *window, int columns) {
+    check(window != NULL && columns == 80 && getbegy(window) == 6);
+    check(waddch(window, 'R') == OK && wnoutrefresh(window) == OK);
+    return OK;
+}
+
+static void check_soft_labels(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 8, 80);
+    check(slk_init(-1) == ERR && slk_set(1, "off", 0) == ERR);
+    check(slk_init(0) == OK && ripoffline(-1, initialize_label_neighbor) == OK);
+    SCREEN *emulated = newterm("vt510-test", terminal, terminal);
+    check(emulated != NULL && LINES == 6);
+    check(slk_set(0, "bad", 0) == ERR && slk_set(1, "bad", 3) == ERR);
+    check(slk_set(1, "  Left  ", 0) == OK && strcmp(slk_label(1), "Left") == 0);
+    check(slk_wset(4, L"Mid", 1) == OK && slk_set(6, "Right", 2) == OK);
+    check(slk_set(8, "abcdefghijk", 0) == OK && strcmp(slk_label(8), "abcdefgh") == 0);
+    check(slk_set(8, NULL, 0) == OK && strcmp(slk_label(8), "") == 0);
+    check(start_color() == OK && init_pair(1, COLOR_GREEN, COLOR_BLACK) == OK);
+    check(slk_attr_set(WA_BOLD, 0, NULL) == OK && slk_color(1) == OK);
+    check(slk_attr_on(WA_UNDERLINE, NULL) == OK && slk_attroff(A_UNDERLINE) == OK);
+    check(slk_attr_off(WA_BOLD, &master) == ERR);
+    check(slk_noutrefresh() == OK);
+    check((mvwinch(curscr, 7, 0) & A_CHARTEXT) == ' ');
+    check(doupdate() == OK);
+    chtype cell = mvwinch(curscr, 7, 0);
+    check((cell & (A_CHARTEXT | A_BOLD | A_UNDERLINE)) == ('L' | A_BOLD) && PAIR_NUMBER(cell) == 1);
+    check((mvwinch(curscr, 7, 34) & A_CHARTEXT) == 'M');
+    check((mvwinch(curscr, 7, 59) & A_CHARTEXT) == 'R');
+    check((mvwinch(curscr, 6, 0) & A_CHARTEXT) == 'R');
+    check(slk_clear() == OK && (mvwinch(curscr, 7, 0) & A_CHARTEXT) == ' ');
+    check(strcmp(slk_label(1), "Left") == 0);
+    check(slk_restore() == OK && (mvwinch(curscr, 7, 0) & A_CHARTEXT) == 'L');
+    check(slk_touch() == OK && slk_refresh() == OK);
+    check(endwin() == OK);
+    delscreen(emulated);
+
+    check(slk_init(1) == OK);
+    emulated = newterm("vt510-test", terminal, terminal);
+    check(emulated != NULL && LINES == 7);
+    check(slk_set(5, "Z", 2) == OK && slk_refresh() == OK);
+    check((mvwinch(curscr, 7, 55) & A_CHARTEXT) == 'Z');
+    check(endwin() == OK);
+    delscreen(emulated);
+    check(fclose(terminal) == 0 && close(master) == 0);
+
+    terminal = open_terminal(&master, 8, 80);
+    check(slk_init(1) == OK);
+    SCREEN *hardware = newterm("v-label", terminal, terminal);
+    check(hardware != NULL && LINES == 8);
+    check(slk_set(1, "F1", 1) == OK && slk_noutrefresh() == OK);
+    struct pollfd ready = { .fd = master, .events = POLLIN };
+    check(poll(&ready, 1, 0) == 0);
+    check(doupdate() == OK);
+    check_terminal_output(master, "H1[   F1   ]");
+    check(slk_clear() == OK);
+    check_terminal_output(master, "HIDE-LABELS");
+    check(slk_restore() == OK);
+    check_terminal_output(master, "SHOW-LABELS");
+    check(slk_touch() == OK && slk_refresh() == OK);
+    check_terminal_output(master, "H1[   F1   ]");
+    check(endwin() == OK);
+    delscreen(hardware);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static char captured[32];
 static unsigned int received;
 
@@ -1473,6 +1539,7 @@ static void check_screen_inheritance(void) {
 
 void _start(void) {
     check_multiple_screens();
+    check_soft_labels();
     check(curscr == NULL);
     check_key_names();
     check(def_prog_mode() == ERR && def_shell_mode() == ERR && savetty() == ERR);

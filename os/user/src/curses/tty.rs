@@ -28,6 +28,7 @@ mod pad;
 mod read;
 mod rendition;
 mod session;
+mod slk;
 mod storage;
 mod termattrs;
 mod wide;
@@ -46,6 +47,7 @@ pub use pad::*;
 pub use read::*;
 pub use rendition::*;
 pub use session::*;
+pub use slk::*;
 pub use storage::*;
 pub use termattrs::*;
 pub use wide::*;
@@ -210,6 +212,7 @@ pub struct Screen {
     input_tty: bool,
     line_chars: border::LineChars,
     colors: Option<color::ColorState>,
+    labels: Option<slk::Labels>,
     key_map: Option<KeyMap>,
     grid: Grid,
     area: Grid,
@@ -299,6 +302,9 @@ impl Screen {
                 }
             }
             self.clear = true;
+            if let Some(labels) = &mut self.labels {
+                labels.resume();
+            }
             self.active = true;
         }
         Ok(())
@@ -343,6 +349,9 @@ impl Screen {
         }
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let visible = unsafe { cells_mut(current.cells, current.grid) };
+        if let Some(row) = self.labels.as_ref().and_then(slk::Labels::forced_row) {
+            visible[self.grid.row_range(row)].fill(u32::MAX);
+        }
         let mut physical_cursor = (current.grid.row, current.grid.col);
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
@@ -421,11 +430,17 @@ impl Screen {
                 output.optional(&self.terminal, b"op", 1)?;
             }
         }
+        if let Some(labels) = &self.labels {
+            labels.emit(&mut self.terminal, &mut output)?;
+        }
         if let Some(cursor) = self.cursor {
             output.cursor(&mut self.terminal, cursor, &mut sequence)?;
             physical_cursor = cursor;
         }
         output.flush()?;
+        if let Some(labels) = &mut self.labels {
+            labels.mark_emitted();
+        }
         if let Some(before) = before.filter(|_| output.preserves_byte_count && (repaint || confirmed)) {
             // Curses normally emits printable cells and escape sequences.
             // Output processing and any other write invalidate byte equality.

@@ -5,7 +5,7 @@ use core::{ffi::{c_char, CStr}, mem::size_of, ptr};
 use crate::ffi::{fflush, fileno, File};
 
 use super::{
-    allocate_cells, border, color, curscr, free, malloc, screen, stdscr, tcgetattr, tcgetwinsize,
+    allocate_cells, border, color, curscr, free, malloc, screen, slk, stdscr, tcgetattr, tcgetwinsize,
     Grid, Input, Placement, Screen, Terminal, Termios, Window, COLS, ECHO, ECHONL, ICANON, LINES,
     OK, SCREEN, VMIN, VTIME,
 };
@@ -20,6 +20,15 @@ struct Ripoff {
 }
 
 static mut RIPOFFS: [Option<Ripoff>; 5] = [None; 5];
+
+fn physical_line(screen: *mut Screen, row: usize, cols: usize) -> *mut Window {
+    let line = Grid::new(1, cols).unwrap();
+    let window = Window::allocate(line, Placement::Window(row, 0), screen);
+    if let Some(win) = unsafe { window.as_mut() } {
+        win.physical = true;
+    }
+    window
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn ripoffline(line: i32, init: Option<LineInit>) -> i32 {
@@ -73,10 +82,13 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     let rows = dimension(size.map(|size| size.ws_row), b"lines", 24);
     let cols = dimension(size.map(|size| size.ws_col), b"cols", 80);
     let grid = Grid::new(rows, cols)?;
+    let label_format = unsafe { slk::pending_format() };
+    let labels = label_format.and_then(|_| slk::Labels::hardware(&terminal));
+    let label_rows = usize::from(label_format.is_some() && labels.is_none() && rows > 1);
     let reservations = unsafe { RIPOFFS };
-    let count = reservations.iter().flatten().count().min(rows - 1);
+    let count = reservations.iter().flatten().count().min(5 - label_rows).min(rows - label_rows - 1);
     let top = reservations.iter().flatten().take(count).filter(|entry| entry.top).count();
-    let area = Grid::new(rows - count, cols)?;
+    let area = Grid::new(rows - count - label_rows, cols)?;
 
     let mut program = shell;
     program.c_lflag &= !(ICANON | ECHO | ECHONL);
@@ -88,7 +100,7 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     unsafe {
         address.write(Screen {
             key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
-            terminal, input_fd, input_tty, colors: None, grid, area, top, pending: allocate_cells(grid),
+            terminal, input_fd, input_tty, colors: None, labels, grid, area, top, pending: allocate_cells(grid),
             visible: ptr::null_mut(), standard: ptr::null_mut(), windows: ptr::null_mut(),
             cursor: Some((0, 0)), cursor_visibility: None, shell, program, saved: None, applied: shell,
             active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
@@ -96,6 +108,14 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
         });
         (*address).standard = Window::allocate(area, Placement::Window(0, 0), address);
         (*address).visible = Window::allocate(grid, Placement::Window(0, 0), address);
+        if let Some(format) = label_format.filter(|_| label_rows != 0) {
+            let window = physical_line(address, rows - 1, cols);
+            if window.is_null() {
+                delscreen(address);
+                return None;
+            }
+            (*address).labels = Some(slk::Labels::line(window, format));
+        }
         if (*address).pending.is_null() || (*address).standard.is_null() || (*address).visible.is_null()
             || (*address).resume().is_err()
         {
@@ -105,8 +125,9 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
         (*(*address).visible).physical = true;
         select(address);
         RIPOFFS = [None; 5];
+        slk::clear_format();
     }
-    let (mut front, mut back) = (0, rows);
+    let (mut front, mut back) = (0, rows - label_rows);
     for (index, entry) in reservations.into_iter().flatten().enumerate() {
         let window = if index < count {
             let row = if entry.top {
@@ -117,12 +138,7 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
                 back -= 1;
                 back
             };
-            let line = Grid::new(1, cols).unwrap();
-            let window = Window::allocate(line, Placement::Window(row, 0), address);
-            if let Some(win) = unsafe { window.as_mut() } {
-                win.physical = true;
-            }
-            window
+            physical_line(address, row, cols)
         } else {
             ptr::null_mut()
         };

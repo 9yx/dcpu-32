@@ -77,6 +77,18 @@ def create_archive(path):
     prefix = header + names + flags
     prefix += bytes(len(prefix) % 2)
     legacy = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
+    label_names = b"v-label|Terminal with software-programmable labels\0"
+    label_offsets = offsets.copy()
+    label_strings = strings.copy()
+    for index, value in {147: b"H%p1%d[%p2%s]", 156: b"SHOW-LABELS", 157: b"HIDE-LABELS"}.items():
+        label_offsets[index] = len(label_strings)
+        label_strings.extend(value + b"\0")
+    label_numbers = numbers.copy()
+    label_numbers[8:11] = [8, 1, 8]
+    label_header = struct.pack("<6h", 0o432, len(label_names), len(flags), len(label_numbers), len(label_offsets), len(label_strings))
+    hardware_labels = label_header + label_names + flags
+    hardware_labels += bytes(len(hardware_labels) % 2)
+    hardware_labels += struct.pack(f"<{len(label_numbers) + len(label_offsets)}h", *label_numbers, *label_offsets) + label_strings
     offsets[1] = offsets[129] = offsets[130] = -1
     region_only = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     offsets[5] = len(strings)
@@ -97,7 +109,7 @@ def create_archive(path):
             entry = tarfile.TarInfo(folder)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
-        for file, data in [("v/vt510-test", legacy), ("v/v-region", region_only),
+        for file, data in [("v/vt510-test", legacy), ("v/v-label", hardware_labels), ("v/v-region", region_only),
                            ("v/v-invalid", invalid), ("74/term-wide", wide)]:
             entry = tarfile.TarInfo(f"{directory}/{file}")
             entry.size, entry.mode = len(data), 0o644
