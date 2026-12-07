@@ -108,7 +108,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         signal_prompt: false,
         running_trap: false,
         history,
-        vi_saved: super::Vec::new(),
+        vi_saved: crate::shell::vi::Saved::default(),
         vi_search: crate::shell::vi::search::Search::new(),
         skip_history: false,
         aliases,

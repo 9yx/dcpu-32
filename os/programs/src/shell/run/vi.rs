@@ -1,7 +1,7 @@
 //! Read and display an edited command line using the guest terminal API.
 
 use super::{lookup_pattern_locale, Shell, Vec};
-use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Line}}};
+use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Line, Saved}}};
 use dcpu32_user::{
     encoding::conversion::LocaleCodeset, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
     termios::{Termios, ECHO, ECHONL, ICANON, IEXTEN, ISIG, IXON, TCSANOW, VEOF, VERASE, VKILL, VLNEXT, VMIN, VTIME, VWERASE, VEOL},
@@ -243,7 +243,7 @@ impl Shell<'_> {
     ) -> Result<Option<Vec<u8>>, u32> {
         let delimiter = [direction.delimiter()];
         let mut screen = Screen { prompt: &delimiter, start: 0 };
-        let mut saved = Vec::new();
+        let mut saved = Saved::default();
         let mut query = Line::new(multibyte, &mut saved);
         let mut quoted = false;
         write_all(2, b"\n")?;

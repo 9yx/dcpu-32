@@ -15,6 +15,26 @@ enum Mode {
     Command,
 }
 
+#[derive(Clone, Copy)]
+enum Pending {
+    Operator(u8, usize),
+    Argument { command: u8, count: usize, operator: Option<u8> },
+}
+
+#[derive(Clone, Copy)]
+struct Find {
+    bytes: [u8; 4],
+    len: usize,
+    forward: bool,
+    till: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Saved {
+    yank: Vec<u8>,
+    find: Option<Find>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Redraw,
@@ -32,16 +52,16 @@ pub(super) struct Line<'a> {
     pub(super) cursor: usize,
     pub(super) multibyte: bool,
     mode: Mode,
-    pending: Option<(u8, usize)>,
+    pending: Option<Pending>,
     count: Option<usize>,
-    saved: &'a mut Vec<u8>,
+    saved: &'a mut Saved,
     undo: Option<(Vec<u8>, usize)>,
     original: Vec<u8>,
     pub(super) modified: bool,
 }
 
 impl<'a> Line<'a> {
-    pub(super) fn new(multibyte: bool, saved: &'a mut Vec<u8>) -> Self {
+    pub(super) fn new(multibyte: bool, saved: &'a mut Saved) -> Self {
         Self {
             text: Vec::new(), cursor: 0, multibyte, mode: Mode::Insert, pending: None,
             count: None, saved, undo: Some((Vec::new(), 0)), original: Vec::new(), modified: false,
@@ -123,21 +143,24 @@ impl<'a> Line<'a> {
             }
             return self.insert(key);
         }
-        if let Some((b'r', count)) = self.pending.take_if(|(op, _)| *op == b'r') {
-            if self.text.is_empty() || key == b"\x1b" || key.contains(&0) {
+        if let Some(Pending::Argument { command, count, operator }) = self.pending {
+            self.pending = None;
+            if key.is_empty() || key.len() > 4 || key == b"\x1b" || key.contains(&0) {
                 return Ok(Action::Alert);
             }
-            let mut end = self.cursor;
-            let mut replaced = 0;
-            while replaced < count && end < self.text.len() {
-                end = self.next(end);
-                replaced += 1;
+            if command == b'r' {
+                return self.replace_character(key, count);
             }
-            self.checkpoint()?;
-            replace(&mut self.text, self.cursor..end, key, replaced)?;
-            self.cursor += (replaced - 1) * key.len();
-            self.modified = true;
-            return Ok(Action::Redraw);
+            let mut bytes = [0; 4];
+            bytes[..key.len()].copy_from_slice(key);
+            let find = Find {
+                bytes,
+                len: key.len(),
+                forward: command.is_ascii_lowercase(),
+                till: matches!(command, b't' | b'T'),
+            };
+            self.saved.find = Some(find);
+            return self.find(find, count, operator);
         }
         let [key] = key else {
             self.pending = None;
@@ -150,21 +173,26 @@ impl<'a> Line<'a> {
             return Ok(Action::Redraw);
         }
         let count = self.count.take();
-        let times = count.unwrap_or(1);
-        if let Some((op, previous)) = self.pending.take() {
-            let range = if key == op {
-                0..self.text.len()
-            } else if let Some(end) = self.motion(key, previous.saturating_mul(times)) {
-                let end = if matches!(key, b'$' | b'e' | b'E') && end >= self.cursor {
-                    self.next(end)
-                } else {
-                    end
-                };
-                self.cursor.min(end)..self.cursor.max(end)
-            } else {
-                return Ok(Action::Alert);
-            };
-            return self.operate(op, range);
+        let (operator, prefix_count) = match self.pending.take() {
+            Some(Pending::Operator(op, count)) => (Some(op), count),
+            _ => (None, 1),
+        };
+        let times = prefix_count.saturating_mul(count.unwrap_or(1));
+        if matches!(key, b'f' | b'F' | b't' | b'T') {
+            self.pending = Some(Pending::Argument { command: key, count: times, operator });
+            return Ok(Action::Redraw);
+        }
+        if matches!(key, b';' | b',') {
+            let Some(mut find) = self.saved.find else { return Ok(Action::Alert) };
+            find.forward ^= key == b',';
+            return self.find(find, times, operator);
+        }
+        if let Some(op) = operator {
+            if key == op {
+                return self.operate(op, 0..self.text.len());
+            }
+            let Some(end) = self.motion(key, times) else { return Ok(Action::Alert) };
+            return self.operate_motion(op, end, matches!(key, b'$' | b'e' | b'E') && end >= self.cursor);
         }
         match key {
             b'\x1b' | b'\x0c' => (),
@@ -178,7 +206,8 @@ impl<'a> Line<'a> {
                 replace(&mut self.text, 0..0, b"#", 1)?;
                 return Ok(Action::Accept);
             }
-            b'd' | b'c' | b'y' | b'r' => self.pending = Some((key, times)),
+            b'd' | b'c' | b'y' => self.pending = Some(Pending::Operator(key, times)),
+            b'r' => self.pending = Some(Pending::Argument { command: key, count: times, operator: None }),
             b'C' | b'D' | b'Y' => {
                 return self.operate(key.to_ascii_lowercase(), self.cursor..self.text.len());
             }
@@ -200,11 +229,11 @@ impl<'a> Line<'a> {
                 };
                 self.mode = if key == b'R' { Mode::Replace } else { Mode::Insert };
             }
-            b'p' | b'P' if !self.saved.is_empty() => {
+            b'p' | b'P' if !self.saved.yank.is_empty() => {
                 let start = if key == b'p' { self.next(self.cursor) } else { self.cursor };
                 self.checkpoint()?;
-                replace(&mut self.text, start..start, self.saved, times)?;
-                self.cursor = self.previous(start + self.saved.len() * times);
+                replace(&mut self.text, start..start, &self.saved.yank, times)?;
+                self.cursor = self.previous(start + self.saved.yank.len() * times);
                 self.modified = true;
             }
             b'u' => {
@@ -231,13 +260,60 @@ impl<'a> Line<'a> {
         Ok(Action::Redraw)
     }
 
+    fn replace_character(&mut self, key: &[u8], count: usize) -> Result<Action, u32> {
+        if self.text.is_empty() {
+            return Ok(Action::Alert);
+        }
+        let mut end = self.cursor;
+        let mut replaced = 0;
+        while replaced < count && end < self.text.len() {
+            end = self.next(end);
+            replaced += 1;
+        }
+        self.checkpoint()?;
+        replace(&mut self.text, self.cursor..end, key, replaced)?;
+        self.cursor += (replaced - 1) * key.len();
+        self.modified = true;
+        Ok(Action::Redraw)
+    }
+
+    fn find(&mut self, find: Find, mut count: usize, operator: Option<u8>) -> Result<Action, u32> {
+        let mut at = self.cursor;
+        loop {
+            let next = if find.forward { self.next(at) } else { self.previous(at) };
+            if at == next || next == self.text.len() {
+                return Ok(Action::Alert);
+            }
+            at = next;
+            if self.text[at..self.next(at)] == find.bytes[..find.len] {
+                count -= 1;
+                if count == 0 {
+                    break;
+                }
+            }
+        }
+        if find.till {
+            at = if find.forward { self.previous(at) } else { self.next(at) };
+        }
+        if let Some(op) = operator {
+            return self.operate_motion(op, at, find.forward);
+        }
+        self.cursor = at;
+        Ok(Action::Redraw)
+    }
+
+    fn operate_motion(&mut self, op: u8, end: usize, inclusive: bool) -> Result<Action, u32> {
+        let end = if inclusive { self.next(end) } else { end };
+        self.operate(op, self.cursor.min(end)..self.cursor.max(end))
+    }
+
     fn operate(&mut self, op: u8, span: Range<usize>) -> Result<Action, u32> {
         if span.is_empty() && op != b'c' {
             return Ok(Action::Alert);
         }
         if op == b'd' || op == b'y' {
             let selection = copy(&self.text[span.clone()])?;
-            *self.saved = selection;
+            self.saved.yank = selection;
         }
         if op != b'y' {
             self.checkpoint()?;
@@ -383,7 +459,7 @@ mod tests {
 
     #[test]
     fn composed_edit_keeps_multibyte_character_boundaries() {
-        let mut saved = Vec::new();
+        let mut saved = Saved::default();
         let mut line = Line::new(true, &mut saved);
         input(&mut line, &[b"a", "中".as_bytes(), "é".as_bytes(), b"\x1b", b"h", b"x"]);
         assert_eq!(line.text, "aé".as_bytes());
@@ -394,7 +470,7 @@ mod tests {
 
     #[test]
     fn operator_counts_and_history_copy_use_the_same_edit_buffer() {
-        let mut saved = Vec::new();
+        let mut saved = Saved::default();
         let mut line = Line::new(false, &mut saved);
         input(&mut line, &[b"\x1b", b"k"]);
         line.load(b"one two three").unwrap();
@@ -404,5 +480,48 @@ mod tests {
         assert_eq!(line.text, b"one two three");
         input(&mut line, &[b"U"]);
         assert_eq!(line.text, b"one two three");
+    }
+
+    #[test]
+    fn find_repeat_uses_the_new_count_and_keeps_its_original_direction() {
+        let mut saved = Saved::default();
+        {
+            let mut line = Line::new(false, &mut saved);
+            line.load(b"a,b,c,d,e").unwrap();
+            input(&mut line, &[b"\x1b", b"2", b"f", b","]);
+            assert_eq!(line.cursor, 3);
+            input(&mut line, &[b";"]);
+            assert_eq!(line.cursor, 5);
+            input(&mut line, &[b","]);
+            assert_eq!(line.cursor, 3);
+            input(&mut line, &[b"2", b";"]);
+            assert_eq!(line.cursor, 7);
+        }
+        let mut line = Line::new(false, &mut saved);
+        line.load(b"a,b").unwrap();
+        input(&mut line, &[b"\x1b", b";"]);
+        assert_eq!(line.cursor, 1);
+        assert_eq!(line.key(b";"), Ok(Action::Alert));
+        assert_eq!(line.cursor, 1);
+    }
+
+    #[test]
+    fn find_motions_share_character_boundaries_with_operators() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(true, &mut saved);
+        line.load("aé中éz".as_bytes()).unwrap();
+        input(&mut line, &[b"\x1b", b"d", b"2", b"f", "é".as_bytes()]);
+        assert_eq!(line.text, b"z");
+        input(&mut line, &[b"u"]);
+        assert_eq!(line.text, "aé中éz".as_bytes());
+        input(&mut line, &[b"d", b"t", "é".as_bytes()]);
+        assert_eq!(line.text, "é中éz".as_bytes());
+        input(&mut line, &[b"$", b"y", b"F", "中".as_bytes()]);
+        assert_eq!(line.saved.yank, "中é".as_bytes());
+        input(&mut line, &[b"T", "中".as_bytes()]);
+        assert_eq!(&line.text[line.cursor..], "éz".as_bytes());
+        input(&mut line, &[b"d", b"F"]);
+        assert_eq!(line.key(b"x"), Ok(Action::Alert));
+        assert_eq!(&line.text[line.cursor..], "éz".as_bytes());
     }
 }

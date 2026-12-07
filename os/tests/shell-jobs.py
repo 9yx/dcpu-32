@@ -210,6 +210,20 @@ def vi_history_search(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_character_find(master):
+    examples = (
+        (b"printf '%s\\n' vi-pick-A-B-C\x1b02f-;,r_\n", b"vi-pick_A-B-C"),
+        (b"printf '%s\\n' vi-cut:discard:keep\x1b0f:ldf:\n", b"vi-cut:keep"),
+        (b"printf '%s\\n' vi-till:abc\x1bT:x\n", b"vi-till:bc"),
+    )
+    for keys, expected in examples:
+        os.write(master, keys)
+        receive(master, lambda data: b"\r\n" + expected + b"\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' vi-find-miss\x1b0dfZ\n")
+    missed = receive(master, lambda data: b"\r\nvi-find-miss\r\n" in data and data.endswith(b"$ "))
+    assert b"\x07" in missed, missed
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -241,6 +255,7 @@ def vi_editing(master):
     receive(master, lambda data: b"resumed with saved tty modes\r\n" in data and data.endswith(b"$ "))
 
     vi_history_search(master)
+    vi_character_find(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))
