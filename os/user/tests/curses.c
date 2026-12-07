@@ -1009,6 +1009,39 @@ static void check_window_movement(void) {
     check(delwin(part) == OK && delwin(pad) == OK);
 }
 
+static void check_string_insertion(void) {
+    WINDOW *window = newwin(2, 12, 0, 0);
+    check(window != NULL && waddstr(window, "abcdef") == OK);
+    check(mvwinsnstr(window, 0, 2, "PQ", 0) == OK);
+    check(getcury(window) == 0 && getcurx(window) == 2);
+    check(mvwins_nwstr(window, 0, 4, L"xyz", 2) == OK);
+    check(wins_nwstr(window, L"no", 0) == OK);
+    check(mvwins_wstr(window, 0, 10, L"123") == OK && getcurx(window) == 10);
+    char row[13];
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 12) == 12);
+    check(strcmp(row, "abPQxycdef12") == 0);
+    check(wmove(window, 1, 0) == OK && winnstr(window, row, 12) == 12);
+    check(strcmp(row, "            ") == 0);
+    check(mvwinsnstr(window, 0, 12, "invalid", 1) == ERR);
+
+    check(werase(window) == OK && waddstr(window, "abcdef") == OK);
+    check(wmove(window, 1, 0) == OK && waddstr(window, "uvwxyz") == OK);
+    check(mvwinsstr(window, 0, 2, "X\bY\rZ\t!\nK") == OK);
+    check(getcury(window) == 0 && getcurx(window) == 2);
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 12) == 12);
+    check(strcmp(row, "Z       !   ") == 0);
+    check(wmove(window, 1, 0) == OK && winnstr(window, row, 12) == 12);
+    check(strcmp(row, "Kuvwxyz     ") == 0);
+
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    const char prefix[] = { (char)0xc3 };
+    check(winsnstr(window, prefix, sizeof(prefix)) == OK && winch(window) == 'K');
+    check(winsstr(window, "\xff") == ERR && winch(window) == 'K');
+    check(wins_wstr(window, L"\u0301") == ERR && winch(window) == 'K');
+    check(setlocale(LC_CTYPE, "C") != NULL);
+    check(delwin(window) == OK);
+}
+
 static void check_window_editing(void) {
     WINDOW *parent = newwin(4, 8, 8, 60);
     check(parent != NULL);
@@ -1731,6 +1764,7 @@ void _start(void) {
     check_window_duplicate();
     check_window_movement();
     check_window_editing();
+    check_string_insertion();
     check_window_extraction();
     check_window_cell_arrays();
     check_window_rendition();

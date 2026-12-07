@@ -198,6 +198,8 @@ int wdelch(WINDOW *window);
 int mvwdelch(WINDOW *window, int row, int col);
 int winsch(WINDOW *window, chtype cell);
 int mvwinsch(WINDOW *window, int row, int col, chtype cell);
+int winsnstr(WINDOW *window, const char *text, int count);
+int mvwinsnstr(WINDOW *window, int row, int col, const char *text, int count);
 int winsdelln(WINDOW *window, int lines);
 int wdeleteln(WINDOW *window);
 int winsertln(WINDOW *window);
@@ -350,6 +352,8 @@ int wadd_wchnstr(WINDOW *window, const cchar_t *cells, int count);
 int mvwadd_wchnstr(WINDOW *window, int row, int col, const cchar_t *cells, int count);
 int wins_wch(WINDOW *window, const cchar_t *cell);
 int mvwins_wch(WINDOW *window, int row, int col, const cchar_t *cell);
+int wins_nwstr(WINDOW *window, const wchar_t *text, int count);
+int mvwins_nwstr(WINDOW *window, int row, int col, const wchar_t *text, int count);
 int waddnwstr(WINDOW *window, const wchar_t *text, int count);
 int win_wch(WINDOW *window, cchar_t *cell);
 int wget_wch(WINDOW *window, wint_t *key);
@@ -393,6 +397,18 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define mvinsch(row, col, cell) mvwinsch(stdscr, (row), (col), (cell))
 #define ins_wch(cell) wins_wch(stdscr, (cell))
 #define mvins_wch(row, col, cell) mvwins_wch(stdscr, (row), (col), (cell))
+#define winsstr(win, text) winsnstr((win), (text), -1)
+#define mvwinsstr(win, row, col, text) mvwinsnstr((win), (row), (col), (text), -1)
+#define insnstr(text, count) winsnstr(stdscr, (text), (count))
+#define insstr(text) winsstr(stdscr, (text))
+#define mvinsnstr(row, col, text, count) mvwinsnstr(stdscr, (row), (col), (text), (count))
+#define mvinsstr(row, col, text) mvwinsstr(stdscr, (row), (col), (text))
+#define wins_wstr(win, text) wins_nwstr((win), (text), -1)
+#define mvwins_wstr(win, row, col, text) mvwins_nwstr((win), (row), (col), (text), -1)
+#define ins_nwstr(text, count) wins_nwstr(stdscr, (text), (count))
+#define ins_wstr(text) wins_wstr(stdscr, (text))
+#define mvins_nwstr(row, col, text, count) mvwins_nwstr(stdscr, (row), (col), (text), (count))
+#define mvins_wstr(row, col, text) mvwins_wstr(stdscr, (row), (col), (text))
 #define insdelln(lines) winsdelln(stdscr, (lines))
 #define deleteln() wdeleteln(stdscr)
 #define insertln() winsertln(stdscr)

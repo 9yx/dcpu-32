@@ -262,17 +262,51 @@ impl Grid {
     }
 
     pub fn insert_cell(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
+        let cursor = (self.row, self.col);
+        let ok = self.insert_and_advance(cells, cell, dirty);
+        (self.row, self.col) = cursor;
+        ok
+    }
+
+    pub fn insert_text(
+        &mut self, cells: &mut [u32], dirty: &mut Range<usize>, mut next: impl FnMut() -> Result<Option<u32>, ()>,
+    ) -> bool {
+        let cursor = (self.row, self.col);
+        let ok = loop {
+            if self.col == self.cols {
+                break true;
+            }
+            match next() {
+                Ok(Some(cell)) => {
+                    if !self.insert_and_advance(cells, cell, dirty) {
+                        break false;
+                    }
+                }
+                Ok(None) => break true,
+                Err(()) => break false,
+            }
+        };
+        (self.row, self.col) = cursor;
+        ok
+    }
+
+    fn insert_and_advance(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
         let byte = cell as u8;
         let attributes = cell & !0xff;
         let blanks = [attributes | BLANK; 8];
         let caret = [attributes | u32::from(b'^'), attributes | u32::from(byte ^ 0x40)];
         let insert = match byte {
-            8 | b'\r' => return true,
+            8 => {
+                self.col = self.col.saturating_sub(1);
+                return true;
+            }
+            b'\r' => {
+                self.col = 0;
+                return true;
+            }
             b'\n' => {
-                let cursor = (self.row, self.col);
-                let ok = self.put(cells, cell, dirty);
-                (self.row, self.col) = cursor;
-                return ok;
+                self.clear_from_cursor(cells, false, dirty);
+                return self.advance_line(cells, dirty);
             }
             b'\t' => &blanks[..8 - self.col % 8],
             b' '..=b'~' => core::slice::from_ref(&cell),
@@ -286,6 +320,7 @@ impl Grid {
         for (target, cell) in cells[start..start + count].iter_mut().zip(insert) {
             *target = self.render(*cell);
         }
+        self.col += count;
         mark_dirty(dirty, self.row..self.row + 1);
         true
     }
