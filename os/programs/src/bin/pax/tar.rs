@@ -94,7 +94,7 @@ impl<'a> Reader<'a> {
             if matches!(flag, b'x' | b'g') {
                 let size = octal(&block[124..136])?;
                 self.has_extended = true;
-                // All supported override fields fit well within the guest path limits.
+                // Bound the extended header independently of filesystem pathname lengths.
                 let length = usize::try_from(size).map_err(|_| EOVERFLOW)?;
                 if length > EXTENDED_LIMIT {
                     return Err(EOVERFLOW);

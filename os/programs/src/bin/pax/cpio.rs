@@ -53,7 +53,8 @@ impl Reader {
         let mode = number(18, 24)? as u32;
         let size = number(65, 76)?;
         let name_size = number(59, 65)? as usize;
-        if !(2..=PATH_MAX).contains(&name_size) {
+        // The six-octal-digit field bounds this allocation independently of PATH_MAX.
+        if name_size < 2 {
             return Err(EOVERFLOW);
         }
         let mut name = vec![0; name_size];

@@ -9,6 +9,49 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 emulator, direct, ninep, binaries = sys.argv[1:]
+deep_script = b"d=" + b"d" * 220 + br"""
+set -e
+descend() {
+    for level in 1 2 3 4 5; do
+        cd "$d" || return
+    done
+}
+check_files() (
+    cd "$1"
+    descend
+    cmp value /payload
+    cmp sym /payload
+    test -h sym
+    test value -ef alias
+)
+cd /tmp
+mkdir source copied
+(
+    cd source
+    for level in 1 2 3 4 5; do
+        mkdir "$d"
+        cd "$d"
+    done
+    cat /payload >value
+    ln value alias
+    ln -s value sym
+)
+for format in pax cpio; do
+    (cd source && pax -tw -x "$format" -f "../$format.tar" .)
+    (cd copied && pax -r -f "../$format.tar")
+    check_files copied
+    rm -R copied
+    mkdir copied
+done
+(cd source && pax -rw . ../copied)
+check_files copied
+rm -R copied
+mkdir copied
+(cd source && pax -rwl . ../copied)
+check_files copied
+test "$(cd source && descend && ls -di value)" = "$(cd copied && descend && ls -di value)"
+printf 'deep pax passed\n'
+"""
 script = b"""set -e
 pax -f /input.tar tree >/tmp/selected
 cmp /selected /tmp/selected
@@ -878,6 +921,7 @@ with TemporaryDirectory() as directory:
         for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln", "head", "mkfifo", "ls"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
+            "deep-checks": deep_script,
             "checks": script,
             "extended-checks": extended_script,
             "cpio-checks": cpio_script,
@@ -1056,6 +1100,8 @@ with TemporaryDirectory() as directory:
         return result.stdout
 
     for image in direct, ninep:
+        deep = run(image, "deep-checks")
+        assert deep == b"$ sh /deep-checks\ndeep pax passed\n$ exit\nconsole: stopped\n", (image, deep)
         links = run(image, "special-link-checks")
         for fmt in (b"ustar", b"pax", b"cpio"):
             _, marker, remainder = links.partition(b"FORMAT " + fmt + b"\n")

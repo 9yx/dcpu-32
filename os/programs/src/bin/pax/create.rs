@@ -7,12 +7,12 @@ use super::{
     tar,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
-use dcpu32_programs::io::diagnostic;
+use dcpu32_programs::{io::diagnostic, path::with_path_at};
 use dcpu32_user::{
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, EINVAL, ELOOP, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
+    AT_SYMLINK_NOFOLLOW, EINVAL, ELOOP, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
     O_NONBLOCK, O_RDONLY, PATH_MAX, current_umask,
     dirent::DirEntry,
-    fchmod, fstat, fsync, futimens, lstat, open, read_dir, readlink, realpath, rename, stat,
+    fchmod, fstat, fstatat, fsync, futimens, lstat, open, openat, read_dir, readlinkat, realpath, rename,
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, Timespec},
     temporary::mkstemp,
     unlink, utimensat,
@@ -33,7 +33,7 @@ pub(super) struct Source<'a> {
 impl Source<'_> {
     pub fn open(&self) -> Result<Fd, u32> {
         let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | if self.follow { 0 } else { O_NOFOLLOW };
-        let fd = Fd(open(self.path, flags)?);
+        let fd = Fd(with_path_at(self.path, |dir, name| openat(dir, name, flags, 0))?);
         if identity(&fstat(fd.0)?) != identity(self.info) {
             return Err(EINVAL);
         }
@@ -45,19 +45,16 @@ impl Source<'_> {
     }
 
     fn restore_link_atime(&self) -> Result<(), u32> {
-        let current = lstat(self.path)?;
-        if identity(&current) != identity(self.info) {
-            return Err(EINVAL);
-        }
-        if current.st_atim != self.info.st_atim {
-            utimensat(
-                AT_FDCWD,
-                self.path,
-                Some(self.atime_update()),
-                AT_SYMLINK_NOFOLLOW,
-            )?;
-        }
-        Ok(())
+        with_path_at(self.path, |dir, name| {
+            let current = fstatat(dir, name, AT_SYMLINK_NOFOLLOW)?;
+            if identity(&current) != identity(self.info) {
+                return Err(EINVAL);
+            }
+            if current.st_atim != self.info.st_atim {
+                utimensat(dir, name, Some(self.atime_update()), AT_SYMLINK_NOFOLLOW)?;
+            }
+            Ok(())
+        })
     }
 
     fn atime_update(&self) -> [Timespec; 2] {
@@ -129,7 +126,8 @@ impl<'a> Walker<'a> {
     ) -> Result<(), u32> {
         let root_dev = parents.first().map(|id| id.0);
         let follow = self.options.follow_all || self.options.follow_operand && root_dev.is_none();
-        let info = match if follow { stat(path) } else { lstat(path) } {
+        let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+        let info = match with_path_at(path, |dir, name| fstatat(dir, name, flags)) {
             Ok(info) => info,
             Err(_) => {
                 self.error(path, b"cannot stat source member");
@@ -187,7 +185,7 @@ impl<'a> Walker<'a> {
             }
         } else if member.kind == Kind::Symlink {
             let mut buffer = [0; PATH_MAX];
-            let Ok(length) = readlink(path, &mut buffer) else {
+            let Ok(length) = with_path_at(path, |dir, name| readlinkat(dir, name, &mut buffer)) else {
                 self.error(path, b"cannot read symbolic link");
                 return Ok(());
             };
@@ -212,7 +210,7 @@ impl<'a> Walker<'a> {
         let may_descend = !self.options.one_device || root_dev.is_none_or(|dev| dev == info.st_dev);
         if kind == Kind::Directory && !self.options.directory_only && may_descend {
             let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
-            let Ok(dir) = open(path, flags).map(Fd) else {
+            let Ok(dir) = with_path_at(path, |dir, name| openat(dir, name, flags, 0)).map(Fd) else {
                 self.error(path, b"cannot open source directory");
                 return Ok(());
             };

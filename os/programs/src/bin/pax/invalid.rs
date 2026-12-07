@@ -57,7 +57,7 @@ impl Policy {
             &mut member.name,
             path_encoding,
             max_component,
-            PATH_MAX - 1,
+            usize::MAX,
             naming,
             false,
         )?;
@@ -69,7 +69,7 @@ impl Policy {
                 &mut member.target,
                 target_encoding,
                 max_component,
-                PATH_MAX - 1,
+                usize::MAX,
                 naming,
                 true,
             ),
@@ -159,9 +159,9 @@ impl Policy {
 }
 
 pub(super) fn native_valid(member: &Member, component: usize, symlink: usize) -> bool {
-    valid(&member.name, Encoding::Native, component, PATH_MAX - 1)
+    valid(&member.name, Encoding::Native, component, usize::MAX)
         && match member.kind {
-            Kind::Hardlink => valid(&member.target, Encoding::Native, component, PATH_MAX - 1),
+            Kind::Hardlink => valid(&member.target, Encoding::Native, component, usize::MAX),
             Kind::Symlink => valid(&member.target, Encoding::Native, usize::MAX, symlink),
             _ => true,
         }

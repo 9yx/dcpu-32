@@ -6,7 +6,7 @@ use super::{
     stream::Fd,
 };
 use alloc::{format, vec::Vec};
-use dcpu32_programs::io::{diagnostic, write_all};
+use dcpu32_programs::{io::{diagnostic, write_all}, path::with_path_at};
 use dcpu32_user::{
     AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, EOVERFLOW, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat,
@@ -338,7 +338,9 @@ impl<'a> Extractor<'a> {
 
     fn stage_source_link(&mut self, source: &Source<'_>, dir: i32) -> Result<Vec<u8>, u32> {
         let flags = if source.follow { AT_SYMLINK_FOLLOW } else { 0 };
-        let (temporary, ()) = self.stage(|name| linkat(AT_FDCWD, source.path, dir, name, flags))?;
+        let (temporary, ()) = self.stage(|name| {
+            with_path_at(source.path, |from, base| linkat(from, base, dir, name, flags))
+        })?;
         // Check the inode after linking in case the source name was replaced.
         if !fstatat(dir, &temporary, AT_SYMLINK_NOFOLLOW)
             .is_ok_and(|info| identity(&info) == identity(source.info))
