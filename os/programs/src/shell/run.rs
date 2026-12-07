@@ -24,7 +24,7 @@ use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
-use super::syntax::alias::Aliases;
+use super::syntax::{alias::{Aliases, Expanded}, SourceLines};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -126,6 +126,13 @@ enum InputPass {
 }
 
 impl CommandInput<'_> {
+    fn remaining_bytes(&self) -> usize {
+        match self {
+            Self::Bytes { bytes, .. } => bytes.len(),
+            _ => 0,
+        }
+    }
+
     fn echoes_input(&self) -> bool {
         !matches!(self, Self::Bytes { echo_input: false, .. })
     }
@@ -388,6 +395,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let interactive = force_interactive || prompt;
     let mut shell = Shell {
         variables, status: 0,
+        line_number: None,
         noclobber: short.noclobber,
         noglob: short.noglob,
         noexec: short.noexec && !interactive,
@@ -466,6 +474,7 @@ fn usage() -> i32 {
 struct Shell<'a> {
     variables: Variables<'a>,
     status: u8,
+    line_number: Option<u32>,
     noclobber: bool,
     noglob: bool,
     noexec: bool,
@@ -559,6 +568,7 @@ impl Shell<'_> {
         };
         Expansion {
             status: self.status, last_background: self.last_background,
+            line_number: self.line_number,
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, monitor: self.monitor,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
@@ -639,12 +649,17 @@ impl Shell<'_> {
     }
 
     fn read_commands(&mut self, input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
-        self.read_input(input, prompt, interactive, InputPass::Execute)
+        self.read_input(input, prompt, interactive, InputPass::Execute, 1, None)
     }
 
     #[inline(never)]
-    fn read_input(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool, pass: InputPass) -> Flow {
+    fn read_input(
+        &mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool, pass: InputPass,
+        mut next_line: u32, original_lines: Option<&SourceLines>,
+    ) -> Flow {
+        let source_length = input.remaining_bytes();
         let mut command_line = Vec::new();
+        let mut lines = SourceLines::new(next_line);
         let mut previous_input = Vec::new();
         let mut executed = false;
         'command: loop {
@@ -659,9 +674,11 @@ impl Shell<'_> {
                 foreground::notify(&mut self.jobs);
             }
             command_line.clear();
+            lines.reset(next_line);
             let mut continuing = false;
             loop {
                 let input_start = command_line.len();
+                let source_start = source_length - input.remaining_bytes();
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
                 let mut edited = None;
@@ -759,6 +776,16 @@ impl Shell<'_> {
                     }
                 };
                 drop(input_trace);
+                if let Some(original) = original_lines {
+                    let source_end = source_length - input.remaining_bytes();
+                    let source_data_end = source_end - usize::from(!eof);
+                    if !overflow {
+                        overflow = lines.append(original, source_start..source_data_end, input_start).is_err();
+                    }
+                    next_line = original.number(source_end);
+                } else if !eof {
+                    next_line = next_line.saturating_add(1);
+                }
                 if interactive && self.interrupted() {
                     let _ = write_all(2, b"\n");
                     if !prompt {
@@ -783,16 +810,16 @@ impl Shell<'_> {
                     rejected = true;
                     Err(Error::Limit)
                 } else if validate || matches!(pass, InputPass::Eval { .. }) {
-                    match self.check_command(&command_line, aliases_expanded) {
+                    match self.check_command(&command_line, &lines, aliases_expanded) {
                         Ok(_) if validate => Ok(Flow::Continue),
-                        Ok(line) => self.line(line.as_deref().unwrap_or(&command_line), interactive, true),
+                        Ok(expanded) => self.expanded_line(&command_line, &lines, expanded.as_ref(), interactive),
                         Err(error) => {
                             rejected = true;
                             Err(error)
                         }
                     }
                 } else {
-                    self.line(&command_line, interactive, aliases_expanded)
+                    self.line(&command_line, &lines, interactive, aliases_expanded)
                 };
                 if prompt && !validate && !self.skip_history
                     && matches!(&result, Ok(flow) if *flow != Flow::Empty || (used_editor && !command_line.is_empty()))
@@ -806,11 +833,23 @@ impl Shell<'_> {
                     Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
                         command_line.pop();
+                        if lines.reach(command_line.len(), next_line).is_err() {
+                            if self.parse_error(Error::Limit, interactive) {
+                                return Flow::Exit;
+                            }
+                            continue 'command;
+                        }
                         continuing = true;
                         continue;
                     }
                     Err(Error::Incomplete) if !eof && command_line.try_reserve(1).is_ok() => {
                         command_line.push(b'\n');
+                        if lines.reach(command_line.len(), next_line).is_err() {
+                            if self.parse_error(Error::Limit, interactive) {
+                                return Flow::Exit;
+                            }
+                            continue 'command;
+                        }
                         continuing = true;
                         continue;
                     }
@@ -840,37 +879,36 @@ impl Shell<'_> {
         }
     }
 
-    fn check_command(&self, source: &[u8], aliases_expanded: bool) -> Result<Option<Vec<u8>>, Error> {
-        let line = if aliases_expanded { None } else { self.aliases.expand(source)? };
-        syntax::validate_input(line.as_deref().unwrap_or(source))?;
-        Ok(line)
+    fn check_command(&self, source: &[u8], lines: &SourceLines, aliases_expanded: bool) -> Result<Option<Expanded>, Error> {
+        let expanded = if aliases_expanded { None } else { self.aliases.expand(source, lines)? };
+        syntax::validate_input(expanded.as_ref().map_or(source, |expanded| &expanded.source))?;
+        Ok(expanded)
     }
 
-    fn line(&mut self, line: &[u8], interactive: bool, aliases_expanded: bool) -> Result<Flow, Error> {
-        let expanded = if aliases_expanded { None } else { self.aliases.expand(line)? };
+    fn line(&mut self, line: &[u8], lines: &SourceLines, interactive: bool, aliases_expanded: bool) -> Result<Flow, Error> {
+        let expanded = if aliases_expanded { None } else { self.aliases.expand(line, lines)? };
+        self.expanded_line(line, lines, expanded.as_ref(), interactive)
+    }
+
+    fn expanded_line(&mut self, line: &[u8], lines: &SourceLines, expanded: Option<&Expanded>, interactive: bool) -> Result<Flow, Error> {
+        let (line, lines) = expanded.map_or((line, lines), |expanded| (&expanded.source, &expanded.lines));
         let previous = core::mem::replace(&mut self.aliases_expanded, true);
-        let result = self.parsed_line(expanded.as_deref().unwrap_or(line), interactive);
+        let result = self.parsed_line(line, lines, interactive);
         self.aliases_expanded = previous;
         result
     }
 
-    fn parsed_line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
+    fn parsed_line(&mut self, line: &[u8], lines: &SourceLines, interactive: bool) -> Result<Flow, Error> {
         if !interactive || self.source_depth != 0 || self.function_depth != 0 || self.evaluating {
             foreground::refresh(&mut self.jobs);
         }
-        if syntax::may_have_here_documents(line) {
-            return self.line_with_documents(line, interactive);
-        }
-        if let Some(done) = self.single_line(line, interactive)? {
-            return Ok(done);
-        }
-        self.run_input_list(line, interactive, None)
-    }
-
-    #[inline(never)]
-    fn line_with_documents(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
-        let documents = Documents::new(line);
+        let documents = Documents::with_lines(line, lines);
         let here = Some(documents.root());
+        if !syntax::may_have_here_documents(line) {
+            if let Some(done) = self.single_line(line, interactive, here)? {
+                return Ok(done);
+            }
+        }
         self.run_input_list(line, interactive, here)
     }
 
@@ -885,10 +923,10 @@ impl Shell<'_> {
 
     // Release the preview pipeline before evaluating any selected clauses.
     #[inline(never)]
-    fn single_line(&mut self, line: &[u8], interactive: bool) -> Result<Option<Flow>, Error> {
+    fn single_line(&mut self, line: &[u8], interactive: bool, here: Option<Here<'_>>) -> Result<Option<Flow>, Error> {
         let mut pipeline = Pipeline::empty();
-        match pipeline.load_prefix(line, &mut self.expansion(false, None, None)) {
-            Ok(boundary) if boundary.ends_line(line, None)? => {
+        match pipeline.load_prefix(line, &mut self.expansion(false, None, here)) {
+            Ok(boundary) if boundary.ends_line(line, here)? => {
                 if pipeline.is_empty() {
                     return Ok(Some(Flow::Empty));
                 }
@@ -896,7 +934,7 @@ impl Shell<'_> {
                     pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_pattern_locale)?;
                 }
                 Ok(Some(self.execute_pipeline(&pipeline, &line[..boundary.end], boundary.link == Link::Background,
-                    interactive, None, false)))
+                    interactive, here, false)))
             }
             // Find the execution scope before performing expansion effects.
             Ok(_) | Err(Error::Parameter) => Ok(None),
@@ -1214,9 +1252,13 @@ impl Shell<'_> {
         &mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool,
         here: Option<Here<'_>>, unexpanded: bool,
     ) -> Flow {
+        let previous_line = self.line_number;
+        if !pipeline.is_empty() {
+            self.line_number = pipeline.stage_line(0, line, here).or(previous_line);
+        }
         let inline_compound = pipeline.len() == 1 && !background
             && pipeline.compound(0, line).is_some_and(|source| !Compound::requires_subshell(source));
-        self.with_tested_status(pipeline.is_negated(), |shell| {
+        let flow = self.with_tested_status(pipeline.is_negated(), |shell| {
             shell.status_tested = false;
             let flow = if unexpanded {
                 shell.launch_pipeline(Work::Unexpanded(pipeline), line, background, interactive, here)
@@ -1224,7 +1266,9 @@ impl Shell<'_> {
                 shell.execute(pipeline, line, background, interactive, here)
             };
             shell.finish_pipeline(flow, inline_compound && shell.status_tested)
-        })
+        });
+        self.line_number = previous_line;
+        flow
     }
 
     fn execute(&mut self, pipeline: &Pipeline, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
@@ -1574,7 +1618,7 @@ impl Shell<'_> {
         if args.peek().is_none() {
             let view = self.variables.view();
             let view = temporary.map_or(view, |edits| view.with(edits));
-            return list_variables(view);
+            return list_variables(view, self.line_number);
         }
         let mut short = ShortOptions {
             allexport: self.variables.allexport, noclobber: self.noclobber,
@@ -1921,8 +1965,10 @@ impl Shell<'_> {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
+        let source = pipeline.stage_source(stage, line);
+        self.line_number = pipeline.stage_line(stage, line, here).or(self.line_number);
         if unexpanded {
-            self.expand_child_stage(pipeline.stage_source(stage, line), here);
+            self.expand_child_stage(source, here);
         }
         self.child_stage(pipeline, line, stage, here)
     }
@@ -2029,9 +2075,16 @@ impl Shell<'_> {
     }
 }
 
-fn list_variables(view: super::variables::View<'_>) -> u8 {
+fn list_variables(view: super::variables::View<'_>, line_number: Option<u32>) -> u8 {
+    let mut digits = [0; 10];
     let mut variables = dcpu32_user::allocator::Buffer::new();
-    for entry in view.defined_names() {
+    let line = if let Some(line) = line_number {
+        Some((b"LINENO".as_slice(), super::parameters::decimal(line, &mut digits)))
+    } else {
+        None
+    };
+    let entries = view.defined_names().filter(|&(name, _)| line.is_none() || name != b"LINENO").chain(line);
+    for entry in entries {
         if variables.extend(core::slice::from_ref(&entry)).is_err() {
             diagnostic(b"set", b"", b"cannot allocate variable list");
             return 1;

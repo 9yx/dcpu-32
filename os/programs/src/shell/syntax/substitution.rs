@@ -1,5 +1,5 @@
 //! Command substitution syntax and insertion of captured word bytes.
-use super::{conditional, Error, Output, Fields, Lexer, Vec};
+use super::{conditional, Error, Output, Fields, Lexer, SourceLines, Vec};
 
 pub(super) const MAX_GRAMMAR_DEPTH: u8 = 6;
 
@@ -23,7 +23,12 @@ impl<'line> Lexer<'line, '_, '_> {
             return Err(Error::Parameter);
         }
         let source = self.command_source()?;
-        self.capture_word(source, data, fields, quoted)?;
+        let line_number = self.source_line(source).or(self.expansion.line_number);
+        #[cfg(target_arch = "dcpu32")]
+        let source_lines = self.expansion.here.map(|here| here.source_lines(source)).transpose()?.flatten();
+        #[cfg(not(target_arch = "dcpu32"))]
+        let source_lines = None;
+        self.capture_word(source, line_number, source_lines, data, fields, quoted)?;
         Ok(false)
     }
 
@@ -36,11 +41,14 @@ impl<'line> Lexer<'line, '_, '_> {
         if self.expansion.capture.is_none() {
             return Err(Error::Parameter);
         }
+        let first = self.source_line(&self.line[self.at..]);
+        let line_number = first.or(self.expansion.line_number);
+        let mut lines = first.map(SourceLines::new);
         let mut source = Vec::new();
-        let len = self.backquote_source(Some(&mut Output(&mut source)), quoted)?;
+        let len = self.backquote_source(Some((&mut Output(&mut source), &mut lines)), quoted)?;
         #[cfg(target_arch = "dcpu32")]
         let previous = core::mem::replace(&mut self.expansion.aliases_expanded, false);
-        let result = self.capture_word(&source[..len], data, fields, quoted);
+        let result = self.capture_word(&source[..len], line_number, lines, data, fields, quoted);
         #[cfg(target_arch = "dcpu32")]
         {
             self.expansion.aliases_expanded = previous;
@@ -50,7 +58,9 @@ impl<'line> Lexer<'line, '_, '_> {
 
     // The opening backquote has been consumed. Decode only the backslashes
     // that belong to this layer before the child parses the resulting script.
-    pub(super) fn backquote_source(&mut self, mut output: Option<&mut Output<'_>>, quoted: bool) -> Result<usize, Error> {
+    pub(super) fn backquote_source(
+        &mut self, mut output: Option<(&mut Output<'_>, &mut Option<SourceLines>)>, quoted: bool,
+    ) -> Result<usize, Error> {
         if self.expansion.wordexp.is_some_and(|mode| mode.no_command) {
             return Err(Error::CommandSubstitution);
         }
@@ -59,6 +69,7 @@ impl<'line> Lexer<'line, '_, '_> {
         }
         let mut used = 0;
         while let Some(mut byte) = self.peek() {
+            let start = self.at;
             self.at += 1;
             match byte {
                 0 => return Err(Error::Syntax),
@@ -76,20 +87,40 @@ impl<'line> Lexer<'line, '_, '_> {
                 }
                 _ => (),
             }
-            if let Some(buffer) = output.as_mut() {
+            if let Some((buffer, lines)) = output.as_mut() {
+                if let Some(lines) = lines.as_mut() {
+                    if let Some(number) = self.source_line(&self.line[start..]) {
+                        lines.reach(used, number)?;
+                    }
+                }
                 Self::push(buffer, &mut used, byte)?;
             }
         }
         Err(Error::Incomplete)
     }
 
+    fn source_line(&self, source: &[u8]) -> Option<u32> {
+        #[cfg(target_arch = "dcpu32")]
+        {
+            self.expansion.here.and_then(|here| here.line_number(source, 0))
+        }
+        #[cfg(not(target_arch = "dcpu32"))]
+        {
+            let _ = source;
+            None
+        }
+    }
+
     #[inline(never)]
-    fn capture_word(&mut self, source: &[u8], data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool) -> Result<(), Error> {
+    fn capture_word(
+        &mut self, source: &[u8], line_number: Option<u32>, source_lines: Option<SourceLines>,
+        data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool,
+    ) -> Result<(), Error> {
         if self.expansion.checking {
             return Self::push(data, &mut self.used, b'1');
         }
         let mut output = Vec::new();
-        let (len, status) = self.expansion.capture(source, &mut Output(&mut output))?;
+        let (len, status) = self.expansion.capture(source, line_number, source_lines, &mut Output(&mut output))?;
         self.expansion.capture_status = Some(status);
         let split = !quoted && fields.arguments.is_some();
         Self::value(data, &mut self.used, fields, &output[..len], self.expansion.ifs(split))

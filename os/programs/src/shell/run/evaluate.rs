@@ -22,7 +22,7 @@ impl Shell<'_> {
         let previous = core::mem::replace(&mut self.evaluating, true);
         self.execution_depth += 1;
         let input = CommandInput::Bytes { bytes: source.iter(), echo_input: true, aliases_expanded: false };
-        let flow = self.read_input(input, false, interactive, InputPass::Eval { fatal });
+        let flow = self.read_input(input, false, interactive, InputPass::Eval { fatal }, 1, None);
         self.execution_depth -= 1;
         self.evaluating = previous;
         if flow == Flow::Empty {

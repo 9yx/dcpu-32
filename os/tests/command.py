@@ -663,7 +663,7 @@ exit 0
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
         # The long command fixture also runs through the archive server over 9P.
-        result = run([emulator, "run", image, "2600000000", "--ram-mib", "32",
+        result = run([emulator, "run", image, "3200000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=120)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

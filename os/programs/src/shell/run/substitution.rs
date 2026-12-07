@@ -2,7 +2,7 @@
 use core::sync::atomic::Ordering;
 use dcpu32_user::{close, dup2, exit, fork, pipe, read, waitpid, EINTR};
 use dcpu32_user::signal::{sigaction, SigAction, SIGINT};
-use super::{syntax::Output, traps, Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
+use super::{syntax::Output, traps, CommandInput, Error, InputPass, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
 use crate::{io::diagnostic, shell::{jobs, parameters::{CaptureContext, CommandCapture}}};
 
 impl CommandCapture for Jobs {
@@ -75,6 +75,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
             exit(2);
         }),
         status: context.status,
+        line_number: context.line_number,
         noclobber: context.noclobber,
         noglob: context.noglob,
         noexec: false,
@@ -114,7 +115,8 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         aliases,
         aliases_expanded: false,
     };
-    shell.script(source, false, false, aliases_expanded);
+    let input = CommandInput::Bytes { bytes: source.iter(), echo_input: false, aliases_expanded };
+    shell.read_input(input, false, false, InputPass::Execute, context.line_number.unwrap_or(1), context.source_lines.as_ref());
     shell.run_exit_trap();
     exit(i32::from(shell.status))
 }

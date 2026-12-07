@@ -25,7 +25,9 @@ impl Lexer<'_, '_, '_> {
         let start = self.used;
         self.arithmetic_body(Some(data), depth + 1)?;
         let unset = self.expansion.unset_policy();
-        let value = arithmetic::evaluate(&data.bytes()[start..self.used], &mut self.expansion.variables, unset)?;
+        let value = arithmetic::evaluate(
+            &data.bytes()[start..self.used], &mut self.expansion.variables, unset, self.expansion.line_number,
+        )?;
         self.used = start;
         let split = !quoted && fields.arguments.is_some();
         Self::value(data, &mut self.used, fields,

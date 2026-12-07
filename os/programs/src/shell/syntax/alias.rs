@@ -1,6 +1,11 @@
 //! Alias definitions and source substitution before command expansion.
 use core::{cell::Cell, ops::Range};
-use super::{continued_prefix, joined_name, CommandList, Documents, Error, Vec};
+use super::{continued_prefix, joined_name, CommandList, Documents, Error, SourceLines, Vec};
+
+pub(in crate::shell) struct Expanded {
+    pub source: Vec<u8>,
+    pub lines: SourceLines,
+}
 
 #[derive(Default)]
 pub(in crate::shell) struct Aliases {
@@ -53,14 +58,14 @@ impl Aliases {
         self.entries.clear();
     }
 
-    pub(in crate::shell) fn expand(&self, source: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub(in crate::shell) fn expand(&self, source: &[u8], lines: &SourceLines) -> Result<Option<Expanded>, Error> {
         if self.entries.is_empty() {
             return Ok(None);
         }
-        let mut output: Option<Vec<u8>> = None;
+        let mut output: Option<Expanded> = None;
         let mut origins: Vec<Origin> = Vec::new();
         loop {
-            let input = output.as_deref().unwrap_or(source);
+            let input = output.as_ref().map_or(source, |expanded| &expanded.source);
             let probe = Probe { aliases: self, origins: &origins, hit: Cell::new(None) };
             let documents = Documents::with_alias_probe(input, &probe);
             let result = CommandList::new(input, Some(documents.root())).validate();
@@ -91,7 +96,12 @@ impl Aliases {
                 bytes: hit.start..end, alias: hit.alias,
                 trailing_blank: value.last().is_some_and(|byte| matches!(byte, b' ' | b'\t')),
             });
-            output = Some(next);
+            let mut lines = match output.take() {
+                Some(expanded) => expanded.lines,
+                None => lines.copy()?,
+            };
+            lines.replace(hit.start..hit.end, inserted);
+            output = Some(Expanded { source: next, lines });
         }
     }
 }

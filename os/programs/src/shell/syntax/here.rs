@@ -39,12 +39,15 @@ pub(in crate::shell) struct Documents<'a> {
     registry: RefCell<Registry>,
     #[cfg(target_arch = "dcpu32")]
     alias_probe: Option<&'a super::alias::Probe<'a>>,
+    #[cfg(target_arch = "dcpu32")]
+    lines: Option<&'a super::SourceLines>,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl<'a> Documents<'a> {
     pub(in crate::shell) fn new(source: &'a [u8]) -> Self {
-        Self { source, #[cfg(target_arch = "dcpu32")] alias_probe: None, registry: RefCell::new(Registry {
+        Self { source, #[cfg(target_arch = "dcpu32")] alias_probe: None,
+            #[cfg(target_arch = "dcpu32")] lines: None, registry: RefCell::new(Registry {
             entries: Vec::new(), delimiters: Vec::new(),
         }) }
     }
@@ -56,6 +59,11 @@ impl<'a> Documents<'a> {
     #[cfg(target_arch = "dcpu32")]
     pub(super) fn with_alias_probe(source: &'a [u8], probe: &'a super::alias::Probe<'a>) -> Self {
         Self { alias_probe: Some(probe), ..Self::new(source) }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn with_lines(source: &'a [u8], lines: &'a super::SourceLines) -> Self {
+        Self { lines: Some(lines), ..Self::new(source) }
     }
 }
 
@@ -72,6 +80,22 @@ impl<'a> Here<'a> {
 
     pub(super) fn nested(self, line: &[u8], start: usize) -> Self {
         Self { scope: self.offset(line) + start, ..self }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn line_number(self, source: &[u8], at: usize) -> Option<u32> {
+        let lines = self.documents.lines?;
+        let start = (source.as_ptr() as usize).checked_sub(self.documents.source.as_ptr() as usize)?;
+        let position = start.checked_add(at)?;
+        (position <= self.documents.source.len()).then(|| lines.number(position))
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn source_lines(self, source: &[u8]) -> Result<Option<super::SourceLines>, Error> {
+        self.documents.lines.map(|lines| {
+            let start = self.offset(source);
+            lines.slice(start..start + source.len())
+        }).transpose()
     }
 
     #[cfg(target_arch = "dcpu32")]

@@ -250,6 +250,77 @@ report $V":b"
         expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_shell_lineno(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "printf", "cat")}
+    script = br"""# Physical line numbers include comments and empty lines.
+
+set -eu
+printf 'script=%s\n' "$LINENO"
+if :; then
+    printf 'branch=%s\n' "${LINENO}"
+fi
+alias twice='printf "alias-first=%s\n" "$LINENO"
+printf "alias-second=%s\n" "$LINENO"'
+twice
+printf 'continued=%s\n' \
+    "$LINENO"
+printf 'pipe=%s\n' "$LINENO" |
+    cat
+printf 'pipeline-child=%s\n' "$(printf %s "$LINENO")" |
+    cat
+printf 'arithmetic=%s\n' "$((LINENO))"
+demo() {
+    printf 'function=%s\n' "$LINENO"
+}
+demo
+(
+    printf 'subshell=%s\n' "$LINENO"
+)
+. /lineno-sourced
+line=$LINENO
+printf 'assignment=%s\n' "$line"
+printf 'redirection\n' >"/tmp/line-$LINENO"
+cat /tmp/line-28
+printf 'capture=%s\n' "$(
+    printf %s "$LINENO"
+)"
+printf 'after=%s\n' "$LINENO"
+alias mark='printf "continued-alias=%s\n" "$LINENO"'
+ma\
+rk; printf 'after-alias=%s\n' "$LINENO"
+printf 'pipe-first=%s\n' "$LINENO" |
+    { cat; printf 'pipe-peer=%s\n' "$LINENO"; }
+cat <<END
+document=$LINENO
+END
+printf 'after-document=%s\n' "$LINENO"
+alias wrap='printf "nested-alias=%s\n" "$(printf "%s," "$LINENO"
+printf %s "$LINENO")"'
+wrap
+printf 'backquote=%s\n' "`printf '%s,' "$LINENO"
+    printf %s "$LINENO"`"
+set >/tmp/lineno-vars
+while IFS= read -r variable; do
+    case "$variable" in
+        LINENO=*) printf '%s\n' "$variable"; break ;;
+    esac
+done </tmp/lineno-vars
+"""
+    sourced = br"""# Sourcing starts a new file.
+printf 'sourced=%s\n' "$LINENO"
+"""
+    disk(volume, programs, {"lineno": script, "lineno-sourced": sourced})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /lineno\nexit 0\n"))
+    expected = (b"$ sh /lineno\nscript=4\nbranch=6\nalias-first=10\nalias-second=10\n"
+                b"continued=11\npipe=13\npipeline-child=15\narithmetic=17\nfunction=19\n"
+                b"subshell=23\nsourced=2\nassignment=26\nredirection\ncapture=31\nafter=33\n"
+                b"continued-alias=35\nafter-alias=36\npipe-first=37\npipe-peer=38\n"
+                b"document=39\nafter-document=42\nnested-alias=45,45\n"
+                b"backquote=46,47\nLINENO='48'\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -619,6 +690,7 @@ exit $?
             check_noclobber(shell_images, volume, temp / "noclobber.events", args.bins)
             check_alias_continuations(shell_images, volume, temp / "alias-continuations.events", args.bins)
             check_adjacent_field_splitting(shell_images, volume, temp / "field-splitting.events", args.bins)
+            check_shell_lineno(shell_images, volume, temp / "lineno.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

@@ -45,6 +45,8 @@ impl<'a> Values<'a> {
 type HomeLookup = fn(&[u8], &mut [u8]) -> Result<Option<usize>, Error>;
 #[cfg_attr(not(target_arch = "dcpu32"), allow(dead_code))]
 pub(super) struct CaptureContext<'a, 'env> {
+    pub line_number: Option<u32>,
+    pub source_lines: Option<super::syntax::SourceLines>,
     pub status: u8,
     pub last_background: Option<i32>,
     pub name: &'a [u8],
@@ -122,6 +124,7 @@ pub(super) type LocaleLookup = fn(View<'_>, LocaleUse) -> super::syntax::Pattern
 
 pub(super) struct Expansion<'a> {
     pub status: u8,
+    pub line_number: Option<u32>,
     pub last_background: Option<i32>,
     pub name: &'a [u8],
     pub pid: u32,
@@ -168,7 +171,7 @@ pub(super) struct Expansion<'a> {
 impl<'a> Expansion<'a> {
     pub(super) const fn new(status: u8, last_background: Option<i32>) -> Self {
         Self {
-            status, last_background, name: b"sh", pid: 0,
+            status, line_number: None, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, monitor: false, errexit: false,
             nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
             checking: false, defer_redirections: false, ignore_eof: false, nolog: false, hash_all: false, vi_mode: false, notify: false,
@@ -193,9 +196,13 @@ impl<'a> Expansion<'a> {
         Self { values: Values::Initial(&[b"1"]), checking: true, command_depth, here, ..Self::new(0, Some(1)) }
     }
 
-    pub(super) fn capture(&mut self, source: &[u8], output: &mut Output<'_>) -> Result<(usize, u8), Error> {
+    pub(super) fn capture(
+        &mut self, source: &[u8], line_number: Option<u32>, source_lines: Option<super::syntax::SourceLines>,
+        output: &mut Output<'_>,
+    ) -> Result<(usize, u8), Error> {
         let capture = self.capture.as_deref_mut().ok_or(Error::Parameter)?;
         let context = CaptureContext {
+            line_number, source_lines,
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail, monitor: self.monitor,
@@ -282,6 +289,7 @@ impl<'a> Expansion<'a> {
             b"?" => u32::from(self.status),
             b"!" => self.last_background? as u32,
             b"$" => self.pid,
+            b"LINENO" if self.line_number.is_some() => self.line_number.unwrap(),
             b"#" => self.values.len() as u32,
             b"-" => {
                 let mut used = 0;

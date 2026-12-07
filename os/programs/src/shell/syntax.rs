@@ -20,6 +20,8 @@ pub(super) use for_loop::{ForItems, ForLoop};
 pub(super) mod pattern;
 mod substring;
 mod substitution;
+mod source_lines;
+pub(super) use source_lines::SourceLines;
 mod tilde;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod path_arguments;
@@ -91,6 +93,8 @@ struct Stage {
     compound: (usize, usize),
     function: (usize, usize),
     source: (usize, usize),
+    #[cfg(target_arch = "dcpu32")]
+    command_start: usize,
     #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
     first_assignment: usize,
     end_assignment: usize,
@@ -98,7 +102,8 @@ struct Stage {
 }
 
 impl Stage {
-    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), function: (0, 0), source: (0, 0), first_assignment: 0, end_assignment: 0, capture_status: None };
+    const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), function: (0, 0), source: (0, 0),
+        #[cfg(target_arch = "dcpu32")] command_start: 0, first_assignment: 0, end_assignment: 0, capture_status: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,6 +382,13 @@ impl Pipeline {
             };
             let compound = stage.compound.1 != 0;
             if !present {
+                #[cfg(target_arch = "dcpu32")]
+                {
+                    stage.command_start = lexer.at;
+                    if let Some(number) = lexer.expansion.here.and_then(|here| here.line_number(line, lexer.at)) {
+                        lexer.expansion.line_number = Some(number);
+                    }
+                }
                 if bang_at(line, lexer.at) {
                     return Err(Error::Syntax);
                 }
@@ -516,6 +528,8 @@ impl Pipeline {
                                 compound: (0, 0),
                                 function: (0, 0),
                                 source: (lexer.at, 0),
+                                #[cfg(target_arch = "dcpu32")]
+                                command_start: 0,
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
                                 capture_status: None,
@@ -583,6 +597,11 @@ impl Pipeline {
     pub(super) fn stage_source<'a>(&self, index: usize, line: &'a [u8]) -> &'a [u8] {
         let (start, end) = self.stages[index].source;
         &line[start..end]
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn stage_line(&self, index: usize, source: &[u8], here: Option<Here<'_>>) -> Option<u32> {
+        here?.line_number(source, self.stages[index].command_start)
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
