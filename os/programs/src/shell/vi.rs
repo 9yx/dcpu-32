@@ -285,10 +285,7 @@ impl<'a> Line<'a> {
             b'=' => return Ok(Action::Complete(Completion::List)),
             b'\\' => return Ok(Action::Complete(Completion::Prefix)),
             b'*' => return Ok(Action::Complete(Completion::All)),
-            b'#' => {
-                replace(&mut self.text, 0..0, b"#", 1)?;
-                return Ok(Action::Accept);
-            }
+            b'#' => return self.comment_line(),
             b'd' | b'c' | b'y' => self.pending = Some(Pending::Operator(key, times)),
             b'r' => self.pending = Some(Pending::Argument { command: key, count: times, operator: None }),
             b'C' | b'D' | b'Y' | b'S' | b'x' | b's' | b'X' | b'i' | b'a' | b'I' | b'A' | b'R' | b'p' | b'P' | b'~' | b'_' => {
@@ -320,6 +317,27 @@ impl<'a> Line<'a> {
 
     pub(super) fn accept(&mut self) -> Result<Action, u32> {
         self.finish_insertion()?;
+        Ok(Action::Accept)
+    }
+
+    fn comment_line(&mut self) -> Result<Action, u32> {
+        // A quoted newline can put several physical lines in the edit buffer.
+        // Prefix each one so the result stays a comment when read from history.
+        let length = self.text.len();
+        let prefixes = 1 + self.text.iter().filter(|&&byte| byte == b'\n').count();
+        self.text.try_reserve(prefixes).map_err(|_| ENOMEM)?;
+        let mut destination = length + prefixes;
+        self.text.resize(destination, b'#');
+        for source in (0..length).rev() {
+            let byte = self.text[source];
+            if byte == b'\n' {
+                destination -= 1;
+                self.text[destination] = b'#';
+            }
+            destination -= 1;
+            self.text[destination] = byte;
+        }
+        self.text[0] = b'#';
         Ok(Action::Accept)
     }
 
@@ -758,5 +776,17 @@ mod tests {
         let mut utf8 = Line::new(CaseMapping::UTF8, &mut saved);
         input(&mut utf8, &["\u{2003}".as_bytes(), "я".as_bytes(), b"\x1b", b"^"]);
         assert_eq!(utf8.cursor, 3);
+    }
+
+    #[test]
+    fn comment_prefixes_empty_and_nonempty_physical_lines() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
+        for key in [b"\n", b"a", b"\n", b"\n"] {
+            line.insert(key).unwrap();
+        }
+        input(&mut line, &[b"\x1b"]);
+        assert_eq!(line.key(b"#", b""), Ok(Action::Accept));
+        assert_eq!(line.text, b"#\n#a\n#\n#");
     }
 }

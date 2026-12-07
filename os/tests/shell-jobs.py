@@ -461,6 +461,20 @@ def vi_previous_input(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_comment(master):
+    os.write(master, b"printf 'vi-comment-first\\n'\x16\nprintf 'vi-comment-second\\n'\x1b#")
+    commented = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    for output in (b"\r\nvi-comment-first\r\n", b"\r\nvi-comment-second\r\n"):
+        assert output not in commented, commented
+    os.write(master, b"fc -ln -1\n")
+    history = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    assert b"\r\n\t#printf 'vi-comment-first\\n'\r\n\t#printf 'vi-comment-second\\n'\r\n" in history, history
+    os.write(master, b"fc -s '#'\n")
+    replayed = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    for output in (b"\r\nvi-comment-first\r\n", b"\r\nvi-comment-second\r\n"):
+        assert output not in replayed, replayed
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -501,6 +515,7 @@ def vi_editing(master):
     vi_alias_macros(master)
     vi_locale_words(master)
     vi_previous_input(master)
+    vi_comment(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))
