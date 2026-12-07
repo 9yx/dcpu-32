@@ -1058,7 +1058,13 @@ fn check_getdate() {
         assert!(!tm.is_null());
         assert_eq!(CStr::from_ptr((*tm).tm_zone), c"NEW");
         assert_eq!((*tm).tm_gmtoff, 0);
+        let tm = getdate(c"2020-09-13 12:45 old".as_ptr());
+        assert!(!tm.is_null());
+        assert_eq!(CStr::from_ptr((*tm).tm_zone), c"OLD");
+        assert_eq!((*tm).tm_gmtoff, 3600);
         assert!(getdate(c"2019-01-02 12:00 NEW".as_ptr()).is_null());
+        assert_eq!(status.read(), 8);
+        assert!(getdate(c"2021-01-02 12:00 OLD".as_ptr()).is_null());
         assert_eq!(status.read(), 8);
 
         assert_eq!(unsetenv(c"DATEMSK".as_ptr()), 0);

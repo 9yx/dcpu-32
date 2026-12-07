@@ -6,14 +6,20 @@ use super::parse::{ParsedTime, ParsedZone};
 /// Resolve supplied fields and fill defaults using the caller's reference time.
 pub fn resolve(time: &ParsedTime, now: i64, zone: &TimeZone<'_>) -> Option<i64> {
     let (standard, daylight, _) = zone.standard_info();
-    let named = match time.zone {
-        Some(ParsedZone::Standard) => Some((standard, false)),
-        Some(ParsedZone::Daylight) => Some((daylight?, true)),
+    let abbreviation = match time.zone {
+        Some(ParsedZone::Standard) => Some((standard, zone.abbreviation_offset(false))),
+        Some(ParsedZone::Daylight) => Some((daylight?, zone.abbreviation_offset(true))),
         _ => None,
     };
+    resolve_with_abbreviation(time, now, zone, abbreviation)
+}
+
+pub(crate) fn resolve_with_abbreviation(
+    time: &ParsedTime, now: i64, zone: &TimeZone<'_>, abbreviation: Option<(&str, i64)>,
+) -> Option<i64> {
     let (active_west, active_name, _) = zone.at(now);
-    let west = match named {
-        Some((name, dst)) if name != active_name => zone.abbreviation_offset(dst),
+    let west = match abbreviation {
+        Some((name, west)) if !name.eq_ignore_ascii_case(active_name) => west,
         _ => active_west,
     };
     let current = CivilTime::from_epoch(now.checked_sub(west)?);
@@ -54,7 +60,7 @@ pub fn resolve(time: &ParsedTime, now: i64, zone: &TimeZone<'_>) -> Option<i64> 
     }
 
     let local = days.checked_mul(SECONDS_PER_DAY)?.checked_add(hour * 3600 + minute * 60 + second)?;
-    match named {
+    match abbreviation {
         None => zone.to_utc(local),
         Some((name, _)) => zone.to_utc_named(local, name),
     }

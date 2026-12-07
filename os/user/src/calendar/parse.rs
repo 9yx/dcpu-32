@@ -2,7 +2,7 @@
 
 use core::ffi::CStr;
 use crate::encoding::{case::CaseMapping, conversion::decode_utf8, Charmap};
-use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
+use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime, TimeZone};
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
 #[derive(Clone, Copy, Default)]
@@ -27,8 +27,9 @@ pub enum ParsedZone {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ParseState {
+struct ParseState<'a> {
     time: ParsedTime,
+    zone_match: Option<(&'a str, i64)>,
     full_year: Option<i64>,
     century: Option<(i64, bool)>,
     short_year: Option<i64>,
@@ -44,6 +45,7 @@ struct ParseState {
 #[derive(Clone, Copy)]
 struct ParseSyntax<'a> {
     zones: [&'a [u8]; 2],
+    template_zone: Option<&'a TimeZone<'a>>,
     locale: &'a TimeLocale,
     space_width: fn(&[u8]) -> usize,
     literal_case: CaseMapping,
@@ -93,15 +95,17 @@ pub(crate) fn parse_with_whitespace<'a>(
     space_width: fn(&[u8]) -> usize,
 ) -> Option<(ParsedTime, &'a [u8])> {
     let mut state = ParseState::default();
-    let syntax = ParseSyntax { zones, locale, space_width, literal_case: CaseMapping::PORTABLE };
+    let syntax = ParseSyntax {
+        zones, template_zone: None, locale, space_width, literal_case: CaseMapping::PORTABLE,
+    };
     state.directives(&mut input, pattern, syntax)?;
     Some((state.finish(locale)?, input))
 }
 
-pub enum TemplateMatch {
+pub enum TemplateMatch<T = ParsedTime> {
     NoMatch,
     Invalid,
-    Date(ParsedTime),
+    Date(T),
 }
 
 /// Match an entire DATEMSK template, ignoring case and extra whitespace.
@@ -112,15 +116,32 @@ pub fn parse_template(input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> Templa
 pub fn parse_template_localized(
     input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
 ) -> TemplateMatch {
-    parse_template_with_ctype(input, pattern, zones, locale, portable_space_width, CaseMapping::PORTABLE)
+    let syntax = ParseSyntax {
+        zones, template_zone: None, locale, space_width: portable_space_width,
+        literal_case: CaseMapping::PORTABLE,
+    };
+    match parse_template_with_syntax(input, pattern, syntax) {
+        TemplateMatch::Date((time, _)) => TemplateMatch::Date(time),
+        TemplateMatch::NoMatch => TemplateMatch::NoMatch,
+        TemplateMatch::Invalid => TemplateMatch::Invalid,
+    }
 }
 
-pub(crate) fn parse_template_with_ctype(
-    mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn parse_template_in_zone<'a>(
+    input: &[u8], pattern: &[u8], zone: &'a TimeZone<'a>, locale: &'a TimeLocale,
     space_width: fn(&[u8]) -> usize, literal_case: CaseMapping,
-) -> TemplateMatch {
+) -> TemplateMatch<(ParsedTime, Option<(&'a str, i64)>)> {
+    let syntax = ParseSyntax {
+        zones: [b"", b""], template_zone: Some(zone), locale, space_width, literal_case,
+    };
+    parse_template_with_syntax(input, pattern, syntax)
+}
+
+fn parse_template_with_syntax<'a>(
+    mut input: &[u8], pattern: &[u8], syntax: ParseSyntax<'a>,
+) -> TemplateMatch<(ParsedTime, Option<(&'a str, i64)>)> {
     let mut state = ParseState { template: true, ..ParseState::default() };
-    let syntax = ParseSyntax { zones, locale, space_width, literal_case };
     if state.directives(&mut input, pattern, syntax).is_none() {
         return TemplateMatch::NoMatch;
     }
@@ -131,14 +152,14 @@ pub(crate) fn parse_template_with_ctype(
     if state.invalid {
         return TemplateMatch::Invalid;
     }
-    match state.finish(locale) {
-        Some(time) => TemplateMatch::Date(time),
+    match state.finish(syntax.locale) {
+        Some(time) => TemplateMatch::Date((time, state.zone_match)),
         None => TemplateMatch::Invalid,
     }
 }
 
-impl ParseState {
-    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], syntax: ParseSyntax<'_>) -> Option<()> {
+impl<'a> ParseState<'a> {
+    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], syntax: ParseSyntax<'a>) -> Option<()> {
         while let Some(&directive) = format.first() {
             if self.template {
                 syntax.skip_space(input);
@@ -186,7 +207,7 @@ impl ParseState {
     }
 
     fn era_conversion(
-        &mut self, input: &mut &[u8], specifier: u8, syntax: ParseSyntax<'_>,
+        &mut self, input: &mut &[u8], specifier: u8, syntax: ParseSyntax<'a>,
     ) -> Option<bool> {
         let locale = syntax.locale;
         if let Some(template) = locale.era_template(specifier) {
@@ -247,7 +268,7 @@ impl ParseState {
         input: &mut &[u8],
         specifier: u8,
         width: Option<usize>,
-        syntax: ParseSyntax<'_>,
+        syntax: ParseSyntax<'a>,
         alternate: bool,
     ) -> Option<()> {
         let locale = syntax.locale;
@@ -326,6 +347,13 @@ impl ParseState {
                 self.time.offset = Some(sign * (hour * 3600 + minute * 60));
             }
             b'Z' => {
+                if let Some(zone) = syntax.template_zone {
+                    if let Some((name, west)) = zone.match_abbreviation(input) {
+                        *input = &input[name.len()..];
+                        self.zone_match = Some((name, west));
+                        return Some(());
+                    }
+                }
                 match match_name(input, &syntax.zones) {
                     Some(0) => self.time.zone = Some(ParsedZone::Standard),
                     Some(_) => self.time.zone = Some(ParsedZone::Daylight),
@@ -376,6 +404,7 @@ impl ParseState {
         i32::try_from(date.year - 1900).ok()?;
         self.set_year(date.year);
         self.hour12 = None;
+        self.zone_match = None;
         self.time = ParsedTime {
             month: Some(date.month as i32 - 1),
             day: Some(date.day as i32),

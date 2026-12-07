@@ -66,10 +66,24 @@ impl<'a> TimeZone<'a> {
 
     /// Standard and daylight abbreviations, and seconds west of UTC in standard time.
     pub fn standard_info(&self) -> (&'a str, Option<&'a str>, i64) {
-        let daylight = self.daylight.map(|(_, name, _, _)| name).or_else(|| {
-            self.table.as_ref()?.latest().find(|&(_, _, dst)| dst).map(|(_, name, _)| name)
-        });
-        (self.standard.1, daylight, self.standard.0)
+        (self.standard.1, self.daylight_info().map(|(_, name)| name), self.standard.0)
+    }
+
+    fn daylight_info(&self) -> Option<(i64, &'a str)> {
+        self.daylight.map(|(west, name, _, _)| (west, name)).or_else(|| {
+            self.table.as_ref()?.latest().find(|&(_, _, dst)| dst).map(|(west, name, _)| (west, name))
+        })
+    }
+
+    /// Find the longest case-insensitive designation prefix and its default offset.
+    pub(super) fn match_abbreviation(&self, input: &[u8]) -> Option<(&'a str, i64)> {
+        self.table.iter().flat_map(|table| table.types().map(|(west, name, _)| (west, name)))
+            .chain(self.daylight_info())
+            .chain(core::iter::once(self.standard))
+            .filter(|&(_, name)| !name.is_empty() && input.get(..name.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name.as_bytes())))
+            .max_by_key(|&(_, name)| name.len())
+            .map(|(west, name)| (name, west))
     }
 
     #[cfg(target_arch = "dcpu32")]
@@ -81,9 +95,7 @@ impl<'a> TimeZone<'a> {
         if !dst {
             return self.standard.0;
         }
-        self.daylight.map(|(west, _, _, _)| west)
-            .or_else(|| self.table.as_ref()?.latest().find(|&(_, _, dst)| dst).map(|(west, _, _)| west))
-            .unwrap_or(self.standard.0)
+        self.daylight_info().map_or(self.standard.0, |(west, _)| west)
     }
 
     /// Return seconds west of UTC, the abbreviation, and whether DST is active.
@@ -151,7 +163,8 @@ impl<'a> TimeZone<'a> {
         let candidate = |west| {
             let utc = local.checked_add(west)?;
             let (actual_west, actual_name, _) = self.at(utc);
-            (west == actual_west && name.is_none_or(|name| name == actual_name)).then_some(utc)
+            (west == actual_west
+                && name.is_none_or(|name| name.eq_ignore_ascii_case(actual_name))).then_some(utc)
         };
         let standard = candidate(self.standard.0);
         let daylight = self.daylight.and_then(|(west, _, _, _)| candidate(west));
@@ -172,7 +185,7 @@ impl<'a> TimeZone<'a> {
                 let utc = local.checked_add(west)?;
                 let (actual_west, actual_name, actual_dst) = self.at(utc);
                 (west == actual_west && dst == actual_dst
-                    && name.is_none_or(|name| name == actual_name)).then_some(utc)
+                    && name.is_none_or(|name| name.eq_ignore_ascii_case(actual_name))).then_some(utc)
             })
             .min()
     }

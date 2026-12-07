@@ -3,7 +3,10 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::{mem::MaybeUninit, ptr, slice};
 
-use crate::calendar::parse::{parse_template_with_ctype, ParsedTime, TemplateMatch};
+use crate::calendar::{
+    parse::{parse_template_in_zone, ParsedTime, TemplateMatch},
+    TimeZone,
+};
 use crate::encoding::conversion::LocaleCodeset;
 use crate::{O_CLOEXEC, O_NONBLOCK, O_RDONLY};
 use crate::stat::{S_IFMT, S_IFREG};
@@ -65,15 +68,14 @@ unsafe fn read_date(input: *const c_char) -> Result<*mut Tm, c_int> {
     };
 
     with_caller_zone(|zone| {
-        let (standard, daylight, _) = zone.standard_info();
-        let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
         let input = unsafe { CStr::from_ptr(input) }.to_bytes();
-        let parsed = unsafe { find_template(stream, input, zones) };
+        let parsed = unsafe { find_template(stream, input, zone) };
         unsafe { fclose(stream) };
-        let parsed = parsed?;
+        let (parsed, abbreviation) = parsed?;
 
         let now = crate::time::time().map_err(|_| INVALID)?;
-        let utc = crate::calendar::template::resolve(&parsed, now, zone).ok_or(INVALID)?;
+        let utc = crate::calendar::template::resolve_with_abbreviation(&parsed, now, zone, abbreviation)
+            .ok_or(INVALID)?;
         let output = ptr::addr_of_mut!(RESULT).cast::<Tm>();
         unsafe { publish_zone(zone) };
         let result = unsafe { store_local_tm(utc, zone, output) };
@@ -81,9 +83,9 @@ unsafe fn read_date(input: *const c_char) -> Result<*mut Tm, c_int> {
     })
 }
 
-unsafe fn find_template(
-    stream: *mut File, input: &[u8], zones: [&[u8]; 2],
-) -> Result<ParsedTime, c_int> {
+unsafe fn find_template<'a>(
+    stream: *mut File, input: &[u8], zone: &'a TimeZone<'a>,
+) -> Result<(ParsedTime, Option<(&'a str, i64)>), c_int> {
     let locale = super::super::locale::time_locale();
     let literal_case = super::super::wctype::locale_regex_case();
     let space_width = |input: &[u8]| {
@@ -106,7 +108,7 @@ unsafe fn find_template(
             });
         }
         let bytes = unsafe { slice::from_raw_parts(line.cast::<u8>(), length as usize) };
-        match parse_template_with_ctype(input, bytes, zones, locale, space_width, literal_case) {
+        match parse_template_in_zone(input, bytes, zone, locale, space_width, literal_case) {
             TemplateMatch::Date(date) => break Ok(date),
             TemplateMatch::Invalid => break Err(INVALID),
             TemplateMatch::NoMatch => {}
