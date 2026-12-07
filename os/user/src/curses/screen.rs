@@ -50,6 +50,10 @@ pub struct Grid {
 }
 
 impl Grid {
+    pub fn packed(self) -> Self {
+        Self { stride: self.cols, ..self }
+    }
+
     pub fn new(rows: usize, cols: usize) -> Option<Self> {
         (rows != 0 && cols != 0 && rows.checked_mul(cols).is_some())
             .then(|| Self {

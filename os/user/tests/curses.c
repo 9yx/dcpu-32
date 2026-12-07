@@ -492,6 +492,64 @@ static void check_window_copy(void) {
     check(delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_window_duplicate(void) {
+    WINDOW *parent = newwin(4, 8, 14, 50);
+    check(parent != NULL && dupwin(NULL) == NULL);
+    WINDOW *child = derwin(parent, 3, 4, 1, 2);
+    check(child != NULL);
+    register int y, x;
+    WINDOW *windows[] = {child, NULL};
+    int evaluations = 0;
+    getbegyx(windows[evaluations++], y, x);
+    check(y == 15 && x == 52 && evaluations == 1);
+    getparyx(child, y, x);
+    check(y == 1 && x == 2);
+    getmaxyx(child, y, x);
+    check(y == 3 && x == 4);
+
+    check(waddstr(child, "TOP") == OK);
+    check(wmove(child, 1, 0) == OK && waddstr(child, "abc") == OK);
+    check(wmove(child, 2, 0) == OK && waddstr(child, "xyz") == OK);
+    check(wmove(child, 1, 1) == OK && wsetscrreg(child, 1, 2) == OK);
+    check(scrollok(child, true) == OK && untouchwin(child) == OK);
+    check(touchline(child, 1, 1) == OK);
+    wbkgdset(child, '.' | A_REVERSE);
+    check(wattrset(child, A_BOLD) == OK);
+    WINDOW *duplicate = dupwin(child);
+    check(duplicate != NULL && delwin(parent) == ERR);
+    getyx(duplicate, y, x);
+    check(y == 1 && x == 1);
+    getparyx(duplicate, y, x);
+    check(y == -1 && x == -1);
+    getbegyx(duplicate, y, x);
+    check(y == 15 && x == 52);
+    getmaxyx(duplicate, y, x);
+    check(y == 3 && x == 4);
+    check(getbkgd(duplicate) == ('.' | A_REVERSE));
+    check(!is_linetouched(duplicate, 0) && is_linetouched(duplicate, 1) && !is_linetouched(duplicate, 2));
+    check(waddch(duplicate, 'Q') == OK);
+    check_cell(child, 1, 1, L'b', WA_NORMAL);
+    check_cell(duplicate, 1, 1, L'Q', WA_BOLD | WA_REVERSE);
+    check(delwin(child) == OK && delwin(parent) == OK);
+    check(wscrl(duplicate, 1) == OK);
+    check_cell(duplicate, 0, 0, L'T', WA_NORMAL);
+    check_cell(duplicate, 1, 0, L'x', WA_NORMAL);
+    check_cell(duplicate, 2, 0, L'.', WA_REVERSE);
+    check(touchwin(duplicate) == OK && wrefresh(duplicate) == OK);
+    check_cell(curscr, 16, 52, L'x', WA_NORMAL);
+    check(delwin(duplicate) == OK);
+
+    WINDOW *pad = newpad(3, 8);
+    check(pad != NULL && pnoutrefresh(pad, 1, 2, 20, 45, 20, 48) == OK);
+    WINDOW *pad_copy = dupwin(pad);
+    check(pad_copy != NULL && delwin(pad) == OK);
+    getbegyx(pad_copy, y, x);
+    check(y == 20 && x == 45);
+    check(wmove(pad_copy, 1, 2) == OK && pechochar(pad_copy, '*') == OK);
+    check_cell(curscr, 20, 45, L'*', WA_NORMAL);
+    check(delwin(pad_copy) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -539,6 +597,7 @@ void _start(void) {
     check_subwindows();
     check_touched_lines();
     check_window_copy();
+    check_window_duplicate();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

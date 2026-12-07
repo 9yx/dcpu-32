@@ -53,6 +53,15 @@ enum Placement {
     Pad(Option<Viewport>),
 }
 
+impl Placement {
+    fn origin(self) -> (usize, usize) {
+        match self {
+            Self::Window(row, col) => (row, col),
+            Self::Pad(view) => view.map_or((0, 0), |view| view.target),
+        }
+    }
+}
+
 impl Window {
     fn allocate(grid: Grid, placement: Placement) -> *mut Self {
         let cells = allocate_cells(grid);

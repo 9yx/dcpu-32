@@ -1,7 +1,7 @@
 //! Copy rectangular sets of cells without changing window modes or cursor positions.
 use core::ffi::c_int;
 
-use super::{Placement, Window, ERR, OK};
+use super::{Window, ERR, OK};
 
 #[no_mangle]
 pub unsafe extern "C" fn copywin(
@@ -65,18 +65,11 @@ pub unsafe extern "C" fn copywin(
     OK
 }
 
-fn origin(window: &Window) -> (usize, usize) {
-    match window.placement {
-        Placement::Window(row, col) => (row, col),
-        Placement::Pad(view) => view.map_or((0, 0), |view| view.target),
-    }
-}
-
 unsafe fn overlap(source: *const Window, destination: *mut Window, overlay: c_int) -> c_int {
     let (Some(src), Some(dst)) = (unsafe { source.as_ref() }, unsafe { destination.as_ref() }) else {
         return ERR;
     };
-    let ((sr, sc), (dr, dc)) = (origin(src), origin(dst));
+    let ((sr, sc), (dr, dc)) = (src.placement.origin(), dst.placement.origin());
     let (top, left) = (sr.max(dr), sc.max(dc));
     let bottom = (sr + src.grid.rows).min(dr + dst.grid.rows);
     let right = (sc + src.grid.cols).min(dc + dst.grid.cols);

@@ -57,6 +57,15 @@ bool isendwin(void);
 WINDOW *newwin(int rows, int cols, int row, int col);
 WINDOW *subwin(WINDOW *parent, int rows, int cols, int row, int col);
 WINDOW *derwin(WINDOW *parent, int rows, int cols, int row, int col);
+WINDOW *dupwin(WINDOW *window);
+int getbegy(const WINDOW *window);
+int getbegx(const WINDOW *window);
+int getcury(const WINDOW *window);
+int getcurx(const WINDOW *window);
+int getmaxy(const WINDOW *window);
+int getmaxx(const WINDOW *window);
+int getpary(const WINDOW *window);
+int getparx(const WINDOW *window);
 int touchwin(WINDOW *window);
 int touchline(WINDOW *window, int start, int count);
 int untouchwin(WINDOW *window);
@@ -130,6 +139,16 @@ int mvwaddnwstr(WINDOW *window, int row, int col, const wchar_t *text, int count
 int mvwin_wch(WINDOW *window, int row, int col, cchar_t *cell);
 int mvwget_wch(WINDOW *window, int row, int col, wint_t *key);
 int wecho_wchar(WINDOW *window, const cchar_t *cell);
+
+#define __dcpu32_curses_coords(win, row, col, getrow, getcol) do { \
+    const WINDOW *const __dcpu32_window = (win); \
+    (row) = getrow(__dcpu32_window); \
+    (col) = getcol(__dcpu32_window); \
+} while (0)
+#define getbegyx(win, row, col) __dcpu32_curses_coords(win, row, col, getbegy, getbegx)
+#define getyx(win, row, col) __dcpu32_curses_coords(win, row, col, getcury, getcurx)
+#define getmaxyx(win, row, col) __dcpu32_curses_coords(win, row, col, getmaxy, getmaxx)
+#define getparyx(win, row, col) __dcpu32_curses_coords(win, row, col, getpary, getparx)
 
 #define move(row, col) wmove(stdscr, (row), (col))
 #define addch(cell) waddch(stdscr, (cell))

@@ -76,6 +76,53 @@ pub unsafe extern "C" fn subwin(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dupwin(window: *mut Window) -> *mut Window {
+    let Some(source) = (unsafe { window.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let result = Window::allocate(source.grid.packed(), source.placement);
+    let Some(target) = (unsafe { result.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    for row in 0..source.grid.rows {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                source.cells.add(source.grid.offset(row, 0)),
+                target.cells.add(target.grid.offset(row, 0)),
+                source.grid.cols,
+            );
+        }
+    }
+    target.attributes = source.attributes;
+    target.timeout = source.timeout;
+    target.keypad = source.keypad;
+    target.no_escape_timeout = source.no_escape_timeout;
+    target.clear_on_refresh = source.clear_on_refresh;
+    target.leave_cursor = source.leave_cursor;
+    target.sync_on_change = source.sync_on_change;
+    target.dirty_lines_mut().copy_from_slice(source.dirty_lines());
+    result
+}
+
+macro_rules! coordinate {
+    ($name:ident, |$window:ident| $value:expr) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(window: *const Window) -> c_int {
+            unsafe { window.as_ref() }.map_or(ERR, |$window| $value)
+        }
+    };
+}
+
+coordinate!(getbegy, |win| win.placement.origin().0 as c_int);
+coordinate!(getbegx, |win| win.placement.origin().1 as c_int);
+coordinate!(getcury, |win| win.grid.row as c_int);
+coordinate!(getcurx, |win| win.grid.col as c_int);
+coordinate!(getmaxy, |win| win.grid.rows as c_int);
+coordinate!(getmaxx, |win| win.grid.cols as c_int);
+coordinate!(getpary, |win| if win.parent.is_null() { ERR } else { win.parent_origin.0 as c_int });
+coordinate!(getparx, |win| if win.parent.is_null() { ERR } else { win.parent_origin.1 as c_int });
+
+#[no_mangle]
 pub unsafe extern "C" fn touchwin(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
