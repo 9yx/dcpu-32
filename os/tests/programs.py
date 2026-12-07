@@ -823,7 +823,7 @@ cat /renice-success
                 expect(run(image, volume, 130_000_000, "--events", renice_events),
                        b'$ sh /renice-script\nrenice ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
             print("POSIX renice passed with per-process increments, groups, users and denied changes")
-            id_script = b"""
+            id_script = """
 id
 id alice
 id -G alice
@@ -831,13 +831,17 @@ id -Gn alice
 id -un -- alice
 id -g alice
 id -G wide
+LC_ALL=C.UTF-8 id ирина
+LC_ALL=C.UTF-8 id -Gn ирина
+LC_ALL=C.UTF-8 id -un ирина
+LC_ALL=C id ирина
 check-cwd --id-live || exit 1
 id unknown 2>/tmp/id-error
 test "$?" -eq 1 || exit 2
 id -uG 2>/tmp/id-error
 test "$?" -eq 2 || exit 3
 cat /id-success
-"""
+""".encode()
             id_programs = {
                 "bin/id": (args.bins / "id").read_bytes(),
                 **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
@@ -846,9 +850,11 @@ cat /id-success
                 "id-main": id_script, "id-success": b"id ok\n",
                 "id-live": b"id\nid -u\nid -ur\nid -gn\nid -gr\nid -G\nid -Gn\n",
                 "etc/passwd": b"root:x:0:0::/root:/bin/sh\nalice:x:1000:10::/home/alice:/bin/sh\n"
-                              b"wide:x:1001:10::/home/wide:/bin/sh\n",
+                              b"wide:x:1001:10::/home/wide:/bin/sh\n"
+                              + "ирина:x:1002:55::/home/irina:/bin/sh\n".encode(),
                 "etc/group": b"root:x:0:\nactive:x:7:\nextra:x:8:\nusers:x:10:alice\n"
                              b"staff:x:30:bob,alice\nother:x:31:not-alice\nduplicate:x:30:alice\n"
+                             + "редакторы:x:55:\n".encode() + b"bad\xc3:x:56:" + "ирина\n".encode()
                              + b"".join(f"wide{gid}:x:{gid}:wide\n".encode() for gid in range(40, 51)),
             }, directories=("etc",))
             commands = b"sh /id-main\ncheck-cwd --arguments \"$?\"\nexit\n"
@@ -857,11 +863,13 @@ cat /id-success
             expected = (b"$ sh /id-main\nuid=0(root) gid=0(root)\n"
                         b"uid=1000(alice) gid=10(users) groups=30(staff)\n10 30\nusers staff\nalice\n10\n"
                         b"10 40 41 42 43 44 45 46 47 48 49 50\n"
+                        + "uid=1002(ирина) gid=55(редакторы) groups=56\nредакторы 56\nирина\n".encode()
+                        + b"uid=1002 gid=55 groups=56\n"
                         b"uid=0(root) gid=0(root) euid=1000(alice) egid=7(active) groups=0(root),7(active),8(extra),999\n"
                         b"1000\n0\nactive\n0\n7 0 8 999\nactive root extra 999\n"
                         b'id ok\n$ check-cwd --arguments "$?"\n[0]\n$ exit\n')
             for image in shell_images:
-                expect(run(image, volume, 180_000_000, "--events", id_events), expected)
+                expect(run(image, volume, 180_000_000, "--events", id_events, ram_mib=32), expected)
             print("POSIX id passed with real and effective identities, account membership and distinct groups")
             ps_script = b"""
 test "$(ps -p "$$" -o comm=)" = sh || exit 1

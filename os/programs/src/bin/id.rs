@@ -4,7 +4,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::Startup};
-use dcpu32_user::{allocator::Allocator, getegid, geteuid, getgid, getgroups, getuid, ENOENT, ENOMEM, NGROUPS_MAX};
+use dcpu32_user::{
+    allocator::Allocator, ffi::{iswprint, mbrtowc, select_environment_ctype, MbState},
+    getegid, geteuid, getgid, getgroups, getuid, ENOENT, ENOMEM, NGROUPS_MAX,
+};
 
 dcpu32_programs::entry!(run);
 
@@ -98,6 +101,9 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     };
     let style = if names { Style::Name } else { Style::Number };
+    if mode == Mode::Full || names {
+        let _ = unsafe { select_environment_ctype() };
+    }
     if output(&identity, mode, style, real, user).and_then(|()| write_all(1, b"\n")).is_err() {
         diagnostic(b"id", b"", b"cannot write identity");
         return 1;
@@ -170,7 +176,7 @@ fn group_id(id: u32, style: Style) -> Result<(), u32> {
 }
 
 fn print_id(id: u32, style: Style, name: Option<&[u8]>) -> Result<(), u32> {
-    let name = name.filter(|name| !name.is_empty() && name.iter().all(|byte| (b' '..=b'~').contains(byte)));
+    let name = name.filter(|name| printable(name));
     if style == Style::Name {
         if let Some(name) = name {
             return write_all(1, name);
@@ -185,4 +191,20 @@ fn print_id(id: u32, style: Style, name: Option<&[u8]>) -> Result<(), u32> {
         }
     }
     Ok(())
+}
+
+fn printable(mut name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut state = MbState::default();
+    while !name.is_empty() {
+        let mut character = 0;
+        let width = unsafe { mbrtowc(&mut character, name.as_ptr().cast(), name.len(), &mut state) };
+        if width == 0 || width > name.len() || iswprint(character as u32) == 0 {
+            return false;
+        }
+        name = &name[width..];
+    }
+    true
 }
