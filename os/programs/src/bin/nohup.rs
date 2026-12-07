@@ -61,7 +61,8 @@ fn terminal(fd: i32) -> Result<Option<bool>, u32> {
 
 fn redirect_output(home: Option<&[u8]>) -> Result<(), u32> {
     let stdout = terminal(1)?;
-    let stderr_is_tty = terminal(2)? == Some(true);
+    let stderr = terminal(2)?;
+    let stderr_is_tty = stderr == Some(true);
     let stdout_is_tty = stdout == Some(true);
     if !stdout_is_tty {
         if !stderr_is_tty {
@@ -74,7 +75,8 @@ fn redirect_output(home: Option<&[u8]>) -> Result<(), u32> {
 
     let mut path = [0; PATH_MAX];
     let (fd, name) = open_output(home, &mut path)?;
-    if stdout_is_tty {
+    // Opening the output may have reused an inherited closed descriptor 2.
+    if stdout_is_tty && stderr.is_some() {
         diagnostic(NAME, name, b"appending output");
     }
     let result = (|| {

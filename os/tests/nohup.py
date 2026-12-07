@@ -35,6 +35,9 @@ rm nohup.out
 nohup sh -c 'echo stderr-only >&2' 1>&-
 cat nohup.out
 rm nohup.out
+nohup sh -c 'echo stdout-only' 2>&-
+cat nohup.out
+rm nohup.out
 mkdir nohup.out
 HOME=/tmp/fallback nohup sh /payload fallback
 cat /tmp/fallback/nohup.out
@@ -89,6 +92,7 @@ err:merged
 out:kept
 err:kept
 stderr-only
+stdout-only
 nohup: /tmp/fallback/nohup.out: appending output
 out:fallback
 err:fallback
@@ -126,7 +130,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "550000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, result
