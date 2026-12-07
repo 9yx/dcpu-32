@@ -27,6 +27,27 @@ def add(archive, name, mode, *, data=None, link=None, uid=0, gid=0, mtime=0):
 
 emulator, direct, ninep, binary = sys.argv[1:]
 binary = Path(binary)
+component = b"d" * 220
+deep_script = b"d=" + component + br"""
+(
+    mkdir /tmp/deep && cd /tmp/deep || exit 2
+    for level in 1 2 3 4 5 6
+    do
+        mkdir "$d" && cd "$d" || exit 2
+    done
+    : > marker
+    ln -s . loop
+) || exit 2
+ls -R /tmp/deep || exit 2
+ls -LR /tmp/deep
+"""
+deep_path = b"/tmp/deep"
+deep_listing = b""
+for _ in range(6):
+    deep_listing += deep_path + b":\n" + component + b"\n\n"
+    deep_path += b"/" + component
+deep_listing += deep_path + b":\nloop\nmarker\n"
+
 cases = [
     (b"ls", b"link\nnested\nrun\nz\n", 0),
     (b"ls -A", b".hidden\nlink\nnested\nrun\nz\n", 0),
@@ -93,6 +114,7 @@ cases = [
     (b"TZ=America/New_York ls -ln /blocks/one /dates/recent",
      b"-rw-r--r-- 1 42 77 1 Dec 31  1969 /blocks/one\n"
      b"-rw-r--r-- 1 0 0 0 May 17 17:13 /dates/recent\n", 0),
+    (b"( . /ls-deep )", deep_listing * 2 + b"ls: " + deep_path + b"/loop: directory cycle\n", 1),
 ]
 
 with TemporaryDirectory() as directory:
@@ -107,6 +129,9 @@ with TemporaryDirectory() as directory:
         add(archive, "bin/cat", 0o755, data=binary.with_name("cat").read_bytes())
         add(archive, "bin/localedef", 0o755, data=binary.with_name("localedef").read_bytes())
         add(archive, "bin/date", 0o755, data=binary.with_name("date").read_bytes())
+        add(archive, "bin/mkdir", 0o755, data=binary.with_name("mkdir").read_bytes())
+        add(archive, "bin/ln", 0o755, data=binary.with_name("ln").read_bytes())
+        add(archive, "ls-deep", 0o644, data=deep_script)
         for name in ("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
             add(archive, name, 0o755)
         est = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 4)

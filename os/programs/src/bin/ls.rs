@@ -19,13 +19,13 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
+    allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, openat, read_dir,
     readlinkat, stat, tcgetwinsize,
     calendar::{TimeLocale, TimeZone},
     ffi::wcwidth,
     stat::{Stat, Timespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
+    AT_FDCWD, AT_SYMLINK_NOFOLLOW, EAGAIN, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
     O_NOFOLLOW, O_RDONLY, PATH_MAX,
 };
 
@@ -218,6 +218,11 @@ enum Visit {
     Leave,
 }
 
+struct Ancestor {
+    end: usize,
+    identity: (u32, u64),
+}
+
 impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
     fn error(&mut self, name: &[u8], message: &[u8]) {
         self.status = 1;
@@ -285,7 +290,11 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
             let Visit::Enter(path, child) = visit else { ancestors.pop(); continue; };
             let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
                 | if child && self.options.follow != Follow::All { O_NOFOLLOW } else { 0 };
-            let fd = match open(&path, flags) {
+            let opened = match open(&path, flags) {
+                Err(ENAMETOOLONG) if child => open_deep_directory(&path, flags, &ancestors),
+                result => result,
+            };
+            let fd = match opened {
                 Ok(fd) => fd,
                 Err(_) => { self.error(&path, b"cannot open directory"); continue; }
             };
@@ -293,17 +302,13 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
             let closed = close(fd);
             match result.and_then(|value| closed.map(|()| value)) {
                 Ok((identity, entries)) if self.options.recursive => {
-                    append(&mut ancestors, identity)?;
+                    append(&mut ancestors, Ancestor { end: path.len(), identity })?;
                     append(&mut visits, Visit::Leave)?;
                     for entry in entries.into_iter().rev().filter(|entry| entry.is_directory()) {
                         if matches!(entry.name.as_slice(), b"." | b"..") {
                             continue;
                         }
-                        match child_path(&path, &entry.name) {
-                            Ok(child) => append(&mut visits, Visit::Enter(child, true))?,
-                            Err(ENAMETOOLONG) => self.error(&entry.name, b"path too long"),
-                            Err(error) => return Err(error),
-                        }
+                        append(&mut visits, Visit::Enter(child_path(&path, &entry.name)?, true))?;
                     }
                 }
                 Ok(_) => (),
@@ -316,12 +321,12 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
     }
 
     fn print_directory(
-        &mut self, fd: i32, path: &[u8], heading: bool, ancestors: &[(u32, u64)],
+        &mut self, fd: i32, path: &[u8], heading: bool, ancestors: &[Ancestor],
     ) -> Result<((u32, u64), Vec<Entry>), u32> {
         let identity = if self.options.recursive {
             let info = fstat(fd)?;
             let identity = (info.st_dev, info.st_ino);
-            if ancestors.contains(&identity) { return Err(ELOOP); }
+            if ancestors.iter().any(|entry| entry.identity == identity) { return Err(ELOOP); }
             identity
         } else {
             (0, 0)
@@ -539,10 +544,37 @@ fn copy_name(name: &[u8]) -> Result<Vec<u8>, u32> {
     Ok(bytes)
 }
 
+fn open_deep_directory(path: &[u8], flags: u32, ancestors: &[Ancestor]) -> Result<i32, u32> {
+    // Keep the full name for output, but restart lookup at a prefix the server
+    // accepts and pass only one component per subsequent open.
+    let mut index = ancestors.iter().rposition(|ancestor| ancestor.end < PATH_MAX).ok_or(ENAMETOOLONG)?;
+    let mut fd = loop {
+        let prefix_flags = if index == 0 { flags & !O_NOFOLLOW } else { flags };
+        match open(&path[..ancestors[index].end], prefix_flags) {
+            Err(ENAMETOOLONG) if index > 0 => index -= 1,
+            result => break result?,
+        }
+    };
+    let ends = ancestors[index + 1..].iter().map(|ancestor| ancestor.end)
+        .chain(core::iter::once(path.len()));
+    for (ancestor, end) in ancestors[index..].iter().zip(ends) {
+        let component = &path[ancestor.end..end];
+        let name = component.strip_prefix(b"/").unwrap_or(component);
+        let next = fstat(fd).and_then(|info| {
+            if (info.st_dev, info.st_ino) != ancestor.identity {
+                return Err(EAGAIN);
+            }
+            openat(fd, name, flags, 0)
+        });
+        let _ = close(fd);
+        fd = next?;
+    }
+    Ok(fd)
+}
+
 fn child_path(parent: &[u8], name: &[u8]) -> Result<Vec<u8>, u32> {
     let slash = usize::from(!parent.ends_with(b"/"));
     let len = parent.len() + slash + name.len();
-    if len >= PATH_MAX { return Err(ENAMETOOLONG); }
     let mut path = Vec::new();
     path.try_reserve_exact(len).map_err(|_| ENOMEM)?;
     path.extend_from_slice(parent);
