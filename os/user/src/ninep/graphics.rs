@@ -2354,6 +2354,12 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_placement_reply(queue, style, bounds, behind);
                     return Ok(record.len());
                 }
+                if operation == pm_queue::QUERY_FRAME_ACTIVATION_BEHIND && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    let behind = self.windows.pm_activation_behind(window).ok_or(ENOENT)?;
+                    self.pm_queues.set_reply(queue, behind);
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::PREVIEW_ICON_POSITION && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
                     let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
@@ -2483,10 +2489,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.pm_queues.set_reply(queue, reply);
                         return Ok(record.len());
                     }
-                    pm_queue::BEGIN_ACTIVATION if range == [0; 4] => {
-                        let target = self.windows.pm_activation_target(window)?;
-                        if Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) { return Err(EBUSY); }
-                        let previous = self.windows.begin_pm_focus(process, queue, target)?;
+                    pm_queue::BEGIN_ACTIVATION if argument & !(u32::from(pm_queue::ACTIVATION_NO_RAISE)
+                        | (u32::from(pm_queue::ACTIVATION_REPLACE) << 16)) == 0 =>
+                    {
+                        let target = if argument >> 16 == 0 {
+                            self.windows.pm_activation_target(window)?
+                        } else {
+                            self.windows.pm_deactivation_target(window)?
+                        };
+                        if target != 0 && Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) {
+                            return Err(EBUSY);
+                        }
+                        let previous = self.windows.begin_pm_focus_with_flags(process, queue, target, argument as u16)?;
                         self.pm_queues.set_pair_reply(queue, [previous, target]);
                         return Ok(record.len());
                     }
@@ -4555,11 +4569,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let [source, operation, window, message, root] = header.as_chunks::<4>().0 else { unreachable!() };
                     if u32::from_le_bytes(*operation) == pm_queue::SEND_WINDOW_POSITIONS {
                         let [source, window, message, root] = [*source, *window, *message, *root].map(u32::from_le_bytes);
-                        if offset != 0 || !matches!(message, 8 | 9 | 0x51 | 0x52) { return Err(EINVAL); }
+                        if offset != 0 || !matches!(message, 8 | 9 | 0x51 | 0x52 | pm_queue::APPLY_WINDOW_POSITION) {
+                            return Err(EINVAL);
+                        }
                         let (process, target) = self.resolve_pm_target(slot, source, window)?;
-                        if self.windows.pm_queue(root) != Some(source) || self.calls.sender(slot)?.0 != process
-                            || !self.windows.pm_owned_by(window, root)
-                        {
+                        if self.calls.sender(slot)?.0 != process { return Err(EPERM); }
+                        if message == pm_queue::APPLY_WINDOW_POSITION {
+                            if source == 0 || root != 0 { return Err(EPERM); }
+                        } else if self.windows.pm_queue(root) != Some(source) || !self.windows.pm_owned_by(window, root) {
                             return Err(EPERM);
                         }
                         self.calls.initiate_pm_payload(slot, source, target, SessionMessage {
@@ -7260,7 +7277,7 @@ mod tests {
         };
         let (source, queue) = bind(40, 3);
         let (receiver, destination) = bind(40, 5);
-        let (foreign, _) = bind(50, 7);
+        let (foreign, foreign_queue) = bind(50, 7);
         let root = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
         let target = export.windows.reserve_pm_configured(40, queue, PmWindowSpec {
             parent: 1, owner: root, ..PmWindowSpec::default()
@@ -7295,6 +7312,24 @@ mod tests {
         assert_eq!(export.read(caller, 0, &mut result), Ok(result.len()));
         assert_eq!(result[pm_queue::SEND_RESULT_BYTES..], [31; pm_queue::WINDOW_POS_BYTES]);
         assert_eq!(export.write(source, 0, &rebind), Ok(rebind.len()));
+        let mut ack = [0; 4];
+        assert_eq!(export.read(source, 0, &mut ack), Ok(ack.len()));
+        assert_eq!(u32::from_le_bytes(ack), 1);
+
+        let next = export.windows.reserve_pm(40, destination, 1, 0).unwrap();
+        request[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::SEND_WINDOW_POSITIONS, next, foreign_queue));
+        request[12..16].copy_from_slice(&pm_queue::APPLY_WINDOW_POSITION.to_le_bytes());
+        request[16..20].fill(0);
+        let foreign_call = export.open_io(GraphicsNode::PmSend, O_RDWR, 50).unwrap();
+        assert_eq!(export.write(foreign_call, 0, &request), Err(EPERM));
+        request[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::SEND_WINDOW_POSITIONS, next, queue));
+        let next_call = export.open_io(GraphicsNode::PmSend, O_RDWR, 40).unwrap();
+        assert_eq!(export.write(next_call, 0, &request), Ok(request.len()));
+        export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        export.read(receiver, 0, &mut sent).unwrap();
+        let message = SessionMessage::from_bytes(sent);
+        assert_eq!((message.window, message.id, message.wparam),
+            (next, pm_queue::PM_WINDOW_POSITIONS, pm_queue::APPLY_WINDOW_POSITION));
     }
 
     #[test]

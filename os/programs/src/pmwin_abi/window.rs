@@ -8,7 +8,7 @@ use dcpu32_user::{
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, WindowState, DESKTOP_WINDOW,
     FC_NOLOSEFOCUS, FC_NOLOSESELECTION, FC_NOSETFOCUS, FC_NOSETSELECTION,
-    HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
+    HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_ACTIVATE, SWP_DEACTIVATE, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_MAXIMIZE, SWP_MINIMIZE, SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
     QW_PARENT, WM_ACTIVATE, WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_FOCUSCHANGE,
     WM_MOVE, WM_PAINT, WM_SETFOCUS, WM_SETSELECTION, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
@@ -73,6 +73,7 @@ const WS_MINIMIZED: u32 = 0x0100_0000;
 const PLACEMENT_FLAGS: u32 = SWP_SIZE | SWP_MOVE | SWP_ZORDER;
 const CHANGE_FLAGS: u32 = PLACEMENT_FLAGS | SWP_SHOW | SWP_HIDE;
 const FRAME_STATE_FLAGS: u32 = SWP_MAXIMIZE | SWP_MINIMIZE | SWP_RESTORE;
+const ACTIVATION_FLAGS: u32 = SWP_ACTIVATE | SWP_DEACTIVATE;
 
 struct Class {
     name: [u8; CLASS_NAME_LIMIT],
@@ -1637,7 +1638,7 @@ fn prepare_position(
     thread: &mut Thread<'_>, request: &WindowPos, previous: WindowPos, owner_root: u32,
 ) -> Option<PreparedPosition> {
     let hwnd = request.window;
-    if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW | FRAME_STATE_FLAGS) != 0
+    if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW | FRAME_STATE_FLAGS | ACTIVATION_FLAGS) != 0
         || request.flags & (SWP_SHOW | SWP_HIDE) == (SWP_SHOW | SWP_HIDE)
         || (request.flags & FRAME_STATE_FLAGS).count_ones() > 1
     {
@@ -1660,6 +1661,27 @@ fn prepare_position(
         };
         if !adjusted { change = *request; }
     }
+    let activation = if change.flags & ACTIVATION_FLAGS != 0 && frame::class_prefix(thread, hwnd) == *b"#1\0\0" {
+        if change.flags & SWP_ACTIVATE != 0 {
+            if change.flags & SWP_HIDE == 0 { change.flags |= SWP_SHOW; }
+            if change.flags & SWP_ZORDER == 0 {
+                let request = wire::window_request(0, 0, wire::QUERY_FRAME_ACTIVATION_BEHIND, hwnd);
+                change.behind = window_query(thread, &request).map(u32::from_le_bytes)?;
+                change.flags |= SWP_ZORDER;
+            }
+            SWP_ACTIVATE
+        } else if query_active_window(thread, HWND_DESKTOP, 0) == hwnd {
+            if change.flags & SWP_ZORDER == 0 {
+                change.behind = HWND_BOTTOM;
+                change.flags |= SWP_ZORDER;
+            }
+            SWP_DEACTIVATE
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let frame = if change.flags & FRAME_STATE_FLAGS == 0 {
         wire::PmFramePlacement::Unchanged
     } else {
@@ -1708,11 +1730,18 @@ fn prepare_position(
             frame::owner::transport::call(thread, owner_root, hwnd, WM_CALCVALIDRECTS, &mut rects)?;
         }
     }
-    Some(PreparedPosition { position, previous, changed, style, redraw: change.flags & SWP_NOREDRAW == 0, frame, owner_root })
+    Some(PreparedPosition {
+        position, previous, changed: changed | activation, style, redraw: change.flags & SWP_NOREDRAW == 0, frame, owner_root,
+    })
 }
 
 pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &WindowPos) -> u32 {
     let Some(queue) = queue_descriptor(thread) else { return 0; };
+    if thread.window_proc(request.window).is_none() {
+        let mut positions = [*request, WindowPos::default()];
+        return frame::owner::transport::call(thread, 0, request.window, wire::APPLY_WINDOW_POSITION, &mut positions)
+            .unwrap_or_default();
+    }
     let Some(previous) = current_window_position(thread, request.window) else { return 0; };
     let Some(mut change) = prepare_position(thread, request, previous, 0) else { return 0; };
     if change.changed == 0 { return u32::from(thread.window_proc(request.window).is_some()); }
@@ -1731,7 +1760,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
     };
     if !committed { return 0; }
     notify_position(thread, change.position, previous, change.changed, change.style, 0);
-    1
+    finish_position_activation(thread, &change)
 }
 
 pub(super) fn deactivate_shutdown_window(thread: &mut Thread<'_>, window: u32) {
@@ -1814,7 +1843,15 @@ fn apply_prepared_positions(thread: &mut Thread<'_>, queue: (u32, i32), changes:
     for change in changes.iter().filter(|change| change.changed != 0) {
         notify_position(thread, change.position, change.previous, change.changed, change.style, change.owner_root);
     }
-    1
+    let mut result = 1;
+    for change in changes { result &= finish_position_activation(thread, change); }
+    result
+}
+
+fn finish_position_activation(thread: &mut Thread<'_>, change: &PreparedPosition) -> u32 {
+    if change.changed & ACTIVATION_FLAGS == 0 { return 1; }
+    change_activation(thread, change.position.window, wire::ACTIVATION_NO_RAISE,
+        change.changed & SWP_DEACTIVATE != 0)
 }
 
 fn collect_saved_positions(
@@ -2018,11 +2055,16 @@ pub(super) extern "C" fn is_thread_active(thread: &Thread<'_>, anchor: u32) -> u
 
 pub(super) extern "C" fn set_active_window(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
     if session_window(desktop) != HWND_DESKTOP { return 0; }
+    change_activation(thread, target, 0, false)
+}
+
+fn change_activation(thread: &mut Thread<'_>, target: u32, flags: u16, deactivate: bool) -> u32 {
     let Some(queue) = queue_descriptor(thread) else { return 0; };
-    let begin = wire::window_request(0, 0, wire::BEGIN_ACTIVATION, session_window(target));
+    let operation = if deactivate { wire::ACTIVATION_REPLACE } else { 0 };
+    let begin = wire::window_request(flags, operation, wire::BEGIN_ACTIVATION, session_window(target));
     let Some(reply) = queue_record::<8>(queue.1, &begin) else { return 0; };
     let [previous, target] = *reply.as_chunks::<4>().0 else { unreachable!() };
-    change_focus(thread, queue, u32::from_le_bytes(previous), u32::from_le_bytes(target), 0)
+    change_focus(thread, queue, u32::from_le_bytes(previous), u32::from_le_bytes(target), flags)
 }
 
 pub(super) extern "C" fn set_capture(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {

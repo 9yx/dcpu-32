@@ -34,6 +34,10 @@ pub(in crate::pmwin_abi) fn receive(thread: &mut Thread<'_>, hwnd: u32, queue: (
     let [first, second] = bytes.as_chunks::<{wire::WINDOW_POS_BYTES}>().0 else { unreachable!() };
     let mut positions = [decode(first), decode(second)];
     let result = match message {
+        wire::APPLY_WINDOW_POSITION if thread.window_proc(hwnd).is_some() => {
+            positions[0].window = hwnd;
+            thread.call_sent_proc(apply_position, hwnd, 0, core::ptr::from_ref(&positions[0]) as usize, 0)
+        }
         WM_CALCVALIDRECTS => {
             let [mut old, mut new] = positions.map(to_rect);
             let result = thread.dispatch_sent(hwnd, message, core::ptr::from_mut(&mut old) as usize,
@@ -51,6 +55,11 @@ pub(in crate::pmwin_abi) fn receive(thread: &mut Thread<'_>, hwnd: u32, queue: (
     reply[..12].copy_from_slice(&wire::window_relation(wire::REPLY_WINDOW_POSITION, result as u32, token));
     reply[12..].copy_from_slice(&encode(positions[0]));
     let _ = write_record(queue.1, &reply);
+}
+
+extern "C" fn apply_position(thread: &mut Thread<'_>, _: u32, _: u32, first: usize, _: usize) -> usize {
+    let request = unsafe { &*(first as *const WindowPos) };
+    crate::pmwin_abi::window::set_window_pos(thread, request) as usize
 }
 
 fn encode(pos: WindowPos) -> [u8; wire::WINDOW_POS_BYTES] {

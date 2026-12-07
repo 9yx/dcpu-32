@@ -159,6 +159,11 @@ pub const POINT_HIT_CANDIDATE: u32 = 133;
 pub const SEND_WINDOW_POSITIONS: u32 = 134;
 pub const READ_WINDOW_POSITIONS: u32 = 135;
 pub const REPLY_WINDOW_POSITION: u32 = 136;
+/// Apply one position using the window’s own queue.
+pub const APPLY_WINDOW_POSITION: u32 = 137;
+pub const QUERY_FRAME_ACTIVATION_BEHIND: u32 = 138;
+pub const ACTIVATION_NO_RAISE: u16 = 0x0040;
+pub const ACTIVATION_REPLACE: u16 = 1;
 pub const POINT_HIT_HEADER: usize = 20;
 pub const POINT_HIT_LIMIT: usize = crate::session_windows::MAX_WINDOWS + 1;
 pub const WM_SHUTDOWN_COMPLETE: u16 = 0x0054;

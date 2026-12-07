@@ -5965,7 +5965,7 @@ unsafe extern "C" fn receive_owned_frame(argument: *mut core::ffi::c_void) -> *m
         }
         let mut position = WindowPos::default();
         let correct = (probe.query)(&thread, probe.window, Some(&mut position)) == 1
-            && (position.x, position.y) == (187, 126);
+            && (position.x, position.y, position.width, position.height) == (193, 133, 72, 53);
         if (probe.rebind)(&thread, probe.window, dcpu32_win_user::pmwin::QWL_HMQ, probe.source) != 1
             || (probe.destroy_queue)(&mut thread, queue) != 1 || !correct
         {
@@ -6085,6 +6085,18 @@ fn check_owned_frame_placement(
         || visible(thread, second) != 1 || visible(thread, third) != 1 || location(thread, second) != Some((172, 123))
     { return Err(line!()); }
     let previous_active = active(thread, HWND_DESKTOP, 0);
+    use dcpu32_win_user::pmwin::{SWP_ACTIVATE, SWP_DEACTIVATE, HWND_BOTTOM, QW_BOTTOM};
+    let order: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    if show(thread, first, 0) != 1
+        || set(thread, &WindowPos { flags: SWP_ACTIVATE | SWP_DEACTIVATE, window: first, ..WindowPos::default() }) != 1
+        || active(thread, HWND_DESKTOP, 0) != first || visible(thread, first) != 1
+        || set(thread, &WindowPos { flags: SWP_DEACTIVATE, window: first, ..WindowPos::default() }) != 1
+        || active(thread, HWND_DESKTOP, 0) == first || order(thread, HWND_DESKTOP, QW_BOTTOM, 0) != first
+        || set(thread, &WindowPos {
+            flags: SWP_ACTIVATE | SWP_ZORDER, window: first, behind: HWND_BOTTOM, ..WindowPos::default()
+        }) != 1 || active(thread, HWND_DESKTOP, 0) != first || order(thread, HWND_DESKTOP, QW_BOTTOM, 0) != first
+    { return Err(line!()); }
     if activate(thread, HWND_DESKTOP, first) != 1
         || send(thread, second, WM_BUTTON1DOWN as u16, 0x0007_0003, 0) != 0
         || active(thread, HWND_DESKTOP, 0) != second
@@ -6128,6 +6140,11 @@ fn check_owned_frame_placement(
     let mut bounds = RectL::default();
     let rects_match = query_rect(thread, second, Some(&mut bounds)) == 1 && bounds == RectL::new(0, 0, 70, 50)
         && query_rect(thread, HWND_DESKTOP, Some(&mut bounds)) == 1 && bounds == RectL::new(0, 0, 720, 348);
+    let direct = WindowPos {
+        window: second, flags: SWP_MOVE | SWP_SIZE, x: 193, y: 133, width: 72, height: 53, ..WindowPos::default()
+    };
+    let direct_moved = set(thread, &direct) == 1
+        && set(thread, &WindowPos { width: -1, ..direct }) == 0;
     if post(thread, second, FRAME_MOVE_COMPLETE, 0, 0) != 1 { return Err(line!()); }
     match dcpu32_user::pthread::thread_join(worker) {
         Ok(0) => (),
@@ -6135,7 +6152,8 @@ fn check_owned_frame_placement(
         Err(_) => return Err(line!()),
     }
     for fd in [report, reports] { dcpu32_user::close(fd).map_err(|_| line!())?; }
-    if moved != 1 || !remote_query_matches || !rects_match || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
+    if moved != 1 || !direct_moved || !remote_query_matches || !rects_match
+        || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
         || location(thread, third) != Some((288, 183))
     { return Err(line!()); }
     for frame in frames.into_iter().rev() {

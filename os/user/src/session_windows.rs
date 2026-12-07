@@ -1539,6 +1539,32 @@ impl SessionWindows {
         None
     }
 
+    pub(crate) fn pm_activation_behind(&self, hwnd: u32) -> Option<u32> {
+        let pm = self.pm_window(hwnd)?;
+        if self.pm_class_name(hwnd) != Some(b"#1") { return None; }
+        let behind = self.pm_children(pm.parent)
+            .filter(|(candidate, _)| {
+                let window = candidate.id | PM_HWND;
+                window != hwnd && self.pm_owned_by(window, hwnd)
+            })
+            .max_by_key(|(window, _)| window.pm_z_order())
+            .map_or(3, |(window, _)| window.id | PM_HWND);
+        Some(behind)
+    }
+
+    pub(crate) fn pm_deactivation_target(&self, hwnd: u32) -> Result<u32, u32> {
+        if self.pm_active != hwnd { return Ok(self.pm_focus); }
+        let next = self.pm_children(1)
+            .filter(|(window, _)| {
+                let window = window.id | PM_HWND;
+                window != hwnd && self.pm_visible(window) && self.pm_enabled(window)
+                    && self.pm_class_name(window) == Some(b"#1")
+            })
+            .min_by_key(|(window, _)| window.pm_z_order());
+        let Some((frame, _)) = next else { return Ok(0); };
+        self.pm_activation_target(frame.id | PM_HWND)
+    }
+
     pub(crate) fn pm_activation_target(&self, requested: u32) -> Result<u32, u32> {
         let frame = self.pm_parent_frame(requested).ok_or(ENOENT)?;
         if self.pm_window(frame).is_some_and(|window| window.iconified) { return Ok(frame); }
@@ -3406,6 +3432,32 @@ mod tests {
         assert_eq!(windows.pm_active_window(), first);
         assert_eq!(windows.query_pm_data(second, 24, 4), Ok(second));
         assert_eq!(windows.end_pm_focus(21), Ok(()));
+    }
+
+    #[test]
+    fn pm_activation_keeps_owned_windows_above_the_frame_and_replaces_active_frames() {
+        let mut windows = SessionWindows::new();
+        let owner = windows.reserve_pm_configured(40, 100, PmWindowSpec {
+            parent: 1, class: b"#1", ..PmWindowSpec::default()
+        }).unwrap();
+        let popup = windows.reserve_pm_configured(40, 100, PmWindowSpec {
+            parent: 1, class: b"#1", owner, ..PmWindowSpec::default()
+        }).unwrap();
+        let hidden = windows.reserve_pm_configured(40, 100, PmWindowSpec {
+            parent: 1, class: b"#1", ..PmWindowSpec::default()
+        }).unwrap();
+        for window in [owner, popup] {
+            windows.position_pm(window, [0, 0, 40, 30], true, false, 3).unwrap();
+        }
+        windows.position_pm(hidden, [0, 0, 40, 30], false, false, 3).unwrap();
+        assert_eq!(windows.pm_activation_behind(owner), Some(popup));
+        assert_eq!(windows.pm_activation_behind(popup), Some(3));
+        windows.pm_active = owner;
+        windows.pm_focus = owner;
+        assert_eq!(windows.pm_deactivation_target(owner), Ok(popup));
+        assert_eq!(windows.pm_deactivation_target(hidden), Ok(owner));
+        windows.position_pm(popup, [0, 0, 40, 30], false, false, 0).unwrap();
+        assert_eq!(windows.pm_deactivation_target(owner), Ok(0));
     }
 
     #[test]
