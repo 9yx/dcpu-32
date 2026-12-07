@@ -8,7 +8,7 @@ use crate::{
     locale_data::collation::CollationRecord,
     pattern::{Component, Pattern, FNM_NOESCAPE},
     stat::{S_IFDIR, S_IFMT},
-    AT_EACCESS, ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_RDONLY, PATH_MAX, X_OK,
+    AT_EACCESS, ENAMETOOLONG, ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_RDONLY, PATH_MAX, X_OK,
 };
 
 pub(crate) const GLOB_ERR: i32 = 1;
@@ -108,8 +108,8 @@ where
         let matched_component = kind.is_some();
         loop {
             let separators = bytes[at..].iter().take_while(|&&byte| byte == b'/').count();
-            if len + separators >= PATH_MAX {
-                return Ok(());
+            if separators >= PATH_MAX - len {
+                return self.length_error(len, separators, |tail| tail.fill(b'/'));
             }
             self.path[len..len + separators].fill(b'/');
             len += separators;
@@ -134,6 +134,13 @@ where
                     }
                     at = end;
                 }
+                Component::LongLiteral(literal, length) => {
+                    return self.length_error(len, length, |tail| {
+                        for (slot, byte) in tail.iter_mut().zip(literal.literal_bytes()) {
+                            *slot = byte;
+                        }
+                    });
+                }
                 Component::Wildcard(matcher) => return self.scan(len, end, matcher),
                 Component::NoMatch => return Ok(()),
             }
@@ -148,7 +155,26 @@ where
             // Pattern and directory names omit NUL. The terminator is explicit.
             unsafe { CStr::from_bytes_with_nul_unchecked(&self.path[..=len]) }
         };
-        if (self.on_error)(path, errno) || self.flags & GLOB_ERR != 0 {
+        Self::report_error(&mut self.on_error, self.flags, path, errno)
+    }
+
+    fn length_error(
+        &mut self, len: usize, tail_len: usize, write_tail: impl FnOnce(&mut [u8]),
+    ) -> Result<(), Error> {
+        if self.shell {
+            return Ok(());
+        }
+        let end = len.checked_add(tail_len).ok_or(Error::NoSpace)?;
+        let mut path = Buffer::new();
+        path.extend(&self.path[..len]).map_err(|_| Error::NoSpace)?;
+        path.resize(end.checked_add(1).ok_or(Error::NoSpace)?, 0).map_err(|_| Error::NoSpace)?;
+        write_tail(&mut path[len..end]);
+        let path = CStr::from_bytes_with_nul(&path).unwrap();
+        Self::report_error(&mut self.on_error, self.flags, path, ENAMETOOLONG)
+    }
+
+    fn report_error(on_error: &mut E, flags: i32, path: &CStr, errno: u32) -> Result<(), Error> {
+        if on_error(path, errno) || flags & GLOB_ERR != 0 {
             return Err(Error::Aborted);
         }
         Ok(())
@@ -173,7 +199,7 @@ where
             };
             for entry in &entries[..count] {
                 let name = entry.name();
-                if name.is_empty() || name.contains(&b'/') || len + name.len() >= PATH_MAX
+                if name.is_empty() || name.contains(&b'/')
                     || (self.shell && matches!(name, b"." | b".."))
                 {
                     continue;
@@ -185,6 +211,10 @@ where
                 };
                 if !matched { continue; }
                 let end = len + name.len();
+                if end >= PATH_MAX {
+                    self.length_error(len, name.len(), |tail| tail.copy_from_slice(name))?;
+                    continue;
+                }
                 self.path[len..end].copy_from_slice(name);
                 let kind = entry.d_type;
                 if suffix == self.pattern.bytes().len() {

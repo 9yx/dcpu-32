@@ -130,7 +130,17 @@ impl<'a> Pattern<'a> {
             len += 1;
             at = next;
         }
-        if len <= dest.len() { Component::Literal(len) } else { Component::NoMatch }
+        if len <= dest.len() { Component::Literal(len) } else { Component::LongLiteral(self, len) }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn literal_bytes(self) -> impl Iterator<Item = u8> + 'a {
+        let mut at = 0;
+        core::iter::from_fn(move || {
+            let (byte, next) = self.literal(at)?;
+            at = next;
+            Some(byte)
+        })
     }
 
     fn leading_period(&self, input: &[u8], at: usize) -> bool {
@@ -250,6 +260,7 @@ impl<'a> Pattern<'a> {
 #[cfg(target_arch = "dcpu32")]
 pub(crate) enum Component<'a> {
     Literal(usize),
+    LongLiteral(Pattern<'a>, usize),
     Wildcard(Pattern<'a>),
     NoMatch,
 }

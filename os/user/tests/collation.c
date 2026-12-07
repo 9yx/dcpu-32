@@ -3,10 +3,12 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
+#include <limits.h>
 #include <locale.h>
 #include <regex.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -70,7 +72,62 @@ static void check_glob(locale_t unicode) {
     CHECK(unlink(z) == 0 && unlink(umlaut) == 0);
 }
 
+static char long_directory[PATH_MAX + 1];
+static int glob_errors;
+static int abort_glob;
+
+static int check_glob_error(const char *path, int error) {
+    CHECK(error == ENAMETOOLONG);
+    CHECK(strcmp(path, long_directory) == 0);
+    ++glob_errors;
+    return abort_glob;
+}
+
+static void check_glob_directory_error(void) {
+    char pattern[PATH_MAX + 4];
+    memcpy(long_directory, "/tmp", 4);
+    memset(long_directory + 4, '/', PATH_MAX - 4);
+    memcpy(pattern, long_directory, PATH_MAX);
+    pattern[PATH_MAX] = '*';
+    pattern[PATH_MAX + 1] = '\0';
+
+    glob_t paths;
+    CHECK(glob(pattern, GLOB_ERR, NULL, &paths) == GLOB_ABORTED);
+    CHECK(paths.gl_pathc == 0);
+    globfree(&paths);
+    CHECK(glob(pattern, GLOB_NOCHECK, check_glob_error, &paths) == 0);
+    CHECK(glob_errors == 1 && paths.gl_pathc == 1 && strcmp(paths.gl_pathv[0], pattern) == 0);
+    globfree(&paths);
+    abort_glob = 1;
+    CHECK(glob(pattern, 0, check_glob_error, &paths) == GLOB_ABORTED);
+    CHECK(glob_errors == 2 && paths.gl_pathc == 0);
+    globfree(&paths);
+
+    long_directory[4] = '/';
+    memset(long_directory + 5, 'a', PATH_MAX - 5);
+    memcpy(pattern, long_directory, 5);
+    pattern[5] = '\\';
+    memcpy(pattern + 6, long_directory + 5, PATH_MAX - 5);
+    memcpy(pattern + PATH_MAX + 1, "/*", 3);
+    CHECK(glob(pattern, 0, check_glob_error, &paths) == GLOB_ABORTED);
+    CHECK(glob_errors == 3 && paths.gl_pathc == 0);
+    globfree(&paths);
+
+    static const char name[] = "glob-length";
+    CHECK(mkdir("/tmp/glob-length", 0700) == 0);
+    const size_t parent_length = PATH_MAX - (sizeof name - 1);
+    memset(long_directory + 4, '/', parent_length - 4);
+    memcpy(long_directory + parent_length, name, sizeof name);
+    memcpy(pattern, long_directory, parent_length);
+    memcpy(pattern + parent_length, "glob-leng*/*", sizeof "glob-leng*/*");
+    CHECK(glob(pattern, 0, check_glob_error, &paths) == GLOB_ABORTED);
+    CHECK(glob_errors == 4 && paths.gl_pathc == 0);
+    globfree(&paths);
+    CHECK(rmdir("/tmp/glob-length") == 0);
+}
+
 void _start(void) {
+    check_glob_directory_error();
     const wchar_t yo[] = {0x451, 0x436, 0}, zh[] = {0x436, 0};
     char a[64], b[64];
     wchar_t wa[64], wb[64];
