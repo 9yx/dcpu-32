@@ -50,6 +50,7 @@ impl Terminal {
 
 pub(super) struct Launch {
     terminal: Option<Terminal>,
+    grouped: bool,
     reader: i32,
     writer: i32,
     previous_mask: SigSet,
@@ -58,7 +59,7 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn new(terminal: Option<Terminal>) -> Result<Self, u32> {
+    pub(super) fn new(terminal: Option<Terminal>, grouped: bool) -> Result<Self, u32> {
         let launch_signals = signal_bit(SIGINT).unwrap() | signal_bit(SIGTSTP).unwrap();
         let previous_mask = sigprocmask(SIG_BLOCK, Some(launch_signals))?;
         let (reader, writer) = match pipe2(O_CLOEXEC) {
@@ -68,14 +69,14 @@ impl Launch {
                 return Err(errno);
             }
         };
-        Ok(Self { terminal, reader, writer, previous_mask, group: 0, handed_off: false })
+        Ok(Self { terminal, grouped, reader, writer, previous_mask, group: 0, handed_off: false })
     }
 
     pub(super) fn join(&mut self, pid: i32) -> Result<(), u32> {
         if self.group == 0 {
             self.group = pid;
         }
-        if self.terminal.is_some() {
+        if self.grouped {
             setpgid(pid, self.group)?;
         }
         Ok(())
@@ -211,28 +212,41 @@ pub(super) fn wait_in_subshell(jobs: &mut Jobs, mut job: Job) -> u8 {
     }
 }
 
+pub(super) enum Event {
+    Finished,
+    Stopped,
+    Interrupted,
+}
+
 pub(super) fn wait(
     jobs: &mut Jobs,
     mut job: Job,
-    terminal: Terminal,
-    shell_modes: Termios,
+    tty: Option<(Terminal, Termios)>,
     resumed: bool,
-) -> (u8, bool) {
+) -> (u8, Event) {
     let failed = collect_pipeline(jobs, &mut job);
     let stopped = !job.running() && job.stop_signal().is_some();
-    let interrupted = job.terminated_by(SIGINT as u8);
-    if stopped {
-        job.modes = terminal.modes().ok();
-        if job.modes.is_none() {
-            diagnostic(b"sh", b"", b"cannot save job terminal modes");
+    let event = if stopped {
+        Event::Stopped
+    } else if tty.is_some() && job.terminated_by(SIGINT as u8) {
+        Event::Interrupted
+    } else {
+        Event::Finished
+    };
+    let terminal_result = tty.map_or(Ok(()), |(terminal, shell_modes)| {
+        if stopped {
+            job.modes = terminal.modes().ok();
+            if job.modes.is_none() {
+                diagnostic(b"sh", b"", b"cannot save job terminal modes");
+            }
         }
-    }
-    let terminal_result = terminal.reclaim().and_then(|()| {
-        if stopped || resumed || failed {
-            terminal.set_modes(&shell_modes)
-        } else {
-            Ok(())
-        }
+        terminal.reclaim().and_then(|()| {
+            if stopped || resumed || failed {
+                terminal.set_modes(&shell_modes)
+            } else {
+                Ok(())
+            }
+        })
     });
     let status = if let Some(status) = job.status() {
         status
@@ -249,58 +263,61 @@ pub(super) fn wait(
     };
     if terminal_result.is_err() {
         diagnostic(b"sh", b"", b"cannot restore shell terminal");
-        return (1, stopped || interrupted);
+        return (1, event);
     }
-    (status, stopped || interrupted)
+    (status, event)
 }
 
 pub(super) fn resume<'a>(
     jobs: &mut Jobs,
     terminal: Option<Terminal>,
+    job_control: bool,
     mut args: impl Iterator<Item = &'a [u8]>,
-) -> (u8, bool) {
-    let Some(terminal) = terminal else {
+) -> (u8, Event) {
+    if !job_control {
         diagnostic(b"sh", b"fg", b"job control requires the foreground shell");
-        return (1, false);
-    };
+        return (1, Event::Finished);
+    }
     let operand = match args.next() {
         Some(b"--") => args.next(),
         operand => operand,
     };
     if args.next().is_some() {
         diagnostic(b"sh", b"fg", b"expected at most one job ID");
-        return (2, false);
+        return (2, Event::Finished);
     }
     let mut job = match take_job(jobs, b"fg", operand) {
         Ok(job) => job,
-        Err(status) => return (status, false),
+        Err(status) => return (status, Event::Finished),
     };
     let start = (|| {
-        let shell_modes = terminal.modes()?;
+        let tty = terminal.map(|terminal| terminal.modes().map(|modes| (terminal, modes))).transpose()?;
         write_all(1, job.command())?;
         write_all(1, b"\n")?;
-        terminal.give_to(job.group.unwrap())?;
+        if let Some(terminal) = terminal {
+            terminal.give_to(job.group.unwrap())?;
+        }
         let continue_job: Result<(), u32> = (|| {
             if job.stop_signal().is_some() {
-                if let Some(modes) = job.modes {
+                if let (Some(terminal), Some(modes)) = (terminal, job.modes) {
                     terminal.set_modes(&modes)?;
                 }
                 continue_group(&mut job)?;
             }
             Ok(())
         })();
-        if continue_job.is_err() {
+        if let (Err(_), Some((terminal, shell_modes))) = (&continue_job, tty) {
             let _ = terminal.reclaim().and_then(|()| terminal.set_modes(&shell_modes));
         }
-        continue_job.map(|()| shell_modes)
+        continue_job.map(|()| tty)
     })();
     match start {
-        Ok(shell_modes) => wait(jobs, job, terminal, shell_modes, true),
+        Ok(tty) => wait(jobs, job, tty, true),
         Err(_) => {
             jobs.restore(job);
             refresh(jobs);
             diagnostic(b"sh", b"fg", b"cannot continue job in foreground");
-            (1, false)
+            (1, Event::Finished)
         }
     }
 }
@@ -332,11 +349,11 @@ fn take_job(jobs: &mut Jobs, command: &[u8], operand: Option<&[u8]>) -> Result<J
 
 pub(super) fn resume_background<'a>(
     jobs: &mut Jobs,
-    terminal: Option<Terminal>,
+    job_control: bool,
     mut args: impl Iterator<Item = &'a [u8]>,
     last: &mut Option<i32>,
 ) -> u8 {
-    if terminal.is_none() {
+    if !job_control {
         diagnostic(b"sh", b"bg", b"job control requires the foreground shell");
         return 1;
     }

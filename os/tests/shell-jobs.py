@@ -40,6 +40,28 @@ def command_at_prompt(master, command):
     return response
 
 
+def monitor_option(master):
+    flags = command_at_prompt(master, b'printf "flags=<%s>\\n" "$-"')
+    assert b"flags=<im>\r\n" in flags, flags
+    stopped = command_at_prompt(master, b"job-probe self-stop")
+    job = re.search(rb"\[([1-9][0-9]*)\] \+ Stopped", stopped)
+    assert job, stopped
+
+    command_at_prompt(master, b"set +m")
+    flags = command_at_prompt(master, b'printf "flags=<%s>\\n" "$-"')
+    assert b"flags=<i>\r\n" in flags, flags
+    killed = command_at_prompt(master, b'kill -KILL %' + job[1] + b'; printf "kill=%s\\n" "$?"')
+    assert b"kill=0\r\n" in killed, killed
+    command_at_prompt(master, b"wait")
+    started = command_at_prompt(master, b"cat &")
+    assert not re.search(rb"\[[1-9][0-9]*\]", started), started
+    command_at_prompt(master, b"wait")
+
+    command_at_prompt(master, b"set -o monitor")
+    flags = command_at_prompt(master, b'printf "flags=<%s>\\n" "$-"')
+    assert b"flags=<im>\r\n" in flags, flags
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -540,6 +562,7 @@ def run(image, archive, check_fork_failure):
                 group_input(master)
                 read_input(master)
                 background_script_input(master)
+                monitor_option(master)
                 os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -624,7 +647,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe", "sh", "time", "wc"):
+        for name in ("cat", "job-probe", "printf", "sh", "time", "wc"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755

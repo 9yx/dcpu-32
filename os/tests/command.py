@@ -129,6 +129,16 @@ else
 fi
 sh -fC -c 'saved=$-; set +Cf; printf "off=<%s>\n" "$-"; set "-$saved" -- -operand; printf "restored=<%s> arg=<%s>\n" "$-" "$1"'
 sh -Cf +fC -c 'printf "startup=<%s>\n" "$-"'
+sh -mc 'printf "monitor:start=<%s>\n" "$-"
+job-probe self-stop
+printf "monitor:stop=%s\n" "$?"
+jobs -p >/tmp/options
+read group </tmp/options
+test "$group" -gt 1 && printf "monitor:group\n"
+fg >/dev/null
+printf "monitor:fg=%s\n" "$?"
+set +o monitor
+printf "monitor:off=<%s>\n" "$-"' </dev/null 2>/dev/null
 sh -n /syntax-check
 printf 'valid=%s\n' "$?"
 sh /many-operands
@@ -255,6 +265,7 @@ set +o noexec
 set -o pipefail
 set +o errexit
 set +o nounset
+set +o monitor
 set +o allexport
 set +o verbose
 set +o xtrace
@@ -274,6 +285,11 @@ fifo=<through>
 off=<>
 restored=<Cf> arg=<-operand>
 startup=<>
+monitor:start=<m>
+monitor:stop=144
+monitor:group
+monitor:fg=0
+monitor:off=<>
 valid=0
 many-getopts=0:r:tail:3
 many-read=0:w0:w68:w69 remainder
@@ -353,7 +369,7 @@ env:missing=<unset>
 env:uid=<unset>:1001
 env:gid=<unset>:42
 env:exit=23
-env:tty=<i>
+env:tty=<im>
 signal:interactive
 signal:trapped
 signal:reset

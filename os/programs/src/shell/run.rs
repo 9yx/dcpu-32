@@ -15,7 +15,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
-use super::foreground::{self, Launch, Terminal};
+use super::foreground::{self, Event as JobEvent, Launch, Terminal};
 use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
@@ -80,6 +80,7 @@ enum Flow {
     Empty,
     Continue,
     NextLine,
+    StoppedJob,
     Validate,
     Exit,
     Return,
@@ -88,6 +89,14 @@ enum Flow {
 }
 
 impl Flow {
+    fn job(event: JobEvent) -> Self {
+        match event {
+            JobEvent::Finished => Self::Continue,
+            JobEvent::Stopped => Self::StoppedJob,
+            JobEvent::Interrupted => Self::NextLine,
+        }
+    }
+
     fn next_iteration(self) -> Result<bool, Self> {
         match self {
             Self::Continue | Self::Repeat(1) => Ok(true),
@@ -153,6 +162,7 @@ struct ShortOptions {
     noclobber: bool,
     errexit: bool,
     noglob: bool,
+    monitor: Option<bool>,
     noexec: bool,
     nounset: bool,
     verbose: bool,
@@ -160,7 +170,7 @@ struct ShortOptions {
 }
 
 impl ShortOptions {
-    const FLAGS: &'static [u8] = b"aCefnuvx";
+    const FLAGS: &'static [u8] = b"aCefmnuvx";
 
     fn apply(&mut self, word: &[u8]) -> bool {
         let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
@@ -174,6 +184,10 @@ impl ShortOptions {
     }
 
     fn set(&mut self, flag: u8, enabled: bool) {
+        if flag == b'm' {
+            self.monitor = Some(enabled);
+            return;
+        }
         let option = match flag {
             b'a' => &mut self.allexport,
             b'C' => &mut self.noclobber,
@@ -194,6 +208,7 @@ impl ShortOptions {
             b"noclobber" => b'C',
             b"errexit" => b'e',
             b"noglob" => b'f',
+            b"monitor" => b'm',
             b"noexec" => b'n',
             b"nounset" => b'u',
             b"verbose" => b'v',
@@ -322,6 +337,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         noclobber: short.noclobber,
         noglob: short.noglob,
         noexec: short.noexec && !interactive,
+        monitor: short.monitor.unwrap_or(interactive),
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -378,7 +394,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-aCefinuvx] [-o option] [-s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-aCefimnuvx] [-o option] [-s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -388,6 +404,7 @@ struct Shell<'a> {
     noclobber: bool,
     noglob: bool,
     noexec: bool,
+    monitor: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -443,6 +460,10 @@ fn lookup_pattern_locale(
 }
 
 impl Shell<'_> {
+    fn job_control(&self) -> bool {
+        self.monitor && !self.job_subshell
+    }
+
     fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>, here: Option<Here<'s>>) -> Expansion<'s> {
         let allexport = self.variables.allexport;
         let variables = if evaluate {
@@ -453,7 +474,7 @@ impl Shell<'_> {
         Expansion {
             status: self.status, last_background: self.last_background,
             name: self.name, pid: self.pid, values: self.parameters.view(),
-            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
+            interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, monitor: self.monitor,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
@@ -608,7 +629,7 @@ impl Shell<'_> {
                 };
                 match result {
                     Ok(Flow::Empty) => (),
-                    Ok(Flow::Continue | Flow::Validate) => executed = true,
+                    Ok(Flow::Continue | Flow::Validate | Flow::StoppedJob) => executed = true,
                     Ok(Flow::NextLine) if prompt => (),
                     Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
@@ -969,7 +990,7 @@ impl Shell<'_> {
             return Flow::Validate;
         }
         self.status_tested = self.status != 0 && (self.testing_status || inherited_test);
-        if matches!(flow, Flow::Continue | Flow::NextLine)
+        if matches!(flow, Flow::Continue | Flow::NextLine | Flow::StoppedJob)
             && self.errexit && self.status != 0 && !self.status_tested
         {
             Flow::Exit
@@ -1085,14 +1106,12 @@ impl Shell<'_> {
     }
 
     fn launch_pipeline(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
-        let (status, interrupted) = self.launch(work, line, background, interactive, here);
+        let (status, event) = self.launch(work, line, background, interactive, here);
         self.status = status;
-        if interrupted {
+        if matches!(event, JobEvent::Stopped | JobEvent::Interrupted) {
             INTERRUPTED.store(false, Ordering::Relaxed);
-            Flow::NextLine
-        } else {
-            Flow::Continue
         }
+        Flow::job(event)
     }
 
     fn builtin<'a>(
@@ -1140,11 +1159,15 @@ impl Shell<'_> {
             b"unset" => return self.unset(args, interactive),
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => {
-                let (status, interrupted) = foreground::resume(&mut self.jobs, terminal, args);
+                let job_control = self.job_control() || terminal.is_some();
+                let (status, event) = foreground::resume(&mut self.jobs, terminal, job_control, args);
                 self.status = status;
-                return if interrupted { Flow::NextLine } else { Flow::Continue };
+                return Flow::job(event);
             }
-            b"bg" => foreground::resume_background(&mut self.jobs, terminal, args, &mut self.last_background),
+            b"bg" => {
+                let job_control = self.job_control() || terminal.is_some();
+                foreground::resume_background(&mut self.jobs, job_control, args, &mut self.last_background)
+            }
             b"wait" => super::wait::run(&mut self.jobs, args),
             b"kill" => {
                 foreground::refresh(&mut self.jobs);
@@ -1302,6 +1325,7 @@ impl Shell<'_> {
             allexport: self.variables.allexport, noclobber: self.noclobber,
             errexit: self.errexit, noglob: self.noglob, nounset: self.nounset,
             verbose: self.verbose, xtrace: self.xtrace, noexec: self.noexec,
+            monitor: Some(self.monitor),
         };
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
@@ -1342,6 +1366,7 @@ impl Shell<'_> {
         self.noclobber = short.noclobber;
         self.noglob = short.noglob;
         self.noexec = short.noexec && !self.interactive;
+        self.monitor = short.monitor.unwrap_or(self.monitor);
         self.pipefail = pipefail;
         self.errexit = short.errexit;
         self.nounset = short.nounset;
@@ -1351,6 +1376,7 @@ impl Shell<'_> {
             for (name, enabled) in [
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
                 (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
+                (b"monitor\n", self.monitor),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
@@ -1385,13 +1411,15 @@ impl Shell<'_> {
         1
     }
 
-    fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> (u8, bool) {
-        let foreground_terminal = self.terminal.filter(|_| !background);
+    fn launch(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> (u8, JobEvent) {
+        let job_control = self.job_control();
+        let terminal = self.terminal.filter(|_| job_control);
+        let foreground_terminal = terminal.filter(|_| !background);
         let foreground = match foreground_terminal.map(|tty| tty.modes().map(|modes| (tty, modes))).transpose() {
             Ok(foreground) => foreground,
             Err(_) => {
                 diagnostic(NAME, b"", b"cannot save shell terminal modes");
-                return (1, false);
+                return (1, JobEvent::Finished);
             }
         };
         let (n, policy) = match work {
@@ -1403,14 +1431,14 @@ impl Shell<'_> {
         };
         if n > dcpu32_user::process::MAX_TASKS {
             diagnostic(NAME, b"", b"pipeline exceeds the system task limit");
-            return (1, false);
+            return (1, JobEvent::Finished);
         }
         let mut job_command = Vec::new();
-        if self.terminal.is_some() {
+        if job_control {
             let command = line.trim_ascii();
             if job_command.try_reserve_exact(command.len()).is_err() {
                 diagnostic(NAME, b"", b"cannot allocate job command");
-                return (1, false);
+                return (1, JobEvent::Finished);
             }
             job_command.extend_from_slice(command);
         }
@@ -1421,19 +1449,19 @@ impl Shell<'_> {
                 Err(_) => {
                     close_pipes(&endpoints[..i], false, false);
                     diagnostic(NAME, b"", b"cannot create pipe");
-                    return (1, false);
+                    return (1, JobEvent::Finished);
                 }
             }
         }
         let pipes = &endpoints[..n - 1];
-        let mut launch = match (self.terminal.is_some() || background)
-            .then(|| Launch::new(self.terminal)).transpose()
+        let mut launch = match (job_control || background)
+            .then(|| Launch::new(terminal, job_control)).transpose()
         {
             Ok(launch) => launch,
             Err(_) => {
                 close_pipes(pipes, false, false);
                 diagnostic(NAME, b"", b"cannot prepare pipeline");
-                return (1, false);
+                return (1, JobEvent::Finished);
             }
         };
         let mut pids = [0; dcpu32_user::process::MAX_TASKS];
@@ -1448,7 +1476,7 @@ impl Shell<'_> {
                     }
                     self.signal_prompt = false;
                     self.running_trap = false;
-                    if background && self.terminal.is_none() {
+                    if background && !job_control {
                         if [SIGINT, SIGQUIT].into_iter()
                             .any(|signal| sigaction(signal, Some(SigAction::IGNORE)).is_err())
                         {
@@ -1510,7 +1538,7 @@ impl Shell<'_> {
             if background {
                 let pid = pids[n - 1];
                 self.last_background = Some(pid);
-                let group = self.terminal.map(|_| launch.as_ref().unwrap().group());
+                let group = job_control.then(|| launch.as_ref().unwrap().group());
                 let job = Job::new(group, &pids[..n], job_command, policy);
                 if group.is_some() {
                     foreground::announce(&mut self.jobs, job);
@@ -1522,15 +1550,15 @@ impl Shell<'_> {
                         let _ = write_all(2, b"\n");
                     }
                 }
-                return (0, false);
+                return (0, JobEvent::Finished);
             }
-            if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
+            if let Some(launch) = &launch {
                 let job = Job::new(Some(launch.group()), &pids[..n], job_command, policy);
-                return foreground::wait(&mut self.jobs, job, terminal, modes, false);
+                return foreground::wait(&mut self.jobs, job, foreground, false);
             }
             if self.job_subshell {
                 let job = Job::new(None, &pids[..n], Vec::new(), policy);
-                return (foreground::wait_in_subshell(&mut self.jobs, job), false);
+                return (foreground::wait_in_subshell(&mut self.jobs, job), JobEvent::Finished);
             }
         }
         let mut status = 0;
@@ -1550,7 +1578,7 @@ impl Shell<'_> {
         if let Some(launch) = launch {
             if launch.reclaim_terminal().is_err() {
                 diagnostic(NAME, b"", b"cannot reclaim terminal");
-                return (1, false);
+                return (1, JobEvent::Finished);
             }
         }
         let code = if launch_interrupted {
@@ -1560,12 +1588,12 @@ impl Shell<'_> {
         } else {
             policy.report(status)
         };
-        (code, launch_interrupted)
+        (code, if launch_interrupted { JobEvent::Interrupted } else { JobEvent::Finished })
     }
 
     #[inline(never)]
     fn and_or_child(&mut self, source: &[u8], here: Option<Here<'_>>) -> ! {
-        if self.terminal.is_none() && empty_input().is_err() {
+        if !self.job_control() && empty_input().is_err() {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
@@ -1578,7 +1606,8 @@ impl Shell<'_> {
     }
 
     fn enter_job_subshell(&mut self) {
-        self.job_subshell |= self.terminal.take().is_some();
+        self.job_subshell |= self.monitor || self.terminal.is_some();
+        self.terminal = None;
         self.loop_depth = 0;
         self.jobs.clear();
     }
@@ -1594,7 +1623,7 @@ impl Shell<'_> {
             exit(1);
         }
         close_pipes(pipes, input.is_some(), output.is_some());
-        if stage == 0 && background && self.terminal.is_none() && empty_input().is_err() {
+        if stage == 0 && background && !self.job_control() && empty_input().is_err() {
             diagnostic(NAME, b"", b"cannot replace background stdin");
             exit(1);
         }
@@ -1670,7 +1699,7 @@ impl Shell<'_> {
             exit(i32::from(self.status));
         }
         if is_builtin(command) {
-            if matches!(command, b"." | b"eval" | b"command") {
+            if matches!(command, b"." | b"eval" | b"command" | b"fg" | b"bg") {
                 self.enter_job_subshell();
             } else if matches!(command, b"jobs" | b"wait" | b"kill") {
                 self.jobs.clear();
