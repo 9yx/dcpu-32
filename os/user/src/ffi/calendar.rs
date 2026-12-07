@@ -354,7 +354,12 @@ pub unsafe extern "C" fn strptime(
         let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
         let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
         let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
-        let Some((parsed, remaining)) = parse::parse_localized(bytes, pattern, zones, super::locale::time_locale()) else {
+        let space_width = |input: &[u8]| usize::from(input.first().is_some_and(|&byte| {
+            super::ctype::byte_whitespace(i32::from(byte))
+        }));
+        let Some((parsed, remaining)) = parse::parse_with_whitespace(
+            bytes, pattern, zones, super::locale::time_locale(), space_width,
+        ) else {
             return ptr::null_mut();
         };
         let consumed = bytes.len() - remaining.len();

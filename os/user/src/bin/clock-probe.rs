@@ -871,6 +871,67 @@ fn check_localized_name_case() {
     rmdir(dir).unwrap();
 }
 
+fn check_localized_calendar_whitespace() {
+    use core::{ffi::CStr, mem::MaybeUninit};
+    use dcpu32_user::{
+        encoding::conversion::LocaleCodeset,
+        ffi::{getdate, isspace, setenv, setlocale, strptime, unsetenv, Tm, LC_CTYPE},
+        locale_data::classes::{write_class_record, Class},
+        mkdir, open_mode, rmdir, unlink, O_CREAT, O_EXCL, O_WRONLY,
+    };
+
+    let dir = b"/tmp/calendar-ctype";
+    let path = b"/tmp/calendar-ctype/LC_CTYPE";
+    let mask = b"/tmp/calendar-mask";
+    mkdir(dir, 0o700).unwrap();
+    let mut record = [0; 128];
+    let codeset = LocaleCodeset::named(b"CP1251").unwrap();
+    let classes = [(' ', Class::Space.bit()), ('\u{a0}', Class::Space.bit())];
+    let bytes = write_class_record(codeset, b"", classes.into_iter(),
+        [core::iter::empty(), core::iter::empty()],
+        core::iter::empty::<(&[u8], core::iter::Empty<char>)>(), &mut record).unwrap();
+    for (name, data) in [
+        (path.as_slice(), bytes),
+        (mask.as_slice(), "%Y\u{2003}%m-%d\n".as_bytes()),
+    ] {
+        let fd = open_mode(name, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
+        assert_eq!(write(fd, data), Ok(data.len()));
+        close(fd).unwrap();
+    }
+
+    unsafe {
+        assert_eq!(setenv(c"LOCPATH".as_ptr(), c"/tmp".as_ptr(), 1), 0);
+        assert!(!setlocale(LC_CTYPE, c"calendar-ctype".as_ptr()).is_null());
+        assert_ne!(isspace(0xa0), 0);
+        let mut tm = MaybeUninit::<Tm>::zeroed().assume_init();
+        for (text, format) in [
+            (c"2024\xa0\xa001!", c"%Y%n%m"),
+            (c"2024 01!", c"%Y\xa0%m"),
+        ] {
+            let end = strptime(text.as_ptr(), format.as_ptr(), &mut tm);
+            assert!(!end.is_null(), "strptime failed for {text:?}");
+            assert_eq!(CStr::from_ptr(end), c"!");
+            assert_eq!((tm.tm_year, tm.tm_mon), (124, 0));
+        }
+
+        assert!(!setlocale(LC_CTYPE, c"C.UTF-8".as_ptr()).is_null());
+        let text = c"\u{2003}2024\u{2003}01-02\u{2003}";
+        assert!(strptime(text.as_ptr(), c"%n%Y".as_ptr(), &mut tm).is_null());
+        assert_eq!(setenv(c"DATEMSK".as_ptr(), c"/tmp/calendar-mask".as_ptr(), 1), 0);
+        assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        let parsed = getdate(text.as_ptr());
+        assert!(!parsed.is_null());
+        assert_eq!(((*parsed).tm_year, (*parsed).tm_mon, (*parsed).tm_mday), (124, 0, 2));
+        for variable in [c"DATEMSK", c"LOCPATH", c"TZ"] {
+            assert_eq!(unsetenv(variable.as_ptr()), 0);
+        }
+        assert!(!setlocale(LC_CTYPE, c"C".as_ptr()).is_null());
+    }
+    unlink(path).unwrap();
+    unlink(mask).unwrap();
+    rmdir(dir).unwrap();
+}
+
 fn check_calendar_text() {
     use core::{ffi::CStr, ptr, slice};
     use dcpu32_user::ffi::{__dcpu_errno_location, asctime, asctime_r, ctime, ctime_r, gmtime, setenv, unsetenv};
@@ -1121,6 +1182,7 @@ fn run() -> i32 {
     check_wcsftime();
     check_strptime();
     check_localized_name_case();
+    check_localized_calendar_whitespace();
     check_calendar_text();
     check_getdate();
     check_locale();

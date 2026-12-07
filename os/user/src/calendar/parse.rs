@@ -41,6 +41,25 @@ struct ParseState {
     invalid: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ParseSyntax<'a> {
+    zones: [&'a [u8]; 2],
+    locale: &'a TimeLocale,
+    space_width: fn(&[u8]) -> usize,
+}
+
+impl ParseSyntax<'_> {
+    fn skip_space(self, input: &mut &[u8]) {
+        loop {
+            let width = (self.space_width)(input);
+            if width == 0 {
+                break;
+            }
+            *input = &input[width..];
+        }
+    }
+}
+
 /// Parse a prefix and return the remaining input. Fields use POSIX tm indices.
 /// Zone names, in standard and daylight order, match the process TZ names.
 pub fn parse<'a>(
@@ -52,10 +71,17 @@ pub fn parse<'a>(
 }
 
 pub fn parse_localized<'a>(
+    input: &'a [u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+) -> Option<(ParsedTime, &'a [u8])> {
+    parse_with_whitespace(input, pattern, zones, locale, portable_space_width)
+}
+
+pub(crate) fn parse_with_whitespace<'a>(
     mut input: &'a [u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+    space_width: fn(&[u8]) -> usize,
 ) -> Option<(ParsedTime, &'a [u8])> {
     let mut state = ParseState::default();
-    state.directives(&mut input, pattern, zones, locale)?;
+    state.directives(&mut input, pattern, ParseSyntax { zones, locale, space_width })?;
     Some((state.finish(locale)?, input))
 }
 
@@ -71,13 +97,21 @@ pub fn parse_template(input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> Templa
 }
 
 pub fn parse_template_localized(
+    input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+) -> TemplateMatch {
+    parse_template_with_whitespace(input, pattern, zones, locale, portable_space_width)
+}
+
+pub(crate) fn parse_template_with_whitespace(
     mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+    space_width: fn(&[u8]) -> usize,
 ) -> TemplateMatch {
     let mut state = ParseState { template: true, ..ParseState::default() };
-    if state.directives(&mut input, pattern, zones, locale).is_none() {
+    let syntax = ParseSyntax { zones, locale, space_width };
+    if state.directives(&mut input, pattern, syntax).is_none() {
         return TemplateMatch::NoMatch;
     }
-    skip_space(&mut input);
+    syntax.skip_space(&mut input);
     if !input.is_empty() {
         return TemplateMatch::NoMatch;
     }
@@ -91,15 +125,19 @@ pub fn parse_template_localized(
 }
 
 impl ParseState {
-    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], zones: [&[u8]; 2], locale: &TimeLocale) -> Option<()> {
-        while let Some((&directive, tail)) = format.split_first() {
-            format = tail;
+    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], syntax: ParseSyntax<'_>) -> Option<()> {
+        while let Some(&directive) = format.first() {
             if self.template {
-                skip_space(input);
+                syntax.skip_space(input);
             }
-            if space(directive) {
-                skip_space(input);
-            } else if directive != b'%' {
+            let space = (syntax.space_width)(format);
+            if space != 0 {
+                syntax.skip_space(input);
+                format = &format[space..];
+                continue;
+            }
+            format = &format[1..];
+            if directive != b'%' {
                 if self.template {
                     let (&byte, rest) = input.split_first()?;
                     if !byte.eq_ignore_ascii_case(&directive) {
@@ -128,8 +166,8 @@ impl ParseState {
                 format = rest;
                 let original = *input;
                 let mut field = &original[..width.unwrap_or(original.len()).min(original.len())];
-                if !era || !self.era_conversion(&mut field, specifier, zones, locale)? {
-                    self.conversion(&mut field, specifier, width, zones, locale, alternate)?;
+                if !era || !self.era_conversion(&mut field, specifier, syntax)? {
+                    self.conversion(&mut field, specifier, width, syntax, alternate)?;
                 }
                 let consumed = width.unwrap_or(original.len()).min(original.len()) - field.len();
                 *input = &original[consumed..];
@@ -139,10 +177,11 @@ impl ParseState {
     }
 
     fn era_conversion(
-        &mut self, input: &mut &[u8], specifier: u8, zones: [&[u8]; 2], locale: &TimeLocale,
+        &mut self, input: &mut &[u8], specifier: u8, syntax: ParseSyntax<'_>,
     ) -> Option<bool> {
+        let locale = syntax.locale;
         if let Some(template) = locale.era_template(specifier) {
-            self.directives(input, template, zones, locale)?;
+            self.directives(input, template, syntax)?;
             return Some(true);
         }
         if locale.eras.is_empty() {
@@ -174,7 +213,7 @@ impl ParseState {
                     trial.era_name = Some(era.name);
                     trial.era_pattern = Some(era.pattern);
                     let mut remaining = *input;
-                    if trial.directives(&mut remaining, era.pattern, zones, locale).is_some() {
+                    if trial.directives(&mut remaining, era.pattern, syntax).is_some() {
                         let length = input.len() - remaining.len();
                         if length > consumed {
                             best = Some(trial);
@@ -199,10 +238,10 @@ impl ParseState {
         input: &mut &[u8],
         specifier: u8,
         width: Option<usize>,
-        zones: [&[u8]; 2],
-        locale: &TimeLocale,
+        syntax: ParseSyntax<'_>,
         alternate: bool,
     ) -> Option<()> {
+        let locale = syntax.locale;
         let alternate = if alternate && uses_alternate_number(specifier) {
             locale.alternate_digits.to_bytes()
         } else {
@@ -214,7 +253,7 @@ impl ParseState {
             b'b' | b'B' | b'h' => self.time.month = Some(match_locale_name(input, &[
                 &locale.months, &locale.short_months, &locale.standalone_months, &locale.short_standalone_months,
             ], locale.charmap)? as i32),
-            b'c' => self.directives(input, locale.date_time.to_bytes(), zones, locale)?,
+            b'c' => self.directives(input, locale.date_time.to_bytes(), syntax)?,
             b'C' => {
                 let negative = input.first() == Some(&b'-');
                 let century = number(input, width.unwrap_or(2), true)?;
@@ -223,16 +262,16 @@ impl ParseState {
             }
             b'd' | b'e' => {
                 if specifier == b'e' || !alternate.is_empty() {
-                    skip_space(input);
+                    syntax.skip_space(input);
                 }
                 let value = number_with_alternate(input, 2, false, alternate, specifier == b'd')? as i32;
                 self.time.day = Some(self.validate_range(value, 1, 31)?);
             }
-            b'D' => self.directives(input, b"%m/%d/%y", zones, locale)?,
-            b'x' => self.directives(input, locale.date.to_bytes(), zones, locale)?,
+            b'D' => self.directives(input, b"%m/%d/%y", syntax)?,
+            b'x' => self.directives(input, locale.date.to_bytes(), syntax)?,
             b'F' => {
                 self.set_year(number(input, input.len(), true)?);
-                self.directives(input, b"-%m-%d", zones, locale)?;
+                self.directives(input, b"-%m-%d", syntax)?;
             }
             b'g' | b'G' => {
                 let limit = if specifier == b'g' { 2 } else { input.len() };
@@ -246,14 +285,14 @@ impl ParseState {
             b'j' => self.time.year_day = Some(self.ranged(input, 1, 366, alternate)? - 1),
             b'm' => self.time.month = Some(self.ranged(input, 1, 12, alternate)? - 1),
             b'M' => self.time.minute = Some(self.ranged(input, 0, 59, alternate)?),
-            b'n' | b't' => skip_space(input),
+            b'n' | b't' => syntax.skip_space(input),
             b'p' => self.pm = match_locale_name(input, &[&[locale.am, locale.pm]], locale.charmap)? == 1,
-            b'r' => self.directives(input, locale.time_ampm.to_bytes(), zones, locale)?,
-            b'R' => self.directives(input, b"%H:%M", zones, locale)?,
+            b'r' => self.directives(input, locale.time_ampm.to_bytes(), syntax)?,
+            b'R' => self.directives(input, b"%H:%M", syntax)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
             b'S' => self.time.second = Some(self.ranged(input, 0, 60, alternate)?),
-            b'T' => self.directives(input, b"%H:%M:%S", zones, locale)?,
-            b'X' => self.directives(input, locale.time.to_bytes(), zones, locale)?,
+            b'T' => self.directives(input, b"%H:%M:%S", syntax)?,
+            b'X' => self.directives(input, locale.time.to_bytes(), syntax)?,
             b'u' => self.time.weekday = Some(self.ranged(input, 1, 7, alternate)? % 7),
             b'U' | b'W' => { self.ranged(input, 0, 53, alternate)?; }
             b'V' => { self.ranged(input, 1, 53, alternate)?; }
@@ -278,7 +317,7 @@ impl ParseState {
                 self.time.offset = Some(sign * (hour * 3600 + minute * 60));
             }
             b'Z' => {
-                match match_name(input, &zones) {
+                match match_name(input, &syntax.zones) {
                     Some(0) => self.time.zone = Some(ParsedZone::Standard),
                     Some(_) => self.time.zone = Some(ParsedZone::Daylight),
                     None if self.template => {
@@ -396,11 +435,8 @@ impl ParseState {
     }
 }
 
-fn space(byte: u8) -> bool { matches!(byte, b' ' | 9..=13) }
-
-fn skip_space(input: &mut &[u8]) {
-    let n = input.iter().take_while(|&&byte| space(byte)).count();
-    *input = &input[n..];
+fn portable_space_width(input: &[u8]) -> usize {
+    usize::from(matches!(input.first(), Some(b' ' | 9..=13)))
 }
 
 fn literal(input: &mut &[u8], byte: u8) -> Option<()> {
