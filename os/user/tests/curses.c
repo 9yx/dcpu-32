@@ -746,8 +746,8 @@ static void check_window_cell_arrays(void) {
 }
 
 static void check_window_rendition(void) {
-    check(termattrs() == (A_BOLD | A_REVERSE | A_STANDOUT | A_UNDERLINE));
-    check(term_attrs() == (WA_BOLD | WA_REVERSE | WA_STANDOUT | WA_UNDERLINE));
+    check((termattrs() & ~A_ALTCHARSET) == (A_BOLD | A_REVERSE | A_STANDOUT | A_UNDERLINE));
+    check(term_attrs() == termattrs());
     WINDOW *parent = newwin(2, 6, 11, 60);
     check(parent != NULL && waddstr(parent, "L1234R") == OK);
     WINDOW *child = derwin(parent, 2, 4, 0, 1);
@@ -846,6 +846,38 @@ static void check_terminal_palette(void) {
     check(doupdate() == OK);
 }
 
+static void check_window_borders(void) {
+    WINDOW *parent = newwin(4, 8, 14, 60);
+    check(parent != NULL && waddstr(parent, "L123456R") == OK);
+    check(waddstr(parent, "LabcdefR") == OK);
+    check(waddstr(parent, "LuvwxyzR") == OK);
+    WINDOW *child = derwin(parent, 3, 4, 0, 1);
+    check(child != NULL && syncok(child, true) == OK);
+    check(wrefresh(parent) == OK && untouchwin(child) == OK);
+    check(mvwhline(child, 1, 1, '*' | A_BOLD, INT_MAX) == OK);
+    check(winch(child) == ('*' | A_BOLD) && !is_linetouched(child, 0) && is_linetouched(child, 1));
+    check(mvwvline(child, 1, 0, '|', INT_MAX) == OK && winch(child) == '|');
+    check_cell(parent, 2, 1, L'|', WA_NORMAL);
+    check(wborder(child, '[', ']', '=', '_', '1', '2', '3', '4') == OK);
+    check(winch(child) == '[' && mvwinch(child, 2, 3) == '4');
+    check(box(child, 0, 0) == OK);
+    check(winch(child) == ACS_LRCORNER);
+    check(mvwinch(child, 0, 0) == ACS_ULCORNER);
+    check(mvwinch(child, 0, 1) == ACS_HLINE);
+    check(mvwinch(child, 1, 0) == ACS_VLINE);
+    check(box_set(child, WACS_VLINE, WACS_HLINE) == OK);
+    check(winch(child) == ACS_VLINE);
+    check(mvwhline_set(child, 1, 1, WACS_HLINE, 1) == OK && winch(child) == ACS_HLINE);
+    check(mvwvline_set(child, 1, 2, WACS_PLUS, 1) == OK && winch(child) == ACS_PLUS);
+    check(mvwvline_set(child, 3, 2, WACS_PLUS, 1) == ERR);
+    check_cell(parent, 0, 0, L'L', WA_NORMAL);
+    check_cell(parent, 0, 5, L'5', WA_NORMAL);
+    check(wrefresh(parent) == OK);
+    check(mvwinch(curscr, 14, 61) == ACS_ULCORNER);
+    check(mvwinch(curscr, 15, 63) == ACS_PLUS);
+    check(delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -899,6 +931,7 @@ void _start(void) {
     check_window_extraction();
     check_window_cell_arrays();
     check_window_rendition();
+    check_window_borders();
     check_window_colors();
     check_terminal_palette();
     check(nodelay(stdscr, true) == OK);

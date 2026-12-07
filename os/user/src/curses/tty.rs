@@ -14,6 +14,7 @@ use super::{
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod border;
 mod color;
 mod copy;
 mod edit;
@@ -22,6 +23,7 @@ mod read;
 mod rendition;
 mod wide;
 mod window;
+pub use border::*;
 pub use color::*;
 pub use copy::*;
 pub use edit::*;
@@ -37,7 +39,8 @@ const A_BOLD: u32 = 1 << 8;
 const A_REVERSE: u32 = 1 << 9;
 const A_UNDERLINE: u32 = 1 << 10;
 const A_STANDOUT: u32 = 1 << 11;
-const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE | A_STANDOUT;
+const A_ALTCHARSET: u32 = 1 << 12;
+const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE | A_STANDOUT | A_ALTCHARSET;
 const RENDITION_MASK: u32 = ATTRIBUTES | COLOR_MASK;
 const RENDITIONS: [(u32, &[u8]); 4] = [
     (A_BOLD, b"bold"), (A_UNDERLINE, b"smul"), (A_REVERSE, b"rev"), (A_STANDOUT, b"smso"),
@@ -192,6 +195,7 @@ unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
 
 struct Screen {
     terminal: Terminal,
+    line_chars: border::LineChars,
     colors: Option<color::ColorState>,
     key_map: Option<KeyMap>,
     grid: Grid,
@@ -274,7 +278,8 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let pending = allocate_cells(grid);
     let visible = Window::allocate(grid, Placement::Window(0, 0));
     let mut screen = Screen {
-        key_map: terminal.key_map(), terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
+        key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
+        terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
@@ -359,6 +364,10 @@ impl Screen {
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
         if self.clear || current.clear_on_refresh {
+            if self.line_chars.supported() {
+                output.optional(&self.terminal, b"rmacs", 1)?;
+                output.optional(&self.terminal, b"enacs", 1)?;
+            }
             output.optional(&self.terminal, b"sgr0", 1)?;
             let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
             output.capability(clear, self.grid.rows as u32)?;
@@ -367,6 +376,7 @@ impl Screen {
         }
         let mut attributes = None;
         let mut colored = false;
+        let mut alternate = false;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
         for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
@@ -383,8 +393,12 @@ impl Screen {
                     if cell == shown[end] {
                         break;
                     }
-                    let style = cell & RENDITION_MASK;
+                    let style = cell & (RENDITION_MASK & !A_ALTCHARSET);
                     if supports_attributes && attributes != Some(style) {
+                        if alternate {
+                            output.optional(&self.terminal, b"rmacs", 1)?;
+                            alternate = false;
+                        }
                         output.optional(&self.terminal, b"sgr0", 1)?;
                         if colored {
                             output.optional(&self.terminal, b"op", 1)?;
@@ -401,12 +415,21 @@ impl Screen {
                         };
                         attributes = Some(style);
                     }
-                    output.write_byte(cell as u8)?;
+                    let (byte, new_alternate) = self.line_chars.encode(cell);
+                    if new_alternate != alternate {
+                        let code: &[u8] = if new_alternate { b"smacs" } else { b"rmacs" };
+                        output.optional(&self.terminal, code, 1)?;
+                        alternate = new_alternate;
+                    }
+                    output.write_byte(byte)?;
                     shown[end] = cell;
                     end += 1;
                 }
                 physical_cursor = (row, end.min(self.grid.cols - 1));
             }
+        }
+        if alternate {
+            output.optional(&self.terminal, b"rmacs", 1)?;
         }
         if attributes.is_some() {
             output.optional(&self.terminal, b"sgr0", 1)?;
@@ -510,6 +533,9 @@ pub unsafe extern "C" fn endwin() -> c_int {
     };
     let mut output = Output::new(&screen.terminal);
     let cursor = (|| {
+        if screen.line_chars.supported() {
+            output.optional(&screen.terminal, b"rmacs", 1)?;
+        }
         output.optional(&screen.terminal, b"sgr0", 1)?;
         if let Some(colors) = &screen.colors {
             colors.restore_defaults(&screen.terminal, &mut output)?;

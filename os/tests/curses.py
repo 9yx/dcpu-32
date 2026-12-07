@@ -29,10 +29,12 @@ def create_archive(path):
         13: b"\x1b[?025l",                  # civis
         16: b"\x1b[?025h\x1b[3 q",          # cnorm
         20: b"\x1b[?025h\x1b[1 q",          # cvvis
+        25: b"\x1b(0",                       # smacs
         27: b"\x1b[01m",                     # bold
         34: b"\x1b[07m",                     # rev
         35: b"\x1b[01;07m",                  # smso
         36: b"\x1b[04m",                     # smul
+        38: b"\x1b(B",                       # rmacs
         39: b"\x1b[00m",                     # sgr0
         61: b"\x1bOZ!",                      # kcud1
         87: b"\x1bOZ",                       # kcuu1
@@ -41,6 +43,7 @@ def create_archive(path):
         115: b"%p2%s",                      # pfkey, shared with numeric hpa below
         117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
         127: b"%p1%s",                      # malformed numeric vpa
+        146: b"lAkBmCjDqHxV",                 # acsc, non-identity glyph map
         225: b"\x1b[34~",                    # kf20
         268: b"\x1b[85~",                    # kf63
         297: b"\x1b[39;49m",                 # op
@@ -99,6 +102,7 @@ for image in images:
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
+            assert b"\x1b(0AHHB\x1b(B" in output, output
             assert b"\x1b[01;07mS" in output, output
             assert b"\x1b[31m\x1b[44mC" in output, output
             assert b"\x1b[32m\x1b[40mW" in output, output

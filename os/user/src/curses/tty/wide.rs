@@ -20,7 +20,7 @@ pub struct CChar {
 }
 
 impl CChar {
-    fn new(character: Wchar, attributes: u32, pair: c_short) -> Self {
+    pub(super) const fn new(character: Wchar, attributes: u32, pair: c_short) -> Self {
         Self { characters: [character, 0, 0, 0, 0, 0], attributes, pair }
     }
 

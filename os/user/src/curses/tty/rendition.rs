@@ -3,8 +3,8 @@ use core::{ffi::{c_int, c_short, c_void}, ptr};
 
 use super::super::terminfo::cur_term;
 use super::{
-    cells_mut, color::{pair_bits, pair_number, window_pair}, screen, wmove, Window,
-    ATTRIBUTES, A_STANDOUT, COLOR_MASK, ERR, OK, RENDITIONS,
+    border::LineChars, cells_mut, color::{pair_bits, pair_number, window_pair}, screen, wmove, Window,
+    ATTRIBUTES, A_ALTCHARSET, A_STANDOUT, COLOR_MASK, ERR, OK, RENDITIONS,
 };
 
 #[no_mangle]
@@ -148,10 +148,11 @@ pub unsafe extern "C" fn termattrs() -> u32 {
         return 0;
     };
     let supports = |code| terminal.capability(code).is_some_and(|sequence| !sequence.is_empty());
+    let alternate = if LineChars::new(terminal).supported() { A_ALTCHARSET } else { 0 };
     if !supports(b"sgr0") {
-        return 0;
+        return alternate;
     }
-    RENDITIONS.into_iter().filter(|&(_, code)| supports(code)).fold(0, |mask, (attr, _)| mask | attr)
+    RENDITIONS.into_iter().filter(|&(_, code)| supports(code)).fold(alternate, |mask, (attr, _)| mask | attr)
 }
 
 #[no_mangle]

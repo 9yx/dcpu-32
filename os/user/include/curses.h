@@ -25,7 +25,10 @@ typedef struct {
 #define A_REVERSE (1U << 9)
 #define A_UNDERLINE (1U << 10)
 #define A_STANDOUT (1U << 11)
+#define A_ALTCHARSET (1U << 12)
+#define A_CHARTEXT 0xffU
 #define A_COLOR 0x7fff0000U
+#define A_ATTRIBUTES (A_BOLD | A_REVERSE | A_UNDERLINE | A_STANDOUT | A_ALTCHARSET | A_COLOR)
 #define COLOR_PAIR(pair) (((chtype)(pair) << 16) & A_COLOR)
 #define PAIR_NUMBER(cell) ((int)(((chtype)(cell) & A_COLOR) >> 16))
 #define COLOR_BLACK 0
@@ -41,6 +44,58 @@ typedef struct {
 #define WA_REVERSE A_REVERSE
 #define WA_UNDERLINE A_UNDERLINE
 #define WA_STANDOUT A_STANDOUT
+#define WA_ALTCHARSET A_ALTCHARSET
+
+#define ACS_ULCORNER ((chtype)'l' | A_ALTCHARSET)
+#define WACS_ULCORNER (__dcpu32_wacs('l'))
+#define ACS_LLCORNER ((chtype)'m' | A_ALTCHARSET)
+#define WACS_LLCORNER (__dcpu32_wacs('m'))
+#define ACS_URCORNER ((chtype)'k' | A_ALTCHARSET)
+#define WACS_URCORNER (__dcpu32_wacs('k'))
+#define ACS_LRCORNER ((chtype)'j' | A_ALTCHARSET)
+#define WACS_LRCORNER (__dcpu32_wacs('j'))
+#define ACS_RTEE ((chtype)'u' | A_ALTCHARSET)
+#define WACS_RTEE (__dcpu32_wacs('u'))
+#define ACS_LTEE ((chtype)'t' | A_ALTCHARSET)
+#define WACS_LTEE (__dcpu32_wacs('t'))
+#define ACS_BTEE ((chtype)'v' | A_ALTCHARSET)
+#define WACS_BTEE (__dcpu32_wacs('v'))
+#define ACS_TTEE ((chtype)'w' | A_ALTCHARSET)
+#define WACS_TTEE (__dcpu32_wacs('w'))
+#define ACS_HLINE ((chtype)'q' | A_ALTCHARSET)
+#define WACS_HLINE (__dcpu32_wacs('q'))
+#define ACS_VLINE ((chtype)'x' | A_ALTCHARSET)
+#define WACS_VLINE (__dcpu32_wacs('x'))
+#define ACS_PLUS ((chtype)'n' | A_ALTCHARSET)
+#define WACS_PLUS (__dcpu32_wacs('n'))
+#define ACS_S1 ((chtype)'o' | A_ALTCHARSET)
+#define WACS_S1 (__dcpu32_wacs('o'))
+#define ACS_S9 ((chtype)'s' | A_ALTCHARSET)
+#define WACS_S9 (__dcpu32_wacs('s'))
+#define ACS_DIAMOND ((chtype)'`' | A_ALTCHARSET)
+#define WACS_DIAMOND (__dcpu32_wacs('`'))
+#define ACS_CKBOARD ((chtype)'a' | A_ALTCHARSET)
+#define WACS_CKBOARD (__dcpu32_wacs('a'))
+#define ACS_DEGREE ((chtype)'f' | A_ALTCHARSET)
+#define WACS_DEGREE (__dcpu32_wacs('f'))
+#define ACS_PLMINUS ((chtype)'g' | A_ALTCHARSET)
+#define WACS_PLMINUS (__dcpu32_wacs('g'))
+#define ACS_BULLET ((chtype)'~' | A_ALTCHARSET)
+#define WACS_BULLET (__dcpu32_wacs('~'))
+#define ACS_LARROW ((chtype)',' | A_ALTCHARSET)
+#define WACS_LARROW (__dcpu32_wacs(','))
+#define ACS_RARROW ((chtype)'+' | A_ALTCHARSET)
+#define WACS_RARROW (__dcpu32_wacs('+'))
+#define ACS_DARROW ((chtype)'.' | A_ALTCHARSET)
+#define WACS_DARROW (__dcpu32_wacs('.'))
+#define ACS_UARROW ((chtype)'-' | A_ALTCHARSET)
+#define WACS_UARROW (__dcpu32_wacs('-'))
+#define ACS_BOARD ((chtype)'h' | A_ALTCHARSET)
+#define WACS_BOARD (__dcpu32_wacs('h'))
+#define ACS_LANTERN ((chtype)'i' | A_ALTCHARSET)
+#define WACS_LANTERN (__dcpu32_wacs('i'))
+#define ACS_BLOCK ((chtype)'0' | A_ALTCHARSET)
+#define WACS_BLOCK (__dcpu32_wacs('0'))
 
 #define KEY_CODE_YES 0x100
 #define KEY_DOWN 0x102
@@ -138,6 +193,22 @@ bool can_change_color(void);
 int start_color(void);
 int init_pair(short pair, short foreground, short background);
 int pair_content(short pair, short *foreground, short *background);
+const cchar_t *__dcpu32_wacs(int symbol);
+int wborder(WINDOW *win, chtype left, chtype right, chtype top, chtype bottom,
+            chtype tl, chtype tr, chtype bl, chtype br);
+int wborder_set(WINDOW *win, const cchar_t *left, const cchar_t *right, const cchar_t *top,
+                const cchar_t *bottom, const cchar_t *tl, const cchar_t *tr,
+                const cchar_t *bl, const cchar_t *br);
+int box(WINDOW *win, chtype vertical, chtype horizontal);
+int box_set(WINDOW *win, const cchar_t *vertical, const cchar_t *horizontal);
+int whline(WINDOW *win, chtype cell, int count);
+int wvline(WINDOW *win, chtype cell, int count);
+int mvwhline(WINDOW *win, int row, int col, chtype cell, int count);
+int mvwvline(WINDOW *win, int row, int col, chtype cell, int count);
+int whline_set(WINDOW *win, const cchar_t *cell, int count);
+int wvline_set(WINDOW *win, const cchar_t *cell, int count);
+int mvwhline_set(WINDOW *win, int row, int col, const cchar_t *cell, int count);
+int mvwvline_set(WINDOW *win, int row, int col, const cchar_t *cell, int count);
 int init_color(short color, short red, short green, short blue);
 int color_content(short color, short *red, short *green, short *blue);
 void wbkgdset(WINDOW *window, chtype background);
@@ -213,6 +284,16 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define getparyx(win, row, col) __dcpu32_curses_coords(win, row, col, getpary, getparx)
 
 #define move(row, col) wmove(stdscr, (row), (col))
+#define border(ls, rs, ts, bs, tl, tr, bl, br) wborder(stdscr, (ls), (rs), (ts), (bs), (tl), (tr), (bl), (br))
+#define border_set(ls, rs, ts, bs, tl, tr, bl, br) wborder_set(stdscr, (ls), (rs), (ts), (bs), (tl), (tr), (bl), (br))
+#define hline(cell, count) whline(stdscr, (cell), (count))
+#define vline(cell, count) wvline(stdscr, (cell), (count))
+#define mvhline(row, col, cell, count) mvwhline(stdscr, (row), (col), (cell), (count))
+#define mvvline(row, col, cell, count) mvwvline(stdscr, (row), (col), (cell), (count))
+#define hline_set(cell, count) whline_set(stdscr, (cell), (count))
+#define vline_set(cell, count) wvline_set(stdscr, (cell), (count))
+#define mvhline_set(row, col, cell, count) mvwhline_set(stdscr, (row), (col), (cell), (count))
+#define mvvline_set(row, col, cell, count) mvwvline_set(stdscr, (row), (col), (cell), (count))
 #define delch() wdelch(stdscr)
 #define mvdelch(row, col) mvwdelch(stdscr, (row), (col))
 #define insch(cell) winsch(stdscr, (cell))

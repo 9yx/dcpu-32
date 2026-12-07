@@ -221,7 +221,7 @@ impl Grid {
         true
     }
 
-    fn render(&self, cell: u32) -> u32 {
+    pub(super) fn render(&self, cell: u32) -> u32 {
         let background = self.background & !COLOR_MASK;
         let cell = if cell as u8 == b' ' {
             (cell & !0xff) | background
