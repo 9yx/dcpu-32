@@ -85,6 +85,7 @@ pub struct Window {
     sync_on_change: bool,
     immediate: bool,
     line_edits: bool,
+    char_edits: bool,
     dirty: *mut bool,
 }
 
@@ -125,7 +126,8 @@ impl Window {
                 grid, placement, cells, owner, physical: false, parent, parent_origin, first_child: ptr::null_mut(),
                 next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
-                leave_cursor: false, sync_on_change: false, immediate: false, line_edits: false, dirty,
+                leave_cursor: false, sync_on_change: false, immediate: false,
+                line_edits: false, char_edits: true, dirty,
             });
         }
         window
@@ -228,6 +230,7 @@ pub struct Screen {
     top: usize,
     pending: *mut u32,
     redraw: *mut bool,
+    char_edits: *mut bool,
     line_edits: bool,
     visible: *mut Window,
     standard: *mut Window,
@@ -365,6 +368,7 @@ impl Screen {
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let visible = unsafe { cells_mut(current.cells, current.grid) };
         let redraw = unsafe { slice::from_raw_parts_mut(self.redraw, self.grid.storage_len()) };
+        let char_edits = unsafe { slice::from_raw_parts_mut(self.char_edits, self.grid.rows) };
         if let Some(row) = self.labels.as_ref().and_then(slk::Labels::forced_row) {
             visible[self.grid.row_range(row)].fill(u32::MAX);
         }
@@ -408,7 +412,13 @@ impl Screen {
         let mut alternate = false;
         let mut deferred = false;
         let mut checked_bytes = 0;
+        let mut geometry_matches = None;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
+        let can_shift_chars = confirmed && !repaint && !filtered && supports_attributes && char_edits.contains(&true)
+            && !self.terminal.boolean_capability(b"in")
+            && self.terminal.numeric_capability(b"xmc").unwrap_or(0) == 0
+            && (!self.terminal.boolean_capability(b"bce")
+                || self.terminal.capability(b"op").is_some_and(|bytes| !bytes.is_empty()));
         for (row, ((wanted, shown), damaged)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols))
             .zip(redraw.chunks_exact_mut(self.grid.cols)).enumerate()
@@ -421,6 +431,17 @@ impl Screen {
                 if input_pending(typeahead_fd, 0) {
                     deferred = true;
                     break;
+                }
+            }
+            let allow_shift = core::mem::take(&mut char_edits[row]);
+            if can_shift_chars && allow_shift && !damaged.contains(&true) {
+                if let Some(col) = shift_terminal_chars(
+                    &mut self.terminal, &mut output, self.grid, row, wanted, shown, &mut geometry_matches,
+                )? {
+                    physical_cursor = (row, col);
+                    attributes = None;
+                    colored = false;
+                    alternate = false;
                 }
             }
             let passes = if filtered {
@@ -550,9 +571,7 @@ fn shift_terminal_lines(
     if !up && !equal(&pending[cols..], &visible[..split]) {
         return Ok(None);
     }
-    if !crate::tcgetwinsize(terminal.output_fd()).is_ok_and(|size| {
-        usize::from(size.ws_row) == grid.rows && usize::from(size.ws_col) == grid.cols
-    }) {
+    if !terminal_geometry_matches(terminal, grid) {
         return Ok(None);
     }
 
@@ -601,6 +620,83 @@ fn shift_terminal_lines(
     };
     visible[exposed].fill(BLANK);
     Ok(Some(exposed_row))
+}
+
+fn terminal_geometry_matches(terminal: &Terminal, grid: Grid) -> bool {
+    crate::tcgetwinsize(terminal.output_fd()).is_ok_and(|size| {
+        usize::from(size.ws_row) == grid.rows && usize::from(size.ws_col) == grid.cols
+    })
+}
+
+fn shift_terminal_chars(
+    terminal: &mut Terminal, output: &mut Output, grid: Grid, row: usize, wanted: &[u32],
+    shown: &mut [u32], geometry_matches: &mut Option<bool>,
+) -> Result<Option<usize>, fmt::Error> {
+    let mut changes = wanted.iter().zip(shown.iter()).enumerate()
+        .filter(|(_, (&wanted, &shown))| display_cell(wanted) != shown);
+    let Some((start, _)) = changes.next() else { return Ok(None) };
+    // The cursor, rendition resets and edit command can cost more than a short rewrite.
+    if changes.nth(22).is_none() {
+        return Ok(None);
+    }
+    let last = grid.cols - 1;
+    let equal = |wanted: &[u32], shown: &[u32]| wanted.iter().copied().map(display_cell).eq(shown.iter().copied());
+    let insert = equal(&wanted[start + 1..], &shown[start..last]);
+    if !insert && !equal(&wanted[start..last], &shown[start + 1..]) {
+        return Ok(None);
+    }
+    let (multiple, single, modes): (&[u8], &[u8], &[&[u8]]) = if insert {
+        (b"ich", b"ich1", &[b"smir", b"rmir", b"ip"])
+    } else {
+        (b"dch", b"dch1", &[b"smdc", b"rmdc"])
+    };
+    if modes.iter().any(|mode| terminal.capability(mode).is_some_and(|bytes| !bytes.is_empty())) {
+        return Ok(None);
+    }
+    let mut command = [0; 256];
+    let repeated = terminal.expand_capability(multiple, [1, 0, 0, 0, 0, 0, 0, 0, 0], &mut command)
+        .filter(|&length| length != 0);
+    if repeated.is_none() && terminal.capability(single).is_none_or(<[u8]>::is_empty) {
+        return Ok(None);
+    }
+    if !*geometry_matches.get_or_insert_with(|| terminal_geometry_matches(terminal, grid)) {
+        return Ok(None);
+    }
+    let mut cursor = [0; 256];
+    let Some(cursor_len) = terminal.cursor(row as i32, start as i32, &mut cursor).filter(|&n| n != 0) else {
+        return Ok(None);
+    };
+    let mut exposed = [0; 256];
+    let tail = if insert {
+        None
+    } else {
+        let Some(length) = terminal.cursor(row as i32, last as i32, &mut exposed).filter(|&n| n != 0) else {
+            return Ok(None);
+        };
+        let Some(erase) = terminal.capability(b"el").filter(|bytes| !bytes.is_empty()) else {
+            return Ok(None);
+        };
+        Some((&exposed[..length], erase))
+    };
+    let Some(command) = repeated.map(|length| &command[..length]).or_else(|| terminal.capability(single)) else {
+        return Ok(None);
+    };
+    output.optional(terminal, b"rmacs", 1)?;
+    output.optional(terminal, b"sgr0", 1)?;
+    output.optional(terminal, b"op", 1)?;
+    output.capability(&cursor[..cursor_len], 1)?;
+    output.capability(command, 1)?;
+    if let Some((cursor, erase)) = tail {
+        output.capability(cursor, 1)?;
+        output.capability(erase, 1)?;
+        shown.copy_within(start + 1.., start);
+        shown[last] = BLANK;
+        Ok(Some(last))
+    } else {
+        shown.copy_within(start..last, start + 1);
+        shown[start] = BLANK;
+        Ok(Some(start))
+    }
 }
 
 fn display_cell(cell: u32) -> u32 {
@@ -897,6 +993,17 @@ pub unsafe extern "C" fn idlok(window: *mut Window, enabled: bool) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn idcok(window: *mut Window, enabled: bool) {
+    if let Some(win) = unsafe { window.as_mut() } {
+        win.char_edits = enabled;
+        if !enabled {
+            let screen = unsafe { &mut *win.owner };
+            unsafe { slice::from_raw_parts_mut(screen.char_edits, screen.grid.rows) }.fill(false);
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn leaveok(window: *mut Window, enabled: bool) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
@@ -985,10 +1092,13 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         && window.grid.rows == screen.grid.rows && window.grid.cols == screen.grid.cols;
     window.sync_down();
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
+    let char_edits = unsafe { slice::from_raw_parts_mut(screen.char_edits, screen.grid.rows) };
     let grid = window.grid;
+    let allow_char_edits = window.char_edits && col == 0 && grid.cols == screen.grid.cols;
     let cells = unsafe { slice::from_raw_parts(window.cells, grid.storage_len()) };
     for (offset, dirty) in window.dirty_lines_mut().iter_mut().enumerate() {
         if core::mem::take(dirty) {
+            char_edits[row + offset] = allow_char_edits;
             let line = &cells[grid.row_range(offset)];
             let start = (row + offset) * screen.grid.cols + col;
             pending[start..start + line.len()].copy_from_slice(line);

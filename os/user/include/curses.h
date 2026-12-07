@@ -268,6 +268,7 @@ int wclrtoeol(WINDOW *window);
 int wclrtobot(WINDOW *window);
 int clearok(WINDOW *window, bool enabled);
 int idlok(WINDOW *window, bool enabled);
+void idcok(WINDOW *window, bool enabled);
 void immedok(WINDOW *window, bool enabled);
 int leaveok(WINDOW *window, bool enabled);
 int def_prog_mode(void);

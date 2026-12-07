@@ -379,6 +379,51 @@ static void check_immediate_refresh(void) {
     check(fclose(terminal) == 0 && close(master) == 0);
 }
 
+static void check_terminal_character_editing(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 7, 48);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL && COLS == 48 && has_ic());
+    const char text[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    WINDOW *window = newwin(1, COLS, 2, 0);
+    check(window != NULL && waddstr(window, text) == OK && wrefresh(window) == OK);
+    char output[512], row[49];
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+
+    check(mvwinsch(window, 0, 3, 'X' | A_BOLD) == OK && wrefresh(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\033[@") != NULL && strstr(output, "\033[01mX") != NULL);
+    check(strstr(output, "456789ABC") == NULL);
+    check((mvwinch(curscr, 2, 3) & (A_CHARTEXT | A_BOLD)) == ('X' | A_BOLD));
+    check((mvwinch(curscr, 2, 4) & A_CHARTEXT) == '3');
+
+    check(mvwdelch(window, 0, 3) == OK && wrefresh(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\033[1P") != NULL && strstr(output, "\033[K") != NULL);
+    check(wmove(curscr, 2, 0) == OK && winnstr(curscr, row, sizeof(text) - 1) == sizeof(text) - 1);
+    check(strcmp(row, text) == 0);
+
+    check(mvwinsch(window, 0, 3, 'Y') == OK && wnoutrefresh(window) == OK);
+    idcok(window, false);
+    check(doupdate() == OK && read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\033[@") == NULL && strstr(output, "456789ABC") != NULL);
+    check(mvwdelch(window, 0, 3) == OK && wrefresh(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[1P") == NULL);
+    idcok(window, true);
+    check(mvwinsch(window, 0, 3, 'Z') == OK && wrefresh(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[@") != NULL);
+
+    WINDOW *partial = newwin(1, COLS - 1, 3, 0);
+    check(partial != NULL && waddstr(partial, text) == OK && wrefresh(partial) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(mvwinsch(partial, 0, 3, 'P') == OK && wrefresh(partial) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[@") == NULL);
+    check((mvwinch(curscr, 3, 3) & A_CHARTEXT) == 'P');
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_terminal_line_editing(void) {
     int master;
     FILE *terminal = open_terminal(&master, 6, 20);
@@ -2004,6 +2049,7 @@ void _start(void) {
     check_erase_echo();
     check_redraw();
     check_terminal_line_editing();
+    check_terminal_character_editing();
     check_immediate_refresh();
     check_terminal_alerts();
     check_relative_cursor();

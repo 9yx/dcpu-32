@@ -31,10 +31,13 @@ impl Screen {
         self.line_edits = false;
         pad.sync_down();
         let pending = unsafe { cells_mut(self.pending, self.grid) };
+        let char_edits = unsafe { slice::from_raw_parts_mut(self.char_edits, self.grid.rows) };
         let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.storage_len()) };
         for offset in 0..view.rows {
             let source = pad.grid.offset(view.source.0 + offset, view.source.1);
-            let target = (self.top + view.target.0 + offset) * self.grid.cols + view.target.1;
+            let row = self.top + view.target.0 + offset;
+            char_edits[row] = pad.char_edits && view.target.1 == 0 && view.cols == self.grid.cols;
+            let target = row * self.grid.cols + view.target.1;
             pending[target..target + view.cols].copy_from_slice(&cells[source..source + view.cols]);
         }
         self.cursor = if pad.leave_cursor { None } else { view.map_cursor(pad.grid).map(|(row, col)| (self.top + row, col)) };

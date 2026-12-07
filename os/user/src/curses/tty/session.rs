@@ -105,7 +105,8 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     program.c_iflag &= !crate::termios::ICRNL;
     program.c_cc[VMIN] = 1;
     program.c_cc[VTIME] = 0;
-    let bytes = size_of::<Screen>().checked_add(grid.storage_len())?;
+    let flags = grid.storage_len().checked_add(grid.rows)?;
+    let bytes = size_of::<Screen>().checked_add(flags)?;
     if bytes > isize::MAX as usize {
         return None;
     }
@@ -113,11 +114,12 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     let address = core::ptr::NonNull::new(address)?.as_ptr();
     unsafe {
         let redraw = address.add(1).cast::<bool>();
-        redraw.write_bytes(0, grid.storage_len());
+        let char_edits = redraw.add(grid.storage_len());
+        redraw.write_bytes(0, flags);
         address.write(Screen {
             key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
             terminal, input_fd, input_tty, typeahead_fd: input_fd, colors: None, labels,
-            grid, area, top, pending: allocate_cells(grid), redraw, line_edits: false,
+            grid, area, top, pending: allocate_cells(grid), redraw, char_edits, line_edits: false,
             visible: ptr::null_mut(), standard: ptr::null_mut(), windows: ptr::null_mut(),
             cursor: Some((0, 0)), cursor_visibility: None, shell, program, saved: None, applied: shell,
             active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
