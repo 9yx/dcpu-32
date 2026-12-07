@@ -55,6 +55,13 @@ WINDOW *initscr(void);
 int endwin(void);
 bool isendwin(void);
 WINDOW *newwin(int rows, int cols, int row, int col);
+WINDOW *newpad(int rows, int cols);
+int pnoutrefresh(WINDOW *pad, int pad_row, int pad_col,
+                 int top, int left, int bottom, int right);
+int prefresh(WINDOW *pad, int pad_row, int pad_col,
+             int top, int left, int bottom, int right);
+int pechochar(WINDOW *pad, chtype cell);
+int pecho_wchar(WINDOW *pad, const cchar_t *cell);
 int delwin(WINDOW *window);
 int wmove(WINDOW *window, int row, int col);
 int waddch(WINDOW *window, chtype cell);

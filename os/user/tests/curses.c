@@ -1,4 +1,5 @@
 #include <curses.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -290,6 +291,42 @@ static void check_cursor_options(void) {
     check(write(1, "CURSOR-END", 10) == 10);
 }
 
+static void check_pads(void) {
+    WINDOW *pad = newpad(30, 100);
+    check(pad != NULL && newpad(0, 100) == NULL && newpad(INT_MAX, INT_MAX) == NULL);
+    check(wrefresh(pad) == ERR && wnoutrefresh(pad) == ERR);
+    check(pnoutrefresh(stdscr, 0, 0, 0, 0, 0, 0) == ERR);
+    check(pechochar(pad, 'x') == ERR);
+    check(wmove(pad, 27, 80) == OK && waddstr(pad, "HIJKLM") == OK);
+    check(wmove(pad, 28, 80) == OK && waddstr(pad, "UVWXYZ") == OK);
+    check(wmove(pad, 27, 82) == OK);
+    check(endwin() == OK && isendwin());
+    check(ungetch('z') == OK && wgetch(pad) == 'z' && !isendwin());
+    check(doupdate() == OK);
+
+    check(write(1, "PAD-BEGIN", 9) == 9);
+    check(pnoutrefresh(pad, 27, 81, 12, 20, 13, 22) == OK);
+    check(ungetch('z') == OK && wgetch(pad) == 'z');
+    check(write(1, "PAD-UPDATE", 10) == 10);
+    check(doupdate() == OK);
+    check_current_cell(curscr, L'J', WA_NORMAL);
+    check(write(1, "PAD-ECHO", 8) == 8);
+    check(pnoutrefresh(pad, INT_MAX, 81, 12, 20, 13, 22) == ERR);
+    check(pnoutrefresh(pad, 27, 81, 12, 20, LINES, 22) == ERR);
+    check(pnoutrefresh(pad, 27, 99, 12, 20, 13, 22) == ERR);
+    check(pnoutrefresh(pad, 27, 81, 13, 20, 12, 22) == ERR);
+    check(pechochar(pad, '!') == OK);
+    cchar_t cell;
+    check(setcchar(&cell, L"?", WA_BOLD, 0, NULL) == OK);
+    check(pecho_wchar(pad, &cell) == OK);
+    check_cell(curscr, 12, 22, L'?', WA_BOLD);
+    check(write(1, "PAD-SLIDE", 9) == 9);
+    check(wmove(pad, 0, 0) == OK && waddstr(pad, "CLIP") == OK);
+    check(prefresh(pad, -1, -3, 18, -2, 18, 3) == OK);
+    check(write(1, "PAD-END", 7) == 7);
+    check(delwin(pad) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -332,6 +369,7 @@ void _start(void) {
     check_background();
     check_physical_screen();
     check_cursor_options();
+    check_pads();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

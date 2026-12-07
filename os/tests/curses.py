@@ -122,7 +122,7 @@ for image in images:
             moved, cursor = cursor.split(b"CURSOR-MODE", 1)
             modes, cursor = cursor.split(b"CURSOR-PARKED", 1)
             resumed, cursor = cursor.split(b"CURSOR-RESUMED", 1)
-            normal, _ = cursor.split(b"CURSOR-END", 1)
+            normal, cursor = cursor.split(b"CURSOR-END", 1)
             assert left.count(b"\x1b[03;36H") == 1 and b"abc" in left, output
             assert moved == b"\x1b[03;36H", output
             hidden = b"\x1b[?025l"
@@ -130,6 +130,15 @@ for image in images:
             prominent = b"\x1b[?025h\x1b[1 q"
             assert modes.startswith(ordinary + hidden + prominent + hidden + ordinary), output
             assert modes.count(hidden) == 2 and resumed == hidden and normal == ordinary, output
+            _, pad = cursor.split(b"PAD-BEGIN", 1)
+            staged, pad = pad.split(b"PAD-UPDATE", 1)
+            projected, pad = pad.split(b"PAD-ECHO", 1)
+            echoed, pad = pad.split(b"PAD-SLIDE", 1)
+            slided, _ = pad.split(b"PAD-END", 1)
+            assert staged == b"", output
+            assert b"\x1b[13;21H\x1b[00mIJK\x1b[14;21HVWX" in projected, output
+            assert b"\x1b[13;22H\x1b[00m!" in echoed and b"\x1b[13;23H\x1b[00m\x1b[01m?" in echoed, output
+            assert b"\x1b[19;1H\x1b[00mCLIP" in slided, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

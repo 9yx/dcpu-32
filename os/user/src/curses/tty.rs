@@ -10,11 +10,13 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap},
-    screen::{Grid, BLANK},
+    screen::{Grid, Viewport, BLANK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod pad;
 mod wide;
+pub use pad::*;
 pub use wide::*;
 
 const ERR: c_int = -1;
@@ -26,7 +28,7 @@ const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE;
 
 pub struct Window {
     grid: Grid,
-    origin: (usize, usize),
+    placement: Placement,
     cells: *mut u32,
     attributes: u32,
     timeout: c_int,
@@ -37,8 +39,14 @@ pub struct Window {
     dirty: core::ops::Range<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum Placement {
+    Window(usize, usize),
+    Pad(Option<Viewport>),
+}
+
 impl Window {
-    fn allocate(grid: Grid, origin: (usize, usize)) -> *mut Self {
+    fn allocate(grid: Grid, placement: Placement) -> *mut Self {
         let window = malloc(size_of::<Self>()).cast::<Self>();
         if window.is_null() {
             return window;
@@ -50,7 +58,7 @@ impl Window {
         }
         unsafe {
             window.write(Self {
-                grid, origin, cells, attributes: 0, timeout: -1, keypad: false,
+                grid, placement, cells, attributes: 0, timeout: -1, keypad: false,
                 no_escape_timeout: false, clear_on_refresh: false, leave_cursor: false, dirty: 0..grid.rows,
             });
         }
@@ -177,12 +185,12 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     }
     let mut program = shell;
     program.c_lflag &= !(ECHO | ECHONL);
-    let window = Window::allocate(grid, (0, 0));
+    let window = Window::allocate(grid, Placement::Window(0, 0));
     if window.is_null() {
         return ptr::null_mut();
     }
     let pending = allocate_cells(grid);
-    let visible = Window::allocate(grid, (0, 0));
+    let visible = Window::allocate(grid, Placement::Window(0, 0));
     let mut screen = Screen {
         key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program,
@@ -419,7 +427,7 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
     if rows > available_rows || cols > available_cols {
         return ptr::null_mut();
     }
-    Window::allocate(Grid::new(rows, cols).unwrap(), (row, col))
+    Window::allocate(Grid::new(rows, cols).unwrap(), Placement::Window(row, col))
 }
 
 #[no_mangle]
@@ -616,9 +624,11 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
+    let Placement::Window(row, col) = window.placement else {
+        return ERR;
+    };
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
     let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.rows * window.grid.cols) };
-    let (row, col) = window.origin;
     for offset in core::mem::take(&mut window.dirty) {
         let local = offset * window.grid.cols;
         let line = &cells[local..local + window.grid.cols];
@@ -751,18 +761,18 @@ fn read_byte(timeout: c_int) -> Option<u8> {
 
 #[no_mangle]
 pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
-    let Some((timeout, keypad, no_escape_timeout)) = (unsafe { window.as_ref() })
-        .map(|window| (window.timeout, window.keypad, window.no_escape_timeout))
+    let Some((timeout, keypad, no_escape_timeout, is_pad)) = (unsafe { window.as_ref() })
+        .map(|window| (window.timeout, window.keypad, window.no_escape_timeout, matches!(window.placement, Placement::Pad(_))))
     else {
         return ERR;
     };
-    if unsafe { wrefresh(window) } == ERR {
+    if !is_pad && unsafe { wrefresh(window) } == ERR {
         return ERR;
     }
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
     };
-    if screen.set_application_keys(keypad).is_err() {
+    if screen.resume().is_err() || screen.set_application_keys(keypad).is_err() {
         return ERR;
     }
     let escape_timeout = if no_escape_timeout { -1 } else { 100 };
@@ -772,7 +782,9 @@ pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
     if screen.echo && (0..=255).contains(&key) {
         unsafe {
             waddch(window, key as u32);
-            wrefresh(window);
+            if !is_pad {
+                wrefresh(window);
+            }
         }
     }
     key

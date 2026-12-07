@@ -5,6 +5,38 @@ use core::ops::Range;
 pub const BLANK: u32 = b' ' as u32;
 
 #[derive(Clone, Copy)]
+pub(super) struct Viewport {
+    pub source: (usize, usize),
+    pub target: (usize, usize),
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Viewport {
+    pub fn new(pad: Grid, screen: Grid, [py, px, top, left, bottom, right]: [i32; 6]) -> Option<Self> {
+        let source = (py.max(0) as usize, px.max(0) as usize);
+        let target = (top.max(0) as usize, left.max(0) as usize);
+        let bottom = usize::try_from(bottom).ok()?;
+        let right = usize::try_from(right).ok()?;
+        if bottom >= screen.rows || right >= screen.cols {
+            return None;
+        }
+        let rows = bottom.checked_sub(target.0)? + 1;
+        let cols = right.checked_sub(target.1)? + 1;
+        if source.0.checked_add(rows)? > pad.rows || source.1.checked_add(cols)? > pad.cols {
+            return None;
+        }
+        Some(Self { source, target, rows, cols })
+    }
+
+    pub fn map_cursor(self, pad: Grid) -> Option<(usize, usize)> {
+        let row = pad.row.checked_sub(self.source.0)?;
+        let col = pad.col.checked_sub(self.source.1)?;
+        (row < self.rows && col < self.cols).then_some((self.target.0 + row, self.target.1 + col))
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Grid {
     pub rows: usize,
     pub cols: usize,
@@ -132,6 +164,20 @@ fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_normalizes_origins_and_checks_both_rectangles() {
+        let mut pad = Grid::new(30, 100).unwrap();
+        let screen = Grid::new(24, 80).unwrap();
+        let view = Viewport::new(pad, screen, [-1, 97, 21, -1, 23, 2]).unwrap();
+        assert_eq!((view.source, view.target, view.rows, view.cols), ((0, 97), (21, 0), 3, 3));
+        assert_eq!(view.map_cursor(pad), None);
+        assert!(pad.move_to(2, 99));
+        assert_eq!(view.map_cursor(pad), Some((23, 2)));
+        assert!(Viewport::new(pad, screen, [0, 97, 21, 0, 23, 3]).is_none());
+        assert!(Viewport::new(pad, screen, [0, 0, 21, 0, 20, 2]).is_none());
+        assert!(Viewport::new(pad, screen, [0, 0, 21, 0, 24, 2]).is_none());
+    }
 
     #[test]
     fn background_updates_rendition_and_fills_gaps() {
