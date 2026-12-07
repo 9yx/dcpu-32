@@ -268,6 +268,18 @@ def vi_path_completion(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_repeat_edit(master):
+    examples = (
+        (b"printf '%s\\n' vi-dot-ABCDEFGHI\x1bF-l2x3..\n", b"vi-dot-I"),
+        (b"printf '%s\\n' vi-next-ABCDE\x1bF-l.\n", b"vi-next-DE"),
+        (b"printf '%s\\n' vi-insert-A\x1bAxyB\x7f\x1b.\n", b"vi-insert-Axyxy"),
+        (b"printf '%s\\n' vi-edit:a:b:c\x1b0f:ldf:.\n", b"vi-edit:c"),
+    )
+    for keys, expected in examples:
+        os.write(master, keys)
+        receive(master, lambda data: b"\r\n" + expected + b"\r\n" in data and data.endswith(b"$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -301,6 +313,7 @@ def vi_editing(master):
     vi_history_search(master)
     vi_character_find(master)
     vi_path_completion(master)
+    vi_repeat_edit(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

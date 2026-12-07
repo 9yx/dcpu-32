@@ -82,16 +82,16 @@ fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool) -> R
     let action = if quoted {
         line.insert(key)?
     } else if key == b"\n" || matches_control(VEOL) {
-        Action::Accept
+        line.accept()?
     } else if line.inserting() && matches_control(VEOF) {
         if line.text.is_empty() { return Ok(Input::Eof); }
         Action::Alert
     } else if line.inserting() && matches_control(VERASE) {
-        line.erase()
+        line.erase()?
     } else if line.inserting() && matches_control(VKILL) {
-        line.kill()
+        line.kill()?
     } else if line.inserting() && (key == b"\x17" || matches_control(VWERASE)) {
-        line.erase_word()
+        line.erase_word()?
     } else if line.inserting() && (key == b"\x16" || matches_control(VLNEXT)) {
         return Ok(Input::Quote);
     } else {
@@ -171,6 +171,7 @@ impl Shell<'_> {
         let mut quoted = false;
         loop {
             let Some(key) = modes.read_key(self, &mut pending, line.multibyte, quoted)? else {
+                line.accept()?;
                 return Ok((!line.text.is_empty()).then_some(line.text));
             };
             let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted))? {
