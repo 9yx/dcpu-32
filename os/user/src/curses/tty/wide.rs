@@ -2,11 +2,11 @@
 
 use core::ffi::{c_int, c_short, c_void};
 
-use crate::ffi::{iswcntrl, wcwidth, wctob, Wchar, Wint};
+use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
 use super::{
     color::{pair_bits, pair_number, window_pair}, echo_key, line::{read_value, InputValue},
-    ungetch, wbkgd, wbkgdset,
+    screen, status, wbkgd, wbkgdset,
     winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK,
 };
 
@@ -233,8 +233,11 @@ pub unsafe extern "C" fn wget_wch(window: *mut Window, output: *mut Wint) -> c_i
 
 #[no_mangle]
 pub unsafe extern "C" fn unget_wch(character: Wchar) -> c_int {
-    let byte = wctob(character as Wint);
-    if byte == -1 { ERR } else { unsafe { ungetch(byte) } }
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    let mut bytes = [0u8; 4];
+    let mut state = MbState::default();
+    let length = unsafe { wcrtomb(bytes.as_mut_ptr().cast(), character, &mut state) };
+    status(bytes.get(..length).is_some_and(|bytes| screen.input.push_bytes(bytes)))
 }
 
 #[no_mangle]

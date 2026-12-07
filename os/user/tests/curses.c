@@ -947,6 +947,18 @@ static void check_line_input(void) {
     check(nocbreak() == OK && nonl() == OK && echo() == OK);
     struct termios before, after;
     check(tcgetattr(0, &before) == 0 && (before.c_lflag & ICANON));
+    const cc_t erase = before.c_cc[VERASE], kill = before.c_cc[VKILL];
+    check((unsigned char)erasechar() == erase && (unsigned char)killchar() == kill);
+    wchar_t control = L'!';
+    before.c_cc[VERASE] = 0;
+    before.c_cc[VKILL] = 0;
+    check(tcsetattr(0, TCSANOW, &before) == 0);
+    check(erasewchar(&control) == ERR && killwchar(&control) == ERR && control == L'!');
+    before.c_cc[VERASE] = 8;
+    before.c_cc[VKILL] = 24;
+    check(tcsetattr(0, TCSANOW, &before) == 0);
+    check(erasewchar(&control) == OK && control == 8);
+    check(killwchar(&control) == OK && control == 24);
     char bytes[6] = { [5] = '!' };
     check(write(1, "LINE-BYTES", 10) == 10);
     check(mvgetnstr(19, 20, bytes, 5) == OK);
@@ -955,6 +967,7 @@ static void check_line_input(void) {
     check(mvinch(19, 20) == 'x' && mvinch(19, 21) == 'y' && mvinch(19, 22) == '?');
     check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag && after.c_iflag == before.c_iflag);
     check(after.c_cc[VMIN] == before.c_cc[VMIN] && after.c_cc[VTIME] == before.c_cc[VTIME]);
+    check(after.c_cc[VERASE] == 8 && after.c_cc[VKILL] == 24);
 
     check(noecho() == OK && cbreak() == OK && nl() == OK && keypad(stdscr, true) == OK);
     wint_t wide[4] = { [3] = 1234 };
@@ -962,9 +975,22 @@ static void check_line_input(void) {
     check(getn_wstr(wide, 2) == OK);
     check(wide[0] == 0x0416 && wide[1] == 0x1f600 && wide[2] == 0 && wide[3] == 1234);
     check(keypad(stdscr, false) == OK);
-    check(ungetch(0x96) == OK && ungetch(0xd0) == OK);
     wint_t character;
-    check(get_wch(&character) == OK && character == 0x0416);
+    check(ungetch(KEY_UP) == OK && unget_wch(0x0104) == OK && unget_wch(0x1f600) == OK);
+    check(get_wch(&character) == OK && character == 0x1f600);
+    check(get_wch(&character) == OK && character == 0x0104);
+    check(get_wch(&character) == KEY_CODE_YES && character == KEY_UP);
+    check(unget_wch(0xd800) == ERR);
+
+    check(nodelay(stdscr, true) == OK);
+    int queued = 0;
+    while (queued < 128 && ungetch('s') == OK) queued++;
+    check(queued > 4 && queued < 128);
+    for (int i = 0; i < 3; i++) check(getch() == 's');
+    check(unget_wch(0x1f600) == ERR);
+    for (int i = 3; i < queued; i++) check(getch() == 's');
+    check(getch() == ERR);
+    check(nodelay(stdscr, false) == OK);
 
     check(ungetch('\n') == OK && ungetch(0xa9) == OK && ungetch(0xc3) == OK);
     check(getnstr(bytes, 2) == ERR && bytes[0] == '\0');
@@ -972,6 +998,10 @@ static void check_line_input(void) {
     check(ungetch('p') == OK && getnstr(bytes, 5) == ERR && strcmp(bytes, "p") == 0);
     check(tcgetattr(0, &after) == 0 && (after.c_lflag & ICANON));
     check(nodelay(stdscr, false) == OK && cbreak() == OK);
+    check(tcgetattr(0, &after) == 0);
+    after.c_cc[VERASE] = erase;
+    after.c_cc[VKILL] = kill;
+    check(tcsetattr(0, TCSANOW, &after) == 0);
     check(setlocale(LC_CTYPE, "C") != NULL);
 }
 

@@ -104,9 +104,9 @@ for image in images:
             wait_for(process, output, b"INPUT-FRESH")
             process.stdin.write(b"f")
             wait_for(process, output, b"LINE-BYTES")
-            process.stdin.write(b"abc\x15x\xc3\xa9\x7fy\xc3\xa9\xe2\x82\xac\r")
+            process.stdin.write(b"abc\x18x\xc3\xa9\x08y\xc3\xa9\xe2\x82\xac\r")
             wait_for(process, output, b"LINE-WIDE")
-            process.stdin.write(b"aa\x15Z\x7f" + "Ж😀q\r".encode())
+            process.stdin.write(b"aa\x18Z\x08" + "Ж😀q\r".encode())
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.

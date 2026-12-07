@@ -114,6 +114,18 @@ impl Input {
         true
     }
 
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.pending.len() - self.count {
+            return false;
+        }
+        let end = self.count + bytes.len();
+        for (slot, &byte) in self.pending[self.count..end].iter_mut().zip(bytes.iter().rev()) {
+            *slot = i32::from(byte);
+        }
+        self.count = end;
+        true
+    }
+
     pub fn discard(&mut self) {
         self.count = 0;
         self.lookahead_count = 0;

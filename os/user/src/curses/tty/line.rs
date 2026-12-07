@@ -3,8 +3,9 @@
 use core::{ffi::{c_char, c_int}, ops::Range, ptr};
 
 use crate::{
-    ffi::{__dcpu_mb_cur_max, mbrtowc, MbState, Wchar, Wint},
+    ffi::{__dcpu_mb_cur_max, btowc, mbrtowc, MbState, Wchar, Wint, WEOF},
     termios::{ICANON, ICRNL, VEOF, VEOL, VERASE, VKILL, VMIN, VTIME},
+    tcgetattr,
 };
 
 use super::{
@@ -137,7 +138,10 @@ unsafe fn read_line(
     unsafe { destination.terminate(0) };
     let Some(screen_ref) = (unsafe { screen() }) else { return ERR };
     let mut echo = screen_ref.echo.then(|| LineEcho::new(window_ref));
-    let original = screen_ref.program;
+    if screen_ref.resume().is_err() {
+        return ERR;
+    }
+    let Ok(original) = tcgetattr(0) else { return ERR };
     let canonical = original.c_lflag & ICANON != 0;
     let controls = original.c_cc;
     if canonical {
@@ -160,17 +164,18 @@ unsafe fn read_line(
             InputValue::Key(_) => continue,
             InputValue::Character { code, bytes, length } => (code, bytes, length),
         };
+        let control = (size == 1 && bytes[0] != 0).then_some(bytes[0]);
         if matches!(code, 10 | 13)
-            || canonical && [controls[VEOF], controls[VEOL]].contains(&(code as u8)) && (1..=255).contains(&code)
+            || canonical && control.is_some_and(|byte| [controls[VEOF], controls[VEOL]].contains(&byte))
         {
             break OK;
         }
-        if size == 0 || code != 0 && code == i32::from(controls[VERASE]) {
+        if size == 0 || control == Some(controls[VERASE]) {
             length = unsafe { destination.previous(length) };
             if let Some(echo) = &mut echo {
                 echo.erase(unsafe { &mut *window }, 1);
             }
-        } else if code != 0 && code == i32::from(controls[VKILL]) {
+        } else if control == Some(controls[VKILL]) {
             length = 0;
             if let Some(echo) = &mut echo {
                 echo.erase(unsafe { &mut *window }, usize::MAX);
@@ -205,6 +210,43 @@ unsafe fn read_line(
     } else {
         result
     }
+}
+
+fn edit_character(index: usize) -> Option<u8> {
+    let byte = tcgetattr(0).ok()?.c_cc[index];
+    (byte != 0).then_some(byte)
+}
+
+unsafe fn wide_edit_character(output: *mut Wchar, index: usize) -> c_int {
+    if output.is_null() {
+        return ERR;
+    }
+    let Some(value) = edit_character(index).map(|byte| btowc(c_int::from(byte))) else { return ERR };
+    if value == WEOF {
+        return ERR;
+    }
+    unsafe { output.write(value as Wchar) };
+    OK
+}
+
+#[no_mangle]
+pub extern "C" fn erasechar() -> c_char {
+    edit_character(VERASE).unwrap_or(0) as c_char
+}
+
+#[no_mangle]
+pub extern "C" fn killchar() -> c_char {
+    edit_character(VKILL).unwrap_or(0) as c_char
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erasewchar(output: *mut Wchar) -> c_int {
+    unsafe { wide_edit_character(output, VERASE) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn killwchar(output: *mut Wchar) -> c_int {
+    unsafe { wide_edit_character(output, VKILL) }
 }
 
 #[no_mangle]
