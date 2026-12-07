@@ -149,6 +149,25 @@ impl Input {
         read(timeout)
     }
 
+    pub fn read_continuation(&mut self, timeout: i32, mut read: impl FnMut(i32) -> Option<u8>) -> Option<u8> {
+        if self.count != 0 {
+            let value = self.pending[self.count - 1];
+            if !(0x80..=0xbf).contains(&value) {
+                return None;
+            }
+            self.count -= 1;
+            return Some(value as u8);
+        }
+        let byte = self.next_byte(timeout, &mut read)?;
+        if (0x80..=0xbf).contains(&byte) {
+            return Some(byte);
+        }
+        // The next key must still go through keypad and newline processing.
+        self.lookahead[self.lookahead_count] = byte;
+        self.lookahead_count += 1;
+        None
+    }
+
     pub fn read(
         &mut self,
         keypad: bool,

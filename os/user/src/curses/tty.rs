@@ -1247,6 +1247,15 @@ unsafe fn read_key(window: *mut Window) -> c_int {
     ).unwrap_or(ERR)
 }
 
+// The first byte has already prepared the window and selected its terminal modes.
+unsafe fn read_continuation(window: *mut Window) -> Option<u8> {
+    let timeout = unsafe { window.as_ref() }?.timeout;
+    let screen = unsafe { screen() }?;
+    let timeout = screen.input_timeout(timeout);
+    let fd = screen.input_fd;
+    screen.input.read_continuation(timeout, |wait| read_byte(fd, wait))
+}
+
 unsafe fn echo_input(window: *mut Window, input: &line::InputValue) {
     let (Some(win), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
         return;

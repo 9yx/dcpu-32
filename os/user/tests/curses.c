@@ -558,6 +558,19 @@ static void check_erase_echo(void) {
     check(wmove(window, 0, 1) == OK && unget_wch(L'\u0104') == OK);
     check(wget_wch(window, &key) == OK && key == 0x0104 && getcurx(window) == 1);
     check((mvwinch(window, 0, 0) & A_CHARTEXT) == 'A');
+
+    check(noecho() == OK);
+    check(write(master, "\xd0\x9b" "A\xd0\x8f" "D", 6) == 6);
+    check(wget_wch(window, &key) == OK && key == 0x041b);
+    check(wget_wch(window, &key) == OK && key == L'A');
+    check(wget_wch(window, &key) == OK && key == 0x040f);
+    check(wget_wch(window, &key) == OK && key == L'D');
+    check(write(master, "\xd0\033OD", 4) == 4);
+    check(wget_wch(window, &key) == ERR && key == L'D');
+    check(wget_wch(window, &key) == KEY_CODE_YES && key == KEY_LEFT);
+    check(ungetch(KEY_UP) == OK && ungetch(0xd0) == OK);
+    check(wget_wch(window, &key) == ERR && key == KEY_LEFT);
+    check(wget_wch(window, &key) == KEY_CODE_YES && key == KEY_UP);
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(endwin() == OK);
     delscreen(active);

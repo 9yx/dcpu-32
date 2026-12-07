@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     super::input::{KEY_BACKSPACE, KEY_ENTER, KEY_LEFT},
-    cells_mut, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
+    cells_mut, read_continuation, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
 };
 
 pub(super) enum InputValue {
@@ -19,15 +19,17 @@ pub(super) enum InputValue {
 }
 
 pub(super) unsafe fn read_value(window: *mut Window) -> Option<InputValue> {
-    let mut bytes = [0; 4];
+    let first = match unsafe { read_key(window) } {
+        value @ 0..=255 => value as u8,
+        value @ 256..=c_int::MAX => return Some(InputValue::Key(value)),
+        _ => return None,
+    };
+    let mut bytes = [first, 0, 0, 0];
     let mut state = MbState::default();
     let mut code = 0;
     for (index, byte) in bytes.iter_mut().enumerate() {
-        let value = unsafe { read_key(window) };
-        match value {
-            0..=255 => *byte = value as u8,
-            256..=c_int::MAX => return Some(InputValue::Key(value)),
-            _ => return None,
+        if index != 0 {
+            *byte = unsafe { read_continuation(window) }?;
         }
         match unsafe { mbrtowc(&mut code, ptr::from_ref(byte).cast(), 1, &mut state) } {
             usize::MAX => return None,
