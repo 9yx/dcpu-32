@@ -1,4 +1,4 @@
-//! Wide Curses ABI and adaptation to the byte-cell screen.
+//! Wide Curses ABI and adaptation to the screen model.
 
 use core::{ffi::{c_int, c_short, c_void}, ptr};
 
@@ -6,7 +6,7 @@ use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
 use super::{
     color::{pair_bits, pair_number, window_pair}, echo_input, line::{read_value, InputValue},
-    cells_mut, edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
+    cells_mut, edit_window, echo_edit, screen, status,
     Cell, wmove, Window, ATTRIBUTES, ERR, OK,
 };
 use super::super::screen::{logical_cell, WIDE_LEAD};
@@ -65,26 +65,41 @@ impl CChar {
         Ok(Some(Cell { packed, text: self.characters.map(|wc| wc as u32) }))
     }
 
-    fn background(self) -> Option<u32> {
-        let byte = wctob(self.characters[0] as Wint);
-        (window_pair(self.pair) && self.characters[1] == 0 && matches!(byte, 0 | 32..=126))
-            .then_some(byte as u32 | (self.attributes & ATTRIBUTES) | pair_bits(self.pair))
+    fn background(self, old: Cell) -> Option<Cell> {
+        if !window_pair(self.pair) { return None; }
+        let packed = (self.attributes & ATTRIBUTES) | pair_bits(self.pair);
+        let first = self.characters[0];
+        if first == 0 {
+            return Some(Cell::narrow(packed | u32::from(b' ')));
+        }
+        match wcwidth(first) {
+            0 => {
+                let marks = self.characters();
+                marks.iter().all(|&wc| wcwidth(wc) == 0)
+                    .then(|| Cell::narrow(packed).with_glyph(combine(old, marks)))
+            }
+            1 => self.to_cell().ok().flatten(),
+            _ => None,
+        }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wbkgrndset(window: *mut Window, input: *const CChar) {
-    if let Some(background) = unsafe { input.as_ref() }.and_then(|cell| cell.background()) {
-        unsafe { wbkgdset(window, background) };
+    let (Some(window), Some(input)) = (unsafe { window.as_mut() }, unsafe { input.as_ref() }) else { return };
+    if let Some(background) = input.background(window.grid.background) {
+        window.change_background(background, false);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wbkgrnd(window: *mut Window, input: *const CChar) -> c_int {
-    let Some(background) = unsafe { input.as_ref() }.and_then(|cell| cell.background()) else {
-        return ERR;
-    };
-    unsafe { wbkgd(window, background) }
+    let Some(input) = (unsafe { input.as_ref() }) else { return ERR };
+    unsafe { edit_window(window, |win| {
+        let Some(background) = input.background(win.grid.background) else { return ERR };
+        win.change_background(background, true);
+        OK
+    }) }
 }
 
 #[no_mangle]
@@ -93,7 +108,7 @@ pub unsafe extern "C" fn wgetbkgrnd(window: *mut Window, output: *mut CChar) -> 
         return ERR;
     };
     let background = window.grid.background;
-    *output = CChar::from_cell(background);
+    *output = CChar::from_display(background);
     OK
 }
 
@@ -154,11 +169,22 @@ pub unsafe extern "C" fn getcchar(
     OK
 }
 
+fn combine(mut cell: Cell, marks: &[Wchar]) -> Cell {
+    if marks.is_empty() { return cell; }
+    cell.text[0] = cell.character();
+    cell.packed &= !0xff;
+    let next = cell.text.iter().position(|&wc| wc == 0).unwrap_or(COMPLEX_CHARACTERS);
+    for (slot, &wc) in cell.text[next..].iter_mut().zip(marks) {
+        *slot = wc as u32;
+    }
+    cell
+}
+
 pub(super) fn append_marks(window: &mut Window, row: usize, col: usize, marks: &[Wchar]) -> Result<Option<Cell>, ()> {
     let grid = window.grid;
     let cells = unsafe { cells_mut(window.cells, grid) };
     let line = &cells[grid.row_range(row)];
-    let background = Cell::narrow(grid.background);
+    let background = grid.background;
     let col = col - usize::from(logical_cell(line, col, background).is_trail());
     let previous = logical_cell(line, col, background);
     let base = previous.character();
@@ -167,15 +193,9 @@ pub(super) fn append_marks(window: &mut Window, row: usize, col: usize, marks: &
     {
         return Err(());
     }
-    let mut target = previous;
-    target.text[0] = base;
-    target.packed &= !0xff;
-    let next = target.text.iter().position(|&wc| wc == 0).unwrap_or(COMPLEX_CHARACTERS);
-    if next == COMPLEX_CHARACTERS || marks.is_empty() {
+    let target = combine(previous, marks);
+    if target == previous {
         return Ok(None);
-    }
-    for (slot, &wc) in target.text[next..].iter_mut().zip(marks) {
-        *slot = wc as u32;
     }
     grid.write_cell(cells, row, col, target);
     window.changed(row..row + 1);

@@ -205,14 +205,18 @@ impl Window {
     }
 
     fn set_background(&mut self, cell: u32, apply: bool) {
-        let old = self.grid.background;
-        let character = match cell as u8 {
-            0 => b' ',
-            byte @ b' '..=b'~' => byte,
-            _ => old as u8,
+        let rendition = cell & RENDITION_MASK;
+        let background = match cell as u8 {
+            0 => Cell::narrow(rendition | BLANK),
+            byte @ b' '..=b'~' => Cell::narrow(rendition | u32::from(byte)),
+            _ => Cell::narrow(rendition).with_glyph(self.grid.background),
         };
-        self.grid.background = u32::from(character) | (cell & RENDITION_MASK);
-        self.attributes &= !(old & ATTRIBUTES);
+        self.change_background(background, apply);
+    }
+
+    fn change_background(&mut self, background: Cell, apply: bool) {
+        let old = core::mem::replace(&mut self.grid.background, background);
+        self.attributes = (self.attributes & !(old.packed & ATTRIBUTES)) | (background.packed & ATTRIBUTES);
         if apply {
             let cells = unsafe { cells_mut(self.cells, self.grid) };
             let mut changed = 0..0;
@@ -1008,7 +1012,7 @@ pub unsafe extern "C" fn wbkgd(window: *mut Window, background: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn getbkgd(window: *mut Window) -> u32 {
-    unsafe { window.as_ref() }.map_or(ERR as u32, |window| window.grid.background)
+    unsafe { window.as_ref() }.map_or(ERR as u32, |window| window.grid.background.legacy())
 }
 
 #[no_mangle]
@@ -1173,7 +1177,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         if core::mem::take(dirty) {
             char_edits[row + offset] = allow_char_edits;
             let line = &cells[grid.row_range(offset)];
-            stage_columns(&mut pending[screen.grid.row_range(row + offset)], col, line, Cell::narrow(grid.background));
+            stage_columns(&mut pending[screen.grid.row_range(row + offset)], col, line, grid.background);
         }
     }
     screen.cursor = (!window.leave_cursor).then_some((row + window.grid.row, col + window.grid.col));

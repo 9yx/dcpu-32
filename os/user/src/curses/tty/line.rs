@@ -208,7 +208,7 @@ impl LineEcho {
             let grid = window.grid;
             let cells = unsafe { cells_mut(window.cells, grid) };
             let (row, col) = edit.cell;
-            grid.write_cell(cells, row, col, edit.previous.unwrap_or(Cell::narrow(grid.background)));
+            grid.write_cell(cells, row, col, edit.previous.unwrap_or(grid.background));
             window.changed(row..row + 1);
             window.grid.move_to(edit.before.0, edit.before.1);
             self.edits.truncate(self.edits.len() - 1);

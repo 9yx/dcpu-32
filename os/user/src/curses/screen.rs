@@ -43,6 +43,18 @@ impl Cell {
     pub fn is_trail(&self) -> bool {
         self.packed & WIDE_TRAIL != 0
     }
+
+    pub fn same_glyph(&self, other: &Self) -> bool {
+        (self.packed & (WIDTH_MASK | 0xff)) == (other.packed & (WIDTH_MASK | 0xff))
+            && (!self.is_wide() && !other.is_wide() || self.text == other.text)
+    }
+
+    pub fn with_glyph(mut self, source: Self) -> Self {
+        let glyph = WIDTH_MASK | 0xff;
+        self.packed = (self.packed & !glyph) | (source.packed & glyph);
+        self.text = source.text;
+        self
+    }
 }
 
 pub(super) const BLANK_CELL: Cell = Cell::narrow(BLANK);
@@ -142,7 +154,7 @@ pub struct Grid {
     stride: usize,
     pub row: usize,
     pub col: usize,
-    pub background: u32,
+    pub(super) background: Cell,
     scroll_top: usize,
     scroll_bottom: usize,
     pub scroll_enabled: bool,
@@ -156,7 +168,7 @@ impl Grid {
     pub fn new(rows: usize, cols: usize) -> Option<Self> {
         (rows != 0 && cols != 0 && rows.checked_mul(cols).is_some())
             .then(|| Self {
-                rows, cols, stride: cols, row: 0, col: 0, background: BLANK, scroll_top: 0, scroll_bottom: rows - 1,
+                rows, cols, stride: cols, row: 0, col: 0, background: BLANK_CELL, scroll_top: 0, scroll_bottom: rows - 1,
                 scroll_enabled: false,
             })
     }
@@ -264,14 +276,14 @@ impl Grid {
     fn move_row(&self, cells: &mut [Cell], from: usize, to: usize) {
         cells.copy_within(self.row_range(from), self.offset(to, 0));
         let line = &mut cells[self.row_range(to)];
-        let background = Cell::narrow(self.background);
+        let background = self.background;
         if line[0].is_trail() { line[0] = background; }
         if line[self.cols - 1].columns() == 2 { line[self.cols - 1] = background; }
     }
 
     fn fill_rows(&self, cells: &mut [Cell], rows: Range<usize>) {
         for row in rows {
-            cells[self.row_range(row)].fill(Cell::narrow(self.background));
+            cells[self.row_range(row)].fill(self.background);
         }
     }
 
@@ -289,25 +301,27 @@ impl Grid {
     pub fn clear_from_cursor(&self, cells: &mut [Cell], to_bottom: bool, dirty: &mut Range<usize>) {
         let end = if to_bottom { self.rows } else { self.row + 1 };
         let row = &mut cells[self.row_range(self.row)];
-        let background = Cell::narrow(self.background);
+        let background = self.background;
         clear_split_pairs(row, self.col, self.cols, background);
         row[self.col..].fill(background);
         self.fill_rows(cells, self.row + 1..end);
         mark_dirty(dirty, self.row..end);
     }
 
-    pub fn apply_background(&self, cells: &mut [Cell], old: u32, dirty: &mut Range<usize>) {
-        let old_attributes = old & !(0xff | COLOR_MASK);
-        let new_attributes = self.background & !(0xff | COLOR_MASK);
+    pub fn apply_background(&self, cells: &mut [Cell], old: Cell, dirty: &mut Range<usize>) {
+        let old_attributes = old.packed & !(0xff | COLOR_MASK);
+        let new_attributes = self.background.packed & !(0xff | COLOR_MASK);
         for row in 0..self.rows {
             for cell in &mut cells[self.row_range(row)] {
                 if cell.is_trail() { continue; }
-                let character = if !cell.is_wide() && cell.packed as u8 == old as u8 { self.background as u8 } else { cell.packed as u8 };
-                let mut next = (cell.packed & !0xff & !old_attributes) | new_attributes | u32::from(character);
-                if next & COLOR_MASK == old & COLOR_MASK {
+                if cell.same_glyph(&old) {
+                    *cell = cell.with_glyph(self.background);
+                }
+                let mut next = (cell.packed & !old_attributes) | new_attributes;
+                if next & COLOR_MASK == old.packed & COLOR_MASK {
                     next &= !COLOR_MASK;
                 }
-                cell.packed = with_color_fallback(next, self.background);
+                cell.packed = with_color_fallback(next, self.background.packed);
             }
         }
         *dirty = 0..self.rows;
@@ -368,29 +382,23 @@ impl Grid {
     pub fn write_cell(&self, cells: &mut [Cell], row: usize, col: usize, cell: Cell) {
         let row = &mut cells[self.row_range(row)];
         let width = cell.columns();
-        clear_split_pairs(row, col, col + width, Cell::narrow(self.background));
+        clear_split_pairs(row, col, col + width, self.background);
         row[col] = cell;
         if width == 2 { row[col + 1] = TRAIL_CELL; }
     }
 
     pub(super) fn render_cell(&self, mut cell: Cell) -> Cell {
-        cell.packed = self.render(cell.packed);
+        if cell.same_glyph(&BLANK_CELL) {
+            cell = cell.with_glyph(self.background);
+        }
+        cell.packed = with_color_fallback(cell.packed | (self.background.packed & !(0xff | COLOR_MASK)),
+            self.background.packed);
         cell
-    }
-
-    pub(super) fn render(&self, cell: u32) -> u32 {
-        let background = self.background & !COLOR_MASK;
-        let cell = if cell as u8 == b' ' {
-            (cell & !0xff) | background
-        } else {
-            cell | (background & !0xff)
-        };
-        with_color_fallback(cell, self.background)
     }
 
     pub fn delete_cell(&self, cells: &mut [Cell]) {
         let row = &mut cells[self.row_range(self.row)];
-        let background = Cell::narrow(self.background);
+        let background = self.background;
         let mut start = self.col;
         if logical_cell(row, start, background).is_trail() { start -= 1; }
         let width = logical_cell(row, start, background).columns();
@@ -431,7 +439,7 @@ impl Grid {
 
     fn start_of_character(&mut self, cells: &[Cell]) {
         let line = &cells[self.row_range(self.row)];
-        if logical_cell(line, self.col, Cell::narrow(self.background)).is_trail() {
+        if logical_cell(line, self.col, self.background).is_trail() {
             self.col -= 1;
         }
     }
@@ -465,7 +473,7 @@ impl Grid {
         if wide && remaining < 2 { return false; }
         let count = if wide { 2 } else { insert.len().min(remaining) };
         let row = &mut cells[self.row_range(self.row)];
-        let background = Cell::narrow(self.background);
+        let background = self.background;
         if row[self.col].is_trail() {
             clear_split_pairs(row, self.col, self.col, background);
             row[self.col] = background;
@@ -502,7 +510,7 @@ mod tests {
     fn inserting_newline_clears_and_scrolls_without_moving_cursor() {
         let mut grid = Grid::new(2, 4).unwrap();
         let mut cells = b"abcdEFGH".map(|byte| Cell::narrow(u32::from(byte)));
-        grid.background = u32::from(b'.');
+        grid.background = Cell::narrow(u32::from(b'.'));
         grid.scroll_enabled = true;
         assert!(grid.move_to(1, 2));
         let mut dirty = 0..0;
@@ -520,7 +528,7 @@ mod tests {
         let mut dirty = 0..0;
         {
             let view = &mut cells[start..start + child.storage_len()];
-            child.background = u32::from(b'.');
+            child.background = Cell::narrow(u32::from(b'.'));
             child.scroll_enabled = true;
             assert!(child.scroll(view, 1, &mut dirty));
             assert!(child.scroll(view, -1, &mut dirty));
@@ -550,14 +558,14 @@ mod tests {
         let mut grid = Grid::new(2, 3).unwrap();
         let mut cells = [BLANK_CELL; 6];
         let mut dirty = 0..0;
-        grid.background = u32::from(b'.') | 0x100;
+        grid.background = Cell::narrow(u32::from(b'.') | 0x100);
         assert!(grid.put(&mut cells, BLANK, &mut dirty));
         assert!(grid.put(&mut cells, u32::from(b'X') | 0x200, &mut dirty));
         assert_eq!(cells.map(Cell::legacy), [0x12e, 0x358, BLANK, BLANK, BLANK, BLANK]);
         grid.clear_from_cursor(&mut cells, true, &mut dirty);
         assert_eq!((grid.row, grid.col), (0, 2));
         let old = grid.background;
-        grid.background = u32::from(b'-') | 0x400;
+        grid.background = Cell::narrow(u32::from(b'-') | 0x400);
         grid.apply_background(&mut cells, old, &mut dirty);
         assert_eq!(cells.map(Cell::legacy), [0x42d, 0x658, 0x42d, 0x42d, 0x42d, 0x42d]);
         grid.scroll_enabled = true;

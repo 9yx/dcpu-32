@@ -14,19 +14,19 @@ impl Window {
 
     fn first_character(&self, row: &[Cell]) -> usize {
         let col = self.grid.col;
-        col - usize::from(logical_cell(row, col, Cell::narrow(self.grid.background)).is_trail())
+        col - usize::from(logical_cell(row, col, self.grid.background).is_trail())
     }
 
     fn line_characters(&self) -> impl Iterator<Item = Cell> + '_ {
         let row = self.cursor_line();
         let start = self.first_character(row);
-        (start..row.len()).map(move |col| logical_cell(row, col, Cell::narrow(self.grid.background)))
+        (start..row.len()).map(move |col| logical_cell(row, col, self.grid.background))
             .filter(|cell| !cell.is_trail())
     }
 
     pub(super) fn cell_at_cursor(&self) -> Cell {
         let row = self.cursor_line();
-        logical_cell(row, self.first_character(row), Cell::narrow(self.grid.background))
+        logical_cell(row, self.first_character(row), self.grid.background)
     }
 }
 

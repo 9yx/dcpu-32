@@ -958,7 +958,7 @@ static void check_wide_characters(void) {
     check(mvwin_wch(window, 0, 0, &read) == OK);
     check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"X\u0301") == 0);
     check(wmove(window, 0, 1) == OK && wins_wch(window, &cell) == OK && getcurx(window) == 1);
-    check(wbkgrnd(window, &cell) == ERR && getbkgd(window) == ' ');
+    check(getbkgd(window) == ' ');
     check(setcchar(&cell, L"\u0301", WA_NORMAL, 0, NULL) == OK);
     check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0301") == 0);
     check(wadd_wch(window, &cell) == OK && getcurx(window) == 1);
@@ -1068,6 +1068,14 @@ static void check_cell(WINDOW *window, int row, int col, wchar_t expected, attr_
     check_current_cell(window, expected, rendition);
 }
 
+static void check_complex_glyph(const cchar_t *cell, const wchar_t *expected, attr_t rendition) {
+    wchar_t text[7];
+    attr_t attributes;
+    short pair;
+    check(getcchar(cell, text, &attributes, &pair, NULL) == OK);
+    check(wcscmp(text, expected) == 0 && attributes == rendition && pair == 0);
+}
+
 static void check_background(void) {
     WINDOW *window = newwin(2, 8, 20, 2);
     check(window != NULL && getbkgd(window) == ' ');
@@ -1109,6 +1117,43 @@ static void check_background(void) {
     check_cell(window, 0, 0, L'+', WA_REVERSE);
     check(wbkgd(window, A_BOLD) == OK && getbkgd(window) == (' ' | A_BOLD));
     check_cell(window, 1, 7, L' ', WA_BOLD);
+
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    check(setcchar(&background, L"\u00e9\u0301", WA_UNDERLINE, 0, NULL) == OK);
+    wbkgrndset(window, &background);
+    check(wgetbkgrnd(window, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301", WA_UNDERLINE);
+    check_cell(window, 0, 0, L' ', WA_BOLD);
+    check(mvwaddch(window, 0, 0, ' ') == OK && mvwin_wch(window, 0, 0, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301", WA_UNDERLINE);
+    check(mvwaddch(window, 0, 1, 'A' | A_REVERSE) == OK);
+
+    check(setcchar(&background, L"\u0302", WA_BOLD, 0, NULL) == OK);
+    check(wbkgrnd(window, &background) == OK && wgetbkgrnd(window, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check(mvwin_wch(window, 0, 0, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check_cell(window, 0, 1, L'A', WA_REVERSE | WA_BOLD);
+    check(setcchar(&background, L"\u754c", WA_NORMAL, 0, NULL) == OK);
+    check(wbkgrnd(window, &background) == ERR && wgetbkgrnd(window, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check(mvwdelch(window, 0, 1) == OK && mvwin_wch(window, 0, 7, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check(wscrl(window, -1) == OK && mvwin_wch(window, 0, 0, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+
+    WINDOW *plain = newwin(2, 8, 20, 2);
+    check(plain != NULL && mvwaddch(plain, 0, 0, 'Q') == OK);
+    check(overlay(window, plain) == OK && mvwinch(plain, 0, 0) == 'Q');
+    check(delwin(plain) == OK);
+    FILE *saved = tmpfile();
+    check(saved != NULL && putwin(window, saved) == OK && fseek(saved, 0, SEEK_SET) == 0);
+    WINDOW *restored = getwin(saved);
+    check(restored != NULL && fclose(saved) == 0 && wgetbkgrnd(restored, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check(werase(restored) == OK && mvwin_wch(restored, 1, 7, &result) == OK);
+    check_complex_glyph(&result, L"\u00e9\u0301\u0302", WA_BOLD);
+    check(delwin(restored) == OK && setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }
 

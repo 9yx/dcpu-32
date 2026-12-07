@@ -1,8 +1,8 @@
 //! Copy rectangular sets of cells without changing window modes or cursor positions.
 use core::{ffi::c_int, slice};
 
-use super::{finish_edit, Cell, Window, ERR, OK};
-use super::super::screen::logical_cell;
+use super::{finish_edit, Window, ERR, OK};
+use super::super::screen::{logical_cell, BLANK_CELL};
 
 #[no_mangle]
 pub unsafe extern "C" fn copywin(
@@ -28,8 +28,8 @@ pub unsafe extern "C" fn copywin(
     };
     let source_cells = unsafe { source_window.cells.add(source_offset) };
     let target_cells = unsafe { target_window.cells.add(target_offset) };
-    let source_background = source_window.grid.background as u8;
-    let target_background = target_window.grid.background as u8;
+    let source_background = source_window.grid.background;
+    let target_background = target_window.grid.background;
     let target_window = unsafe { &mut *destination };
 
     // Overlapping views have the same backing stride. Visit the cells in descending
@@ -46,13 +46,13 @@ pub unsafe extern "C" fn copywin(
                 let source = unsafe {
                     slice::from_raw_parts(source_cells.add(source_grid.offset(row, 0)), source_grid.cols)
                 };
-                logical_cell(source, col, Cell::narrow(u32::from(source_background)))
+                logical_cell(source, col, source_background)
             };
-            if overlay != 0 && !cell.is_wide() && cell.packed as u8 == source_background {
+            if overlay != 0 && cell.same_glyph(&source_background) {
                 continue;
             }
-            if !cell.is_wide() && cell.packed as u8 == b' ' {
-                cell.packed = (cell.packed & !0xff) | u32::from(target_background);
+            if cell.same_glyph(&BLANK_CELL) {
+                cell = cell.with_glyph(target_background);
             }
             let target = unsafe { target_cells.add(target_grid.offset(row, col)) };
             if unsafe { target.read() } != cell {

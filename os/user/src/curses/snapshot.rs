@@ -1,7 +1,7 @@
 //! Portable header for a Curses window snapshot. Cells follow in row order as
 //! little-endian words. Format flags distinguish fixed and sparse Unicode data.
 
-use super::screen::{Grid, Placement, Viewport};
+use super::screen::{Cell, Grid, Placement, Viewport, BLANK};
 
 const MAGIC: &[u8; 8] = b"DC32WIN1";
 pub(super) const HEADER_SIZE: usize = MAGIC.len() + 16 * 4;
@@ -19,8 +19,9 @@ pub(super) const LINE_EDITS: u32 = 1 << 10;
 pub(super) const NO_CHAR_EDITS: u32 = 1 << 11;
 pub(super) const WIDE_CELLS: u32 = 1 << 12;
 pub(super) const SPARSE_WIDE_CELLS: u32 = 1 << 13;
+pub(super) const WIDE_BACKGROUND: u32 = 1 << 14;
 const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL
-    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS | WIDE_CELLS | SPARSE_WIDE_CELLS;
+    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS | WIDE_CELLS | SPARSE_WIDE_CELLS | WIDE_BACKGROUND;
 
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
@@ -38,10 +39,12 @@ impl Snapshot {
             Placement::Pad(None) => ((0, 0), (0, 0), (0, 0), PAD),
             Placement::Pad(Some(view)) => (view.target, view.source, (view.rows, view.cols), PAD | VIEW),
         };
-        let flags = placement | self.options | if self.grid.scroll_enabled { SCROLL } else { 0 };
+        let flags = placement | self.options | if self.grid.scroll_enabled { SCROLL } else { 0 }
+            | if self.grid.background.is_wide() { WIDE_BACKGROUND } else { 0 };
+        let background = self.grid.background.packed | if self.grid.background.is_wide() { BLANK } else { 0 };
         let words = [
             self.grid.rows as u32, self.grid.cols as u32, self.grid.row as u32, self.grid.col as u32,
-            self.grid.background, self.grid.scroll_top() as u32, self.grid.scroll_bottom() as u32,
+            background, self.grid.scroll_top() as u32, self.grid.scroll_bottom() as u32,
             self.attributes, self.timeout as u32, flags,
             y as u32, x as u32, py as u32, px as u32, rows as u32, cols as u32,
         ];
@@ -64,6 +67,7 @@ impl Snapshot {
         if rows > i32::MAX as u32 || cols > i32::MAX as u32
             || rows.checked_mul(cols)?.checked_mul(4)? > i32::MAX as u32
             || background & !(rendition_mask | 0xff) != 0 || !matches!(background as u8, b' '..=b'~')
+            || flags & WIDE_BACKGROUND != 0 && background as u8 != b' '
             || attributes & !rendition_mask != 0
             || flags & !(PAD | VIEW | SCROLL | OPTIONS) != 0
             || flags & (PAD | PHYSICAL) == (PAD | PHYSICAL)
@@ -77,7 +81,7 @@ impl Snapshot {
         {
             return None;
         }
-        grid.background = background;
+        grid.background = Cell::narrow(background);
         grid.scroll_enabled = flags & SCROLL != 0;
         let bounds = if flags & PHYSICAL != 0 { screen } else { area };
         let placement = match flags & (PAD | VIEW) {

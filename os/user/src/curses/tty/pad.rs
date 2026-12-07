@@ -1,7 +1,7 @@
 //! Off-screen windows projected onto the virtual screen.
 use core::{ffi::c_int, ptr, slice};
 
-use super::{cells_mut, doupdate, screen, stage_columns, wide::put_complex, wrefresh, CChar, Cell, Grid, Placement, Screen, Viewport, Window, ERR, OK, SCREEN};
+use super::{cells_mut, doupdate, screen, stage_columns, wide::put_complex, wrefresh, CChar, Grid, Placement, Screen, Viewport, Window, ERR, OK, SCREEN};
 
 #[no_mangle]
 pub unsafe extern "C" fn newpad(rows: c_int, cols: c_int) -> *mut Window {
@@ -38,7 +38,7 @@ impl Screen {
             let row = self.top + view.target.0 + offset;
             char_edits[row] = pad.char_edits && view.target.1 == 0 && view.cols == self.grid.cols;
             stage_columns(&mut pending[self.grid.row_range(row)], view.target.1, &cells[source..source + view.cols],
-                Cell::narrow(pad.grid.background));
+                pad.grid.background);
         }
         self.cursor = if pad.leave_cursor { None } else { view.map_cursor(pad.grid).map(|(row, col)| (self.top + row, col)) };
         self.clear |= core::mem::take(&mut pad.clear_on_refresh);
