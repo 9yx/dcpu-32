@@ -1,4 +1,7 @@
-use core::{ffi::{c_char, c_int, c_long, CStr}, mem::size_of, ptr, slice};
+use core::{
+    ffi::{c_char, c_int, c_long, CStr}, mem::size_of, ptr, slice,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 use crate::{
     client::read_uncancellable,
@@ -12,6 +15,7 @@ use super::super::input::KeyMap;
 
 const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
 const TERMINAL_NAME_CAPACITY: usize = 128;
+static USE_ENV: AtomicBool = AtomicBool::new(true);
 
 struct FileEntry {
     bytes: *mut u8,
@@ -42,6 +46,7 @@ pub struct Terminal {
     name: [u8; TERMINAL_NAME_CAPACITY],
     parameters: [i32; 26],
     output_fd: c_int,
+    dimensions: Option<(u16, u16)>,
     next_loaded: *mut Terminal,
 }
 
@@ -49,7 +54,10 @@ impl Terminal {
     fn new(description: Description, name: &[u8], output_fd: c_int) -> Self {
         let mut stored_name = [0; TERMINAL_NAME_CAPACITY];
         stored_name[..name.len()].copy_from_slice(name);
-        Self { description, name: stored_name, parameters: [0; 26], output_fd, next_loaded: ptr::null_mut() }
+        Self {
+            description, name: stored_name, parameters: [0; 26], output_fd,
+            dimensions: None, next_loaded: ptr::null_mut(),
+        }
     }
 
     pub(crate) fn name(&self) -> &[u8] {
@@ -84,6 +92,13 @@ impl Terminal {
     }
 
     fn number(&self, code: &[u8], index: usize) -> Option<i32> {
+        if let Some((rows, cols)) = self.dimensions {
+            match code {
+                b"lines" => return Some(i32::from(rows)),
+                b"cols" => return Some(i32::from(cols)),
+                _ => {}
+            }
+        }
         match &self.description {
             Description::File(file) => file.layout.number(file.bytes(), index),
             Description::Vt510 => match code {
@@ -148,14 +163,43 @@ impl Terminal {
         let term = term.map(CStr::to_bytes)
             .or_else(|| unsafe { environment(c"TERM") })
             .unwrap_or(b"vt510");
-        let terminal = find(term, output_fd, |key| unsafe { environment(key) })?;
+        let mut terminal = find(term, output_fd, |key| unsafe { environment(key) })?;
         if terminal.flag(b"hc", 7) {
             return Err(1);
         }
         if terminal.flag(b"gn", 6) {
             return Err(0);
         }
+        terminal.dimensions = Some(unsafe { terminal.resolve_dimensions() });
         Ok(terminal)
+    }
+
+    pub(crate) fn dimensions(&self) -> (usize, usize) {
+        let (rows, cols) = self.dimensions.unwrap_or((24, 80));
+        (usize::from(rows), usize::from(cols))
+    }
+
+    unsafe fn resolve_dimensions(&self) -> (u16, u16) {
+        let from_database = |code: &[u8], default: u16| {
+            self.numeric_capability(code).and_then(|value| u16::try_from(value).ok())
+                .filter(|&value| value != 0).unwrap_or(default)
+        };
+        let rows = from_database(b"lines", 24);
+        let cols = from_database(b"cols", 80);
+        if !USE_ENV.load(Relaxed) {
+            return (rows, cols);
+        }
+        let size = crate::tcgetwinsize(self.output_fd).ok();
+        let dimension = |key: &CStr, tty: Option<u16>, database: u16| {
+            unsafe { environment(key) }.and_then(|bytes| {
+                if !bytes.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                core::str::from_utf8(bytes).ok()?.parse::<u16>().ok().filter(|&value| value != 0)
+            }).or(tty.filter(|&value| value != 0)).unwrap_or(database)
+        };
+        (dimension(c"LINES", size.map(|size| size.ws_row), rows),
+         dimension(c"COLUMNS", size.map(|size| size.ws_col), cols))
     }
 
     pub fn capability(&self, code: &[u8]) -> Option<&[u8]> {
@@ -232,6 +276,11 @@ impl Terminal {
 #[no_mangle]
 pub static mut cur_term: *mut Terminal = ptr::null_mut();
 static mut LOADED_TERMINALS: *mut Terminal = ptr::null_mut();
+
+#[no_mangle]
+pub extern "C" fn use_env(enabled: bool) {
+    USE_ENV.store(enabled, Relaxed);
+}
 
 unsafe fn environment(name: &CStr) -> Option<&'static [u8]> {
     let value = unsafe { secure_getenv(name.as_ptr()) };

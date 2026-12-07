@@ -5,7 +5,7 @@ use crate::{
     ffi::{free, malloc},
     poll::{poll, PollFd, POLLIN},
     termios::{Termios, ECHO, ECHONL, ICANON, TCIFLUSH, TCSANOW, VMIN, VTIME},
-    tcflush, tcgetattr, tcgetwinsize, tcsetattr,
+    tcflush, tcgetattr, tcsetattr,
 };
 
 use super::{

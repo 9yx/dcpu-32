@@ -5,7 +5,7 @@ use core::{ffi::{c_char, CStr}, mem::size_of, ptr};
 use crate::ffi::{fflush, fileno, File};
 
 use super::{
-    allocate_cells, border, color, curscr, free, malloc, screen, slk, stdscr, tcgetattr, tcgetwinsize,
+    allocate_cells, border, color, curscr, free, malloc, screen, slk, stdscr, tcgetattr,
     Grid, Input, Placement, Screen, Terminal, Termios, Window, COLS, ECHO, ECHONL, ICANON, LINES,
     OK, SCREEN, VMIN, VTIME,
 };
@@ -74,13 +74,7 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     {
         return None;
     }
-    let size = tcgetwinsize(output_fd).ok();
-    let dimension = |measured: Option<u16>, capability: &[u8], default: u16| {
-        let reported = terminal.numeric_capability(capability).and_then(|n| u16::try_from(n).ok());
-        usize::from(measured.filter(|&value| value != 0).or(reported.filter(|&value| value != 0)).unwrap_or(default))
-    };
-    let rows = dimension(size.map(|size| size.ws_row), b"lines", 24);
-    let cols = dimension(size.map(|size| size.ws_col), b"cols", 80);
+    let (rows, cols) = terminal.dimensions();
     let grid = Grid::new(rows, cols)?;
     let label_format = unsafe { slk::pending_format() };
     let labels = label_format.and_then(|_| slk::Labels::hardware(&terminal));

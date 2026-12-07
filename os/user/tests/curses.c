@@ -257,6 +257,34 @@ static void check_string_parameters(void) {
     check(tiparm(tigetstr("pfkey"), 1, "key") == NULL);
 }
 
+static void check_screen_size(void) {
+    int master, status;
+    FILE *terminal = open_terminal(&master, 9, 35);
+    check(setenv("LINES", "7", 1) == 0 && setenv("COLUMNS", "43", 1) == 0);
+    check(setupterm("vt510-test", fileno(terminal), &status) == OK && status == 1);
+    check(tigetnum("lines") == 7 && tigetnum("cols") == 43);
+    check(mvcur(0, 0, 7, 0) == ERR);
+    check(mvcur(0, 0, 0, 42) == OK);
+    check(del_curterm(cur_term) == OK);
+
+    check(setenv("COLUMNS", "65536", 1) == 0);
+    SCREEN *environment = newterm("vt510-test", terminal, terminal);
+    check(environment != NULL && LINES == 7 && COLS == 35);
+    check(tigetnum("lines") == LINES && tigetnum("cols") == COLS);
+    delscreen(environment);
+
+    use_env(false);
+    check(setupterm("vt510-test", fileno(terminal), &status) == OK && status == 1);
+    check(tigetnum("lines") == 24 && tigetnum("cols") == 93);
+    check(del_curterm(cur_term) == OK);
+    SCREEN *database = newterm("vt510-test", terminal, terminal);
+    check(database != NULL && LINES == 24 && COLS == 93);
+    delscreen(database);
+    use_env(true);
+    check(unsetenv("LINES") == 0 && unsetenv("COLUMNS") == 0);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_terminfo(void) {
     int status;
     check(termname() == NULL && longname() == NULL);
@@ -268,7 +296,7 @@ static void check_terminfo(void) {
     check(strcmp(termname(), "vt510-test") == 0 && longname() == NULL);
     check(has_ic() && has_il());
     check(file != NULL && tigetflag("am") == 1 && tigetflag("bw") == 0);
-    check(tigetnum("cols") == 93 && tigetnum("colors") == 8);
+    check(tigetnum("cols") == 80 && tigetnum("colors") == 8);
     check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
     const char *clear = tigetstr("clear");
     check(clear != NULL && clear != (char *)-1 && strcmp(clear, "\033[H\033[02J") == 0);
@@ -1547,6 +1575,7 @@ void _start(void) {
     check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
+    check_screen_size();
     check_terminal_alerts();
     check_relative_cursor();
     struct termios before, during, after;

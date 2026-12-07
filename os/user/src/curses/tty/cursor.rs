@@ -119,12 +119,6 @@ pub unsafe extern "C" fn mvcur(old_row: c_int, old_col: c_int, row: c_int, col: 
     }
 
     let Some(terminal) = (unsafe { cur_term.as_mut() }) else { return ERR };
-    let size = crate::tcgetwinsize(terminal.output_fd()).ok()
-        .filter(|size| size.ws_row != 0 && size.ws_col != 0)
-        .map(|size| (usize::from(size.ws_row), usize::from(size.ws_col)));
-    let (rows, cols) = size.unwrap_or_else(|| {
-        (terminal.numeric_capability(b"lines").unwrap_or(0) as usize,
-         terminal.numeric_capability(b"cols").unwrap_or(0) as usize)
-    });
+    let (rows, cols) = terminal.dimensions();
     motion(terminal, old, new, rows, cols)
 }
