@@ -6,7 +6,7 @@
 
 # DCPU-32 中的 Presentation Manager
 
-本机 Rust 模块 PMWIN 使用 OS/2 1.10（4.99）的名称和序数。来自 `Disk04.img` 的原始 PMWIN.DLL 具有 SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977`。[列表](pmwin-exports.tsv) 枚举了常驻表和非常驻表中的 321 个命名导出。`native_entry` 中的破折号表示尚未实现的入口点。函数契约在 [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf) 中描述。
+本机 Rust 模块 PMWIN 使用 OS/2 1.10（4.99）的名称和序数。来自 `Disk04.img` 的原始 PMWIN.DLL 具有 SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977`。[列表](pmwin-exports.tsv) 枚举了常驻表和非常驻表中的 321 个命名导出。原生 DLL 导出 314 个名称。`native_entry` 中的破折号标记下文说明的七个 16 位内部入口。函数契约在 [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf) 中描述。
 
 [本机 DLL](win-user/examples/pmwin.rs) 管理 HAB 和 HMQ，发送和过滤消息，并返回时间和指针位置。应用程序传递线程上下文和 QMSG 缓冲区。图形服务器通过 `/dev/pmqueue` 发出 HMQ。队列绑定到线程和打开的文件描述符，发送方通过 HMQ 寻址。服务器在发送时记录时间和指针位置。大小为零时选择十个条目。使用 PM_REMOVE 读取会移除所选条目，同时保留其余条目的顺序。WinGetMsg 等待合适的消息，并在收到 WM_QUIT 后返回 FALSE。WinWaitMsg 等待自上次队列扫描以来的合适新消息，保留消息以供读取。根据构建 4.99 的行为，WinTerminate 返回成功，并保持队列可访问，直到 WinDestroyMsgQueue。
 
@@ -51,6 +51,10 @@ FSRSemEnter 和 FSRSemLeave 使用调用方拥有的 FsrSemaphore。同一 PID �
 WinSaveWindowPos 在处理 WM_ADJUSTFRAMEPOS 时暂存窗口位置数组。框架窗口过程接收临时句柄，最多提交一个非空数组。WinSetWindowPos 和 WinSetMultWindowPos 将框架位置与同一父窗口下暂存的窗口位置放在同一批 9P 请求中应用。
 
 在 4.99 版中，WinTerminateSystem 直接返回成功，WinProfControl 返回时不处理参数。
+
+WinInitializeSystem 在每个图形会话中启动 PM 一次。WinScreenSwitch 通过 /dev/hgcctl 切换文本与图形输出并保留窗口。WinLockStartInput 暂停硬件输入，调用进程或指定进程可解除启动锁。WinQueryHungProcess 返回最早未被读取且已等待至少 100 毫秒的硬件输入对应的 PID 和 TID。LoadModuleHandle 保留现有共享对象的句柄引用，直到对应的 dlclose。
+
+AbnormalProcessExit 属于原始 16 位进程的退出路径。来宾进程退出或执行 exec 时，POSIX 服务通知图形服务释放该进程的窗口、队列、锁和图形资源。
 
 WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector 和 _WinSetErrorInfo 是 16 位内部入口。它们保存或恢复 x86 执行状态、检查段选择子或记录分段堆栈。这些入口超出原生 DCPU-32 ABI 的范围。
 

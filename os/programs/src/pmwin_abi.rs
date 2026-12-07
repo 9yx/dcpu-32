@@ -272,6 +272,11 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     get_thread_register: thread_registers::get,
     set_thread_register: thread_registers::set,
     save_window_pos: window::save_window_pos,
+    initialize_system,
+    switch_screen,
+    query_hung_process,
+    lock_start_input,
+    retain_module_handle,
     sync_start_program,
     debug_break,
     engine_process_control,
@@ -613,6 +618,47 @@ extern "C" fn sync_start_program(program: &dcpu32_win_user::pmwin::SyncProgram<'
             Err(_) => return 0,
         }
     }
+}
+
+extern "C" fn initialize_system() -> u32 {
+    let command = dcpu32_user::ninep::HgcControl::InitializePm;
+    u32::from(graphics_control(&[command as u8]).is_ok())
+}
+
+extern "C" fn switch_screen(to_text: u32) -> u32 {
+    use dcpu32_user::ninep::HgcControl;
+    let command = if to_text == 0 { HgcControl::Graphics } else { HgcControl::Text };
+    u32::from(graphics_control(&[command as u8]).is_ok())
+}
+
+extern "C" fn query_hung_process(process: Option<&mut u32>, thread: Option<&mut u32>) -> u32 {
+    let reply = open(wire::PATH, O_RDWR | O_CLOEXEC).ok().and_then(|fd| {
+        let reply = queue_record::<8>(fd, &wire::window_relation(wire::QUERY_HUNG_PROCESS, 0, 0));
+        let _ = close(fd);
+        reply
+    });
+    let [pid, tid] = reply.unwrap_or([0; 8]).as_chunks::<4>().0.try_into().unwrap();
+    if let Some(process) = process { *process = u32::from_le_bytes(pid); }
+    if let Some(thread) = thread { *thread = u32::from_le_bytes(tid); }
+    0
+}
+
+extern "C" fn lock_start_input(target: u32) -> u32 {
+    use dcpu32_user::ninep::HgcControl;
+    let mut command = [HgcControl::LockPmStartInput as u8, 0, 0, 0, 0];
+    command[1..].copy_from_slice(&target.to_le_bytes());
+    u32::from(graphics_control(&command).is_ok())
+}
+
+fn graphics_control(command: &[u8]) -> Result<(), u32> {
+    let fd = open(b"/dev/hgcctl", O_WRONLY | O_CLOEXEC)?;
+    let result = write_record(fd, command);
+    let _ = close(fd);
+    result
+}
+
+extern "C" fn retain_module_handle(handle: usize) -> u32 {
+    dcpu32_user::dynamic::retain_handle(handle).err().unwrap_or(0)
 }
 
 extern "C" fn debug_break() {

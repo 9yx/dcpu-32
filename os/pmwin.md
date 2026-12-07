@@ -4,7 +4,7 @@ English · [Русский](pmwin.ru.md) · [简体中文](pmwin.zh-Hans.md) · 
 
 # Presentation Manager in DCPU-32
 
-The native Rust module PMWIN uses the names and ordinals of OS/2 1.10 (4.99). The original PMWIN.DLL from `Disk04.img` has SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977`. The [list](pmwin-exports.tsv) enumerates 321 named exports from the resident and non-resident tables. A dash in `native_entry` denotes an entry point not yet implemented. The function contracts are described in [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf).
+The native Rust module PMWIN uses the names and ordinals of OS/2 1.10 (4.99). The original PMWIN.DLL from `Disk04.img` has SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977`. The [list](pmwin-exports.tsv) enumerates 321 named exports from the resident and non-resident tables. The native DLL exports 314 names. A dash in `native_entry` marks one of the seven 16-bit internals described below. The function contracts are described in [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf).
 
 The [native DLL](win-user/examples/pmwin.rs) manages the HAB and HMQ, sends and filters messages, and returns the time and pointer position. The application passes the thread context and a QMSG buffer. The graphics server issues the HMQ via `/dev/pmqueue`. The queue is bound to the thread and the open file description, and the sender addresses it by HMQ. The server records the time and pointer position on send. A zero size selects ten entries. Reading with PM_REMOVE removes the selected entry while preserving the order of the rest. WinGetMsg waits for a suitable message and returns FALSE after receiving WM_QUIT. WinWaitMsg waits for a suitable new message since the last queue scan, preserving messages for reading. According to the behavior of build 4.99, WinTerminate returns success and leaves the queue accessible until WinDestroyMsgQueue.
 
@@ -49,6 +49,10 @@ FSRSemEnter and FSRSemLeave use a caller-owned FsrSemaphore with recursive PID a
 WinSaveWindowPos stages a window-position array during WM_ADJUSTFRAMEPOS. A frame procedure receives a temporary handle and may submit one nonempty array. WinSetWindowPos and WinSetMultWindowPos apply the frame and saved sibling positions in the same 9P batch.
 
 In build 4.99, WinTerminateSystem returns success directly and WinProfControl returns without acting on its argument.
+
+WinInitializeSystem starts PM once per graphics session. WinScreenSwitch selects text or graphics output through /dev/hgcctl and preserves the windows. WinLockStartInput suppresses hardware input until the caller or designated process releases the startup lock. WinQueryHungProcess reports the PID and TID of the oldest unobserved hardware input pending for at least 100 ms. LoadModuleHandle retains an existing native shared object handle until the corresponding dlclose.
+
+AbnormalProcessExit belongs to the original 16-bit process exit path. The POSIX service notifies the graphics service on guest process exit and exec, which already releases that process’s windows, queues, locks and graphics resources.
 
 WinCatch, WinThrow, ValidateSelector, GetScreenSelector, IdentifyCodeSelector and _WinSetErrorInfo are 16-bit internals. They capture or restore x86 execution state, inspect segment selectors, or record the segmented stack. They are outside the native DCPU-32 ABI.
 

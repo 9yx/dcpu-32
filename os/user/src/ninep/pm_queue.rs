@@ -153,6 +153,7 @@ pub const PHYS_INPUT_DISABLE: u32 = 1;
 pub const PHYS_INPUT_ENABLE: u32 = 2;
 pub const BEGIN_SHUTDOWN: u32 = 129;
 pub const CANCEL_SHUTDOWN: u32 = 130;
+pub const QUERY_HUNG_PROCESS: u32 = 132;
 pub const WM_SHUTDOWN_COMPLETE: u16 = 0x0054;
 const WM_QUIT: u16 = 0x002a;
 pub const CANCEL_TRACK_RECT_MESSAGE: u16 = 0x7ffe;
@@ -1295,6 +1296,17 @@ impl Queues {
         self.append_message(handle, source, message)
     }
 
+    pub(crate) fn hung_input_owner(&self, now: u32) -> [u32; 2] {
+        const HUNG_INPUT_AFTER_MS: u32 = 100;
+        self.messages[..self.len].iter().flatten().filter_map(|record| {
+            if !matches!(record.source, QS_KEY | QS_MOUSEBUTTON | QS_MOUSEMOVE) { return None; }
+            let age = now.wrapping_sub(record.message.time);
+            if !(HUNG_INPUT_AFTER_MS..=i32::MAX as u32).contains(&age) { return None; }
+            let queue = self.queues[self.index(record.handle).ok()?]?;
+            (record.sequence > queue.observed).then_some([queue.process, queue.thread])
+        }).next().unwrap_or_default()
+    }
+
     pub(crate) fn retain_input(&mut self, keep: impl Fn(u32) -> bool) {
         self.retain_messages(|record| matches!(record.source, QS_POSTMSG | QS_SHUTDOWN) || keep(record.message.window));
     }
@@ -1678,6 +1690,20 @@ mod tests {
         assert_eq!(queues.timer_wait(queue, 200_000, in_window), Ok(u32::MAX));
         queues.close(other);
         assert_eq!(queues.start_timer(queue, 0, 0, 0, 200_000), Ok(FIRST_THREAD_TIMER));
+    }
+
+    #[test]
+    fn only_overdue_unobserved_hardware_input_identifies_a_hung_thread() {
+        let mut queues = Queues::new();
+        let other = bound(&mut queues, 1, 2, 4);
+        let target = bound(&mut queues, 6, 8, 4);
+        queues.post(&post(other, WM_CHAR, 0, 0), None, 10, 0, 0).unwrap();
+        queues.post_input(target, Message { window: 12, id: u32::from(WM_CHAR), time: 50, ..Message::default() }).unwrap();
+        assert_eq!(queues.hung_input_owner(149), [0, 0]);
+        assert_eq!(queues.hung_input_owner(150), [6, 8]);
+        queues.request(target, &select(0, 0, GET), 0).unwrap();
+        queues.read(target, &mut [0; MESSAGE_BYTES], 150_000, [0; 2], |_, _| true).unwrap();
+        assert_eq!(queues.hung_input_owner(170), [0, 0]);
     }
 
     #[test]

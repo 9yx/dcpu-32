@@ -39,6 +39,36 @@ pub unsafe extern "C" fn WINSAVEWINDOWPOS(
     unsafe { (DCPU32_PMWIN_QUEUE.save_window_pos)(thread, handle, positions, count) }
 }
 
+#[link_section = ".text.os2.198"]
+#[no_mangle]
+pub extern "C" fn WINSCREENSWITCH(to_text: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.switch_screen)(to_text) }
+}
+
+#[link_section = ".text.os2.200"]
+#[no_mangle]
+pub extern "C" fn WINQUERYHUNGPROCESS(process: Option<&mut u32>, thread: Option<&mut u32>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_hung_process)(process, thread) }
+}
+
+#[link_section = ".text.os2.259"]
+#[no_mangle]
+pub extern "C" fn LOADMODULEHANDLE(handle: usize) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.retain_module_handle)(handle) }
+}
+
+#[link_section = ".text.os2.271"]
+#[no_mangle]
+pub extern "C" fn WININITIALIZESYSTEM() -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.initialize_system)() }
+}
+
+#[link_section = ".text.os2.273"]
+#[no_mangle]
+pub extern "C" fn WINLOCKSTARTINPUT(target_process: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.lock_start_input)(target_process) }
+}
+
 #[link_section = ".text.os2.272"]
 #[no_mangle]
 pub extern "C" fn WINTERMINATESYSTEM() -> u32 {

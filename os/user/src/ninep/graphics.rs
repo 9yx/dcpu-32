@@ -379,6 +379,8 @@ pub enum HgcControl {
     Text = 2,
     Graphics = 3,
     EndSession = 4,
+    InitializePm = 5,
+    LockPmStartInput = 6,
 }
 
 /// A complete, row-major 1-bit framebuffer becomes visible on present.
@@ -481,6 +483,8 @@ pub struct GraphicsExport<'a, D> {
     input: SessionDeviceInput,
     physical_keyboard: PhysicalKeyboard,
     physical_input_enabled: bool,
+    pm_initialized: bool,
+    pm_start_input_lock: Option<(u32, u32)>,
     modifier_scans: [u8; 2],
     pointer: [i32; 2],
     routed_pointer: [i32; 2],
@@ -591,7 +595,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     0x12 => self.modifier_scans[1] = scan as u8,
                     _ => {}
                 }
-                if !self.physical_input_enabled { return Ok(()); }
+                if !self.physical_input_enabled || self.pm_start_input_lock.is_some() { return Ok(()); }
             }
             let modal = self.windows.pm_system_modal();
             if let Some((was_down, lone)) = previous_key {
@@ -660,7 +664,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pointer_buttons = buttons;
             self.pointer = self.clip_pointer([x.into(), y.into()]);
             self.routed_pointer = self.pointer;
-            if !hardware || self.physical_input_enabled {
+            if !hardware || self.physical_input_enabled && self.pm_start_input_lock.is_none() {
                 self.route_pointer(action, time_us, true)?;
             }
         }
@@ -923,6 +927,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pointer_clip: POINTER_SCREEN,
             physical_keyboard: PhysicalKeyboard::new(),
             physical_input_enabled: true,
+            pm_initialized: false,
+            pm_start_input_lock: None,
             modifier_scans: [0x80; 2],
             pointer_buttons: 0,
             pointer_output: None,
@@ -1196,6 +1202,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     pub fn reset_process(&mut self, process: u32) {
+        if self.pm_start_input_lock.is_some_and(|(owner, target)| process == owner || process == target) {
+            self.pm_start_input_lock = None;
+        }
         self.reset_track_rect(process);
         self.pm_pointer.detach(process);
         if let Some(segments) = self.gre_segments.as_mut() {
@@ -2094,6 +2103,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         _ => return Err(EINVAL),
                     }
                     self.pm_queues.set_reply(queue, u32::from(previous));
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_HUNG_PROCESS && window == 0 && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    let now = ((self.message_clock)()? / 1_000) as u32;
+                    let owner = self.pm_queues.hung_input_owner(now);
+                    self.pm_queues.set_pair_reply(queue, owner);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::BEGIN_SHUTDOWN && window == 0 && range == [0; 4] {
@@ -5578,12 +5594,37 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if matches!(node, GraphicsNode::Control | GraphicsNode::ControlWriter(_)) {
             match *bytes {
                 [] => return Ok(0),
+                [command] if command == HgcControl::InitializePm as u8 => {
+                    let GraphicsNode::ControlWriter(process) = node else { return Err(EPERM); };
+                    if process == 0 { return Err(EPERM); }
+                    if self.pm_initialized { return Err(crate::EALREADY); }
+                    if !self.display.graphics_mode() {
+                        self.write(node, offset, &[HgcControl::Graphics as u8])?;
+                    }
+                    self.pm_initialized = true;
+                }
+                [command, low, second, third, high] if command == HgcControl::LockPmStartInput as u8 => {
+                    let GraphicsNode::ControlWriter(process) = node else { return Err(EPERM); };
+                    if process == 0 { return Err(EPERM); }
+                    let target = u32::from_le_bytes([low, second, third, high]);
+                    match (target, self.pm_start_input_lock) {
+                        (0, Some((owner, target))) if process == owner || process == target => {
+                            self.pm_start_input_lock = None;
+                        }
+                        (0, _) => return Err(EPERM),
+                        (_, Some(_)) => return Err(EBUSY),
+                        (_, None) if target <= i32::MAX as u32 => self.pm_start_input_lock = Some((process, target)),
+                        _ => return Err(EINVAL),
+                    }
+                }
                 [command] if command == HgcControl::EndSession as u8 => {
                     let GraphicsNode::ControlWriter(process) = node else { return Err(EPERM) };
                     if process == 0 || self.writer_process != Some(process) || !self.display.graphics_mode() {
                         return Err(EPERM);
                     }
                     self.session_ended = true;
+                    self.pm_initialized = false;
+                    self.pm_start_input_lock = None;
                     self.pm_queues.reset_shutdown();
                     self.session_timer_origin = None;
                     self.double_click_time = DEFAULT_DOUBLE_CLICK_TIME;
@@ -5639,7 +5680,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 }
                 _ => return Err(EINVAL),
             }
-            return Ok(1);
+            return Ok(bytes.len());
         }
         #[cfg(test)]
         if node == GraphicsNode::Hgc {
@@ -6527,6 +6568,65 @@ mod tests {
         assert_eq!(pm_queue::Message::from_bytes(bytes).second, 0x0010_00bd);
         export.close(first);
         assert_eq!(export.write(other, 0, &set(queue, 850)), Err(EBADF));
+    }
+
+    #[test]
+    fn pm_system_controls_gate_input_until_the_starting_process_releases_it() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: false, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(250_000));
+        let control = export.open_io(GraphicsNode::Control, O_WRONLY, 30).unwrap();
+        let other_control = export.open_io(GraphicsNode::Control, O_WRONLY, 40).unwrap();
+        let command = |operation| [operation as u8];
+        assert_eq!(export.write(control, 0, &command(HgcControl::InitializePm)), Ok(1));
+        assert!(export.display.graphics_mode());
+        assert_eq!(export.write(control, 0, &command(HgcControl::InitializePm)), Err(crate::EALREADY));
+        assert_eq!(export.write(control, 0, &command(HgcControl::Text)), Ok(1));
+        assert!(!export.display.graphics_mode());
+        assert_eq!(export.write(control, 0, &command(HgcControl::Graphics)), Ok(1));
+
+        let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, 30).unwrap();
+        export.write(fd, 0, &pm_queue::bind(2, 8)).unwrap();
+        let mut word = [0; 4];
+        export.read(fd, 0, &mut word).unwrap();
+        let queue = u32::from_le_bytes(word);
+        export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1)).unwrap();
+        export.read(fd, 0, &mut word).unwrap();
+        let hwnd = u32::from_le_bytes(word);
+        export.windows.position_pm(hwnd, [10, 0, 20, 10], true, false, 3).unwrap();
+        export.windows.begin_pm_focus(30, queue, hwnd).unwrap();
+        export.windows.commit_pm_focus(queue, hwnd).unwrap();
+        export.windows.end_pm_focus(queue).unwrap();
+
+        let lock = [HgcControl::LockPmStartInput as u8, 31, 0, 0, 0];
+        let unlock = [HgcControl::LockPmStartInput as u8, 0, 0, 0, 0];
+        assert_eq!(export.write(control, 0, &lock), Ok(lock.len()));
+        assert_eq!(export.write(other_control, 0, &unlock), Err(EPERM));
+        let get = pm_queue::select(pm_queue::WM_CHAR, pm_queue::WM_CHAR, pm_queue::GET);
+        let mut message = [0; pm_queue::MESSAGE_BYTES];
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        export.write(fd, 0, &get).unwrap();
+        assert_eq!(export.read(fd, 0, &mut message), Err(EAGAIN));
+        let target = export.open_io(GraphicsNode::Control, O_WRONLY, 31).unwrap();
+        assert_eq!(export.write(target, 0, &unlock), Ok(unlock.len()));
+        export.enqueue_hardware_key(u32::from(b'B'), 0x30, 0).unwrap();
+        assert_eq!(export.read(fd, 0, &mut message), Ok(pm_queue::MESSAGE_BYTES));
+
+        export.post_pm_input_message(queue, pm_queue::Message {
+            window: hwnd, id: u32::from(pm_queue::WM_CHAR), time: 100, ..pm_queue::Message::default()
+        }).unwrap();
+        let query = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        let record = pm_queue::window_relation(pm_queue::QUERY_HUNG_PROCESS, 0, 0);
+        assert_eq!(export.write(query, 0, &record), Ok(record.len()));
+        let mut owner = [0; 8];
+        assert_eq!(export.read(query, 0, &mut owner), Ok(owner.len()));
+        assert_eq!(owner, [30, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(export.read(fd, 0, &mut message), Ok(pm_queue::MESSAGE_BYTES));
+        export.write(query, 0, &record).unwrap();
+        assert_eq!(export.read(query, 0, &mut owner), Ok(owner.len()));
+        assert_eq!(owner, [0; 8]);
     }
 
     #[test]

@@ -10,6 +10,19 @@ pub(crate) mod registry;
 #[cfg(target_arch = "dcpu32")]
 pub use mapping::Library;
 
+/// Retain a live shared object handle acquired with dlopen.
+#[cfg(target_arch = "dcpu32")]
+pub fn retain_handle(handle: usize) -> Result<(), u32> {
+    use registry::{with_registry, Failure};
+
+    with_registry(|registry| registry.retain(handle)).map_err(|error| match error {
+        Failure::InvalidHandle => crate::EBADF,
+        Failure::Full => crate::EOVERFLOW,
+        Failure::Module(Error::System(error)) => error,
+        _ => crate::EIO,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidImage,

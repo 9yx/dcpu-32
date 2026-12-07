@@ -6,7 +6,7 @@
 
 # DCPU-32 におけるプレゼンテーションマネージャ
 
-ネイティブ Rust モジュール PMWIN は、OS/2 1.10 (4.99) の名前と序数を使用します。`Disk04.img` の元の PMWIN.DLL は SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977` を持ちます。[リスト](pmwin-exports.tsv) は、常駐テーブルと非常駐テーブルからの 321 個の名前付きエクスポートを列挙します。`native_entry` のダッシュは、まだ実装されていないエントリポイントを示します。関数の契約は [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf) に記述されています。
+ネイティブ Rust モジュール PMWIN は、OS/2 1.10 (4.99) の名前と序数を使用します。`Disk04.img` の元の PMWIN.DLL は SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977` を持ちます。[リスト](pmwin-exports.tsv) は、常駐テーブルと非常駐テーブルからの 321 個の名前付きエクスポートを列挙します。ネイティブ DLL は 314 の名前をエクスポートします。`native_entry` のダッシュは、後述の 7 つの 16 ビット内部エントリを示します。関数の契約は [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf) に記述されています。
 
 [ネイティブ DLL](win-user/examples/pmwin.rs) は HAB と HMQ を管理し、メッセージを送信およびフィルタし、時刻とポインタ位置を返します。アプリケーションはスレッドコンテキストと QMSG バッファを渡します。グラフィックスサーバは `/dev/pmqueue` を介して HMQ を発行します。キューはスレッドと開いているファイル記述子にバインドされ、送信者は HMQ によってそれをアドレス指定します。サーバは送信時に時刻とポインタ位置を記録します。サイズゼロは 10 エントリを選択します。PM_REMOVE を用いた読み取りは、残りの順序を保ちながら選択されたエントリを削除します。WinGetMsg は適切なメッセージを待ち、WM_QUIT を受信した後に FALSE を返します。WinWaitMsg は最後のキュー走査以降の適切な新規メッセージを待ち、読み取り用のメッセージを保持します。ビルド 4.99 の動作によれば、WinTerminate は成功を返し、WinDestroyMsgQueue までキューをアクセス可能なままにします。
 
@@ -51,6 +51,10 @@ FSRSemEnter と FSRSemLeave は呼び出し側が所有する FsrSemaphore を�
 WinSaveWindowPos は WM_ADJUSTFRAMEPOS の処理中にウィンドウ位置の配列を一時保存します。フレームウィンドウ手続きは一時ハンドルを受け取り、空でない配列を 1 回登録できます。WinSetWindowPos と WinSetMultWindowPos はフレームと同じ親を持つウィンドウの位置を 1 つの 9P バッチで適用します。
 
 4.99 ビルドでは WinTerminateSystem は直ちに成功を返し、WinProfControl は引数を処理せずに戻ります。
+
+WinInitializeSystem はグラフィックスセッションごとに PM を一度起動します。WinScreenSwitch は /dev/hgcctl でテキストとグラフィックスの出力を切り替え、ウィンドウを維持します。WinLockStartInput は呼び出し元または指定プロセスがロックを解除するまでハードウェア入力を保留します。WinQueryHungProcess は未読のまま 100 ミリ秒以上経過した最古のハードウェア入力に対応する PID と TID を返します。LoadModuleHandle は対応する dlclose まで既存の共有オブジェクトハンドルを保持します。
+
+AbnormalProcessExit は元の 16 ビットプロセスの終了経路に属します。ゲストプロセスの終了または exec の際に POSIX サービスがグラフィックスサービスに通知し、そのプロセスのウィンドウ、キュー、ロック、グラフィックス資源を解放します。
 
 WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector、_WinSetErrorInfo は 16 ビット環境の内部エントリです。x86 の実行状態、セグメントセレクター、またはセグメント化されたスタックを扱います。これらのエントリはネイティブ DCPU-32 ABI の対象外です。
 

@@ -212,7 +212,7 @@ gpi: gpi-image gpi-root emulator-sdl
 gpi-check: gpi-image gpi-root
 	DCPU32_GPI_MODULES="$(if $(GPI_MODULE_DIR),1,0)" DCPU32_GPI_FONT="$(if $(GPI_FONT_DLL),1,0)" DCPU32_GPI_IMAGE="$(OUT)/gpi.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/gpi.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test gpi -- --ignored
 
-.PHONY: pmwin-root pmwin-check
+.PHONY: pmwin-root pmwin-check pmwin-module-fixture
 pmwin-root:
 	$(GUEST) rustc $(FLAGS) -p dcpu32-win-user --example pmwin -- -C codegen-units=1
 	mkdir -p "$(OUT)/pmwin-modules/native"
@@ -221,7 +221,16 @@ pmwin-root:
 	    ar p "$$archive" "$$1" > "$(OUT)/pmwin-modules/native/PMWIN.DLL"
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/pmwin.ustar" -C "$(OUT)/pmwin-modules" native
 
-pmwin-check: boot-9p-binaries image-tool pmwin-root
+pmwin-module-fixture:
+	mkdir -p "$(OUT)/pmwin-modules/native"
+	@set -e; plugin=$$($(GUEST) --backend); llvm_bin=$$("$(LLVM_CONFIG)" --bindir); \
+	    linker=$$("$(GUEST_RUSTC)" --print sysroot)/lib/rustlib/$$("$(GUEST_RUSTC)" -vV | sed -n 's/^host: //p')/bin/dcpu32-ld; \
+	    LD_PRELOAD="$$plugin" "$$llvm_bin/llvm-mc" -arch=dcpu32 -triple=$(TARGET) -filetype=obj \
+	        "$(ROOT)/tools/llvm-dcpu32/tests/shared-provider.s" -o "$(OUT)/pmwin-module-fixture.o"; \
+	    "$$linker" -shared -soname libfixture.so --gc-sections \
+	        -o "$(OUT)/pmwin-modules/native/libfixture.so" "$(OUT)/pmwin-module-fixture.o"
+
+pmwin-check: boot-9p-binaries image-tool pmwin-root pmwin-module-fixture
 	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin pmwin-probe --bin hgc-server
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pmwin-probe" "$(BINS)/posix-server-9p" "$(OUT)/pmwin.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/pmwin-check.ustar" -C "$(OUT)/pmwin-modules" native

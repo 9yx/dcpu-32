@@ -870,6 +870,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(parent != 0 && hwnd != 0 && parent != hwnd);
     PARENT_WINDOW.store(parent, Relaxed);
     let mut position = WindowPos::default();
+    check_system_controls(&entry, hwnd, &thread)?;
     check_detailed_error(&entry, &thread, anchor, query_window_pos)?;
     check_message_interest(&entry, &mut thread, queue, hwnd)?;
     check_shutdown(&entry, &mut thread, queue)?;
@@ -5098,6 +5099,47 @@ fn check_detailed_error(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_system_controls(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, hwnd: u32, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    let switch: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(198, b"WINSCREENSWITCH")?) };
+    let hung: extern "C" fn(Option<&mut u32>, Option<&mut u32>) -> u32 =
+        unsafe { core::mem::transmute(entry(200, b"WINQUERYHUNGPROCESS")?) };
+    let retain: extern "C" fn(usize) -> u32 =
+        unsafe { core::mem::transmute(entry(259, b"LOADMODULEHANDLE")?) };
+    let initialize: extern "C" fn() -> u32 =
+        unsafe { core::mem::transmute(entry(271, b"WININITIALIZESYSTEM")?) };
+    let lock: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(273, b"WINLOCKSTARTINPUT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+
+    let (mut owner, mut tid) = (u32::MAX, u32::MAX);
+    let mut before = WindowPos::default();
+    let mut after = WindowPos::default();
+    let pid = dcpu32_user::getpid().map_err(|_| line!())?;
+    if initialize() != 1 { return Err(line!()); }
+    if initialize() != 0 { return Err(line!()); }
+    if query(thread, hwnd, Some(&mut before)) != 1 { return Err(line!()); }
+    if switch(1) != 1 { return Err(line!()); }
+    if switch(0) != 1 { return Err(line!()); }
+    if query(thread, hwnd, Some(&mut after)) != 1 || after != before { return Err(line!()); }
+    if lock(0) != 0 || lock(pid) != 1 { return Err(line!()); }
+    if lock(pid) != 0 || lock(0) != 1 || lock(0) != 0 { return Err(line!()); }
+    if hung(Some(&mut owner), Some(&mut tid)) != 0 || (owner, tid) != (0, 0) { return Err(line!()); }
+
+    use dcpu32_user::ffi::{dlclose, dlopen, dlsym};
+    let handle = unsafe { dlopen(c"/native/libfixture.so".as_ptr(), 2) };
+    if handle.is_null() || retain(0) != dcpu32_user::EBADF || retain(handle.addr()) != 0
+        || dlclose(handle) != 0
+        || unsafe { dlsym(handle, c"library_hook".as_ptr()) }.is_null()
+        || dlclose(handle) != 0 || retain(handle.addr()) != dcpu32_user::EBADF
+    { return Err(line!()); }
     Ok(())
 }
 

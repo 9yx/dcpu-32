@@ -327,6 +327,13 @@ impl Registry {
         Err(Failure::NotFound)
     }
 
+    pub(crate) fn retain(&mut self, handle: usize) -> Result<(), Failure> {
+        let module = self.modules.iter_mut().flatten().find(|module| module.token == handle && module.opens != 0)
+            .ok_or(Failure::InvalidHandle)?;
+        module.opens = module.opens.checked_add(1).ok_or(Failure::Full)?;
+        Ok(())
+    }
+
     pub(crate) fn close(&mut self, handle: usize) -> Result<(), Failure> {
         if handle == PROCESS && self.process_opens != 0 {
             self.process_opens -= 1;
