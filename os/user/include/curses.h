@@ -250,6 +250,7 @@ int nodelay(WINDOW *window, bool enabled);
 int keypad(WINDOW *window, bool enabled);
 int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
+int flushinp(void);
 int wgetch(WINDOW *window);
 chtype winch(WINDOW *window);
 chtype mvwinch(WINDOW *window, int row, int col);

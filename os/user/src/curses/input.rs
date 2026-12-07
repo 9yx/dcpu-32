@@ -114,6 +114,11 @@ impl Input {
         true
     }
 
+    pub fn discard(&mut self) {
+        self.count = 0;
+        self.lookahead_count = 0;
+    }
+
     fn next_byte(&mut self, timeout: i32, read: &mut impl FnMut(i32) -> Option<u8>) -> Option<u8> {
         if self.lookahead_count != 0 {
             self.lookahead_count -= 1;

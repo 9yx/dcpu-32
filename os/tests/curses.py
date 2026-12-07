@@ -99,6 +99,10 @@ for image in images:
             process.stdin.write(b"\x03\x13\r")
             wait_for(process, output, b"INPUT-NL")
             process.stdin.write(b"\r\r")
+            wait_for(process, output, b"INPUT-FLUSH")
+            process.stdin.write(b"\x1bOZ?t")
+            wait_for(process, output, b"INPUT-FRESH")
+            process.stdin.write(b"f")
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.

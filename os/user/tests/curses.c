@@ -1,5 +1,6 @@
 #include <curses.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -916,8 +917,33 @@ static void check_input_modes(const struct termios *shell) {
     check(cbreak() == OK);
 }
 
+static void check_input_flush(void) {
+    check(keypad(stdscr, true) == OK);
+    check(write(1, "INPUT-FLUSH", 11) == 11);
+    /* The decoder consumes '?' while checking whether kcud1 extends kcuu1. */
+    check(getch() == KEY_UP);
+    struct pollfd input = { .fd = 0, .events = POLLIN };
+    check(poll(&input, 1, 1000) == 1 && (input.revents & POLLIN));
+    check(ungetch('u') == OK && flushinp() == OK);
+    check(nodelay(stdscr, true) == OK && getch() == ERR);
+    check(nodelay(stdscr, false) == OK);
+    check(keypad(stdscr, false) == OK);
+    check(write(1, "INPUT-FRESH", 11) == 11);
+    check(getch() == 'f');
+
+    int saved = dup(0);
+    int ends[2];
+    check(saved >= 0 && pipe(ends) == 0 && dup2(ends[0], 0) == 0);
+    check(ungetch('u') == OK && flushinp() == OK);
+    check(dup2(saved, 0) == 0);
+    check(close(saved) == 0 && close(ends[0]) == 0 && close(ends[1]) == 0);
+    check(nodelay(stdscr, true) == OK && getch() == ERR);
+    check(nodelay(stdscr, false) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
+    check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
     struct termios before, during, after;
@@ -973,6 +999,7 @@ void _start(void) {
     check_window_colors();
     check_terminal_palette();
     check_input_modes(&before);
+    check_input_flush();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

@@ -4,8 +4,8 @@ use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ops::Range, ptr, slice};
 use crate::{
     ffi::{free, malloc},
     poll::{poll, PollFd, POLLIN},
-    termios::{Termios, ECHO, ECHONL, ICANON, TCSANOW, VMIN, VTIME},
-    tcgetattr, tcgetwinsize, tcsetattr,
+    termios::{Termios, ECHO, ECHONL, ICANON, TCIFLUSH, TCSANOW, VMIN, VTIME},
+    tcflush, tcgetattr, tcgetwinsize, tcsetattr,
 };
 
 use super::{
@@ -862,6 +862,16 @@ pub unsafe extern "C" fn notimeout(window: *mut Window, enabled: bool) -> c_int 
 #[no_mangle]
 pub unsafe extern "C" fn ungetch(value: c_int) -> c_int {
     status(value != ERR && unsafe { screen() }.is_some_and(|screen| screen.input.push(value)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn flushinp() -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let _ = tcflush(0, TCIFLUSH);
+    screen.input.discard();
+    OK
 }
 
 fn read_byte(timeout: c_int) -> Option<u8> {
