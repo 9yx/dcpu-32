@@ -17,6 +17,8 @@ use super::{
     show_window, store_title, validate_rect, window_from_id, with_title, WS_VISIBLE,
 };
 
+mod owner;
+
 pub(super) const CLASS_NAME: &[u8] = b"#1";
 pub(super) const CLASS: ClassInfo = ClassInfo {
     style: 0x1200_0038,
@@ -34,6 +36,7 @@ const FCF_HORZSCROLL: u32 = 0x0080;
 const FCF_DLGBORDER: u32 = 0x0100;
 const FCF_BORDER: u32 = 0x0200;
 const FCF_NOBYTEALIGN: u32 = 0x1000;
+const FCF_NOMOVEWITHOWNER: u32 = 0x2000;
 const FCF_ICON: u32 = 0x4000;
 const FCF_ACCELTABLE: u32 = 0x8000;
 const FCF_STANDARD: u32 = 0xcc3f;
@@ -144,6 +147,20 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             0
         }
         WM_QUERYFRAMECTLCOUNT if thread.window_proc(hwnd).is_some() => STANDARD_FRAME_CONTROL_CAPACITY,
+        dcpu32_win_user::pmwin::WM_QUERYFRAMEINFO => owner::frame_info(thread, hwnd) as usize,
+        dcpu32_win_user::pmwin::WM_ADJUSTFRAMEPOS => {
+            if first != 0 && thread.accepts_frame_positions(second as u32) {
+                let position = unsafe { (first as *const WindowPos).read() };
+                if position.window == hwnd { owner::adjust_owned_windows(thread, position, second as u32); }
+            }
+            0
+        }
+        dcpu32_win_user::pmwin::WM_OWNERPOSCHANGE if first != 0 && second != 0 => {
+            let owner = unsafe { (second as *const WindowPos).read() };
+            let position = unsafe { &mut *(first as *mut WindowPos) };
+            if position.window == hwnd { owner::adjust_owned_position(thread, position, owner); }
+            0
+        }
         WM_FORMATFRAME if first != 0 && second != 0 => format_frame_message(thread, hwnd, first, second),
         WM_UPDATEFRAME => {
             if !reformat_frame(thread, hwnd) { return 0; }
@@ -182,6 +199,10 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
             let inline_title = (iconic && !separate_caption).then_some(if title == 0 { hwnd } else { title });
             paint_control(thread, hwnd, inline_title, inverted, iconic, -14)
+        }
+        dcpu32_win_user::pmwin::WM_BUTTON1DOWN => {
+            super::set_active_window(thread, HWND_DESKTOP, hwnd);
+            0
         }
         id if id == u32::from(dcpu32_user::ninep::pm_queue::WM_MOUSEMOVE)
             || id == dcpu32_win_user::pmwin::WM_CONTROLPOINTER =>

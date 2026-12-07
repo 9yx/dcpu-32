@@ -10,6 +10,10 @@ pub(super) struct FramePositionSave {
 }
 
 impl Thread<'_> {
+    pub fn accepts_frame_positions(&self, handle: u32) -> bool {
+        self.frame_position_save.as_ref().is_some_and(|active| active.handle == handle && active.saved.is_none())
+    }
+
     /// Runs one frame adjustment and restores an enclosing adjustment if the callback reenters PM.
     pub fn collect_frame_positions(
         &mut self, adjust: impl FnOnce(&mut Self, u32),
@@ -22,8 +26,8 @@ impl Thread<'_> {
 
     /// Accepts one nonempty submission per active handle.
     pub fn save_frame_positions(&mut self, handle: u32, positions: &[WindowPos]) -> bool {
-        let Some(active) = self.frame_position_save.as_mut() else { return false; };
-        if active.handle != handle || active.saved.is_some() { return false; }
+        if !self.accepts_frame_positions(handle) { return false; }
+        let active = self.frame_position_save.as_mut().unwrap();
         if positions.is_empty() { return true; }
         let mut saved = Vec::new();
         if saved.try_reserve_exact(positions.len()).is_err() { return false; }

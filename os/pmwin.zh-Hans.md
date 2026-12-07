@@ -50,6 +50,8 @@ FSRSemEnter 和 FSRSemLeave 使用调用方拥有的 FsrSemaphore。同一 PID �
 
 WinSaveWindowPos 在处理 WM_ADJUSTFRAMEPOS 时暂存窗口位置数组。框架窗口过程接收临时句柄，最多提交一个非空数组。WinSetWindowPos 和 WinSetMultWindowPos 将框架位置与同一父窗口下暂存的窗口位置放在同一批 9P 请求中应用。
 
+标准框架向同一消息队列和同一结构父窗口下的属主层次结构发送 WM_OWNERPOSCHANGE。回调接收所属窗口的当前位置以及根框架的拟议位置。标准所属框架跟随根框架左上角的位移，设置了禁止随属主移动的样式时除外。它们还跟随显示、隐藏及框架状态变更。WM_QUERYFRAMEINFO 报告这些规则以及框架能否激活。 在框架本身按下鼠标主键会激活该框架。
+
 在 4.99 版中，WinTerminateSystem 直接返回成功，WinProfControl 返回时不处理参数。
 
 WinInitializeSystem 在每个图形会话中启动 PM 一次。WinScreenSwitch 通过 /dev/hgcctl 切换文本与图形输出并保留窗口。WinLockStartInput 暂停硬件输入，调用进程或指定进程可解除启动锁。WinQueryHungProcess 返回最早未被读取且已等待至少 100 毫秒的硬件输入对应的 PID 和 TID。LoadModuleHandle 保留现有共享对象的句柄引用，直到对应的 dlclose。
@@ -246,7 +248,7 @@ WinScrollWindow 在图形服务中移动已保留的像素，返回新露出的�
 
 WinUpdateWindow 为调用方队列中的窗口同步调用 WM_PAINT，前提是更新区域与屏幕以及祖先窗口的客户区相交。它先处理父窗口，再按 Z 序处理后代，并在每次调用前检查当前更新区域。父窗口没有 WS_CLIPCHILDREN 样式且仍需重绘时，后代窗口会等待。窗口过程通过常规绘制 API 将更新区域标记为有效。
 
-图形服务检查 HWND 属主的 PID 和区域边界，在表面大小不变时保留相邻像素，并在 Hercules 上输出窗口。子窗口的表面遵循其祖先的几何形状和可见性，被裁剪到它们的客户区，并按其分支的顺序输出。关闭窗口或队列会删除表面。缓冲区使用四个共享合成器槽，每个槽最多 720 × 348 像素。自动创建 GPI 呈现空间仍未确定。
+图形服务检查 HWND 属主的 PID 和区域边界，在表面大小不变时保留相邻像素，并在 Hercules 上输出窗口。子窗口的表面遵循其祖先的几何形状和可见性，被裁剪到它们的客户区，并按其分支的顺序输出。关闭窗口或队列会删除表面。缓冲区使用四个共享合成器槽，每个槽最多 720 × 348 像素。调用方提供由 CachedWindowPs 支持的 Paint 时，WinBeginPaint 通过窗口的 9P 光栅端点打开临时 GPI 呈现空间。
 
 WinSendMsg 对同一线程中的窗口直接调用窗口过程。对于远程 HWND，同步调用通过 `/dev/pmsend` 进行，并返回窗口过程的结果。发送方等待时，通过其 HMQ 处理传入的同步调用。此类调用绕过已投递消息过滤器，并在队列中保留已投递消息。在地址空间之间，协议将两个 32 位 MPARAM 作为值传输。
 

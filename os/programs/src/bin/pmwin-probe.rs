@@ -4134,6 +4134,7 @@ fn check_standard_window(
     check_standard_frame_resources(entry, thread)?;
     check_default_window_messages(entry, thread, frame)?;
     check_main_window_order(entry, thread)?;
+    check_owned_frame_placement(entry, thread)?;
     check_saved_frame_positions(entry, thread, hab)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
     check_titlebar(entry, api, thread, hab, frame, title)?;
@@ -5933,6 +5934,117 @@ fn check_main_window_order(
     for frame in frames {
         if destroy(thread, frame) != 1 { return Err(line!()); }
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_owned_frame_placement(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{
+        CreateStdWindow, FI_ACTIVATEOK, FI_FRAME, FI_NOMOVEWITHOWNER, FI_OWNERHIDE,
+        FS_NOMOVEWITHOWNER, SWP_MINIMIZE, SWP_RESTORE, SWP_SHOW, WM_BUTTON1DOWN, WM_OWNERPOSCHANGE, WM_QUERYFRAMEINFO,
+    };
+
+    static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
+    static MOVE_NOTICE: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn owned_frame(
+        thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+    ) -> usize {
+        let frame: WindowProc = unsafe { core::mem::transmute(FRAME_PROC.load(Relaxed)) };
+        let result = frame(thread, hwnd, message, first, second);
+        if message == WM_OWNERPOSCHANGE && first != 0 && second != 0 {
+            let position = unsafe { &mut *(first as *mut WindowPos) };
+            let owner = unsafe { &*(second as *const WindowPos) };
+            if position.window == hwnd && owner.flags & SWP_MOVE != 0 && position.flags & SWP_MOVE != 0 {
+                MOVE_NOTICE.fetch_add(1, Relaxed);
+                position.x += 5;
+            }
+        }
+        result
+    }
+
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let set_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(24, b"WINSETOWNER")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let multi: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
+    let activate: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(79, b"WINSETACTIVEWINDOW")?) };
+    let active: QueryFocus = unsafe { core::mem::transmute(entry(80, b"WINQUERYACTIVEWINDOW")?) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let set_bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let lock_count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let spec = CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 0, client: core::ptr::null_mut(),
+    };
+    let mut frames = [0; 3];
+    for (hwnd, [x, y, width, height]) in frames.iter_mut().zip([[20, 40, 100, 80], [150, 100, 70, 50], [280, 160, 60, 30]]) {
+        *hwnd = unsafe { create(thread, &spec) };
+        if *hwnd == 0 || set(thread, &WindowPos {
+            flags: SWP_MOVE | SWP_SIZE | SWP_SHOW, x, y, width, height, window: *hwnd, ..WindowPos::default()
+        }) != 1 { return Err(line!()); }
+    }
+    let [first, second, third] = frames;
+    let info = |thread: &mut Thread<'_>, frame| send(thread, frame, WM_QUERYFRAMEINFO as u16, 0, 0) as u32;
+    if set_owner(thread, second, first) != 1 || set_owner(thread, third, second) != 1
+        || info(thread, second) != FI_FRAME | FI_OWNERHIDE | FI_ACTIVATEOK
+        || enable(thread, second, 0) != 1 || info(thread, second) != FI_FRAME | FI_OWNERHIDE
+        || enable(thread, second, 1) != 1
+    { return Err(line!()); }
+    let old = subclass(second, Some(owned_frame)).ok_or(line!())?;
+    FRAME_PROC.store(old as usize, Relaxed);
+    MOVE_NOTICE.store(0, Relaxed);
+    let location = |thread: &Thread<'_>, hwnd| {
+        let mut pos = WindowPos::default();
+        (query(thread, hwnd, Some(&mut pos)) == 1).then_some((pos.x, pos.y))
+    };
+    let change = WindowPos { flags: SWP_MOVE | SWP_SIZE, x: 28, y: 49, width: 100, height: 94,
+        window: first, ..WindowPos::default() };
+    if set(thread, &change) != 1 || location(thread, second) != Some((163, 123))
+        || location(thread, third) != Some((288, 183)) || MOVE_NOTICE.load(Relaxed) != 1
+        || frames.into_iter().any(|frame| lock_count(thread, frame) != 0)
+    { return Err(line!()); }
+    if set_bits(thread, third, -2, FS_NOMOVEWITHOWNER, FS_NOMOVEWITHOWNER) != 1
+        || info(thread, third) != FI_FRAME | FI_OWNERHIDE | FI_ACTIVATEOK | FI_NOMOVEWITHOWNER
+    { return Err(line!()); }
+    let anchor = thread.anchor();
+    let movement = WindowPos { flags: SWP_MOVE, x: 32, ..change };
+    if unsafe { multi(thread, anchor, &movement, 1) } != 1 || location(thread, second) != Some((172, 123))
+        || location(thread, third) != Some((288, 183)) || MOVE_NOTICE.load(Relaxed) != 2
+    { return Err(line!()); }
+    if show(thread, second, 0) != 1 || show(thread, first, 0) != 1
+        || visible(thread, second) != 0 || visible(thread, third) != 0
+        || show(thread, first, 1) != 1 || visible(thread, second) != 1 || visible(thread, third) != 1
+    { return Err(line!()); }
+    if set(thread, &WindowPos { flags: SWP_MINIMIZE, window: first, ..WindowPos::default() }) != 1
+        || visible(thread, second) != 0 || visible(thread, third) != 0
+        || set(thread, &WindowPos { flags: SWP_RESTORE, window: first, ..WindowPos::default() }) != 1
+        || visible(thread, second) != 1 || visible(thread, third) != 1 || location(thread, second) != Some((172, 123))
+    { return Err(line!()); }
+    let previous_active = active(thread, HWND_DESKTOP, 0);
+    if activate(thread, HWND_DESKTOP, first) != 1
+        || send(thread, second, WM_BUTTON1DOWN as u16, 0x0007_0003, 0) != 0
+        || active(thread, HWND_DESKTOP, 0) != second
+    { return Err(line!()); }
+    for frame in frames.into_iter().rev() {
+        if destroy(thread, frame) != 1 { return Err(line!()); }
+    }
+    if previous_active != 0 && activate(thread, HWND_DESKTOP, previous_active) != 1 { return Err(line!()); }
     Ok(())
 }
 
