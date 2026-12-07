@@ -39,7 +39,6 @@ pub(super) use conditional::LoopLists;
 
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
-pub(super) const MAX_ARGS: usize = 64;
 pub(super) const REDIRECT_FDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +266,7 @@ pub struct Pipeline {
     quoted: Vec<u8>,
     words: Vec<Word>,
     redirects: Vec<RedirectWord>,
-    assignments: [(usize, usize); MAX_ARGS],
+    assignments: Vec<(usize, usize)>,
     stages: [Stage; MAX_STAGES],
     len: usize,
     background_end: Option<usize>,
@@ -281,7 +280,7 @@ impl Pipeline {
             quoted: Vec::new(),
             words: Vec::new(),
             redirects: Vec::new(),
-            assignments: [(0, 0); MAX_ARGS],
+            assignments: Vec::new(),
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
             background_end: None,
@@ -344,6 +343,7 @@ impl Pipeline {
         self.len = 0;
         self.words.clear();
         self.redirects.clear();
+        self.assignments.clear();
         self.text.clear();
         self.quoted.clear();
         expansion.capture_status = None;
@@ -401,9 +401,9 @@ impl Pipeline {
             {
                 let start = lexer.at;
                 lexer.at = checked_assignment(&line[start..], lexer.grammar_depth, lexer.expansion.here)? + start;
-                *self.assignments.get_mut(stage.end_assignment).ok_or(Error::Limit)? =
-                    (start, lexer.at);
-                stage.end_assignment += 1;
+                self.assignments.try_reserve(1).map_err(|_| Error::Limit)?;
+                self.assignments.push((start, lexer.at));
+                stage.end_assignment = self.assignments.len();
                 present = true;
                 continue;
             }

@@ -1,4 +1,6 @@
 //! Shell policy for POSIX getopts.
+extern crate alloc;
+use alloc::vec::Vec;
 use dcpu32_user::options::{scan, Outcome};
 
 use super::parameters::Values;
@@ -11,7 +13,7 @@ pub(super) fn run<'a>(
     shell_name: &[u8],
 ) -> u8 {
     use crate::io::diagnostic;
-    use super::{parameters::decimal, syntax::MAX_ARGS, variables::valid_name};
+    use super::{parameters::decimal, variables::valid_name};
 
     let mut args = args.peekable();
     args.next_if_eq(&b"--".as_slice());
@@ -23,17 +25,15 @@ pub(super) fn run<'a>(
         diagnostic(b"getopts", name, b"invalid variable name");
         return 2;
     }
-    let mut explicit = [&b""[..]; MAX_ARGS];
-    let mut count = 0;
+    let mut explicit = Vec::new();
     for argument in args {
-        let Some(slot) = explicit.get_mut(count) else {
-            diagnostic(b"getopts", b"", b"too many arguments");
+        if explicit.try_reserve(1).is_err() {
+            diagnostic(b"getopts", b"", b"cannot allocate arguments");
             return 2;
-        };
-        *slot = argument;
-        count += 1;
+        }
+        explicit.push(argument);
     }
-    let args = if count == 0 { positionals } else { Values::Initial(&explicit[..count]) };
+    let args = if explicit.is_empty() { positionals } else { Values::Initial(&explicit) };
     let view = variables.view();
     let view = temporary.map_or(view, |edits| view.with(edits));
     let index = view.value(b"OPTIND").unwrap_or(b"1");

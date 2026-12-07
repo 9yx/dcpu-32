@@ -8,7 +8,6 @@ use super::super::{
     ifs::Ifs,
     parameters::LocaleUse,
     read_fields,
-    syntax::MAX_ARGS,
     variables::{valid_name, Edits},
 };
 use crate::io::diagnostic;
@@ -134,20 +133,28 @@ pub(super) fn run<'a>(
         diagnostic(NAME, b"", b"usage: read [-r] [-d delim] var...");
         return 2;
     };
-    let mut names = [&b""[..]; MAX_ARGS];
-    let mut count = 0;
+    let mut names = Vec::new();
     for name in args {
-        if !valid_name(name) || count == names.len() {
-            diagnostic(NAME, name, b"invalid variable name or too many operands");
+        if !valid_name(name) {
+            diagnostic(NAME, name, b"invalid variable name");
             return 2;
         }
-        names[count] = name;
-        count += 1;
+        if names.try_reserve(1).is_err() {
+            diagnostic(NAME, b"", b"cannot allocate variable names");
+            return 2;
+        }
+        names.push(name);
     }
-    if count == 0 {
+    if names.is_empty() {
         diagnostic(NAME, b"", b"expected at least one variable name");
         return 2;
     }
+    let mut fields = Vec::new();
+    if fields.try_reserve_exact(names.len()).is_err() {
+        diagnostic(NAME, b"", b"cannot allocate field boundaries");
+        return 2;
+    }
+    fields.resize(names.len(), (0, 0));
 
     let mut bytes = Vec::new();
     let mut escaped = Vec::new();
@@ -172,7 +179,6 @@ pub(super) fn run<'a>(
             return 2;
         }
     };
-    let mut fields = [(0, 0); MAX_ARGS];
     let view = shell.variables.view();
     let view = temporary.map_or(view, |edits| view.with(edits));
     let separators = view.ifs();
@@ -180,9 +186,9 @@ pub(super) fn run<'a>(
         fields[0] = (0, bytes.len());
     } else {
         let ifs = Ifs::new(separators, || lookup_pattern_locale(view, LocaleUse::Characters).ctype.is_multibyte());
-        read_fields::split(&bytes, &escaped, ifs, &mut fields[..count]);
+        read_fields::split(&bytes, &escaped, ifs, &mut fields);
     }
-    for (&name, &(start, end)) in names[..count].iter().zip(&fields) {
+    for (&name, &(start, end)) in names.iter().zip(&fields) {
         if let Err(error) = shell.variables.assign(name, &bytes[start..end], false) {
             diagnostic(NAME, name, error.message());
             return 2;

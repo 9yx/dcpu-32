@@ -131,6 +131,7 @@ sh -fC -c 'saved=$-; set +Cf; printf "off=<%s>\n" "$-"; set "-$saved" -- -operan
 sh -Cf +fC -c 'printf "startup=<%s>\n" "$-"'
 sh -n /syntax-check
 printf 'valid=%s\n' "$?"
+sh /many-operands
 sh -n /long-source && sh /long-source
 sh -o noexec -s </syntax-error
 printf 'invalid=%s\n' "$?"
@@ -274,6 +275,10 @@ off=<>
 restored=<Cf> arg=<-operand>
 startup=<>
 valid=0
+many-getopts=0:r:tail:3
+many-read=0:w0:w68:w69 remainder
+many-assignment-scope=temporary:temporary
+many-assignments=v0:v69
 long-line
 long-function
 8193
@@ -411,6 +416,18 @@ PATH=/missing
                                      ("usr/bin/report", report, 0o755),
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
                                      ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),
+                                     ("many-operands",
+                                      b"OPTIND=1\ngetopts r: OPT -r tail" + b" -r ignored" * 68
+                                      + br"""
+printf 'many-getopts=%s:%s:%s:%s\n' "$?" "$OPT" "$OPTARG" "$OPTIND"
+read """ + " ".join(f"V{i}" for i in range(70)).encode() + b" <<'END'\n"
+                                      + " ".join(f"w{i}" for i in range(70)).encode() + b" remainder\nEND\n"
+                                      + br"""printf 'many-read=%s:%s:%s:%s\n' "$?" "$V0" "$V68" "$V69"
+""" + " ".join(f"A{i}=v{i}" for i in range(70)).encode() + b"\n"
+                                      + " ".join(f"A{i}=temporary" for i in range(70)).encode()
+                                      + br""" command eval 'printf "many-assignment-scope=%s:%s\n" "$A0" "$A69"'
+printf 'many-assignments=%s:%s\n' "$A0" "$A69"
+""", 0o644),
                                      ("long-source",
                                       b" " * 65_536 + b"echo long-line\n"
                                       + b"long_fn() { " + b" " * 2048 + b"echo long-function; }\nlong_fn\n"
