@@ -441,8 +441,10 @@ def time_foreground_job(master):
 
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
+    # Fork must reach the per-UID process limit before guest RAM runs out.
+    ram_mib = "32" if check_fork_failure else "16"
     command = [
-        emulator, "run", image, "350000000", "--ram-mib", "16",
+        emulator, "run", image, "350000000", "--ram-mib", ram_mib,
         "--console", "--disk-ro", str(archive),
     ]
     try:
