@@ -129,6 +129,8 @@ SCREEN *newterm(const char *type, FILE *outfile, FILE *infile);
 SCREEN *set_term(SCREEN *screen);
 void delscreen(SCREEN *screen);
 void use_env(bool enabled);
+void filter(void);
+void nofilter(void);
 int ripoffline(int line, int (*init)(WINDOW *, int));
 int slk_init(int format);
 int slk_set(int number, const char *label, int justify);

@@ -1,6 +1,6 @@
 //! Screen ownership, stream selection, and the process-wide Curses bindings.
 
-use core::{ffi::{c_char, CStr}, mem::size_of, ptr};
+use core::{ffi::{c_char, CStr}, mem::size_of, ptr, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 
 use crate::ffi::{fflush, fileno, File};
 
@@ -20,6 +20,17 @@ struct Ripoff {
 }
 
 static mut RIPOFFS: [Option<Ripoff>; 5] = [None; 5];
+static FILTER: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn filter() {
+    FILTER.store(true, Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn nofilter() {
+    FILTER.store(false, Relaxed);
+}
 
 fn physical_line(screen: *mut Screen, row: usize, cols: usize) -> *mut Window {
     let line = Grid::new(1, cols).unwrap();
@@ -68,8 +79,13 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
         Err(crate::ENOTTY) => (Termios::INITIAL, false),
         Err(_) => return None,
     };
-    let terminal = unsafe { Terminal::load(term, output_fd) }.ok()?;
-    if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
+    let mut terminal = unsafe { Terminal::load(term, output_fd) }.ok()?;
+    if FILTER.load(Relaxed) {
+        terminal.filter();
+        if terminal.capability(b"home").is_none_or(<[u8]>::is_empty) {
+            return None;
+        }
+    } else if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
         || !terminal.validates_cursor(&mut [0; 256])
     {
         return None;

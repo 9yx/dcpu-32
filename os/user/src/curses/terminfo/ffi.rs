@@ -47,6 +47,7 @@ pub struct Terminal {
     parameters: [i32; 26],
     output_fd: c_int,
     dimensions: Option<(u16, u16)>,
+    filtered: bool,
     next_loaded: *mut Terminal,
 }
 
@@ -56,7 +57,7 @@ impl Terminal {
         stored_name[..name.len()].copy_from_slice(name);
         Self {
             description, name: stored_name, parameters: [0; 26], output_fd,
-            dimensions: None, next_loaded: ptr::null_mut(),
+            dimensions: None, filtered: false, next_loaded: ptr::null_mut(),
         }
     }
 
@@ -112,21 +113,36 @@ impl Terminal {
     }
 
     fn string(&self, code: &[u8], index: usize) -> Option<&[u8]> {
+        let (code, index) = self.string_key(code, index)?;
         Self::string_in(&self.description, code, index)
+    }
+
+    fn string_key<'a>(&self, code: &'a [u8], index: usize) -> Option<(&'a [u8], usize)> {
+        if self.filtered {
+            match code {
+                b"clear" | b"cud" | b"cud1" | b"cup" | b"cuu" | b"cuu1" | b"vpa" => return None,
+                b"ed" if self.boolean_capability(b"bce") => return None,
+                b"home" => return Some((b"cr", 2)),
+                _ => {}
+            }
+        }
+        Some((code, index))
     }
 
     fn string_in<'a>(description: &'a Description, code: &[u8], index: usize) -> Option<&'a [u8]> {
         match description {
             Description::File(file) => file.layout.string(file.bytes(), index),
-            Description::Dumb => None,
+            Description::Dumb => (code == b"cr").then_some(b"\r\0"),
             Description::Vt510 => Some(match code {
                 b"bel" => b"\x07\0",
+                b"cr" => b"\r\0",
                 b"clear" => b"\x1b[H\x1b[2J\0",
                 b"is2" => b"\x1b[!p\x1b[?7h\0",
                 b"rs2" => b"\x1b[!p\x1b[?7h\x1b[H\x1b[2J\0",
                 b"cup" => b"\x1b[%i%p1%d;%p2%dH\0",
                 b"el" => b"\x1b[K\0",
                 b"home" => b"\x1b[H\0",
+                b"hpa" => b"\x1b[%i%p1%dG\0",
                 b"civis" => b"\x1b[?25l\0",
                 b"cnorm" => b"\x1b[?25h\0",
                 b"smkx" => b"\x1b[?1h\x1b=\0",
@@ -179,6 +195,17 @@ impl Terminal {
         (usize::from(rows), usize::from(cols))
     }
 
+    pub(crate) fn filter(&mut self) {
+        self.filtered = true;
+        if let Some((rows, _)) = &mut self.dimensions {
+            *rows = 1;
+        }
+    }
+
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.filtered
+    }
+
     unsafe fn resolve_dimensions(&self) -> (u16, u16) {
         let from_database = |code: &[u8], default: u16| {
             self.numeric_capability(code).and_then(|value| u16::try_from(value).ok())
@@ -220,6 +247,7 @@ impl Terminal {
         &mut self, code: &[u8], arguments: [i32; 9], output: &mut [u8],
     ) -> Option<usize> {
         let index = names::STRINGS.iter().position(|&name| name == code)?;
+        let (code, index) = self.string_key(code, index)?;
         let capability = Self::string_in(&self.description, code, index)?.strip_suffix(&[0])?;
         parameter::expand(capability, arguments, &mut self.parameters, output)
     }
@@ -247,6 +275,17 @@ impl Terminal {
     }
 
     pub(crate) fn cursor(&mut self, row: i32, col: i32, output: &mut [u8]) -> Option<usize> {
+        if self.filtered {
+            if row != 0 {
+                return None;
+            }
+            if col == 0 {
+                let home = self.capability(b"home")?;
+                output.get_mut(..home.len())?.copy_from_slice(home);
+                return Some(home.len());
+            }
+            return self.expand_capability(b"hpa", [col, 0, 0, 0, 0, 0, 0, 0, 0], output);
+        }
         let cup = Self::string_in(&self.description, b"cup", 10)?.strip_suffix(&[0])?;
         parameter::expand(cup, [row, col, 0, 0, 0, 0, 0, 0, 0], &mut self.parameters, output)
     }

@@ -257,6 +257,53 @@ static void check_string_parameters(void) {
     check(tiparm(tigetstr("pfkey"), 1, "key") == NULL);
 }
 
+static void check_filter(void) {
+    int master, status;
+    FILE *terminal = open_terminal(&master, 9, 11);
+    check(setenv("LINES", "7", 1) == 0);
+    filter();
+    check(setupterm("vt510-test", fileno(terminal), &status) == OK && status == 1);
+    check(tigetnum("lines") == 7 && tigetstr("cup") != NULL);
+    check(del_curterm(cur_term) == OK);
+
+    SCREEN *filtered = newterm("vt510-test", terminal, terminal);
+    check(filtered != NULL && LINES == 1 && COLS == 11 && tigetnum("lines") == 1);
+    check(strcmp(tigetstr("home"), "\r") == 0);
+    check(tigetstr("clear") == NULL && tigetstr("cup") == NULL && tigetstr("vpa") == NULL);
+    check(mvcur(0, 0, 1, 0) == ERR);
+    check(move(0, 3) == OK && addstr("cat") == OK && move(0, 4) == OK && refresh() == OK);
+    check(getcury(curscr) == 0 && getcurx(curscr) == 4);
+    char output[128];
+    ssize_t count = read(master, output, sizeof(output) - 1);
+    check(count > 0);
+    output[count] = 0;
+    check(strstr(output, "\r\033[K") != NULL && strstr(output, "   cat\r   c") != NULL);
+    check(strchr(output, '\n') == NULL && strchr(output, 'H') == NULL && strchr(output, 'J') == NULL);
+    check(endwin() == OK);
+    delscreen(filtered);
+    check(fclose(terminal) == 0 && close(master) == 0);
+
+    terminal = open_terminal(&master, 9, 11);
+    SCREEN *dumb = newterm("dumb", terminal, terminal);
+    check(dumb != NULL && LINES == 1 && COLS == 11);
+    check(move(0, 3) == OK && addstr("cat") == OK && move(0, 4) == OK && refresh() == OK);
+    check_terminal_output(master, "\r   cat     \r   c");
+    check(clrtoeol() == OK && refresh() == OK);
+    check_terminal_output(master, "\r   c  \r   c");
+    check(endwin() == OK);
+    delscreen(dumb);
+    check(fclose(terminal) == 0 && close(master) == 0);
+
+    nofilter();
+    check(unsetenv("LINES") == 0);
+    terminal = open_terminal(&master, 9, 11);
+    SCREEN *normal = newterm("vt510-test", terminal, terminal);
+    check(normal != NULL && LINES == 9 && COLS == 11 && tigetstr("cup") != NULL);
+    check(endwin() == OK);
+    delscreen(normal);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_screen_size(void) {
     int master, status;
     FILE *terminal = open_terminal(&master, 9, 35);
@@ -1576,6 +1623,7 @@ void _start(void) {
     check(curs_set(1) == ERR);
     check_terminfo();
     check_screen_size();
+    check_filter();
     check_terminal_alerts();
     check_relative_cursor();
     struct termios before, during, after;

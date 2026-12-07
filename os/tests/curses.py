@@ -25,8 +25,10 @@ def create_archive(path):
     # Use valid VT510 commands with distinguishable encodings.
     capabilities = {
         1: b"\x07",                         # bel
+        2: b"\r",                           # cr
         3: b"\x1b[%i%p1%d;%p2%dr",            # csr
         5: b"\x1b[H\x1b[02J",                 # clear
+        6: b"\x1b[K",                        # el
         10: b"\x1b[%i%p1%02d;%p2%dH$<1/>",     # cup
         13: b"\x1b[?025l",                  # civis
         16: b"\x1b[?025h\x1b[3 q",          # cnorm

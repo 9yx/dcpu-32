@@ -356,15 +356,27 @@ impl Screen {
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
         let repaint = self.clear || current.clear_on_refresh;
+        let filtered = self.terminal.is_filtered();
+        let mut rewrite_line = false;
         if repaint {
             if self.line_chars.supported() {
                 output.optional(&self.terminal, b"rmacs", 1)?;
                 output.optional(&self.terminal, b"enacs", 1)?;
             }
             output.optional(&self.terminal, b"sgr0", 1)?;
-            let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
-            output.capability(clear, self.grid.rows as u32)?;
-            visible.fill(BLANK);
+            if filtered {
+                if let Some(erase) = self.terminal.capability(b"el").filter(|bytes| !bytes.is_empty()) {
+                    output.optional(&self.terminal, b"home", 1)?;
+                    output.capability(erase, 1)?;
+                    visible.fill(BLANK);
+                } else {
+                    rewrite_line = true;
+                }
+            } else {
+                let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
+                output.capability(clear, self.grid.rows as u32)?;
+                visible.fill(BLANK);
+            }
             physical_cursor = (0, 0);
         }
         let mut attributes = None;
@@ -374,51 +386,74 @@ impl Screen {
         for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
         {
-            let mut end = 0;
-            while end < wanted.len() {
-                if display_cell(wanted[end]) == shown[end] {
-                    end += 1;
-                    continue;
+            let passes = if filtered {
+                // A carriage return plus a prefix rewrite works even on a
+                // terminal with neither horizontal addressing nor backspace.
+                let changed_end = if rewrite_line {
+                    wanted.len()
+                } else {
+                    wanted.iter().zip(shown.iter()).rposition(|(&cell, &old)| display_cell(cell) != old)
+                        .map_or(0, |col| col + 1)
+                };
+                let caret = self.cursor.map(|(_, col)| col);
+                let first = caret.map_or(changed_end, |col| changed_end.max(col));
+                [Some(first).filter(|&end| end != 0 || caret.is_some()), caret.filter(|&col| col < first)]
+            } else {
+                [Some(wanted.len()), None]
+            };
+            for limit in passes.into_iter().flatten() {
+                if filtered {
+                    output.optional(&self.terminal, b"home", 1)?;
+                    physical_cursor = (0, 0);
                 }
-                output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
-                while end < wanted.len() {
-                    let cell = display_cell(wanted[end]);
-                    if cell == shown[end] {
-                        break;
+                let mut end = 0;
+                while end < limit {
+                    if !filtered && display_cell(wanted[end]) == shown[end] {
+                        end += 1;
+                        continue;
                     }
-                    let style = cell & (RENDITION_MASK & !A_ALTCHARSET);
-                    if supports_attributes && attributes != Some(style) {
-                        if alternate {
-                            output.optional(&self.terminal, b"rmacs", 1)?;
-                            alternate = false;
+                    if !filtered {
+                        output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
+                    }
+                    while end < limit {
+                        let cell = display_cell(wanted[end]);
+                        if !filtered && cell == shown[end] {
+                            break;
                         }
-                        output.optional(&self.terminal, b"sgr0", 1)?;
-                        if colored {
-                            output.optional(&self.terminal, b"op", 1)?;
-                        }
-                        for (flag, code) in RENDITIONS {
-                            if style & flag != 0 {
-                                output.optional(&self.terminal, code, 1)?;
+                        let style = cell & (RENDITION_MASK & !A_ALTCHARSET);
+                        if supports_attributes && attributes != Some(style) {
+                            if alternate {
+                                output.optional(&self.terminal, b"rmacs", 1)?;
+                                alternate = false;
                             }
+                            output.optional(&self.terminal, b"sgr0", 1)?;
+                            if colored {
+                                output.optional(&self.terminal, b"op", 1)?;
+                            }
+                            for (flag, code) in RENDITIONS {
+                                if style & flag != 0 {
+                                    output.optional(&self.terminal, code, 1)?;
+                                }
+                            }
+                            colored = if let Some(colors) = &self.colors {
+                                colors.emit(style, &mut self.terminal, &mut output, &mut sequence)?
+                            } else {
+                                false
+                            };
+                            attributes = Some(style);
                         }
-                        colored = if let Some(colors) = &self.colors {
-                            colors.emit(style, &mut self.terminal, &mut output, &mut sequence)?
-                        } else {
-                            false
-                        };
-                        attributes = Some(style);
+                        let (byte, new_alternate) = self.line_chars.encode(cell);
+                        if new_alternate != alternate {
+                            let code: &[u8] = if new_alternate { b"smacs" } else { b"rmacs" };
+                            output.optional(&self.terminal, code, 1)?;
+                            alternate = new_alternate;
+                        }
+                        output.write_byte(byte)?;
+                        shown[end] = cell;
+                        end += 1;
                     }
-                    let (byte, new_alternate) = self.line_chars.encode(cell);
-                    if new_alternate != alternate {
-                        let code: &[u8] = if new_alternate { b"smacs" } else { b"rmacs" };
-                        output.optional(&self.terminal, code, 1)?;
-                        alternate = new_alternate;
-                    }
-                    output.write_byte(byte)?;
-                    shown[end] = cell;
-                    end += 1;
+                    physical_cursor = (row, end.min(self.grid.cols - 1));
                 }
-                physical_cursor = (row, end.min(self.grid.cols - 1));
             }
         }
         if alternate {
@@ -433,7 +468,7 @@ impl Screen {
         if let Some(labels) = &self.labels {
             labels.emit(&mut self.terminal, &mut output)?;
         }
-        if let Some(cursor) = self.cursor {
+        if let Some(cursor) = self.cursor.filter(|_| !filtered) {
             output.cursor(&mut self.terminal, cursor, &mut sequence)?;
             physical_cursor = cursor;
         }
