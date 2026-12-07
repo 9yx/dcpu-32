@@ -9,7 +9,9 @@ pub(super) fn split(
     fields: &mut [(usize, usize)],
 ) {
     let separator = |start: usize, unit: &[u8]| {
-        ifs.contains(unit) && (start..start + unit.len()).all(|index| escaped[index / 8] & (1 << (index % 8)) == 0)
+        ifs.contains(unit) && (start..start + unit.len()).all(|index| {
+            escaped.get(index / 8).is_none_or(|&mask| mask & (1 << (index % 8)) == 0)
+        })
     };
     let whitespace = |index: usize| {
         let byte = &bytes[index..index + 1];

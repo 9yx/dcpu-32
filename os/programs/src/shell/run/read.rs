@@ -1,5 +1,8 @@
 //! Guest stdin and shell variable adapter for the read builtin.
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use super::{lookup_pattern_locale, Shell};
 use super::super::{
     ifs::Ifs,
@@ -11,7 +14,6 @@ use super::super::{
 use crate::io::diagnostic;
 use dcpu32_user::{isatty, signal::SIGINT, EINTR};
 
-const RECORD_BYTES: usize = 2048; // _POSIX2_LINE_MAX
 const NAME: &[u8] = b"read";
 
 struct Options {
@@ -54,7 +56,7 @@ impl Options {
 
 enum InputError {
     Descriptor(u32),
-    TooLong,
+    NoMemory,
     NullByte,
 }
 
@@ -64,25 +66,36 @@ fn line(
     preserve_escapes: bool,
     mut next_byte: impl FnMut() -> Result<Option<u8>, u32>,
     mut prompt: impl FnMut(),
-    bytes: &mut [u8; RECORD_BYTES],
-    escaped: &mut [u8],
-) -> Result<(usize, bool), InputError> {
-    let mut len = 0;
+    bytes: &mut Vec<u8>,
+    escaped: &mut Vec<u8>,
+) -> Result<bool, InputError> {
     let mut invalid = None;
     let mut terminated = false;
     let mut push = |byte: u8, quoted: bool| {
         // Drain an invalid record so later commands start at the next record.
+        if invalid.is_some() {
+            return;
+        }
         if byte == 0 {
             invalid = Some(InputError::NullByte);
-        } else if len == bytes.len() {
-            invalid = Some(InputError::TooLong);
-        } else {
-            bytes[len] = byte;
-            if quoted {
-                escaped[len / 8] |= 1 << (len % 8);
-            }
-            len += 1;
+            return;
         }
+        if bytes.try_reserve(1).is_err() {
+            invalid = Some(InputError::NoMemory);
+            return;
+        }
+        if quoted && !preserve_escapes {
+            let index = bytes.len() / 8;
+            if index >= escaped.len() {
+                if escaped.try_reserve(index + 1 - escaped.len()).is_err() {
+                    invalid = Some(InputError::NoMemory);
+                    return;
+                }
+                escaped.resize(index + 1, 0);
+            }
+            escaped[index] |= 1 << (bytes.len() % 8);
+        }
+        bytes.push(byte);
     };
     while let Some(mut byte) = next_byte().map_err(InputError::Descriptor)? {
         if byte == options.delimiter {
@@ -107,7 +120,7 @@ fn line(
         }
         push(byte, quoted);
     }
-    invalid.map_or(Ok((len, terminated)), Err)
+    invalid.map_or(Ok(terminated), Err)
 }
 
 #[inline(never)]
@@ -136,14 +149,14 @@ pub(super) fn run<'a>(
         return 2;
     }
 
-    let mut bytes = [0; RECORD_BYTES];
-    let mut escaped = [0; RECORD_BYTES.div_ceil(8)];
+    let mut bytes = Vec::new();
+    let mut escaped = Vec::new();
     let interruptible = shell.signal_prompt;
     let view = shell.variables.view();
     let view = temporary.map_or(view, |edits| view.with(edits));
     let preserve_escapes = view.ifs().is_empty();
     // Empty IFS skips field splitting and its removal of escape backslashes.
-    let (len, terminated) = match line(
+    let terminated = match line(
         options, shell.interactive, preserve_escapes, || super::input_byte(0, interruptible),
         || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped,
     ) {
@@ -152,23 +165,22 @@ pub(super) fn run<'a>(
         Err(error) => {
             let reason: &[u8] = match error {
                 InputError::Descriptor(_) => b"cannot read standard input",
-                InputError::TooLong => b"input exceeds shell limits",
+                InputError::NoMemory => b"cannot allocate input record",
                 InputError::NullByte => b"unexpected NUL byte",
             };
             diagnostic(NAME, b"", reason);
             return 2;
         }
     };
-    let bytes = &bytes[..len];
     let mut fields = [(0, 0); MAX_ARGS];
     let view = shell.variables.view();
     let view = temporary.map_or(view, |edits| view.with(edits));
     let separators = view.ifs();
     if separators.is_empty() {
-        fields[0] = (0, len);
+        fields[0] = (0, bytes.len());
     } else {
         let ifs = Ifs::new(separators, || lookup_pattern_locale(view, LocaleUse::Characters).ctype.is_multibyte());
-        read_fields::split(bytes, &escaped, ifs, &mut fields[..count]);
+        read_fields::split(&bytes, &escaped, ifs, &mut fields[..count]);
     }
     for (&name, &(start, end)) in names[..count].iter().zip(&fields) {
         if let Err(error) = shell.variables.assign(name, &bytes[start..end], false) {

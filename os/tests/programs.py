@@ -1544,6 +1544,7 @@ unset IFS
 { read -d : first; check-cwd --arguments "$first"; read -d : second; check-cwd --arguments "$second"; } </read-custom-continued
 sh -s </read-stdin
 { IFS= read -r value; check-cwd --arguments "$?" "${#value}"; read tail; check-cwd --arguments "$tail"; } </read-limit
+{ read value; check-cwd --arguments "$?" "$value"; read tail; check-cwd --arguments "$tail"; } </read-trim-long
 first=parent
 cat /read-single | { IFS= read -r first; check-cwd --arguments "$first"; }
 check-cwd --arguments "$first"
@@ -1564,8 +1565,9 @@ check-cwd --arguments "$first"
                 "read-continued": b"ab\\\ncd\nx\\:y:",
                 "read-custom-continued": b"left\\\nline\\:continued:tail:",
                 "read-stdin": b'IFS= read -r item\na line of data\ncheck-cwd --arguments "$item"\n',
-                "read-limit": b"x" * 2048 + b"\nend\n",
-                "read-long": b"x" * 2049 + b"\nnext\n",
+                "read-limit": b"x" * 2049 + b"\nend\n",
+                "read-trim-long": b" " * 4608 + b"value\\  \nend\n",
+                "read-long": b"x" * 4097 + b"\nnext\n",
             }
             glob_cases = br"""
 cd /glob
@@ -2528,9 +2530,9 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"[0]\n[left\\ part\\\\tailnext]\n[]\n[1]\n[trailing\\]\n[]\n/\n"
                         b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n"
                         b"[left\nlinecontinued]\n[tail]\n[a line of data]\n"
-                        b"[0]\n[2048]\n[end]\n[,one,]\n[parent]\n"
+                        b"[0]\n[2049]\n[end]\n[0]\n[value ]\n[end]\n[,one,]\n[parent]\n"
                         b"read: bad-name: invalid variable name or too many operands\n,one,\n"
-                        b"read: input exceeds shell limits\n[parent]\n[next]\n$ exit\n")
+                        b"read: first: variable limit exceeded\n[parent]\n[next]\n$ exit\n")
             for image in shell_images:
                 expect(run(image, volume, 600_000_000, "--events", events), expected)
             print("POSIX read passed with shared stdin, IFS, delimiters, backslashes, EOF and limits")
