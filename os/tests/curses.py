@@ -106,6 +106,7 @@ for image in images:
             assert repainted.count(b"\x1b[02J") == 1 and b"DCPU-32" in repainted, output
             assert b"\x1b[18;8Hz" in repainted and b"ABx" not in repainted, output
             assert b"\x1b[02J" not in final, output
+            assert b"\x1b[21;3H\x1b[00m\x1b[04m--------\x1b[22;3HA-------" in final, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

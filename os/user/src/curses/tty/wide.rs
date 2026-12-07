@@ -4,7 +4,7 @@ use core::ffi::{c_int, c_short, c_void};
 
 use crate::ffi::{btowc, iswcntrl, wcwidth, wctob, Wchar, Wint};
 
-use super::{ungetch, wgetch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
+use super::{ungetch, wbkgd, wbkgdset, wgetch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
 
 const KEY_CODE_YES: c_int = 0x100;
 
@@ -20,6 +20,36 @@ impl CChar {
     fn new(character: Wchar, attributes: u32, pair: c_short) -> Self {
         Self { characters: [character, 0, 0, 0, 0, 0], attributes, pair }
     }
+
+    fn background(self) -> Option<u32> {
+        let byte = wctob(self.characters[0] as Wint);
+        (self.pair == 0 && matches!(byte, 0 | 32..=126)).then_some(byte as u32 | (self.attributes & ATTRIBUTES))
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wbkgrndset(window: *mut Window, input: *const CChar) {
+    if let Some(background) = unsafe { input.as_ref() }.and_then(|cell| cell.background()) {
+        unsafe { wbkgdset(window, background) };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wbkgrnd(window: *mut Window, input: *const CChar) -> c_int {
+    let Some(background) = unsafe { input.as_ref() }.and_then(|cell| cell.background()) else {
+        return ERR;
+    };
+    unsafe { wbkgd(window, background) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetbkgrnd(window: *mut Window, output: *mut CChar) -> c_int {
+    let (Some(window), Some(output)) = (unsafe { window.as_ref() }, unsafe { output.as_mut() }) else {
+        return ERR;
+    };
+    let background = window.grid.background;
+    *output = CChar::new(Wchar::from(background as u8), background & ATTRIBUTES, 0);
+    OK
 }
 
 #[no_mangle]

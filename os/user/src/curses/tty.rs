@@ -67,6 +67,21 @@ impl Window {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         status(self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut self.dirty))
     }
+
+    fn set_background(&mut self, cell: u32, apply: bool) {
+        let old = self.grid.background;
+        let character = match cell as u8 {
+            0 => b' ',
+            byte @ b' '..=b'~' => byte,
+            _ => old as u8,
+        };
+        self.grid.background = u32::from(character) | (cell & ATTRIBUTES);
+        self.attributes &= !(old & ATTRIBUTES);
+        if apply {
+            let cells = unsafe { cells_mut(self.cells, self.grid) };
+            self.grid.apply_background(cells, old, &mut self.dirty);
+        }
+    }
 }
 
 fn allocate_cells(grid: Grid) -> *mut u32 {
@@ -418,11 +433,32 @@ pub unsafe extern "C" fn wattrset(window: *mut Window, attributes: c_int) -> c_i
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wbkgdset(window: *mut Window, background: u32) {
+    if let Some(window) = unsafe { window.as_mut() } {
+        window.set_background(background, false);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wbkgd(window: *mut Window, background: u32) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.set_background(background, true);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getbkgd(window: *mut Window) -> u32 {
+    unsafe { window.as_ref() }.map_or(ERR as u32, |window| window.grid.background)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    unsafe { cells_mut(window.cells, window.grid).fill(BLANK) };
+    unsafe { cells_mut(window.cells, window.grid).fill(window.grid.background) };
     window.grid.move_to(0, 0);
     window.dirty = 0..window.grid.rows;
     OK

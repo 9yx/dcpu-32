@@ -10,6 +10,7 @@ pub struct Grid {
     pub cols: usize,
     pub row: usize,
     pub col: usize,
+    pub background: u32,
     scroll_top: usize,
     scroll_bottom: usize,
     pub scroll_enabled: bool,
@@ -19,7 +20,7 @@ impl Grid {
     pub fn new(rows: usize, cols: usize) -> Option<Self> {
         (rows != 0 && cols != 0 && rows.checked_mul(cols).is_some())
             .then(|| Self {
-                rows, cols, row: 0, col: 0, scroll_top: 0, scroll_bottom: rows - 1,
+                rows, cols, row: 0, col: 0, background: BLANK, scroll_top: 0, scroll_bottom: rows - 1,
                 scroll_enabled: false,
             })
     }
@@ -55,10 +56,10 @@ impl Grid {
         let remaining = region.len() - count;
         if lines > 0 {
             region.copy_within(count.., 0);
-            region[remaining..].fill(BLANK);
+            region[remaining..].fill(self.background);
         } else {
             region.copy_within(..remaining, count);
-            region[..count].fill(BLANK);
+            region[..count].fill(self.background);
         }
         mark_dirty(dirty, rows);
         true
@@ -77,8 +78,18 @@ impl Grid {
 
     pub fn clear_from_cursor(&self, cells: &mut [u32], to_bottom: bool, dirty: &mut Range<usize>) {
         let end = if to_bottom { self.rows } else { self.row + 1 };
-        cells[self.row * self.cols + self.col..end * self.cols].fill(BLANK);
+        cells[self.row * self.cols + self.col..end * self.cols].fill(self.background);
         mark_dirty(dirty, self.row..end);
+    }
+
+    pub fn apply_background(&self, cells: &mut [u32], old: u32, dirty: &mut Range<usize>) {
+        let old_attributes = old & !0xff;
+        let new_attributes = self.background & !0xff;
+        for cell in cells {
+            let character = if *cell as u8 == old as u8 { self.background as u8 } else { *cell as u8 };
+            *cell = (*cell & !0xff & !old_attributes) | new_attributes | u32::from(character);
+        }
+        *dirty = 0..self.rows;
     }
 
     pub fn put(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
@@ -95,7 +106,11 @@ impl Grid {
                 return (0..spaces).all(|_| self.put(cells, (cell & !0xff) | BLANK, dirty));
             }
             b' '..=b'~' => {
-                cells[start + self.col] = cell;
+                cells[start + self.col] = if cell as u8 == b' ' {
+                    (cell & !0xff) | self.background
+                } else {
+                    cell | (self.background & !0xff)
+                };
                 mark_dirty(dirty, self.row..self.row + 1);
                 return self.move_to(self.row, self.col + 1) || self.advance_line(cells, dirty);
             }
@@ -117,6 +132,27 @@ fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_updates_rendition_and_fills_gaps() {
+        let mut grid = Grid::new(2, 3).unwrap();
+        let mut cells = [BLANK; 6];
+        let mut dirty = 0..0;
+        grid.background = u32::from(b'.') | 0x100;
+        assert!(grid.put(&mut cells, BLANK, &mut dirty));
+        assert!(grid.put(&mut cells, u32::from(b'X') | 0x200, &mut dirty));
+        assert_eq!(cells, [0x12e, 0x358, BLANK, BLANK, BLANK, BLANK]);
+        grid.clear_from_cursor(&mut cells, true, &mut dirty);
+        assert_eq!((grid.row, grid.col), (0, 2));
+        let old = grid.background;
+        grid.background = u32::from(b'-') | 0x400;
+        grid.apply_background(&mut cells, old, &mut dirty);
+        assert_eq!(cells, [0x42d, 0x658, 0x42d, 0x42d, 0x42d, 0x42d]);
+        grid.scroll_enabled = true;
+        assert!(grid.scroll(&mut cells, -1, &mut dirty));
+        assert_eq!(cells, [0x42d, 0x42d, 0x42d, 0x42d, 0x658, 0x42d]);
+        assert_eq!(dirty, 0..2);
+    }
 
     #[test]
     fn edges_do_not_move_the_cursor_outside_the_window() {

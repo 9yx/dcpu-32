@@ -59,6 +59,12 @@ int wmove(WINDOW *window, int row, int col);
 int waddch(WINDOW *window, chtype cell);
 int waddnstr(WINDOW *window, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
+void wbkgdset(WINDOW *window, chtype background);
+int wbkgd(WINDOW *window, chtype background);
+chtype getbkgd(WINDOW *window);
+void wbkgrndset(WINDOW *window, const cchar_t *background);
+int wbkgrnd(WINDOW *window, const cchar_t *background);
+int wgetbkgrnd(WINDOW *window, cchar_t *background);
 int werase(WINDOW *window);
 int wclear(WINDOW *window);
 int wclrtoeol(WINDOW *window);
@@ -104,6 +110,11 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define addstr(text) waddstr(stdscr, (text))
 #define addnstr(text, count) waddnstr(stdscr, (text), (count))
 #define attrset(attributes) wattrset(stdscr, (attributes))
+#define bkgdset(background) wbkgdset(stdscr, (background))
+#define bkgd(background) wbkgd(stdscr, (background))
+#define bkgrndset(background) wbkgrndset(stdscr, (background))
+#define bkgrnd(background) wbkgrnd(stdscr, (background))
+#define getbkgrnd(background) wgetbkgrnd(stdscr, (background))
 #define erase() werase(stdscr)
 #define clear() wclear(stdscr)
 #define clrtoeol() wclrtoeol(stdscr)

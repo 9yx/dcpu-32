@@ -179,6 +179,60 @@ static void check_window_erasure(void) {
     check(delwin(window) == OK);
 }
 
+static void check_cell(WINDOW *window, int row, int col, wchar_t expected, attr_t rendition) {
+    cchar_t cell;
+    wchar_t text[2];
+    attr_t attributes;
+    short pair;
+    check(mvwin_wch(window, row, col, &cell) == OK);
+    check(getcchar(&cell, text, &attributes, &pair, NULL) == OK);
+    check(text[0] == expected && text[1] == L'\0' && attributes == rendition && pair == 0);
+}
+
+static void check_background(void) {
+    WINDOW *window = newwin(2, 8, 20, 2);
+    check(window != NULL && getbkgd(window) == ' ');
+    check(getbkgd(NULL) == (chtype)ERR && wbkgd(NULL, ' ') == ERR);
+    check(waddstr(window, "A") == OK);
+    wbkgdset(window, '.' | A_REVERSE);
+    check(getbkgd(window) == ('.' | A_REVERSE));
+    check_cell(window, 0, 0, L'A', WA_NORMAL);
+    check_cell(window, 0, 1, L' ', WA_NORMAL);
+    check(wmove(window, 0, 1) == OK && waddch(window, ' ') == OK);
+    check(waddch(window, 'B' | A_BOLD) == OK);
+    check(waddch(window, '\n') == OK);
+    check_cell(window, 0, 1, L'.', WA_REVERSE);
+    check_cell(window, 0, 2, L'B', WA_BOLD | WA_REVERSE);
+    check_cell(window, 0, 7, L'.', WA_REVERSE);
+
+    cchar_t background, result;
+    wchar_t text[2];
+    attr_t attributes;
+    short pair;
+    check(setcchar(&background, L"-", WA_UNDERLINE, 0, NULL) == OK);
+    check(wbkgrnd(window, &background) == OK && wgetbkgrnd(window, &result) == OK);
+    check(wgetbkgrnd(window, NULL) == ERR && wbkgrnd(window, NULL) == ERR);
+    check(getcchar(&result, text, &attributes, &pair, NULL) == OK);
+    check(text[0] == L'-' && attributes == WA_UNDERLINE && pair == 0);
+    check_cell(window, 0, 0, L'A', WA_UNDERLINE);
+    check_cell(window, 0, 1, L'-', WA_UNDERLINE);
+    check_cell(window, 0, 2, L'B', WA_BOLD | WA_UNDERLINE);
+    check(scrollok(window, true) == OK && wscrl(window, -1) == OK);
+    check_cell(window, 0, 0, L'-', WA_UNDERLINE);
+    check_cell(window, 1, 0, L'A', WA_UNDERLINE);
+    check(wmove(window, 1, 1) == OK && wclrtobot(window) == OK);
+    check(wrefresh(window) == OK);
+
+    check(setcchar(&background, L"+", WA_REVERSE, 0, NULL) == OK);
+    wbkgrndset(window, &background);
+    check_cell(window, 0, 0, L'-', WA_UNDERLINE);
+    check(werase(window) == OK);
+    check_cell(window, 0, 0, L'+', WA_REVERSE);
+    check(wbkgd(window, A_BOLD) == OK && getbkgd(window) == (' ' | A_BOLD));
+    check_cell(window, 1, 7, L' ', WA_BOLD);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
     check_terminfo();
     struct termios before, during, after;
@@ -214,6 +268,7 @@ void _start(void) {
     check_scrolling();
     check_wide_characters();
     check_window_erasure();
+    check_background();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
