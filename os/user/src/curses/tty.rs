@@ -4,12 +4,12 @@ use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ops::Range, ptr, slice};
 use crate::{
     ffi::{free, malloc},
     poll::{poll, PollFd, POLLIN},
-    termios::{Termios, ECHO, ECHONL, ICANON, TCIFLUSH, TCSANOW, VMIN, VTIME},
+    termios::{Termios, ECHO, ECHONL, ICANON, TCIFLUSH, TCSANOW, VERASE, VMIN, VTIME},
     tcflush, tcgetattr, tcsetattr,
 };
 
 use super::{
-    input::{Input, KeyMap},
+    input::{Input, KeyMap, KEY_BACKSPACE, KEY_LEFT},
     screen::{with_color_fallback, Grid, Placement, Viewport, BLANK, COLOR_MASK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
@@ -167,6 +167,12 @@ impl Window {
         let ok = self.grid.put(cells, self.styled(cell), &mut changed);
         self.changed(changed);
         status(ok)
+    }
+
+    fn delete_at_cursor(&mut self) {
+        let cells = unsafe { cells_mut(self.cells, self.grid) };
+        self.grid.delete_cell(cells);
+        self.changed(self.grid.row..self.grid.row + 1);
     }
 
     fn styled(&self, cell: u32) -> u32 {
@@ -1041,21 +1047,50 @@ unsafe fn read_key(window: *mut Window) -> c_int {
     ).unwrap_or(ERR)
 }
 
-unsafe fn echo_key(window: *mut Window, key: c_int) {
-    if (0..=255).contains(&key) && unsafe { screen() }.is_some_and(|screen| screen.echo) {
-        unsafe {
-            (*window).put(key as u32);
-            if !matches!((*window).placement, Placement::Pad(_)) {
-                wrefresh(window);
-            }
+unsafe fn echo_input(window: *mut Window, input: &line::InputValue) {
+    let (Some(win), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
+        return;
+    };
+    if !screen.echo {
+        return;
+    }
+    let erase = match input {
+        line::InputValue::Key(key) => win.keypad && matches!(*key, KEY_BACKSPACE | KEY_LEFT),
+        line::InputValue::Character { bytes, length, .. } => {
+            *length == 1 && bytes[0] != 0 && (bytes[0] == 8
+                || screen.input_mode().is_ok_and(|mode| mode.c_cc[VERASE] == bytes[0]))
         }
+    };
+    if erase {
+        if win.grid.col == 0 {
+            unsafe { beep() };
+            return;
+        }
+        win.grid.col -= 1;
+        win.delete_at_cursor();
+    } else if let line::InputValue::Character { code, .. } = input {
+        if !(0..=255).contains(code) {
+            return;
+        }
+        win.put(*code as u32);
+    } else {
+        return;
+    }
+    if !matches!(win.placement, Placement::Pad(_)) {
+        unsafe { wrefresh(window) };
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
     let key = unsafe { read_key(window) };
-    unsafe { echo_key(window, key) };
+    if key != ERR {
+        let input = match u8::try_from(key) {
+            Ok(byte) => line::InputValue::Character { code: key, bytes: [byte, 0, 0, 0], length: 1 },
+            Err(_) => line::InputValue::Key(key),
+        };
+        unsafe { echo_input(window, &input) };
+    }
     key
 }
 

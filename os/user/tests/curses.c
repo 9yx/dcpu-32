@@ -430,6 +430,51 @@ static void check_redraw(void) {
     check(fclose(terminal) == 0 && close(master) == 0);
 }
 
+static void check_erase_echo(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 9, 35);
+    SCREEN *active = newterm("vt510", terminal, terminal);
+    check(active != NULL);
+    WINDOW *window = newwin(1, 9, 1, 2);
+    check(window != NULL && nodelay(window, true) == OK && waddstr(window, "ABCDE") == OK);
+    check(wmove(window, 0, 3) == OK && write(master, "\b", 1) == 1);
+    check(wgetch(window) == '\b' && getcurx(window) == 2);
+    char row[10];
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 9) == 9 && strcmp(row, "ABDE     ") == 0);
+
+    struct termios mode;
+    check(tcgetattr(fileno(terminal), &mode) == 0);
+    mode.c_cc[VERASE] = '#';
+    check(tcsetattr(fileno(terminal), TCSANOW, &mode) == 0);
+    check(wmove(window, 0, 2) == OK && write(master, "#", 1) == 1);
+    wint_t key;
+    check(wget_wch(window, &key) == OK && key == L'#' && getcurx(window) == 1);
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 9) == 9 && strcmp(row, "ADE      ") == 0);
+
+    check(keypad(window, true) == OK && wmove(window, 0, 3) == OK);
+    check(write(master, "\033OD", 3) == 3 && wget_wch(window, &key) == KEY_CODE_YES && key == KEY_LEFT);
+    check(getcurx(window) == 2);
+    check(write(master, "\b", 1) == 1 && wgetch(window) == KEY_BACKSPACE && getcurx(window) == 1);
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 9) == 9 && strcmp(row, "A        ") == 0);
+
+    char output[512];
+    read_terminal_output(master, output, sizeof(output));
+    check(write(master, "\b", 1) == 1 && wgetch(window) == KEY_BACKSPACE && getcurx(window) == 0);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strchr(output, '\a') != NULL);
+    check(noecho() == OK && wmove(window, 0, 1) == OK);
+    check(write(master, "\033OD", 3) == 3 && wgetch(window) == KEY_LEFT && getcurx(window) == 1);
+    check((mvwinch(window, 0, 0) & A_CHARTEXT) == 'A');
+
+    check(echo() == OK && setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    check(wmove(window, 0, 1) == OK && unget_wch(L'\u0104') == OK);
+    check(wget_wch(window, &key) == OK && key == 0x0104 && getcurx(window) == 1);
+    check((mvwinch(window, 0, 0) & A_CHARTEXT) == 'A');
+    check(setlocale(LC_CTYPE, "C") != NULL);
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_positioned_byte_io(void) {
     int master;
     FILE *terminal = open_terminal(&master, 9, 35);
@@ -1912,6 +1957,7 @@ void _start(void) {
     check_filter();
     check_typeahead();
     check_positioned_byte_io();
+    check_erase_echo();
     check_redraw();
     check_immediate_refresh();
     check_terminal_alerts();

@@ -5,7 +5,7 @@ use core::ffi::{c_int, c_short, c_void};
 use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
 use super::{
-    color::{pair_bits, pair_number, window_pair}, echo_key, line::{read_value, InputValue},
+    color::{pair_bits, pair_number, window_pair}, echo_input, line::{read_value, InputValue},
     edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
     winsch, wmove, Window, ATTRIBUTES, ERR, OK,
 };
@@ -221,19 +221,19 @@ pub unsafe extern "C" fn wget_wch(window: *mut Window, output: *mut Wint) -> c_i
     if output.is_null() {
         return ERR;
     }
-    match unsafe { read_value(window) } {
-        Some(InputValue::Character { code, .. }) => {
-            unsafe {
-                echo_key(window, code);
-                output.write(code as Wint);
-            }
+    let Some(input) = (unsafe { read_value(window) }) else {
+        return ERR;
+    };
+    unsafe { echo_input(window, &input) };
+    match input {
+        InputValue::Character { code, .. } => {
+            unsafe { output.write(code as Wint) };
             OK
         }
-        Some(InputValue::Key(value)) => {
+        InputValue::Key(value) => {
             unsafe { output.write(value as Wint) };
             KEY_CODE_YES
         }
-        None => ERR,
     }
 }
 

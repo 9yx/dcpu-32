@@ -73,9 +73,7 @@ pub unsafe extern "C" fn wdelch(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    let cells = unsafe { cells_mut(window.cells, window.grid) };
-    window.grid.delete_cell(cells);
-    window.changed(window.grid.row..window.grid.row + 1);
+    window.delete_at_cursor();
     unsafe { finish_edit(address, OK) }
 }
 
