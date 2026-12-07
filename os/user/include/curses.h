@@ -76,6 +76,10 @@ int prefresh(WINDOW *pad, int pad_row, int pad_col,
 int pechochar(WINDOW *pad, chtype cell);
 int pecho_wchar(WINDOW *pad, const cchar_t *cell);
 int delwin(WINDOW *window);
+int copywin(const WINDOW *source, WINDOW *destination, int source_row, int source_col,
+            int top, int left, int bottom, int right, int overlay);
+int overlay(const WINDOW *source, WINDOW *destination);
+int overwrite(const WINDOW *source, WINDOW *destination);
 int wmove(WINDOW *window, int row, int col);
 int waddch(WINDOW *window, chtype cell);
 int waddnstr(WINDOW *window, const char *text, int count);

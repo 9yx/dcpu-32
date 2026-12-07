@@ -14,9 +14,11 @@ use super::{
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod copy;
 mod pad;
 mod wide;
 mod window;
+pub use copy::*;
 pub use pad::*;
 pub use wide::*;
 pub use window::*;

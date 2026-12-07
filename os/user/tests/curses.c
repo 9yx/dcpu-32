@@ -443,6 +443,55 @@ static void check_touched_lines(void) {
     check(delwin(pad) == OK);
 }
 
+static void check_window_copy(void) {
+    WINDOW *source = newwin(2, 4, 7, 40);
+    WINDOW *target = newwin(3, 4, 8, 42);
+    check(source != NULL && target != NULL);
+    wbkgdset(source, '.' | A_BOLD);
+    check(wmove(source, 1, 2) == OK && waddch(source, ' ') == OK);
+    check(waddch(source, 'Z' | A_UNDERLINE) == ERR);
+    check(waddstr(target, "xy") == OK);
+    check(wmove(target, 2, 1) == OK && waddch(target, 'C') == OK);
+    check(wmove(target, 2, 1) == OK);
+    wbkgdset(target, '-' | A_REVERSE);
+    check(wattrset(target, A_REVERSE) == OK && untouchwin(target) == OK);
+    check(overlay(source, target) == OK);
+    check_current_cell(target, L'C', WA_NORMAL);
+    check(is_linetouched(target, 0) && !is_linetouched(target, 1));
+    check_cell(target, 0, 0, L'x', WA_NORMAL);
+    check_cell(target, 0, 1, L'Z', WA_BOLD | WA_UNDERLINE);
+    check(overwrite(source, target) == OK);
+    check_cell(target, 0, 0, L'.', WA_BOLD);
+    check(copywin(source, target, 0, 0, 1, 0, 1, 0, 0) == OK);
+    check(copywin(source, target, 1, 3, 1, 0, 1, 1, 0) == ERR);
+    check(copywin(source, target, 0, 0, 0, 0, INT_MAX, 0, 0) == ERR);
+    check(copywin(source, target, -1, 0, 0, 0, 0, 0, 0) == ERR);
+    check(wrefresh(target) == OK);
+    check_cell(curscr, 8, 42, L'.', WA_BOLD);
+    check_cell(curscr, 9, 42, L'-', WA_NORMAL);
+    check(delwin(source) == OK && delwin(target) == OK);
+
+    WINDOW *parent = newpad(3, 6);
+    check(parent != NULL && waddstr(parent, "ABCDEFGHIJKL") == OK);
+    WINDOW *child = subpad(parent, 2, 4, 1, 1);
+    check(child != NULL && syncok(child, true) == OK && untouchwin(parent) == OK);
+    check(copywin(parent, child, 0, 0, 0, 0, 1, 3, 0) == OK);
+    check(is_wintouched(parent));
+    check_cell(parent, 1, 0, L'G', WA_NORMAL);
+    check_cell(parent, 1, 1, L'A', WA_NORMAL);
+    check_cell(parent, 1, 4, L'D', WA_NORMAL);
+    check_cell(parent, 1, 5, L'L', WA_NORMAL);
+    check_cell(parent, 2, 1, L'G', WA_NORMAL);
+    check_cell(parent, 2, 4, L'J', WA_NORMAL);
+    check(copywin(child, parent, 0, 0, 0, 0, 1, 3, 0) == OK);
+    check_cell(parent, 0, 0, L'A', WA_NORMAL);
+    check_cell(parent, 1, 3, L'J', WA_NORMAL);
+    check(copywin(parent, parent, 0, 0, 0, 1, 0, 4, 0) == OK);
+    check_cell(parent, 0, 1, L'A', WA_NORMAL);
+    check_cell(parent, 0, 4, L'D', WA_NORMAL);
+    check(delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -489,6 +538,7 @@ void _start(void) {
     check_subpads();
     check_subwindows();
     check_touched_lines();
+    check_window_copy();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
