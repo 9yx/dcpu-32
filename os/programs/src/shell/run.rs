@@ -1957,16 +1957,21 @@ fn write_declaration(prefix: &[u8], name: &[u8], value: Option<&[u8]>) -> Result
     write_all(1, prefix)?;
     write_all(1, name)?;
     if let Some(value) = value {
-        write_all(1, b"='")?;
-        let mut parts = value.split(|&byte| byte == b'\'');
-        write_all(1, parts.next().unwrap())?;
-        for part in parts {
-            write_all(1, b"'\\''")?;
-            write_all(1, part)?;
-        }
-        write_all(1, b"'")?;
+        write_all(1, b"=")?;
+        quote_shell(value, |bytes| write_all(1, bytes))?;
     }
     write_all(1, b"\n")
+}
+
+fn quote_shell(value: &[u8], mut write: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
+    write(b"'")?;
+    let mut parts = value.split(|&byte| byte == b'\'');
+    write(parts.next().unwrap())?;
+    for part in parts {
+        write(b"'\\''")?;
+        write(part)?;
+    }
+    write(b"'")
 }
 
 fn empty_input() -> Result<(), u32> {

@@ -150,4 +150,26 @@ impl ForItems {
     pub(in crate::shell) fn values(&self) -> impl Iterator<Item = &[u8]> + '_ {
         self.fields.iter().map(|field| field.get(&self.text))
     }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(in crate::shell) fn complete(
+        &mut self, source: &[u8], expansion: &mut Expansion<'_>, lookup: PathLookup,
+    ) -> Result<(), Error> {
+        let mut text = Vec::new();
+        let mut fields = Vec::new();
+        let mut quoted = Vec::new();
+        let mut lexer = Lexer::new(source, 0, expansion, 0);
+        lexer.word(&mut Output(&mut text), Some(&mut Output(&mut quoted)), Some(&mut fields))?;
+        if lexer.at != source.len() {
+            return Err(Error::Syntax);
+        }
+        self.text.clear();
+        self.fields.clear();
+        let locale = expansion.pattern_locale();
+        let mut output = path_arguments::Output::new(Output(&mut self.text), &mut self.fields);
+        for field in fields {
+            output.collect(path_arguments::pattern(&text, &quoted, field), lookup, locale)?;
+        }
+        Ok(())
+    }
 }

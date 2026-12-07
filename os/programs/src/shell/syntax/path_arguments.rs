@@ -6,7 +6,7 @@ use super::{pattern::{Pattern, PatternLocale}, Error, Vec, Word};
 pub(in crate::shell) type PathLookup =
     fn(Pattern<'_>, PatternLocale<'static>, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error>;
 
-fn pattern<'a>(text: &'a [u8], quotes: &'a [u8], word: Word) -> Pattern<'a> {
+pub(super) fn pattern<'a>(text: &'a [u8], quotes: &'a [u8], word: Word) -> Pattern<'a> {
     Pattern::new(text, quotes).slice(word.start, word.end)
 }
 
@@ -49,27 +49,32 @@ impl<'a> Output<'a> {
         locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
         for &word in words {
-            let start = self.len();
             let pattern = pattern(text, quotes, word);
-            if pattern.might_expand() {
-                lookup(pattern, locale, &mut |path| self.push(path))?;
-            }
-            if self.len() == start {
+            if !pattern.might_expand() || !self.collect(pattern, lookup, locale)? {
                 self.push(pattern.bytes())?;
-            } else if self.len() > start + 1 {
-                let paths = &mut self.words[start..];
-                if let Some((sort, codeset, order)) = locale.path_sort {
-                    sort(self.text.bytes(), paths, codeset, order)?;
-                } else {
-                    sort_paths(self.text.bytes(), paths, |left, right| {
-                        locale.collation.map_or_else(|| left.cmp(right), |record| {
-                            record.compare_bytes(left, right).then_with(|| left.cmp(right))
-                        })
-                    });
-                }
             }
         }
         Ok(())
+    }
+
+    pub(super) fn collect(
+        &mut self, pattern: Pattern<'_>, lookup: PathLookup, locale: PatternLocale<'static>,
+    ) -> Result<bool, Error> {
+        let start = self.len();
+        lookup(pattern, locale, &mut |path| self.push(path))?;
+        if self.len() > start + 1 {
+            let paths = &mut self.words[start..];
+            if let Some((sort, codeset, order)) = locale.path_sort {
+                sort(self.text.bytes(), paths, codeset, order)?;
+            } else {
+                sort_paths(self.text.bytes(), paths, |left, right| {
+                    locale.collation.map_or_else(|| left.cmp(right), |record| {
+                        record.compare_bytes(left, right).then_with(|| left.cmp(right))
+                    })
+                });
+            }
+        }
+        Ok(self.len() != start)
     }
 }
 

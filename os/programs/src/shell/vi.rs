@@ -36,6 +36,13 @@ pub(super) struct Saved {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Completion {
+    List,
+    Prefix,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Redraw,
     Alert,
@@ -45,6 +52,7 @@ pub(super) enum Action {
     History(Option<usize>),
     Search(Direction),
     RepeatSearch(bool),
+    Complete(Completion),
 }
 
 pub(super) struct Line<'a> {
@@ -131,6 +139,40 @@ impl<'a> Line<'a> {
         Action::Redraw
     }
 
+    pub(super) fn word_at_cursor(&self) -> Option<Range<usize>> {
+        let mut start = 0;
+        let mut quote = 0;
+        let mut escaped = false;
+        for (index, &byte) in self.text.iter().enumerate() {
+            if core::mem::take(&mut escaped) {
+                continue;
+            }
+            match byte {
+                b'\\' if quote != b'\'' => escaped = true,
+                b'\'' | b'"' if quote == 0 => quote = byte,
+                byte if byte == quote => quote = 0,
+                b' ' | b'\t' | b'\n' if quote == 0 => {
+                    if (start..index).contains(&self.cursor) {
+                        return Some(start..index);
+                    }
+                    start = index + 1;
+                }
+                _ => (),
+            }
+        }
+        (start..self.text.len()).contains(&self.cursor).then_some(start..self.text.len())
+    }
+
+    pub(super) fn replace_word(&mut self, span: Range<usize>, value: &[u8]) -> Result<(), u32> {
+        self.checkpoint()?;
+        let start = span.start;
+        replace(&mut self.text, span, value, 1)?;
+        self.cursor = start + value.len();
+        self.mode = Mode::Insert;
+        self.modified = true;
+        Ok(())
+    }
+
     pub(super) fn key(&mut self, key: &[u8]) -> Result<Action, u32> {
         if key == b"\n" {
             return Ok(Action::Accept);
@@ -202,6 +244,9 @@ impl<'a> Line<'a> {
             b'/' => return Ok(Action::Search(Direction::Older)),
             b'?' => return Ok(Action::Search(Direction::Newer)),
             b'n' | b'N' => return Ok(Action::RepeatSearch(key == b'N')),
+            b'=' => return Ok(Action::Complete(Completion::List)),
+            b'\\' => return Ok(Action::Complete(Completion::Prefix)),
+            b'*' => return Ok(Action::Complete(Completion::All)),
             b'#' => {
                 replace(&mut self.text, 0..0, b"#", 1)?;
                 return Ok(Action::Accept);
@@ -523,5 +568,21 @@ mod tests {
         input(&mut line, &[b"d", b"F"]);
         assert_eq!(line.key(b"x"), Ok(Action::Alert));
         assert_eq!(&line.text[line.cursor..], "éz".as_bytes());
+    }
+
+    #[test]
+    fn completion_replaces_only_the_shell_word_at_the_cursor() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(false, &mut saved);
+        line.load(b"cat a\\ b 'x y' tail").unwrap();
+        line.cursor = 7;
+        let span = line.word_at_cursor().unwrap();
+        assert_eq!(&line.text[span.clone()], b"a\\ b");
+        line.replace_word(span, b"'/tmp/a b'").unwrap();
+        assert_eq!(line.text, b"cat '/tmp/a b' 'x y' tail");
+        assert_eq!(line.cursor, b"cat '/tmp/a b'".len());
+        assert!(line.inserting());
+        line.cursor = line.text.len() - b" y' tail".len();
+        assert_eq!(&line.text[line.word_at_cursor().unwrap()], b"'x y'");
     }
 }

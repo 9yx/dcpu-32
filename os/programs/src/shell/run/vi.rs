@@ -1,7 +1,9 @@
 //! Read and display an edited command line using the guest terminal API.
 
+mod completion;
+
 use super::{lookup_pattern_locale, Shell, Vec};
-use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Line, Saved}}};
+use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Completion, Line, Saved}}};
 use dcpu32_user::{
     encoding::conversion::LocaleCodeset, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
     termios::{Termios, ECHO, ECHONL, ICANON, IEXTEN, ISIG, IXON, TCSANOW, VEOF, VERASE, VKILL, VLNEXT, VMIN, VTIME, VWERASE, VEOL},
@@ -212,6 +214,25 @@ impl Shell<'_> {
                     self.find_vi_history(history_at, history_end, false)
                 }
                 Action::RepeatSearch(reverse) => self.find_vi_history(history_at, history_end, reverse),
+                Action::Complete(action) => {
+                    if action == Completion::List {
+                        // Word expansions can invoke commands that inherit this terminal.
+                        set_modes(modes.fd, &modes.original)?;
+                    }
+                    let result = completion::apply(self, &mut line, action);
+                    if action == Completion::List && result.is_ok() {
+                        set_modes(modes.fd, &modes.editing)?;
+                    }
+                    if result? {
+                        if line.modified {
+                            history_at = history_end;
+                        }
+                        screen.draw(modes.fd, &line)?;
+                    } else {
+                        write_all(2, b"\x07")?;
+                    }
+                    continue;
+                }
             };
             let Some(selected) = selected else {
                 write_all(2, b"\x07")?;

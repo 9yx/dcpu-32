@@ -224,6 +224,50 @@ def vi_character_find(master):
     assert b"\x07" in missed, missed
 
 
+def vi_completion_fixture(disk):
+    for name in ("vi-files", "vi-files/folder"):
+        entry = tarfile.TarInfo(name)
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o755
+        disk.addfile(entry)
+    for name in ("sample-bravo", "sample-alpha", "path with'space", "folder/inner"):
+        entry = tarfile.TarInfo("vi-files/" + name)
+        entry.mode = 0o644
+        content = b"vi-completed-file\n" if name.startswith("path ") else b""
+        entry.size = len(content)
+        disk.addfile(entry, BytesIO(content))
+
+
+def vi_path_completion(master):
+    os.write(master, b"printf '%s\\n' /vi-files/sam\x1b=")
+    listed = receive(master, lambda data: b"\r$ printf '%s\\n' /vi-files/sam\x1b[K" in data
+                     and b"\r\n/vi-files/sample-bravo\r\n" in data)
+    assert b"\r\n/vi-files/sample-alpha\r\n/vi-files/sample-bravo\r\n" in listed, listed
+    os.write(master, b"\\alpha\n")
+    receive(master, lambda data: b"\r\n/vi-files/sample-alpha\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"printf '%s\\n' /vi-files/sam*\x1b*\n")
+    receive(master, lambda data: b"\r\n/vi-files/sample-alpha\r\n/vi-files/sample-bravo\r\n" in data
+            and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' /vi-files/fol\x1b=\\inner\n")
+    directory = receive(master, lambda data: b"\r\n/vi-files/folder/inner\r\n" in data and data.endswith(b"$ "))
+    assert b"\r\n/vi-files/folder/\r\n" in directory, directory
+    os.write(master, b"cat /vi-files/pat\x1b\\\n")
+    receive(master, lambda data: b"\r\nvi-completed-file\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' /vi-files/missing\x1b\\\n")
+    missed = receive(master, lambda data: b"\r\n/vi-files/missing\r\n" in data and data.endswith(b"$ "))
+    assert b"\x07" in missed, missed
+
+    os.write(master, b"cd /vi-files\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"printf '%s\\n' $(pwd)/sam\x1b=")
+    receive(master, lambda data: b"\r\n/vi-files/sample-alpha\r\n/vi-files/sample-bravo\r\n" in data)
+    os.write(master, b"\x03")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"cd /\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -256,6 +300,7 @@ def vi_editing(master):
 
     vi_history_search(master)
     vi_character_find(master)
+    vi_path_completion(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))
@@ -768,8 +813,31 @@ def run(image, archive, check_fork_failure):
                 asynchronous_notification(master)
                 command_history(master)
                 history_nolog(master)
-                vi_editing(master)
                 ignore_eof(master, explicit_exit=check_fork_failure)
+                assert guest.wait(timeout=5) == 0, guest.stderr.read()
+            except AssertionError as error:
+                if guest.poll() is not None:
+                    raise AssertionError((error, guest.stderr.read())) from error
+                raise
+            finally:
+                if guest.poll() is None:
+                    guest.kill()
+                    guest.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def run_vi(image, archive):
+    master, slave = pty.openpty()
+    command = [emulator, "run", image, "650000000", "--ram-mib", "32",
+               "--console", "--disk-ro", str(archive)]
+    try:
+        with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=subprocess.PIPE) as guest:
+            try:
+                prompt(master)
+                vi_editing(master)
+                os.write(master, b"exit 0\n")
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             except AssertionError as error:
                 if guest.poll() is not None:
@@ -877,7 +945,10 @@ with tempfile.TemporaryDirectory() as tmp:
             entry.size = len(script)
             entry.mode = 0o755
             disk.addfile(entry, BytesIO(script))
+        vi_completion_fixture(disk)
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)
+    run_vi(direct, archive)
+    run_vi(ninep, archive)
 print("Foreground pipeline, Ctrl+C handoff races, status 130, partial-fork rollback, stopped job resume, Ctrl+Z, async pipelines, bg, wait, command lists, multiline input, if, loop interruption, case, for, groups and read passed")

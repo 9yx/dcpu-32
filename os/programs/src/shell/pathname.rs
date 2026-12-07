@@ -38,6 +38,28 @@ pub(super) fn lookup(
     if complete { Ok(()) } else { Err(error) }
 }
 
+pub(super) fn lookup_completion(
+    pattern: Pattern<'_>, locale: PatternLocale<'static>, emit: &mut Emit<'_>,
+) -> Result<(), Error> {
+    if pattern.might_expand() {
+        return lookup(pattern, locale, emit);
+    }
+    let len = pattern.bytes().len();
+    let mut bytes = [0; PATH_MAX - 1];
+    if len >= bytes.len() {
+        return Ok(());
+    }
+    bytes[..len].copy_from_slice(pattern.bytes());
+    bytes[len] = b'*';
+    let mut quoted = [0; (PATH_MAX - 1).div_ceil(8)];
+    for at in 0..len {
+        if !pattern.unquoted(at) {
+            quoted[at / 8] |= 1 << (at % 8);
+        }
+    }
+    lookup(Pattern::new(&bytes[..=len], &quoted), locale, emit)
+}
+
 /// Order one list without encoding pathnames as lines or shell source.
 pub(super) fn sort_unicode(
     text: &[u8], paths: &mut [Word], codeset: LocaleCodeset, order: UnicodeOrder,
