@@ -1,11 +1,12 @@
-//! Wide Curses ABI for the single-byte POSIX locale.
+//! Wide Curses ABI and adaptation to the byte-cell screen.
 
 use core::ffi::{c_int, c_short, c_void};
 
-use crate::ffi::{btowc, iswcntrl, wcwidth, wctob, Wchar, Wint};
+use crate::ffi::{iswcntrl, wcwidth, wctob, Wchar, Wint};
 
 use super::{
-    color::{pair_bits, pair_number, window_pair}, ungetch, wbkgd, wbkgdset, wgetch,
+    color::{pair_bits, pair_number, window_pair}, echo_key, line::{read_value, InputValue},
+    ungetch, wbkgd, wbkgdset,
     winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK,
 };
 
@@ -214,17 +215,19 @@ pub unsafe extern "C" fn wget_wch(window: *mut Window, output: *mut Wint) -> c_i
     if output.is_null() {
         return ERR;
     }
-    let value = unsafe { wgetch(window) };
-    match value {
-        0..=255 => {
-            unsafe { output.write(btowc(value)) };
+    match unsafe { read_value(window) } {
+        Some(InputValue::Character { code, .. }) => {
+            unsafe {
+                echo_key(window, code);
+                output.write(code as Wint);
+            }
             OK
         }
-        256..=c_int::MAX => {
+        Some(InputValue::Key(value)) => {
             unsafe { output.write(value as Wint) };
             KEY_CODE_YES
         }
-        _ => ERR,
+        None => ERR,
     }
 }
 

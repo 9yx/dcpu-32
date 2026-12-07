@@ -2,16 +2,16 @@
 
 const KEY_DOWN: i32 = 0x102;
 const KEY_UP: i32 = 0x103;
-const KEY_LEFT: i32 = 0x104;
+pub(super) const KEY_LEFT: i32 = 0x104;
 const KEY_RIGHT: i32 = 0x105;
 const KEY_HOME: i32 = 0x106;
-const KEY_BACKSPACE: i32 = 0x107;
+pub(super) const KEY_BACKSPACE: i32 = 0x107;
 const KEY_F0: i32 = 0x108;
 const KEY_DC: i32 = 0x14a;
 const KEY_IC: i32 = 0x14b;
 const KEY_NPAGE: i32 = 0x152;
 const KEY_PPAGE: i32 = 0x153;
-const KEY_ENTER: i32 = 0x157;
+pub(super) const KEY_ENTER: i32 = 0x157;
 const KEY_BTAB: i32 = 0x161;
 const KEY_END: i32 = 0x168;
 

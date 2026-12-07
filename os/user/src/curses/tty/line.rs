@@ -1,0 +1,265 @@
+//! Curses line editing over the keypad decoder and POSIX character conversions.
+
+use core::{ffi::{c_char, c_int}, ops::Range, ptr};
+
+use crate::{
+    ffi::{__dcpu_mb_cur_max, mbrtowc, MbState, Wchar, Wint},
+    termios::{ICANON, ICRNL, VEOF, VEOL, VERASE, VKILL, VMIN, VTIME},
+};
+
+use super::{
+    super::input::{KEY_BACKSPACE, KEY_ENTER, KEY_LEFT},
+    cells_mut, read_key, screen, waddch, wmove, wrefresh, Placement, Window, ERR, OK,
+};
+
+pub(super) enum InputValue {
+    Character { code: Wchar, bytes: [u8; 4], length: usize },
+    Key(c_int),
+}
+
+pub(super) unsafe fn read_value(window: *mut Window) -> Option<InputValue> {
+    let mut bytes = [0; 4];
+    let mut state = MbState::default();
+    let mut code = 0;
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let value = unsafe { read_key(window) };
+        match value {
+            0..=255 => *byte = value as u8,
+            256..=c_int::MAX => return Some(InputValue::Key(value)),
+            _ => return None,
+        }
+        match unsafe { mbrtowc(&mut code, ptr::from_ref(byte).cast(), 1, &mut state) } {
+            usize::MAX => return None,
+            count if count == usize::MAX - 1 => continue,
+            _ => return Some(InputValue::Character { code, bytes, length: index + 1 }),
+        }
+    }
+    None
+}
+
+enum Destination {
+    Bytes(*mut u8),
+    Wide(*mut Wint),
+}
+
+impl Destination {
+    unsafe fn terminate(&self, length: usize) {
+        match *self {
+            Self::Bytes(output) => unsafe { output.add(length).write(0) },
+            Self::Wide(output) => unsafe { output.add(length).write(0) },
+        }
+    }
+
+    unsafe fn append(&self, at: usize, code: Wchar, bytes: &[u8]) -> usize {
+        match *self {
+            Self::Bytes(output) => {
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.add(at), bytes.len()) };
+                at + bytes.len()
+            }
+            Self::Wide(output) => {
+                unsafe { output.add(at).write(code as Wint) };
+                at + 1
+            }
+        }
+    }
+
+    unsafe fn previous(&self, mut length: usize) -> usize {
+        length = length.saturating_sub(1);
+        if let Self::Bytes(output) = *self {
+            // UTF-8 is the only supported charmap with multibyte characters.
+            if __dcpu_mb_cur_max() > 1 {
+                while length > 0 && unsafe { output.add(length).read() } & 0xc0 == 0x80 {
+                    length -= 1;
+                }
+            }
+        }
+        length
+    }
+}
+
+// Each accepted character occupies one cell in the current screen model.
+// Track only the portion still visible after scrolling or reaching the last cell.
+struct LineEcho {
+    cells: Range<usize>,
+    hidden: usize,
+}
+
+impl LineEcho {
+    fn new(window: &Window) -> Self {
+        let position = window.grid.row * window.grid.cols + window.grid.col;
+        Self { cells: position..position, hidden: 0 }
+    }
+
+    fn append(&mut self, window: &mut Window, character: Wchar) {
+        let cols = window.grid.cols;
+        let before = window.grid.row * cols + window.grid.col;
+        if before < self.cells.end {
+            self.hidden += 1;
+            return;
+        }
+        let cell = match character {
+            32..=126 => character as u32,
+            _ => u32::from(b'?'),
+        };
+        self.cells.end = before + 1;
+        if window.put(cell) == OK {
+            let after = window.grid.row * cols + window.grid.col;
+            if after < self.cells.end {
+                let top = window.grid.scroll_top() * cols;
+                self.cells.start = self.cells.start.saturating_sub(cols).max(top);
+                self.cells.end = after;
+            }
+        }
+    }
+
+    fn erase(&mut self, window: &mut Window, count: usize) {
+        let visible = count.saturating_sub(self.hidden).min(self.cells.len());
+        self.hidden = self.hidden.saturating_sub(count);
+        if visible == 0 {
+            return;
+        }
+        let grid = window.grid;
+        let start = self.cells.end - visible;
+        let cells = unsafe { cells_mut(window.cells, grid) };
+        for index in start..self.cells.end {
+            cells[grid.offset(index / grid.cols, index % grid.cols)] = grid.background;
+        }
+        window.changed(start / grid.cols..(self.cells.end - 1) / grid.cols + 1);
+        window.grid.move_to(start / grid.cols, start % grid.cols);
+        self.cells.end = start;
+    }
+}
+
+unsafe fn read_line(
+    window: *mut Window, destination: Destination, limit: usize,
+) -> c_int {
+    let Some(window_ref) = (unsafe { window.as_ref() }) else { return ERR };
+    unsafe { destination.terminate(0) };
+    let Some(screen_ref) = (unsafe { screen() }) else { return ERR };
+    let mut echo = screen_ref.echo.then(|| LineEcho::new(window_ref));
+    let original = screen_ref.program;
+    let canonical = original.c_lflag & ICANON != 0;
+    let controls = original.c_cc;
+    if canonical {
+        let mut editing = original;
+        editing.c_lflag &= !ICANON;
+        editing.c_iflag &= !ICRNL;
+        editing.c_cc[VMIN] = 1;
+        editing.c_cc[VTIME] = 0;
+        if screen_ref.apply_program(editing) == ERR {
+            return ERR;
+        }
+    }
+    let mut length = 0;
+    let mut first_too_large = false;
+    let result = loop {
+        let Some(value) = (unsafe { read_value(window) }) else { break ERR };
+        let (code, bytes, size) = match value {
+            InputValue::Key(KEY_ENTER) => break OK,
+            InputValue::Key(KEY_BACKSPACE | KEY_LEFT) => (0, [0; 4], 0),
+            InputValue::Key(_) => continue,
+            InputValue::Character { code, bytes, length } => (code, bytes, length),
+        };
+        if matches!(code, 10 | 13)
+            || canonical && [controls[VEOF], controls[VEOL]].contains(&(code as u8)) && (1..=255).contains(&code)
+        {
+            break OK;
+        }
+        if size == 0 || code != 0 && code == i32::from(controls[VERASE]) {
+            length = unsafe { destination.previous(length) };
+            if let Some(echo) = &mut echo {
+                echo.erase(unsafe { &mut *window }, 1);
+            }
+        } else if code != 0 && code == i32::from(controls[VKILL]) {
+            length = 0;
+            if let Some(echo) = &mut echo {
+                echo.erase(unsafe { &mut *window }, usize::MAX);
+            }
+        } else if code != 0 {
+            let units = if matches!(destination, Destination::Bytes(_)) { size } else { 1 };
+            if units > limit - length {
+                first_too_large |= length == 0;
+                continue;
+            }
+            length = unsafe { destination.append(length, code, &bytes[..size]) };
+            if let Some(echo) = &mut echo {
+                echo.append(unsafe { &mut *window }, code);
+            }
+        }
+        unsafe { destination.terminate(length) };
+    };
+
+    if canonical && unsafe { screen() }.map_or(ERR, |screen| screen.apply_program(original)) == ERR {
+        return ERR;
+    }
+    if echo.is_some() {
+        if result == OK {
+            unsafe { waddch(window, u32::from(b'\n')) };
+        }
+        if !matches!(unsafe { (*window).placement }, Placement::Pad(_)) {
+            unsafe { wrefresh(window) };
+        }
+    }
+    if result == OK && first_too_large && length == 0 && matches!(destination, Destination::Bytes(_)) {
+        ERR
+    } else {
+        result
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetnstr(window: *mut Window, output: *mut c_char, count: c_int) -> c_int {
+    if output.is_null() || count <= 0 {
+        return ERR;
+    }
+    unsafe { read_line(window, Destination::Bytes(output.cast()), (count - 1) as usize) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetstr(window: *mut Window, output: *mut c_char) -> c_int {
+    if output.is_null() {
+        return ERR;
+    }
+    unsafe { read_line(window, Destination::Bytes(output.cast()), isize::MAX as usize - 1) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwgetnstr(
+    window: *mut Window, row: c_int, col: c_int, output: *mut c_char, count: c_int,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wgetnstr(window, output, count) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwgetstr(window: *mut Window, row: c_int, col: c_int, output: *mut c_char) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wgetstr(window, output) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetn_wstr(window: *mut Window, output: *mut Wint, count: c_int) -> c_int {
+    if output.is_null() || count < 0 {
+        return ERR;
+    }
+    unsafe { read_line(window, Destination::Wide(output), count as usize) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wget_wstr(window: *mut Window, output: *mut Wint) -> c_int {
+    if output.is_null() {
+        return ERR;
+    }
+    let limit = isize::MAX as usize / core::mem::size_of::<Wint>() - 1;
+    unsafe { read_line(window, Destination::Wide(output), limit) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwgetn_wstr(
+    window: *mut Window, row: c_int, col: c_int, output: *mut Wint, count: c_int,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wgetn_wstr(window, output, count) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwget_wstr(window: *mut Window, row: c_int, col: c_int, output: *mut Wint) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wget_wstr(window, output) } }
+}

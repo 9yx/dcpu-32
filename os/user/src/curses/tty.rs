@@ -18,6 +18,7 @@ mod border;
 mod color;
 mod copy;
 mod edit;
+mod line;
 mod mode;
 mod pad;
 mod read;
@@ -28,6 +29,7 @@ pub use border::*;
 pub use color::*;
 pub use copy::*;
 pub use edit::*;
+pub use line::*;
 pub use mode::*;
 pub use pad::*;
 pub use read::*;
@@ -885,8 +887,7 @@ fn read_byte(timeout: c_int) -> Option<u8> {
     (crate::read(0, &mut byte) == Ok(1)).then_some(byte[0])
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
+unsafe fn read_key(window: *mut Window) -> c_int {
     let Some((timeout, keypad, no_escape_timeout, is_pad)) = (unsafe { window.as_ref() })
         .map(|window| (window.timeout, window.keypad, window.no_escape_timeout, matches!(window.placement, Placement::Pad(_))))
     else {
@@ -903,18 +904,25 @@ pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
     }
     let escape_timeout = if no_escape_timeout { -1 } else { 100 };
     let timeout = screen.input_timeout(timeout);
-    let Some(key) = screen.input.read(
+    screen.input.read(
         keypad, screen.key_map.as_ref(), timeout, escape_timeout, screen.newline, read_byte,
-    ) else {
-        return ERR;
-    };
-    if screen.echo && (0..=255).contains(&key) {
+    ).unwrap_or(ERR)
+}
+
+unsafe fn echo_key(window: *mut Window, key: c_int) {
+    if (0..=255).contains(&key) && unsafe { screen() }.is_some_and(|screen| screen.echo) {
         unsafe {
             waddch(window, key as u32);
-            if !is_pad {
+            if !matches!((*window).placement, Placement::Pad(_)) {
                 wrefresh(window);
             }
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
+    let key = unsafe { read_key(window) };
+    unsafe { echo_key(window, key) };
     key
 }

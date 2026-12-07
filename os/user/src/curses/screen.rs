@@ -122,6 +122,10 @@ impl Grid {
         true
     }
 
+    pub(super) fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
     pub fn scroll(&self, cells: &mut [u32], lines: i32, dirty: &mut Range<usize>) -> bool {
         if !self.scroll_enabled {
             return false;

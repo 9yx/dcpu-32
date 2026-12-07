@@ -252,6 +252,14 @@ int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
 int flushinp(void);
 int wgetch(WINDOW *window);
+int wgetnstr(WINDOW *window, char *output, int count);
+int wgetstr(WINDOW *window, char *output);
+int mvwgetnstr(WINDOW *window, int row, int col, char *output, int count);
+int mvwgetstr(WINDOW *window, int row, int col, char *output);
+int wgetn_wstr(WINDOW *window, wint_t *output, int count);
+int wget_wstr(WINDOW *window, wint_t *output);
+int mvwgetn_wstr(WINDOW *window, int row, int col, wint_t *output, int count);
+int mvwget_wstr(WINDOW *window, int row, int col, wint_t *output);
 chtype winch(WINDOW *window);
 chtype mvwinch(WINDOW *window, int row, int col);
 /* Extraction buffers need one additional element for the terminating zero. */
@@ -391,6 +399,14 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define mvin_wchstr(row, col, output) mvwin_wchstr(stdscr, (row), (col), (output))
 #define get_wch(key) wget_wch(stdscr, (key))
 #define mvget_wch(row, col, key) mvwget_wch(stdscr, (row), (col), (key))
+#define getnstr(output, count) wgetnstr(stdscr, (output), (count))
+#define getstr(output) wgetstr(stdscr, (output))
+#define mvgetnstr(row, col, output, count) mvwgetnstr(stdscr, (row), (col), (output), (count))
+#define mvgetstr(row, col, output) mvwgetstr(stdscr, (row), (col), (output))
+#define getn_wstr(output, count) wgetn_wstr(stdscr, (output), (count))
+#define get_wstr(output) wget_wstr(stdscr, (output))
+#define mvgetn_wstr(row, col, output, count) mvwgetn_wstr(stdscr, (row), (col), (output), (count))
+#define mvget_wstr(row, col, output) mvwget_wstr(stdscr, (row), (col), (output))
 #define echo_wchar(cell) wecho_wchar(stdscr, (cell))
 
 #ifdef __cplusplus

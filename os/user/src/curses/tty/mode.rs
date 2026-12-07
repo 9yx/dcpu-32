@@ -8,7 +8,7 @@ use super::{screen, tcsetattr, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, W
 const RAW_INPUT: u32 = IGNCR | INLCR | INPCK | ISTRIP | IXANY | IXOFF;
 
 impl Screen {
-    fn apply_program(&mut self, program: Termios) -> c_int {
+    pub(super) fn apply_program(&mut self, program: Termios) -> c_int {
         if self.active && tcsetattr(0, TCSANOW, &program).is_err() {
             return ERR;
         }

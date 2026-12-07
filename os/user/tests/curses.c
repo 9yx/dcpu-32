@@ -1,5 +1,6 @@
 #include <curses.h>
 #include <limits.h>
+#include <locale.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -941,6 +942,39 @@ static void check_input_flush(void) {
     check(nodelay(stdscr, false) == OK);
 }
 
+static void check_line_input(void) {
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    check(nocbreak() == OK && nonl() == OK && echo() == OK);
+    struct termios before, after;
+    check(tcgetattr(0, &before) == 0 && (before.c_lflag & ICANON));
+    char bytes[6] = { [5] = '!' };
+    check(write(1, "LINE-BYTES", 10) == 10);
+    check(mvgetnstr(19, 20, bytes, 5) == OK);
+    check(strcmp(bytes, "xy\xc3\xa9") == 0 && bytes[5] == '!');
+    check(getcury(stdscr) == 20 && getcurx(stdscr) == 0);
+    check(mvinch(19, 20) == 'x' && mvinch(19, 21) == 'y' && mvinch(19, 22) == '?');
+    check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag && after.c_iflag == before.c_iflag);
+    check(after.c_cc[VMIN] == before.c_cc[VMIN] && after.c_cc[VTIME] == before.c_cc[VTIME]);
+
+    check(noecho() == OK && cbreak() == OK && nl() == OK && keypad(stdscr, true) == OK);
+    wint_t wide[4] = { [3] = 1234 };
+    check(write(1, "LINE-WIDE", 9) == 9);
+    check(getn_wstr(wide, 2) == OK);
+    check(wide[0] == 0x0416 && wide[1] == 0x1f600 && wide[2] == 0 && wide[3] == 1234);
+    check(keypad(stdscr, false) == OK);
+    check(ungetch(0x96) == OK && ungetch(0xd0) == OK);
+    wint_t character;
+    check(get_wch(&character) == OK && character == 0x0416);
+
+    check(ungetch('\n') == OK && ungetch(0xa9) == OK && ungetch(0xc3) == OK);
+    check(getnstr(bytes, 2) == ERR && bytes[0] == '\0');
+    check(nocbreak() == OK && nodelay(stdscr, true) == OK);
+    check(ungetch('p') == OK && getnstr(bytes, 5) == ERR && strcmp(bytes, "p") == 0);
+    check(tcgetattr(0, &after) == 0 && (after.c_lflag & ICANON));
+    check(nodelay(stdscr, false) == OK && cbreak() == OK);
+    check(setlocale(LC_CTYPE, "C") != NULL);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(flushinp() == ERR);
@@ -1000,6 +1034,7 @@ void _start(void) {
     check_terminal_palette();
     check_input_modes(&before);
     check_input_flush();
+    check_line_input();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
