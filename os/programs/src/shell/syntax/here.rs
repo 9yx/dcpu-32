@@ -220,8 +220,8 @@ pub(super) fn layout(here: Option<Here<'_>>, line: &[u8], mut at: usize) -> Resu
         return Ok(skip_layout(line, at, true));
     }
     loop {
+        at = skip_layout(line, at, false);
         match line.get(at) {
-            Some(b' ' | b'\t') => at += 1,
             Some(b'\n') => at = newline(here, line, at + 1)?,
             Some(b'#') => at = comment_end(line, at),
             _ => return Ok(at),

@@ -251,11 +251,22 @@ impl<'a> CommandList<'a> {
 
 #[cfg(target_arch = "dcpu32")]
 pub(super) fn validate_input(source: &[u8]) -> Result<(), Error> {
-    if source.windows(2).any(|pair| pair == b"<<") {
+    if may_have_here_documents(source) {
         validate_input_documents(source)
     } else {
         CommandList::new(source, None).validate()
     }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(super) fn may_have_here_documents(source: &[u8]) -> bool {
+    source.iter().enumerate().any(|(at, &byte)| {
+        if byte != b'<' {
+            return false;
+        }
+        let tail = &source[at + 1..];
+        tail.get(continued_prefix(tail, |_| false)) == Some(&b'<')
+    })
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -863,6 +874,7 @@ fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
     loop {
         match line.get(at) {
             Some(b' ' | b'\t') => at += 1,
+            Some(b'\\') if line.get(at + 1) == Some(&b'\n') => at += 2,
             Some(b'\n') if linebreak => at += 1,
             Some(b'#') if linebreak => at = comment_end(line, at),
             _ => return at,
@@ -898,10 +910,10 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     ) -> Result<Token, Error> {
         let mut fd = None;
         if arguments.is_some() {
-            let digits = self.line[self.at..].iter().take_while(|digit| digit.is_ascii_digit()).count();
-            let end = self.at + digits;
-            if digits != 0 && matches!(self.line.get(end), Some(b'<' | b'>')) {
-                fd = Some(descriptor_number(&self.line[self.at..end]).ok_or(Error::Limit)?);
+            let end = self.at + continued_prefix(&self.line[self.at..], |byte| byte.is_ascii_digit());
+            if end != self.at && matches!(self.line.get(end), Some(b'<' | b'>')) {
+                let digits = joined_name(&self.line[self.at..end])?;
+                fd = Some(descriptor_number(&digits).ok_or(Error::Limit)?);
                 self.at = end;
             }
         }
@@ -931,6 +943,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             }
             Some(symbol @ (b'|' | b'&')) => {
                 self.at += 1;
+                self.skip_line_continuations();
                 if self.peek() == Some(symbol) {
                     self.at += 1;
                     let link = if symbol == b'&' { Link::And } else { Link::Or };
@@ -1102,11 +1115,8 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     fn redirect(&mut self, operator: u8, fd: Option<i32>) -> Result<Token, Error> {
         use RedirectKind::*;
         self.at += 1;
+        self.skip_line_continuations();
         let kind = match (operator, self.peek()) {
-            (b'<', Some(b'<')) if self.line.get(self.at + 1) == Some(&b'-') => {
-                self.at += 1;
-                HereDocumentTabs
-            }
             (b'<', Some(b'<')) => HereDocument,
             (b'<', Some(b'&')) => DuplicateInput,
             (b'<', Some(b'>')) => ReadWrite,
@@ -1119,6 +1129,17 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         if !matches!(kind, Input | Output) {
             self.at += 1;
         }
+        let kind = if kind == HereDocument {
+            self.skip_line_continuations();
+            if self.peek() == Some(b'-') {
+                self.at += 1;
+                HereDocumentTabs
+            } else {
+                kind
+            }
+        } else {
+            kind
+        };
         let fd = fd.unwrap_or(i32::from(operator == b'>'));
         Ok(Token::Redirect { fd, kind })
     }

@@ -104,6 +104,19 @@ void _start(void)
     wordfree(&result);
     error("$\\\n(pwd)", WRDE_NOCMD, WRDE_CMDSUB);
 
+    CHECK(wordexp("\"$( : &\\\n& echo and; (exit 1) |\\\n| echo or)\" "
+                  "\"$(case x in x) echo first ;\\\n& y) echo second ;\\\n; esac)\" "
+                  "\"$(echo alpha >/tmp/continued-shell; echo beta >\\\n>/tmp/continued-shell; "
+                  "IFS= read -r line 3</tmp/continued-shell 0\\\n<\\\n&3; echo \"$line\")\" "
+                  "\"$(IFS= read -r line <\\\n<\\\n-EOF\n\tone\n\tEOF\necho \"$line\")\"",
+                  &result, 0) == 0);
+    CHECK(result.we_wordc == 4);
+    CHECK(strcmp(result.we_wordv[0], "and\nor") == 0);
+    CHECK(strcmp(result.we_wordv[1], "first\nsecond") == 0);
+    CHECK(strcmp(result.we_wordv[2], "alpha") == 0);
+    CHECK(strcmp(result.we_wordv[3], "one") == 0);
+    wordfree(&result);
+
     error("$WE_UNSET", WRDE_UNDEF, WRDE_BADVAL);
     error("${#WE_UNSET}", WRDE_UNDEF, WRDE_BADVAL);
     error("${WE_UNSET:?bad}", WRDE_UNDEF, WRDE_BADVAL);

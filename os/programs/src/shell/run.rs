@@ -858,7 +858,7 @@ impl Shell<'_> {
         if !interactive || self.source_depth != 0 || self.function_depth != 0 || self.evaluating {
             foreground::refresh(&mut self.jobs);
         }
-        if line.windows(2).any(|pair| pair == b"<<") {
+        if syntax::may_have_here_documents(line) {
             return self.line_with_documents(line, interactive);
         }
         if let Some(done) = self.single_line(line, interactive)? {

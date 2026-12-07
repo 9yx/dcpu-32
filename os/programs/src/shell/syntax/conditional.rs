@@ -1,5 +1,5 @@
 //! Grammar and source ranges for compound commands.
-use super::{case::CaseArms, for_loop::ForLoop, here, word_break, Error, Here, Link, Pipeline};
+use super::{case::CaseArms, continued_prefix, for_loop::ForLoop, here, word_break, Error, Here, Link, Pipeline};
 
 pub(in crate::shell) const MAX_COMPOUND_DEPTH: u8 = 4;
 
@@ -203,12 +203,15 @@ pub(super) enum ListEnd {
     Arm { fall_through: bool },
 }
 
-fn terminator(line: &[u8]) -> Option<ListEnd> {
-    match line {
-        [b';', b';', ..] => Some(ListEnd::Arm { fall_through: false }),
-        [b';', b'&', ..] => Some(ListEnd::Arm { fall_through: true }),
-        _ => None,
-    }
+fn terminator(line: &[u8]) -> Option<(ListEnd, usize)> {
+    let tail = line.strip_prefix(b";")?;
+    let at = continued_prefix(tail, |_| false);
+    let fall_through = match tail.get(at) {
+        Some(b';') => false,
+        Some(b'&') => true,
+        _ => return None,
+    };
+    Some((ListEnd::Arm { fall_through }, at + 2))
 }
 
 impl<'a> Lists<'a> {
@@ -248,12 +251,12 @@ impl<'a> Lists<'a> {
             }
             let tail = &self.line[self.at..];
             if case_arm {
-                if let Some(end) = terminator(tail) {
+                if let Some((end, length)) = terminator(tail) {
                     if needs_command {
                         return Err(Error::Syntax);
                     }
                     let list = &self.line[start..if has_command { self.at } else { start }];
-                    self.at += 2;
+                    self.at += length;
                     return Ok((list, end));
                 }
             }
@@ -270,9 +273,10 @@ impl<'a> Lists<'a> {
 
             let boundary = Pipeline::validated_boundary(tail, self.depth, self.command_depth, self.here)?;
             if case_arm && boundary.link == Link::Sequence {
-                if let Some(end) = terminator(&tail[boundary.end..]) {
-                    self.at += boundary.end + 2;
-                    return Ok((&self.line[start..self.at - 2], end));
+                if let Some((end, length)) = terminator(&tail[boundary.end..]) {
+                    let body_end = self.at + boundary.end;
+                    self.at = body_end + length;
+                    return Ok((&self.line[start..body_end], end));
                 }
             }
             self.at += boundary.next;
