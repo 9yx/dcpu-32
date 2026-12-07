@@ -1,4 +1,4 @@
-//! Validate and execute the text constructed by the eval special built-in.
+//! Parse and execute the text constructed by the eval special built-in.
 use super::{CommandInput, Error, Flow, InputPass, Shell, Vec, MAX_NESTED_EXECUTION_DEPTH};
 
 impl Shell<'_> {
@@ -19,16 +19,10 @@ impl Shell<'_> {
             return self.eval_limit(!fatal);
         }
 
-        let input = |echo_input| CommandInput::Bytes { bytes: source.iter(), echo_input, aliases_expanded: false };
-        match self.read_input(input(false), false, interactive, InputPass::Validate) {
-            Flow::Continue | Flow::Empty => (),
-            Flow::Exit if !fatal => return Flow::Continue,
-            flow => return flow,
-        }
-
         let previous = core::mem::replace(&mut self.evaluating, true);
         self.execution_depth += 1;
-        let flow = self.read_commands(input(true), false, interactive);
+        let input = CommandInput::Bytes { bytes: source.iter(), echo_input: true, aliases_expanded: false };
+        let flow = self.read_input(input, false, interactive, InputPass::Eval { fatal });
         self.execution_depth -= 1;
         self.evaluating = previous;
         if flow == Flow::Empty {

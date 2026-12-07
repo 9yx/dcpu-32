@@ -118,10 +118,10 @@ enum CommandInput<'a> {
     Dot { file: source::FileInput, fatal: bool },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum InputPass {
     Execute,
-    Validate,
+    Eval { fatal: bool },
 }
 
 impl CommandInput<'_> {
@@ -620,7 +620,7 @@ impl Shell<'_> {
         let mut command_line = Vec::new();
         let mut executed = false;
         'command: loop {
-            if pass == InputPass::Execute && !self.noexec {
+            if !self.noexec {
                 let flow = self.run_pending_traps(interactive);
                 if flow != Flow::Continue {
                     return flow;
@@ -687,7 +687,7 @@ impl Shell<'_> {
                     }
                     continue 'command;
                 }
-                let validate = pass == InputPass::Validate || self.noexec;
+                let validate = self.noexec;
                 let aliases_expanded = matches!(&input, CommandInput::Bytes { aliases_expanded: true, .. });
                 if prompt {
                     self.skip_history = false;
@@ -695,16 +695,19 @@ impl Shell<'_> {
                         self.initialize_history();
                     }
                 }
+                let mut rejected = false;
                 let result = if overflow {
+                    rejected = true;
                     Err(Error::Limit)
-                } else if validate {
-                    if aliases_expanded {
-                        syntax::validate_input(&command_line)
-                    } else {
-                        self.aliases.expand(&command_line).and_then(|line| {
-                            syntax::validate_input(line.as_deref().unwrap_or(&command_line))
-                        })
-                    }.map(|()| Flow::Continue)
+                } else if validate || matches!(pass, InputPass::Eval { .. }) {
+                    match self.check_command(&command_line, aliases_expanded) {
+                        Ok(_) if validate => Ok(Flow::Continue),
+                        Ok(line) => self.line(line.as_deref().unwrap_or(&command_line), interactive, true),
+                        Err(error) => {
+                            rejected = true;
+                            Err(error)
+                        }
+                    }
                 } else {
                     self.line(&command_line, interactive, aliases_expanded)
                 };
@@ -733,7 +736,11 @@ impl Shell<'_> {
                     Err(error) => {
                         let error = if error == Error::Incomplete && !eof { Error::Limit } else { error };
                         if self.parse_error(error, interactive) || validate {
-                            return Flow::Exit;
+                            return if rejected && matches!(pass, InputPass::Eval { fatal: false }) {
+                                Flow::Continue
+                            } else {
+                                Flow::Exit
+                            };
                         }
                         if !prompt {
                             return Flow::Continue;
@@ -750,6 +757,12 @@ impl Shell<'_> {
                 break;
             }
         }
+    }
+
+    fn check_command(&self, source: &[u8], aliases_expanded: bool) -> Result<Option<Vec<u8>>, Error> {
+        let line = if aliases_expanded { None } else { self.aliases.expand(source)? };
+        syntax::validate_input(line.as_deref().unwrap_or(source))?;
+        Ok(line)
     }
 
     fn line(&mut self, line: &[u8], interactive: bool, aliases_expanded: bool) -> Result<Flow, Error> {

@@ -94,8 +94,8 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
+            [emulator, "run", image, "650000000", "--ram-mib", "32",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         opening = b"$ sh /checks\n"

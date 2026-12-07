@@ -227,6 +227,17 @@ greet recipient
 unalias -a
 alias recipient >/dev/null 2>&1
 printf 'removed-alias=%s\n' "$?"
+eval 'alias eval_if="if true; then"
+eval_if printf "eval-alias\n"; fi
+unalias eval_if'
+command eval 'EVAL_BEFORE=kept
+EVAL_INCOMPLETE=changed; if true; then' 2>/dev/null
+printf 'eval-boundary=%s:%s:%s\n' "$?" "${EVAL_BEFORE-unset}" "${EVAL_INCOMPLETE-unset}"
+sh -c 'eval "printf previous; if true; then"; printf unreachable' >/dev/null 2>&1
+printf 'eval-fatal=%s\n' "$?"
+sh -c "command eval 'exit 41
+if true; then'" >/dev/null 2>&1
+printf 'eval-exit=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -430,6 +441,10 @@ subshell-alias=1
 new-shell-alias=1
 alias=<guest>
 removed-alias=1
+eval-alias
+eval-boundary=2:kept:unset
+eval-fatal=2
+eval-exit=41
 $ exit 0
 console: stopped
 """

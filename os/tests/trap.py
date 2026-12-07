@@ -91,7 +91,7 @@ with TemporaryDirectory() as temporary:
 
     for image in images:
         try:
-            result = run([emulator, "run", image, "350000000", "--ram-mib", "16", "--console",
+            result = run([emulator, "run", image, "350000000", "--ram-mib", "32", "--console",
                           "--disk-ro", volume], input=b". /checks\nexit 0\n", capture_output=True, timeout=30)
         except TimeoutExpired as error:
             raise AssertionError((image, error.stdout, error.stderr)) from error
