@@ -17,6 +17,8 @@ use dcpu32_os_abi::{
 use std::{env, fs, path::Path, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
+// The archive shell profile runs with 32 MiB in os/Makefile.
+const ARCHIVE_RAM: u32 = 32 << 20;
 // The emulator and Hercules checks use GRAPHICS_RAM_MIB in os/Makefile.
 const GRAPHICS_RAM: u32 = 40 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -107,7 +109,13 @@ fn build_with_clients(
 
     // The assembler takes numeric JMP operands as signed word displacements.
     let jump = assembler::assemble(&format!("JMP {}", (kernel.entry() - 4) / 4))?;
-    let ram = if isolated_graphics { GRAPHICS_RAM } else { MIN_RAM };
+    let ram = if isolated_graphics {
+        GRAPHICS_RAM
+    } else if isolated_archive {
+        ARCHIVE_RAM
+    } else {
+        MIN_RAM
+    };
     let mut board = Board::new(ram as usize, &jump)?;
     for segment in kernel.segments() {
         board.load_ram(segment.va, segment.file)?;
@@ -530,6 +538,17 @@ mod tests {
             assert_eq!(pte(&image, next_client, ETHERNET), 0);
             assert_eq!(pte(&image, next_client, ENTROPY), 0);
         }
+    }
+
+    #[test]
+    fn archive_boot_can_preload_more_than_sixteen_mib() {
+        let small = example(PROGRAM_BASE, b"boot", PAGE);
+        let large = example(PROGRAM_BASE, b"app!", MIN_RAM);
+        let image = build_with_clients(
+            &small, &large, &small, Some(&small), None, &[], b"/", None, None,
+        ).unwrap();
+        assert!(image.len() > MIN_RAM as usize && image.len() < ARCHIVE_RAM as usize);
+        assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
     }
 
     #[test]
