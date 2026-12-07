@@ -84,6 +84,8 @@ struct WindowProcedure {
     proc: WindowProc,
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
+    resource_accelerator: u32,
+    resource_icon: u32,
     dialog: Option<dialog::DialogState>,
     button: Option<button::State>,
     button_image: Option<button::Image>,
@@ -107,6 +109,13 @@ struct ProcessWindows {
     last_pointer: u32,
     accelerators: alloc::vec::Vec<(u32, dcpu32_user::allocator::Buffer<u8>)>,
     last_accelerator: u32,
+}
+
+impl ProcessWindows {
+    fn release_frame_resources(&mut self, icon: u32, accelerator: u32) {
+        if icon != 0 { self.pointers.retain(|(id, _)| *id != icon); }
+        if accelerator != 0 { self.accelerators.retain(|(id, _)| *id != accelerator); }
+    }
 }
 
 struct WindowRegistry {
@@ -212,6 +221,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
         *slot = Some(WindowProcedure {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
+            resource_accelerator: 0, resource_icon: 0,
             button: None,
             button_image: None,
             static_image: None,
@@ -257,6 +267,7 @@ fn forget_window_proc(hwnd: u32, owned_windows: &mut [u32]) {
             table.pointers.retain(|(id, _)| *id != handle);
         }
         if let Some(entry) = entry {
+            table.release_frame_resources(entry.resource_icon, entry.resource_accelerator);
             let menus = entry.menu.iter().flatten().map(|item| item.submenu());
             let children = core::iter::once(entry.icon_text).chain(menus).filter(|&window| window != 0);
             for (slot, child) in owned_windows.iter_mut().filter(|slot| **slot == 0).zip(children) {
@@ -276,8 +287,11 @@ fn forget_window_proc(hwnd: u32, owned_windows: &mut [u32]) {
 
 pub(super) fn close_queue(fd: i32) -> Result<(), u32> {
     WINDOWS.with_table(|table| {
-        for slot in &mut table.procedures {
-            if slot.as_ref().is_some_and(|entry| entry.queue_fd == fd) { *slot = None; }
+        for index in 0..table.procedures.len() {
+            if table.procedures[index].as_ref().is_some_and(|entry| entry.queue_fd == fd) {
+                let entry = table.procedures[index].take().unwrap();
+                table.release_frame_resources(entry.resource_icon, entry.resource_accelerator);
+            }
         }
     });
     close(fd)
@@ -1958,7 +1972,27 @@ fn focus_notifications(thread: &mut Thread<'_>, hwnd: u32, other: usize, gaining
 pub(super) extern "C" fn def_window_proc(
     thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize,
 ) -> usize {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_CLOSE, WM_QUERYWINDOWPARAMS, WM_QUIT,
+        WM_SYSCOMMAND, WM_TRANSLATEACCEL, WVR_ALIGNBOTTOM, WVR_ALIGNLEFT};
     match id {
+        WM_CALCVALIDRECTS if thread.window_proc(hwnd).is_some() || is_window(thread, 0, hwnd) != 0 => {
+            return (WVR_ALIGNLEFT | WVR_ALIGNBOTTOM) as usize;
+        }
+        WM_QUERYWINDOWPARAMS if first != 0 && (thread.window_proc(hwnd).is_some() || is_window(thread, 0, hwnd) != 0) => {
+            let parameters = unsafe { &mut *(first as *mut WindowParams) };
+            parameters.text_length = 0;
+            parameters.presentation_bytes = 0;
+            parameters.control_bytes = 0;
+        }
+        WM_CLOSE if hwnd != 0 => {
+            super::post_window(thread, hwnd, WM_QUIT as u16, 0, 0);
+        }
+        WM_SYSCOMMAND | WM_TRANSLATEACCEL => {
+            let parent = session_window(query_window(thread, hwnd, QW_PARENT, 0));
+            if parent > HWND_OBJECT {
+                return super::send_window(thread, parent, id as u16, first, second);
+            }
+        }
         wire::WM_HITTEST if is_window_enabled(thread, hwnd) == 0 => return wire::HT_ERROR as usize,
         dcpu32_win_user::pmwin::WM_CONTROLPOINTER => return second,
         id if id == u32::from(wire::WM_MOUSEMOVE) => {

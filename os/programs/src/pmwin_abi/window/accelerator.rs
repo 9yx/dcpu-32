@@ -9,7 +9,11 @@ use super::{queue_descriptor, read_resource_module, WINDOWS};
 pub(in crate::pmwin_abi) extern "C" fn load(thread: &Thread<'_>, anchor: u32, fd: i32, id: u16) -> u32 {
     if !thread.valid_anchor(anchor) { return 0; }
     let Some(file) = read_resource_module(fd) else { return 0; };
-    AccelTable::from_module(&file, id).map_or(0, |table| insert(table.bytes()))
+    load_resource(&file, id)
+}
+
+pub(super) fn load_resource(file: &[u8], id: u16) -> u32 {
+    AccelTable::from_module(file, id).map_or(0, |table| insert(table.bytes()))
 }
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(

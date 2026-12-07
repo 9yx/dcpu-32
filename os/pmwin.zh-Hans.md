@@ -84,7 +84,7 @@ WinSetFocus 更改桌面内的焦点，并同步发送 WM_FOCUSCHANGE。焦点�
 
 WinFocusChange 使用同一个焦点事务，并将标志放在 WM_FOCUSCHANGE 第二个参数的高字中。各标志可独立抑制焦点、选择和激活通知，也可禁止把框架移到最前方。保留原活动框架时，焦点仍可转移到指定窗口。
 
-WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。首次激活时，FID_CLIENT 或框架本身获得焦点。WinQueryActiveWindow 可以锁定活动框架。标准框架和 WinDefWindowProc 处理 WM_FOCUSCHANGE 并发送 WM_ACTIVATE、WM_SETSELECTION 和 WM_SETFOCUS。WinDefWindowProc 还会验证 WM_PAINT 的更新区域。其余默认消息仍待实现。图形服务根据焦点、可见性、启用状态和模态窗口传递硬件按键。
+WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。首次激活时，FID_CLIENT 或框架本身获得焦点。WinQueryActiveWindow 可以锁定活动框架。标准框架和 WinDefWindowProc 处理 WM_FOCUSCHANGE 并发送 WM_ACTIVATE、WM_SETSELECTION 和 WM_SETFOCUS。WinDefWindowProc 还会验证 WM_PAINT 的更新区域。WinDefWindowProc 在 WM_CALCVALIDRECTS 时将保留的像素向左侧和底部对齐，在 WM_QUERYWINDOWPARAMS 时清零各长度，将系统命令和快捷键转换转发给父窗口，并在 WM_CLOSE 时投递 WM_QUIT。图形服务根据焦点、可见性、启用状态和模态窗口传递硬件按键。
 
 活动框架属于使用自身 HAB 发起调用的线程时，WinIsThreadActive 返回真。状态通过图形 9P 服务查询，且不会锁定窗口。
 
@@ -146,7 +146,7 @@ WinFrameWndProc 提供 WC_FRAME 使用的同一个窗口过程。增删边框控
 
 在原生边框布局中，WM_QUERYFRAMECTLCOUNT 返回标准控件所需的数组容量，WM_FORMATFRAME 写入实际的 SWP 记录，客户窗口排在最后。客户窗口过程可以提供自定义布局。调整窗口大小及处理 WM_UPDATEFRAME 时，返回的位置通过单个 9P 批次应用。输出数组和输入矩形只在本地窗口过程调用中传递。
 
-WinCreateFrameControls 使用原生 FrameCreateData（FRAMECDATA），为当前线程中的窗口创建标准子窗口。子窗口的初始大小为零，重复调用会创建更多子窗口。创建 WC_FRAME 时，WinCreateWindow 接受相同的结构，控制数据指针为空时会创建标题栏、系统菜单、最小化与最大化按钮区以及可调整大小的边框。菜单、图标和快捷键资源的加载以及控件交互仍待实现。
+WinCreateFrameControls 使用原生 FrameCreateData（FRAMECDATA），为当前线程中的窗口创建标准子窗口。子窗口的初始大小为零，重复调用会创建更多子窗口。创建 WC_FRAME 时，WinCreateWindow 接受相同的结构，控制数据指针为空时会创建标题栏、系统菜单、最小化与最大化按钮区以及可调整大小的边框。FCF_MENU 加载菜单资源。FCF_ICON 和 FCF_ACCELTABLE 使用同一 POSIX 描述符和资源标识符加载图标与快捷键表。框架窗口拥有它加载的图标和快捷键表。缺少这些可选资源时，框架仍可使用。
 
 WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读。通过 QWL_HMQ 重新分配队列仍未确定。
 

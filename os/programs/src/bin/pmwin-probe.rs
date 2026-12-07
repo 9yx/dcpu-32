@@ -3988,6 +3988,8 @@ fn check_standard_window(
     check_flash_window(entry, api, thread, hab, frame, title)?;
     check_frame_max_position(entry, thread, frame, client)?;
     check_frame_state_changes(entry, thread, hab, frame)?;
+    check_standard_frame_resources(entry, thread)?;
+    check_default_window_messages(entry, thread, frame)?;
     check_saved_frame_positions(entry, thread, hab)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
     check_titlebar(entry, api, thread, hab, frame, title)?;
@@ -5648,6 +5650,126 @@ fn check_text_resources(
     let removed = unlink(path);
     result?;
     if closed.is_err() || removed.is_err() { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_standard_frame_resources(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::{CreateStdWindow, FrameCreateData, PointerImage, WM_QUERYICON};
+
+    const FLAGS: u32 = 0xc000;
+    const ID: u16 = 7;
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(141, b"WINCREATEFRAMECONTROLS")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let query: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(107, b"WINQUERYACCELTABLE")?) };
+    let info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32 =
+        unsafe { core::mem::transmute(entry(90, b"WINQUERYPOINTERINFO")?) };
+    let copy: unsafe extern "C" fn(u32, *mut u8, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(108, b"WINCOPYACCELTABLE")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+
+    let table = [1, 0, 0xb5, 1, 0x12, 0, 0x21, 0, 0, 5];
+    let mut module = [0; 218];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 2;
+    module[64 + 34] = 64;
+    module[64 + 36] = 80;
+    module[64 + 38] = 88;
+    module[64 + 50] = 4;
+    module[64 + 52] = 2;
+    module[64 + 54] = 1;
+    module[128..132].copy_from_slice(&[10, 0, 36, 0]);
+    module[136..140].copy_from_slice(&[13, 0, 10, 0]);
+    module[144..152].copy_from_slice(&[1, 0, ID as u8, 0, 8, 0, ID as u8, 0]);
+    let icon = &mut module[160..196];
+    icon[..2].copy_from_slice(b"IC");
+    icon[2] = 36;
+    icon[6..10].copy_from_slice(&[2, 0, 1, 0]);
+    icon[10] = 28;
+    icon[14..22].copy_from_slice(&[4, 0, 2, 0, 1, 0, 1, 0]);
+    icon[25..28].fill(255);
+    icon[28] = 0x80;
+    module[208..].copy_from_slice(&table);
+
+    let path = b"/tmp/pmwin-frame-assets.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let spec = CreateStdWindow {
+            parent: HWND_DESKTOP, style: 0, flags: &FLAGS, client_class: core::ptr::null(),
+            title: core::ptr::null(), client_style: 0, module: fd as u32, id: ID, client: core::ptr::null_mut(),
+        };
+        let empty = unsafe { create(thread, &CreateStdWindow { id: ID + 1, ..spec }) };
+        let frame = unsafe { create(thread, &spec) };
+        let anchor = thread.anchor();
+        if empty == 0 || frame == 0 || send(thread, empty, WM_QUERYICON as u16, 0, 0) != 0
+            || query(thread, anchor, empty) != 0 || destroy(thread, empty) != 1
+        { return Err(line!()); }
+
+        let icon = send(thread, frame, WM_QUERYICON as u16, 0, 0) as u32;
+        let accel = query(thread, anchor, frame);
+        let mut info_buffer = PointerImage::default();
+        let mut copied = [0; 10];
+        if info(icon, Some(&mut info_buffer)) != 1 || unsafe { copy(accel, copied.as_mut_ptr(), 10) } != 10
+            || copied != table || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        { return Err(line!()); }
+
+        let replace = FrameCreateData {
+            size: core::mem::size_of::<FrameCreateData>() as u16, flags: FLAGS, module: 0, resource_id: ID,
+        };
+        if unsafe { controls(thread, frame, &replace, core::ptr::null(), fd as u32) } != 1 {
+            return Err(line!());
+        }
+        let new_icon = send(thread, frame, WM_QUERYICON as u16, 0, 0) as u32;
+        let new_accel = query(thread, anchor, frame);
+        if new_icon == icon || new_accel == accel || info(icon, Some(&mut info_buffer)) != 0
+            || unsafe { copy(accel, core::ptr::null_mut(), 0) } != 0
+            || info(new_icon, Some(&mut info_buffer)) != 1 || unsafe { copy(new_accel, core::ptr::null_mut(), 0) } != 10
+            || destroy(thread, frame) != 1 || info(new_icon, Some(&mut info_buffer)) != 0
+            || unsafe { copy(new_accel, core::ptr::null_mut(), 0) } != 0
+        { return Err(line!()); }
+        Ok(())
+    })();
+    let closed = close(fd).map_err(|_| line!());
+    let removed = unlink(path).map_err(|_| line!());
+    result.and(closed).and(removed)
+}
+
+#[inline(never)]
+fn check_default_window_messages(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, frame: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_CALCVALIDRECTS, WM_CLOSE, WM_QUERYWINDOWPARAMS, WM_QUIT};
+    let default: WindowProc = unsafe { core::mem::transmute(entry(178, b"WINDEFWINDOWPROC")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let mut buffer = [0x69; 4];
+    let mut parameters = WindowParams {
+        status: 0xffff, text_length: 12, text: buffer.as_mut_ptr(), presentation_bytes: 20,
+        presentation: core::ptr::null_mut(), control_bytes: 17, control: core::ptr::null_mut(),
+    };
+    let data = core::ptr::from_mut(&mut parameters) as usize;
+    if default(thread, frame, WM_CALCVALIDRECTS, 0, 0) != 9
+        || default(thread, 0, WM_CALCVALIDRECTS, 0, 0) != 0
+        || default(thread, frame, WM_QUERYWINDOWPARAMS, data, 0) != 0
+        || (parameters.text_length, parameters.presentation_bytes, parameters.control_bytes) != (0, 0, 0)
+        || parameters.status != 0xffff || buffer != [0x69; 4]
+        || default(thread, frame, WM_CLOSE, 0, 0) != 0
+    { return Err(line!()); }
+
+    let mut message = Message::default();
+    let anchor = thread.anchor();
+    if peek(thread, anchor, Some(&mut message), frame, WM_QUIT as u16, WM_QUIT as u16, PM_REMOVE) != 1
+        || (message.id, message.window) != (WM_QUIT, frame)
+    { return Err(line!()); }
     Ok(())
 }
 

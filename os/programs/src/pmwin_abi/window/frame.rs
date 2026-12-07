@@ -34,6 +34,8 @@ const FCF_HORZSCROLL: u32 = 0x0080;
 const FCF_DLGBORDER: u32 = 0x0100;
 const FCF_BORDER: u32 = 0x0200;
 const FCF_NOBYTEALIGN: u32 = 0x1000;
+const FCF_ICON: u32 = 0x4000;
+const FCF_ACCELTABLE: u32 = 0x8000;
 const FCF_STANDARD: u32 = 0xcc3f;
 const DEFAULT_FRAME_CONTROLS: u32 = FCF_TITLEBAR | FCF_SYSMENU | FCF_SIZEBORDER | FCF_MINMAX;
 
@@ -626,6 +628,42 @@ fn set_frame_flags(thread: &Thread<'_>, hwnd: u32, flags: u32) -> bool {
     query_window_data(thread, hwnd, FRAME_FLAGS_OFFSET, 4) == Some(value)
 }
 
+fn attach_frame_resources(thread: &mut Thread<'_>, hwnd: u32, flags: u32, resources: (u32, u16)) {
+    if flags & (FCF_ICON | FCF_ACCELTABLE) == 0 || resources.0 == 0 { return; }
+    let Ok(fd) = i32::try_from(resources.0) else { return; };
+    let Some(file) = super::read_resource_module(fd) else { return; };
+    let mut icon = 0;
+    let mut accelerator = 0;
+    if flags & FCF_ICON != 0 {
+        icon = super::pointer::load_resource(HWND_DESKTOP, &file, resources.1);
+        if icon != 0 && procedure(thread, hwnd, WM_SETICON, icon as usize, 0) == 0 {
+            super::pointer::destroy(icon);
+            icon = 0;
+        }
+    }
+    if flags & FCF_ACCELTABLE != 0 {
+        accelerator = super::accelerator::load_resource(&file, resources.1);
+    }
+    let stored = super::WINDOWS.with_table(|table| {
+        let Some(window) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd) else {
+            return false;
+        };
+        let old_icon = if icon != 0 { core::mem::replace(&mut window.resource_icon, icon) } else { 0 };
+        let old_accelerator = if accelerator != 0 {
+            window.accelerator = accelerator;
+            core::mem::replace(&mut window.resource_accelerator, accelerator)
+        } else {
+            0
+        };
+        table.release_frame_resources(old_icon, old_accelerator);
+        true
+    }).unwrap_or(false);
+    if !stored {
+        if icon != 0 { super::pointer::destroy(icon); }
+        if accelerator != 0 { super::accelerator::destroy(accelerator); }
+    }
+}
+
 fn discard_controls(thread: &mut Thread<'_>, handles: &[u32]) {
     for &child in handles.iter().filter(|&&child| child != 0) {
         destroy_window(thread, child);
@@ -701,9 +739,12 @@ fn create_frame_window(
     let hidden = CreateWindow { style: create.style & !WS_VISIBLE, ..*create };
     let hwnd = create_named_window(thread, queue, &hidden, CLASS_NAME, CLASS, None);
     if hwnd == 0 { return 0; }
-    if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title, resources).is_none()
-        || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1)
-    {
+    if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title, resources).is_none() {
+        destroy_window(thread, hwnd);
+        return 0;
+    }
+    attach_frame_resources(thread, hwnd, flags, resources);
+    if create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1 {
         destroy_window(thread, hwnd);
         return 0;
     }
@@ -729,6 +770,7 @@ pub(crate) unsafe extern "C" fn create_frame_controls(
             discard_controls(thread, &controls);
             return 0;
         }
+        attach_frame_resources(thread, hwnd, flags, (module, data.resource_id));
     }
     1
 }

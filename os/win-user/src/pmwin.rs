@@ -96,6 +96,7 @@ pub const BMSG_SEND: u16 = 1;
 pub const BMSG_POSTQUEUE: u16 = 2;
 pub const BMSG_DESCENDANTS: u16 = 4;
 pub const BMSG_FRAMEONLY: u16 = 8;
+pub const WM_CLOSE: u32 = 0x0029;
 pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
