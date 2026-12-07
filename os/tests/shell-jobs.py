@@ -428,6 +428,39 @@ def vi_locale_words(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_previous_input(master):
+    os.write(master, b": vi-stale\n\n")
+    receive(master, lambda data: data.count(b"\r\n$ ") == 2 and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' vi-empty\x1b_\n")
+    empty = receive(master, lambda data: b"\r\nvi-empty\r\n" in data and data.endswith(b"$ "))
+    assert b"\x07" in empty, empty
+
+    os.write(master, b"set -o nolog\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"vi_hidden() { :; }\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"printf '%s\\n' \"\x1b1_\"\n")
+    receive(master, lambda data: b"\r\n vi_hidden()\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"set +o nolog\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+    os.write(master, b"if :; then\n")
+    receive(master, lambda data: data.endswith(b"\r\n> "))
+    os.write(master, b"printf '%s\\n'\x1b_\n")
+    receive(master, lambda data: data.endswith(b"\r\n> "))
+    os.write(master, b"fi\n")
+    receive(master, lambda data: b"\r\nthen\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"HISTSIZE=0 sh -i -o vi\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b": vi-no-history\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"printf '%s\\n'\x1b_\n")
+    receive(master, lambda data: b"\r\nvi-no-history\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"exit 0\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -467,6 +500,7 @@ def vi_editing(master):
     vi_external_editor(master)
     vi_alias_macros(master)
     vi_locale_words(master)
+    vi_previous_input(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

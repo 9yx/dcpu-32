@@ -645,6 +645,7 @@ impl Shell<'_> {
     #[inline(never)]
     fn read_input(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool, pass: InputPass) -> Flow {
         let mut command_line = Vec::new();
+        let mut previous_input = Vec::new();
         let mut executed = false;
         'command: loop {
             if !self.noexec {
@@ -660,6 +661,7 @@ impl Shell<'_> {
             command_line.clear();
             let mut continuing = false;
             loop {
+                let input_start = command_line.len();
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
                 let mut edited = None;
@@ -667,7 +669,7 @@ impl Shell<'_> {
                     let (name, default) = if continuing { (b"PS2", b"> ") } else { (b"PS1", b"$ ") };
                     if self.vi_mode {
                         if let CommandInput::Descriptor(fd) = input {
-                            edited = self.vi_line(fd, name, default);
+                            edited = self.vi_line(fd, name, default, &previous_input);
                         }
                     }
                     if edited.is_none() {
@@ -678,6 +680,7 @@ impl Shell<'_> {
                 let eof = loop {
                     let byte = match edited.take() {
                         Some(Ok(Some(vi::EditedLine::External(mut line)))) => {
+                            remember_input_line(&mut previous_input, &line);
                             if !line.ends_with(b"\n") {
                                 if line.try_reserve(1).is_err() {
                                     let flow = self.eval_limit(interactive);
@@ -762,6 +765,10 @@ impl Shell<'_> {
                         return Flow::NextLine;
                     }
                     continue 'command;
+                }
+                if prompt && (!eof || command_line.len() > input_start || overflow) {
+                    let line = if overflow { b"".as_slice() } else { &command_line[input_start..] };
+                    remember_input_line(&mut previous_input, line);
                 }
                 let validate = self.noexec;
                 let aliases_expanded = matches!(&input, CommandInput::Bytes { aliases_expanded: true, .. });
@@ -2012,6 +2019,13 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
                 let _ = close(fd);
             }
         }
+    }
+}
+
+fn remember_input_line(previous: &mut Vec<u8>, line: &[u8]) {
+    previous.clear();
+    if !line.contains(&0) && previous.try_reserve(line.len()).is_ok() {
+        previous.extend_from_slice(line);
     }
 }
 

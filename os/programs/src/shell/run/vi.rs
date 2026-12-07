@@ -178,15 +178,15 @@ impl Key {
 }
 
 impl Shell<'_> {
-    pub(super) fn vi_line(&mut self, fd: i32, name: &[u8], default: &[u8]) -> Option<Result<Option<EditedLine>, u32>> {
+    pub(super) fn vi_line(&mut self, fd: i32, name: &[u8], default: &[u8], previous: &[u8]) -> Option<Result<Option<EditedLine>, u32>> {
         if !isatty(2).unwrap_or(false) {
             return None;
         }
         let original = tcgetattr(fd).ok()?;
-        Some(self.read_vi_line(fd, original, name, default))
+        Some(self.read_vi_line(fd, original, name, default, previous))
     }
 
-    fn read_vi_line(&mut self, fd: i32, original: Termios, name: &[u8], default: &[u8]) -> Result<Option<EditedLine>, u32> {
+    fn read_vi_line(&mut self, fd: i32, original: Termios, name: &[u8], default: &[u8], previous: &[u8]) -> Result<Option<EditedLine>, u32> {
         let mut prompt = Vec::new();
         let mut reserve = Ok(());
         self.with_prompt(name, default, None, |value| {
@@ -205,14 +205,14 @@ impl Shell<'_> {
             let tail = prompt.rsplit(|&byte| byte == b'\n').next().unwrap_or(&[]);
             let mut screen = Screen { prompt: tail, start: 0 };
             let line = Line::new(case, &mut saved);
-            self.edit_vi_line(&modes, &mut screen, line)
+            self.edit_vi_line(&modes, &mut screen, line, previous)
         })();
         self.vi_saved = saved;
         modes.restore()?;
         result
     }
 
-    fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>) -> Result<Option<EditedLine>, u32> {
+    fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>, previous: &[u8]) -> Result<Option<EditedLine>, u32> {
         let history_end = self.history.len();
         let mut history_at = history_end;
         let mut draft = Vec::new();
@@ -223,7 +223,6 @@ impl Shell<'_> {
                 line.accept()?;
                 return Ok((!line.text.is_empty()).then_some(EditedLine::Input(line.text)));
             };
-            let previous = history_end.checked_sub(1).and_then(|index| self.history.command(index)).unwrap_or_default();
             let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted), previous)? {
                 Input::Edit(action) => action,
                 Input::Eof => return Ok(None),
