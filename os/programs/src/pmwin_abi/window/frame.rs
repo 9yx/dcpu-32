@@ -17,7 +17,7 @@ use super::{
     show_window, store_title, validate_rect, window_from_id, with_title, WS_VISIBLE,
 };
 
-mod owner;
+pub(super) mod owner;
 
 pub(super) const CLASS_NAME: &[u8] = b"#1";
 pub(super) const CLASS: ClassInfo = ClassInfo {

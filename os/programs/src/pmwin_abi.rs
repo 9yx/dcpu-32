@@ -1005,6 +1005,10 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
         window::receive_calc_frame_rect(thread, hwnd, queue, token, first);
         return;
     }
+    if id == wire::PM_WINDOW_POSITIONS {
+        window::receive_window_positions(thread, hwnd, queue, token, first);
+        return;
+    }
     let result = match id {
         message if hwnd == 0 && matches!(message & !u32::from(u16::MAX),
             wire::SEND_QUEUE_PROC | wire::SEND_DEFAULT_QUEUE_PROC) =>

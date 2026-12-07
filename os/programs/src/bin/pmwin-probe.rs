@@ -5937,6 +5937,45 @@ fn check_main_window_order(
     Ok(())
 }
 
+struct OwnedFrameReceiver {
+    initialize: Initialize,
+    create_queue: CreateQueue,
+    destroy_queue: DestroyQueue,
+    get: GetMsg,
+    query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
+    rebind: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32,
+    report: i32,
+    window: u32,
+    source: u32,
+}
+
+const FRAME_MOVE_COMPLETE: u16 = 0x1702;
+
+unsafe extern "C" fn receive_owned_frame(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let probe = unsafe { Box::from_raw(argument.cast::<OwnedFrameReceiver>()) };
+    let result = (|| {
+        let mut thread = Thread::new(&mut []);
+        let hab = (probe.initialize)(&mut thread, 0);
+        let queue = (probe.create_queue)(&mut thread, hab, 3);
+        write_all(probe.report, &queue.to_le_bytes()).map_err(|_| line!())?;
+        if queue == 0 { return Err(line!()); }
+        let mut message = Message::default();
+        if (probe.get)(&mut thread, hab, Some(&mut message), 0, FRAME_MOVE_COMPLETE, FRAME_MOVE_COMPLETE) != 1 {
+            return Err(line!());
+        }
+        let mut position = WindowPos::default();
+        let correct = (probe.query)(&thread, probe.window, Some(&mut position)) == 1
+            && (position.x, position.y) == (187, 126);
+        if (probe.rebind)(&thread, probe.window, dcpu32_win_user::pmwin::QWL_HMQ, probe.source) != 1
+            || (probe.destroy_queue)(&mut thread, queue) != 1 || !correct
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    core::ptr::without_provenance_mut(result.err().unwrap_or(0) as usize)
+}
+
 #[inline(never)]
 fn check_owned_frame_placement(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
@@ -5948,6 +5987,8 @@ fn check_owned_frame_placement(
 
     static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
     static MOVE_NOTICE: AtomicU32 = AtomicU32::new(0);
+    static REMOTE_NOTICE: AtomicU32 = AtomicU32::new(0);
+    static REMOTE_COMMIT: AtomicU32 = AtomicU32::new(0);
     extern "C" fn owned_frame(
         thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
     ) -> usize {
@@ -5958,7 +5999,14 @@ fn check_owned_frame_placement(
             let owner = unsafe { &*(second as *const WindowPos) };
             if position.window == hwnd && owner.flags & SWP_MOVE != 0 && position.flags & SWP_MOVE != 0 {
                 MOVE_NOTICE.fetch_add(1, Relaxed);
+                if thread.in_send_message() { REMOTE_NOTICE.store(dcpu32_user::pthread::thread_self(), Relaxed); }
                 position.x += 5;
+            }
+        }
+        if message == dcpu32_win_user::pmwin::WM_WINDOWPOSCHANGED && thread.in_send_message() {
+            let positions = unsafe { &*(first as *const [WindowPos; 2]) };
+            if positions[0].window == hwnd && positions[0].x - positions[1].x == 15 {
+                REMOTE_COMMIT.store(dcpu32_user::pthread::thread_self(), Relaxed);
             }
         }
         result
@@ -6040,6 +6088,42 @@ fn check_owned_frame_placement(
     if activate(thread, HWND_DESKTOP, first) != 1
         || send(thread, second, WM_BUTTON1DOWN as u16, 0x0007_0003, 0) != 0
         || active(thread, HWND_DESKTOP, 0) != second
+    { return Err(line!()); }
+    let rebind: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(30, b"WINSETWINDOWULONG")?) };
+    let queue_of: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let (report, reports) = dcpu32_user::pipe().map_err(|_| line!())?;
+    let probe = Box::new(OwnedFrameReceiver {
+        initialize: unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) },
+        create_queue: unsafe { core::mem::transmute(entry(58, b"WINCREATEMSGQUEUE")?) },
+        destroy_queue: unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) },
+        get: unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) },
+        query, rebind, report: reports, window: second,
+        source: queue_of(thread, second, dcpu32_win_user::pmwin::QWL_HMQ),
+    });
+    let mut worker = 0;
+    let context = Box::into_raw(probe);
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut worker, core::ptr::null(), receive_owned_frame, context.cast()) } != 0 {
+        drop(unsafe { Box::from_raw(context) });
+        return Err(line!());
+    }
+    let mut bytes = [0; 4];
+    if dcpu32_user::read(report, &mut bytes) != Ok(4) { return Err(line!()); }
+    let target = u32::from_le_bytes(bytes);
+    if target == 0 || rebind(thread, second, dcpu32_win_user::pmwin::QWL_HMQ, target) != 1 { return Err(line!()); }
+    let moved = set(thread, &WindowPos { flags: SWP_MOVE, x: 42, y: 52, ..change });
+    if post(thread, second, FRAME_MOVE_COMPLETE, 0, 0) != 1 { return Err(line!()); }
+    match dcpu32_user::pthread::thread_join(worker) {
+        Ok(0) => (),
+        Ok(check) => return Err(check),
+        Err(_) => return Err(line!()),
+    }
+    for fd in [report, reports] { dcpu32_user::close(fd).map_err(|_| line!())?; }
+    if moved != 1 || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
+        || location(thread, third) != Some((288, 183))
     { return Err(line!()); }
     for frame in frames.into_iter().rev() {
         if destroy(thread, frame) != 1 { return Err(line!()); }

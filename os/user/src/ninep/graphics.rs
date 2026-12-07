@@ -1748,6 +1748,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 return Ok(bytes.len());
             }
         }
+        if let Ok(record) = <&[u8; pm_queue::WINDOW_POS_REPLY_BYTES]>::try_from(bytes) {
+            let (header, position) = record.split_first_chunk::<12>().unwrap();
+            let [token, operation, result] = header.as_chunks::<4>().0 else { unreachable!() };
+            if u32::from_le_bytes(*operation) == pm_queue::REPLY_WINDOW_POSITION {
+                self.pm_queues.owner_for_window_request(queue)?;
+                self.calls.reply_pm_payload(queue, u32::from_le_bytes(*token), pm_queue::PM_WINDOW_POSITIONS,
+                    i32::from_le_bytes(*result), position)?;
+                return Ok(record.len());
+            }
+        }
         if let Ok(record) = <&[u8; pm_queue::CREATE_CURSOR_BYTES]>::try_from(bytes) {
             let [op, window, x, y, w, h, flags, clipped, l, b, r, t] = record.as_chunks::<4>().0 else { unreachable!() };
             if u32::from_le_bytes(*op) == pm_queue::CREATE_CURSOR {
@@ -1879,7 +1889,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.windows.pm_visibility_change(queue)?;
             let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
             let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
-            self.windows.position_pm_batch_with_icons(queue, records.iter().map(Self::decode_pm_placement), screen, icon)?;
+            self.windows.position_pm_batch_with_icons(queue, records.iter().map(Self::decode_pm_placement), screen, icon, None)?;
             self.redraw_child_layers(false);
             return Ok(bytes.len());
         }
@@ -1907,8 +1917,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
                 let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
                 let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
+                let process = if upload.version == pm_queue::OWNED_POSITION_BATCH_VERSION {
+                    Some(self.pm_queues.owner_for_window_request(queue)?)
+                } else {
+                    None
+                };
                 self.windows.position_pm_batch_with_icons(
-                    queue, upload.records().map(|record| Self::decode_pm_placement(&record)), screen, icon,
+                    queue, upload.records.records().map(|record| Self::decode_pm_placement(&record)), screen, icon, process,
                 )?;
                 self.redraw_child_layers(false);
             }
@@ -2101,8 +2116,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
                     let [count, version] = range.as_chunks::<2>().0 else { unreachable!() };
                     let version = u16::from_le_bytes(*version);
-                    if version > 1 { return Err(EINVAL); }
-                    self.pm_queues.begin_position_batch(queue, u16::from_le_bytes(*count), version == 0,
+                    if version > pm_queue::OWNED_POSITION_BATCH_VERSION { return Err(EINVAL); }
+                    self.pm_queues.begin_position_batch(queue, u16::from_le_bytes(*count), version,
                         self.pm_data_allocate.ok_or(ENOSPC)?)?;
                     return Ok(record.len());
                 }
@@ -2433,6 +2448,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     pm_queue::READ_FRAME_RECT if window == 0 => {
                         let rect = self.calls.pm_rect(queue, u32::from_le_bytes(range), pm_queue::PM_CALC_FRAME_RECT)?;
                         self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::FrameRectangle(rect));
+                        return Ok(record.len());
+                    }
+                    pm_queue::READ_WINDOW_POSITIONS if window == 0 => {
+                        let data = self.calls.pm_payload(queue, argument, pm_queue::PM_WINDOW_POSITIONS)?;
+                        self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::WindowPositions(data));
                         return Ok(record.len());
                     }
                     pm_queue::QUERY_QUEUE_STATUS if window == 1 && range == [0; 4] => {
@@ -4064,6 +4084,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             output[..rect.len()].copy_from_slice(&rect);
                             Ok(rect.len())
                         }
+                        pm_queue::WindowReply::WindowPositions(data) => {
+                            output[..data.len()].copy_from_slice(&data);
+                            Ok(data.len())
+                        }
                         pm_queue::WindowReply::DestroyScope(root) | pm_queue::WindowReply::UpdateScope(root) => {
                             let windows = if matches!(request, pm_queue::WindowReply::DestroyScope(pm_queue::WHOLE_QUEUE_SCOPE)) {
                                 self.windows.pm_queue_scope(handle)
@@ -4518,6 +4542,24 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                         self.calls.initiate_pm_rect(slot, source, target, SessionMessage {
                             process, window, id: pm_queue::PM_CALC_FRAME_RECT, wparam: client, lparam: 0,
                         }, rect.try_into().unwrap())?;
+                        return Ok(bytes.len());
+                    }
+                }
+                if let Ok(request) = <&[u8; pm_queue::WINDOW_POS_REQUEST_BYTES]>::try_from(bytes) {
+                    let (header, data) = request.split_first_chunk::<20>().unwrap();
+                    let [source, operation, window, message, root] = header.as_chunks::<4>().0 else { unreachable!() };
+                    if u32::from_le_bytes(*operation) == pm_queue::SEND_WINDOW_POSITIONS {
+                        let [source, window, message, root] = [*source, *window, *message, *root].map(u32::from_le_bytes);
+                        if offset != 0 || !matches!(message, 8 | 9 | 0x51 | 0x52) { return Err(EINVAL); }
+                        let (process, target) = self.resolve_pm_target(slot, source, window)?;
+                        if self.windows.pm_queue(root) != Some(source) || self.calls.sender(slot)?.0 != process
+                            || !self.windows.pm_owned_by(window, root)
+                        {
+                            return Err(EPERM);
+                        }
+                        self.calls.initiate_pm_payload(slot, source, target, SessionMessage {
+                            process, window, id: pm_queue::PM_WINDOW_POSITIONS, wparam: message, lparam: 0,
+                        }, data)?;
                         return Ok(bytes.len());
                     }
                 }
@@ -7149,6 +7191,62 @@ mod tests {
         assert_eq!(export.read(caller, 0, &mut result), Ok(result.len()));
         assert_eq!(result[..pm_queue::SEND_RESULT_BYTES], [0; pm_queue::SEND_RESULT_BYTES]);
         assert_eq!(result[pm_queue::SEND_RESULT_BYTES..], [36; pm_queue::FRAME_RECT_BYTES]);
+    }
+
+    #[test]
+    fn pm_owned_position_callback_pins_the_destination_and_uses_a_typed_reply() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut bind = |process, thread| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(thread, 8)).unwrap();
+            let mut handle = [0; 4];
+            export.read(fd, 0, &mut handle).unwrap();
+            (fd, u32::from_le_bytes(handle))
+        };
+        let (source, queue) = bind(40, 3);
+        let (receiver, destination) = bind(40, 5);
+        let (foreign, _) = bind(50, 7);
+        let root = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        let target = export.windows.reserve_pm_configured(40, queue, PmWindowSpec {
+            parent: 1, owner: root, ..PmWindowSpec::default()
+        }).unwrap();
+        export.windows.rebind_pm_window(40, target, destination).unwrap();
+        let caller = export.open_io(GraphicsNode::PmSend, O_RDWR, 40).unwrap();
+        let mut request = [0; pm_queue::WINDOW_POS_REQUEST_BYTES];
+        request[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::SEND_WINDOW_POSITIONS, target, queue));
+        request[12..16].copy_from_slice(&0x52u32.to_le_bytes());
+        request[16..20].copy_from_slice(&root.to_le_bytes());
+        request[20..].fill(42);
+        assert_eq!(export.write(caller, 0, &request), Ok(request.len()));
+        export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        let mut sent = [0; pm_queue::SEND_BYTES];
+        export.read(receiver, 0, &mut sent).unwrap();
+        let message = SessionMessage::from_bytes(sent);
+        assert_eq!((message.window, message.id, message.wparam), (target, pm_queue::PM_WINDOW_POSITIONS, 0x52));
+        let rebind = pm_queue::window_request_with_value((-4i16) as u16, 4, pm_queue::SET_WINDOW_DATA, target, queue);
+        assert_eq!(export.write(source, 0, &rebind), Err(EBUSY));
+        let take = pm_queue::window_relation(pm_queue::READ_WINDOW_POSITIONS, 0, message.process);
+        assert_eq!(export.write(foreign, 0, &take), Err(EPERM));
+        assert_eq!(export.write(receiver, 0, &take), Ok(take.len()));
+        let mut data = [0; pm_queue::WINDOW_POS_PAIR_BYTES];
+        assert_eq!(export.read(receiver, 0, &mut data), Ok(data.len()));
+        assert_eq!(data, [42; pm_queue::WINDOW_POS_PAIR_BYTES]);
+        let mut reply = [0; pm_queue::WINDOW_POS_REPLY_BYTES];
+        reply[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::REPLY_WINDOW_POSITION, 0, message.process));
+        reply[12..].fill(31);
+        assert_eq!(export.write(foreign, 0, &reply), Err(EPERM));
+        assert_eq!(export.write(receiver, 0, &reply), Ok(reply.len()));
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES + pm_queue::WINDOW_POS_BYTES];
+        assert_eq!(export.read(caller, 0, &mut result), Ok(result.len()));
+        assert_eq!(result[pm_queue::SEND_RESULT_BYTES..], [31; pm_queue::WINDOW_POS_BYTES]);
+        assert_eq!(export.write(source, 0, &rebind), Ok(rebind.len()));
     }
 
     #[test]

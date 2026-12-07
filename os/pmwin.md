@@ -48,7 +48,7 @@ FSRSemEnter and FSRSemLeave use a caller-owned FsrSemaphore with recursive PID a
 
 WinSaveWindowPos stages a window-position array during WM_ADJUSTFRAMEPOS. A frame procedure receives a temporary handle and may submit one nonempty array. WinSetWindowPos and WinSetMultWindowPos apply the frame and saved sibling positions in the same 9P batch.
 
-The standard frame sends WM_OWNERPOSCHANGE to its ownership hierarchy in the same message queue and under the same structural parent. The callback receives the owned window’s current position and the root frame’s proposed placement. Standard owned frames follow the root frame’s top-left displacement unless they have the no-move-with-owner style. They follow show, hide and frame-state transitions. WM_QUERYFRAMEINFO reports these policies and whether the frame can be activated. A primary-button press on the frame itself activates it.
+The standard frame sends WM_OWNERPOSCHANGE to its ownership hierarchy in the same process and under the same structural parent. Across queues, 9P carries the position records to the destination thread and returns the modified position to the sender. The callback receives the owned window’s current position and the root frame’s proposed placement. Standard owned frames follow the root frame’s top-left displacement unless they have the no-move-with-owner style. They follow show, hide and frame-state transitions. WM_QUERYFRAMEINFO reports these policies and whether the frame can be activated. A primary-button press on the frame itself activates it.
 
 In build 4.99, WinTerminateSystem returns success directly and WinProfControl returns without acting on its argument.
 

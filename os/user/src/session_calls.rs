@@ -393,24 +393,45 @@ impl<'a> SessionCalls<'a> {
     pub(crate) fn initiate_pm_rect(
         &mut self, slot: u8, source: u32, target: u32, message: SessionMessage, rect: [u8; USER_WINDOW_RECT_BYTES],
     ) -> Result<(), u32> {
+        self.initiate_pm_payload(slot, source, target, message, &rect)
+    }
+
+    pub(crate) fn initiate_pm_payload(
+        &mut self, slot: u8, source: u32, target: u32, message: SessionMessage, payload: &[u8],
+    ) -> Result<(), u32> {
+        if payload.len() > USER_WINDOW_TEXT_BYTES { return Err(EINVAL); }
         self.initiate_pm(slot, source, target, message)?;
         let index = usize::from(slot);
-        self.payloads[index][..rect.len()].copy_from_slice(&rect);
-        self.senders[index].as_mut().unwrap().invocation.as_mut().unwrap().payload_length = rect.len();
+        self.payloads[index][..payload.len()].copy_from_slice(payload);
+        self.senders[index].as_mut().unwrap().invocation.as_mut().unwrap().payload_length = payload.len();
         Ok(())
     }
 
     pub(crate) fn pm_rect(&self, queue: u32, token: u32, message: u32) -> Result<[u8; USER_WINDOW_RECT_BYTES], u32> {
+        self.pm_payload(queue, token, message)
+    }
+
+    pub(crate) fn pm_payload<const N: usize>(&self, queue: u32, token: u32, message: u32) -> Result<[u8; N], u32> {
         let slot = self.pm_delivered_slot(queue, token, message)?;
-        Ok(self.payloads[slot][..USER_WINDOW_RECT_BYTES].try_into().unwrap())
+        let call = self.senders[slot].as_ref().unwrap().invocation.unwrap();
+        if call.payload_length != N { return Err(EINVAL); }
+        Ok(self.payloads[slot][..N].try_into().unwrap())
     }
 
     pub(crate) fn reply_pm_rect(
         &mut self, queue: u32, token: u32, message: u32, result: i32, rect: [u8; USER_WINDOW_RECT_BYTES],
     ) -> Result<(), u32> {
+        self.reply_pm_payload(queue, token, message, result, &rect)
+    }
+
+    pub(crate) fn reply_pm_payload(
+        &mut self, queue: u32, token: u32, message: u32, result: i32, payload: &[u8],
+    ) -> Result<(), u32> {
+        if payload.len() > USER_WINDOW_TEXT_BYTES { return Err(EINVAL); }
         let slot = self.pm_delivered_slot(queue, token, message)?;
         self.reply_pm(queue, token, result)?;
-        self.payloads[slot][..rect.len()].copy_from_slice(&rect);
+        self.payloads[slot][..payload.len()].copy_from_slice(payload);
+        self.senders[slot].as_mut().unwrap().invocation.as_mut().unwrap().payload_length = payload.len();
         Ok(())
     }
 

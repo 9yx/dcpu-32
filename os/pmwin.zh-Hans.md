@@ -50,7 +50,7 @@ FSRSemEnter 和 FSRSemLeave 使用调用方拥有的 FsrSemaphore。同一 PID �
 
 WinSaveWindowPos 在处理 WM_ADJUSTFRAMEPOS 时暂存窗口位置数组。框架窗口过程接收临时句柄，最多提交一个非空数组。WinSetWindowPos 和 WinSetMultWindowPos 将框架位置与同一父窗口下暂存的窗口位置放在同一批 9P 请求中应用。
 
-标准框架向同一消息队列和同一结构父窗口下的属主层次结构发送 WM_OWNERPOSCHANGE。回调接收所属窗口的当前位置以及根框架的拟议位置。标准所属框架跟随根框架左上角的位移，设置了禁止随属主移动的样式时除外。它们还跟随显示、隐藏及框架状态变更。WM_QUERYFRAMEINFO 报告这些规则以及框架能否激活。 在框架本身按下鼠标主键会激活该框架。
+标准框架向同一进程和同一结构父窗口下的属主层次结构发送 WM_OWNERPOSCHANGE。跨队列时，9P 将位置记录传给目标线程，并将修改后的位置返回给发送方。回调接收所属窗口的当前位置以及根框架的拟议位置。标准所属框架跟随根框架左上角的位移，设置了禁止随属主移动的样式时除外。它们还跟随显示、隐藏及框架状态变更。WM_QUERYFRAMEINFO 报告这些规则以及框架能否激活。 在框架本身按下鼠标主键会激活该框架。
 
 在 4.99 版中，WinTerminateSystem 直接返回成功，WinProfControl 返回时不处理参数。
 

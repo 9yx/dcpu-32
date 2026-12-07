@@ -155,6 +155,9 @@ pub const BEGIN_SHUTDOWN: u32 = 129;
 pub const CANCEL_SHUTDOWN: u32 = 130;
 pub const QUERY_HUNG_PROCESS: u32 = 132;
 pub const POINT_HIT_CANDIDATE: u32 = 133;
+pub const SEND_WINDOW_POSITIONS: u32 = 134;
+pub const READ_WINDOW_POSITIONS: u32 = 135;
+pub const REPLY_WINDOW_POSITION: u32 = 136;
 pub const POINT_HIT_HEADER: usize = 20;
 pub const POINT_HIT_LIMIT: usize = crate::session_windows::MAX_WINDOWS + 1;
 pub const WM_SHUTDOWN_COMPLETE: u16 = 0x0054;
@@ -172,6 +175,11 @@ pub const FRAME_FOCUS_SKIP_DEFAULT: u16 = 0x0600;
 pub const FRAME_RECT_BYTES: usize = 16;
 pub const FRAME_RECT_REQUEST_BYTES: usize = 16 + FRAME_RECT_BYTES;
 pub const FRAME_RECT_REPLY_BYTES: usize = 12 + FRAME_RECT_BYTES;
+pub const WINDOW_POS_BYTES: usize = 9 * 4;
+pub const WINDOW_POS_PAIR_BYTES: usize = 2 * WINDOW_POS_BYTES;
+pub const WINDOW_POS_REQUEST_BYTES: usize = 20 + WINDOW_POS_PAIR_BYTES;
+pub const WINDOW_POS_REPLY_BYTES: usize = 12 + WINDOW_POS_BYTES;
+pub const OWNED_POSITION_BATCH_VERSION: u16 = 2;
 pub const CREATE_CURSOR_BYTES: usize = 48;
 pub const CURSOR_INFO_BYTES: usize = 40;
 pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;
@@ -187,6 +195,7 @@ pub const UPDATE_REGION_RECTANGLE: usize = 16;
 pub const UPDATE_REGION_PAGE: usize = dcpu32_os_abi::IO_BUFFER_MAX - 24;
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const PM_CALC_FRAME_RECT: u32 = 0x0001_0005;
+pub const PM_WINDOW_POSITIONS: u32 = 0x0001_0006;
 pub const SEND_QUEUE_PROC: u32 = 0x0002_0000;
 pub const SEND_DEFAULT_QUEUE_PROC: u32 = 0x0003_0000;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
@@ -546,6 +555,7 @@ pub(super) enum WindowReply {
     PaintDamage(u32),
     CursorInfo([u8; CURSOR_INFO_BYTES]),
     FrameRectangle([u8; FRAME_RECT_BYTES]),
+    WindowPositions([u8; WINDOW_POS_PAIR_BYTES]),
     DamageRegionPage(usize),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
@@ -564,6 +574,7 @@ impl Reply {
             Self::Window(WindowReply::PaintDamage(_)) => 4,
             Self::Window(WindowReply::CursorInfo(_)) => CURSOR_INFO_BYTES,
             Self::Window(WindowReply::FrameRectangle(_)) => FRAME_RECT_BYTES,
+            Self::Window(WindowReply::WindowPositions(_)) => WINDOW_POS_PAIR_BYTES,
             Self::Window(WindowReply::DamageRegionPage(_)) => UPDATE_REGION_HEADER,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
@@ -691,14 +702,14 @@ pub(super) struct RegionUpload {
     pub rectangles: RecordUpload<UPDATE_REGION_RECTANGLE>,
 }
 
-struct PositionUpload {
-    legacy: bool,
-    records: RecordUpload<POSITION_FIELDS_BYTES>,
+pub(super) struct PositionUpload {
+    pub version: u16,
+    pub records: RecordUpload<POSITION_FIELDS_BYTES>,
 }
 
 impl PositionUpload {
     fn append(&mut self, bytes: &[u8]) -> Result<bool, u32> {
-        if !self.legacy { return self.records.append(bytes); }
+        if self.version != 0 { return self.records.append(bytes); }
         let (records, tail) = bytes.as_chunks::<LEGACY_POSITION_FIELDS_BYTES>();
         if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
         let mut complete = false;
@@ -943,23 +954,23 @@ impl Queues {
     }
 
     pub fn begin_position_batch(
-        &mut self, handle: u32, count: u16, legacy: bool, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+        &mut self, handle: u32, count: u16, version: u16, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
     ) -> Result<(), u32> {
         self.owner_for_window_request(handle)?;
         if count == 0 { return Err(EINVAL); }
         let index = self.index(handle)?;
         self.position_uploads[index] = None;
         let storage = allocate(usize::from(count) * POSITION_FIELDS_BYTES)?;
-        self.position_uploads[index] = Some(PositionUpload { legacy, records: RecordUpload { storage, received: 0 } });
+        self.position_uploads[index] = Some(PositionUpload { version, records: RecordUpload { storage, received: 0 } });
         Ok(())
     }
 
-    pub fn append_positions(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<RecordUpload<POSITION_FIELDS_BYTES>>, u32> {
+    pub fn append_positions(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<PositionUpload>, u32> {
         self.owner_for_window_request(handle)?;
         let index = self.index(handle)?;
         let slot = &mut self.position_uploads[index];
         match slot.as_mut().ok_or(ENOENT)?.append(bytes) {
-            Ok(true) => Ok(slot.take().map(|upload| upload.records)),
+            Ok(true) => Ok(slot.take()),
             Ok(false) => Ok(None),
             Err(error) => {
                 *slot = None;

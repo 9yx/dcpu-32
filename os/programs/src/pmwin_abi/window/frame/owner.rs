@@ -8,9 +8,11 @@ use dcpu32_win_user::pmwin::{
 
 use super::{frame_flags, FCF_NOMOVEWITHOWNER};
 use super::super::{
-    begin_enum_windows, call_local_window, current_window_position, end_enum_windows,
-    get_next_window, lock_window, query_window, query_window_data,
+    begin_enum_windows, call_local_window, current_owned_position, end_enum_windows,
+    get_next_window, lock_window, query_window, query_window_data, registered_process_window,
 };
+
+pub(in crate::pmwin_abi) mod transport;
 
 pub(super) fn frame_info(thread: &Thread<'_>, hwnd: u32) -> u32 {
     const WS_DISABLED: u32 = 0x4000_0000;
@@ -33,7 +35,7 @@ pub(super) fn adjust_owned_windows(thread: &mut Thread<'_>, root: WindowPos, han
     for (hwnd, owner) in &mut siblings {
         let sibling = get_next_window(thread, enumeration);
         if sibling == 0 { break; }
-        if sibling != root.window && thread.window_proc(sibling).is_some() {
+        if sibling != root.window && registered_process_window(None, sibling, None).is_some() {
             *owner = query_window(thread, sibling, QW_FRAMEOWNER, 0);
             *hwnd = sibling;
         }
@@ -54,22 +56,37 @@ pub(super) fn adjust_owned_windows(thread: &mut Thread<'_>, root: WindowPos, han
         index += 1;
         for (hwnd, _) in siblings.iter_mut().filter(|(hwnd, candidate_owner)| *hwnd != 0 && *candidate_owner == owner) {
             let window = core::mem::take(hwnd);
-            let Some(current) = current_window_position(thread, window) else { continue; };
+            let Some(current) = current_owned_position(thread, window) else {
+                thread.reject_frame_positions(handle);
+                return;
+            };
             let mut next = WindowPos { flags: SWP_MOVE | SWP_SIZE, ..current };
-            call_local_window(thread, window, WM_OWNERPOSCHANGE, core::ptr::from_mut(&mut next) as usize,
-                core::ptr::from_ref(&root) as usize);
+            if thread.window_proc(window).is_some() {
+                call_local_window(thread, window, WM_OWNERPOSCHANGE, core::ptr::from_mut(&mut next) as usize,
+                    core::ptr::from_ref(&root) as usize);
+            } else {
+                let mut positions = [next, root];
+                if transport::call(thread, root.window, window, WM_OWNERPOSCHANGE, &mut positions).is_none() {
+                    thread.reject_frame_positions(handle);
+                    return;
+                }
+                next = positions[0];
+            }
             next.window = window;
             next.flags &= SWP_MOVE | SWP_SIZE | SWP_ZORDER | SWP_SHOW | SWP_HIDE | SWP_NOADJUST | SWP_NOREDRAW;
-            if next.flags != 0 && saved.extend(&[next]).is_err() { return; }
+            if next.flags != 0 && saved.extend(&[next]).is_err() {
+                thread.reject_frame_positions(handle);
+                return;
+            }
             owners[total] = window;
             total += 1;
         }
     }
-    thread.save_frame_positions(handle, &saved);
+    if !thread.save_frame_positions(handle, &saved) { thread.reject_frame_positions(handle); }
 }
 
 pub(super) fn adjust_owned_position(thread: &Thread<'_>, next: &mut WindowPos, owner: WindowPos) {
-    let Some(old_owner) = current_window_position(thread, owner.window) else { return; };
+    let Some(old_owner) = current_owned_position(thread, owner.window) else { return; };
     let current = *next;
     let info = frame_info(thread, next.window);
     next.flags = 0;

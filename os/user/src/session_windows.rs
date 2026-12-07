@@ -1047,6 +1047,15 @@ impl SessionWindows {
         Some(window.id | PM_HWND)
     }
 
+    pub(crate) fn pm_owned_by(&self, mut hwnd: u32, owner: u32) -> bool {
+        for _ in 0..MAX_WINDOWS {
+            let Some(parent) = self.query_pm_window(hwnd, 8) else { return false; };
+            if parent == owner { return true; }
+            hwnd = parent;
+        }
+        false
+    }
+
     fn query_pm_main_window(&self, hwnd: u32, previous: bool) -> Option<u32> {
         let root = matches!(hwnd, 1 | 2);
         let parent = if root { hwnd } else { self.pm_window(hwnd)?.parent };
@@ -1652,12 +1661,12 @@ impl SessionWindows {
     pub(crate) fn position_pm_batch(
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
     ) -> Result<(), u32> {
-        self.position_pm_batch_with_icons(queue, batch, [0; 2], [0; 2])
+        self.position_pm_batch_with_icons(queue, batch, [0; 2], [0; 2], None)
     }
 
     pub(crate) fn position_pm_batch_with_icons(
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
-        screen: [i32; 2], icon: [i32; 2],
+        screen: [i32; 2], icon: [i32; 2], owner_process: Option<u32>,
     ) -> Result<(), u32> {
         let first = batch.clone().next().ok_or(EINVAL)??;
         let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
@@ -1666,8 +1675,15 @@ impl SessionWindows {
         for placement in batch.clone() {
             let placement = placement?;
             let slot = self.pm_slot(placement.window).ok_or(ENOENT)?;
-            let window = self.windows[slot].unwrap().pm.unwrap();
-            if window.queue != queue { return Err(EPERM); }
+            let entry = self.windows[slot].unwrap();
+            let window = entry.pm.unwrap();
+            if window.queue != queue && !(owner_process == Some(entry.process) && batch.clone().any(|root| {
+                root.is_ok_and(|root| {
+                    self.pm_queue(root.window) == Some(queue) && self.pm_owned_by(placement.window, root.window)
+                })
+            })) {
+                return Err(EPERM);
+            }
             if window.parent != parent || placement.bounds[2] < 0 || placement.bounds[3] < 0 {
                 return Err(EINVAL);
             }
@@ -3771,10 +3787,10 @@ mod tests {
         }));
         assert_eq!(windows.plan_pm_icon_position(first, [640, 350], [32, 32], &[]), Ok([8, 14, 32, 32]));
         assert_eq!(windows.query_pm_data(first, -2, 4), Ok(PM_VISIBLE));
-        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [45, 50], [32, 32]), Err(ENOSPC));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [45, 50], [32, 32], None), Err(ENOSPC));
         assert_eq!(windows.pm_placement(first), Some((normal, PM_VISIBLE)));
         assert!(windows.pm_visible(child));
-        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [640, 350], [32, 32]), Ok(()));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [640, 350], [32, 32], None), Ok(()));
         assert_eq!(windows.pm_placement(first), Some(([8, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
         assert_eq!(windows.pm_placement(second), Some(([57, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
         assert!(windows.pm_surface_placement(first).is_some());
@@ -3810,6 +3826,30 @@ mod tests {
         assert_eq!(windows.pm_window(first).unwrap().bounds, batch[0].bounds);
         assert_eq!(windows.pm_window(second).unwrap().bounds, batch[1].bounds);
         assert_eq!(windows.query_pm_window(parent, 2), Some(first));
+    }
+
+    #[test]
+    fn pm_owned_position_batch_rejects_an_unrelated_window_without_moving_the_owner() {
+        let mut windows = SessionWindows::new();
+        let owner = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let owned = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent: 1, owner, ..PmWindowSpec::default()
+        }).unwrap();
+        let unrelated = windows.reserve_pm(10, 21, 1, 0).unwrap();
+        let foreign = windows.reserve_pm(11, 22, 1, 0).unwrap();
+        windows.rebind_pm_window(10, owned, 21).unwrap();
+        let first = PmPlacement { window: owner, bounds: [20, 30, 40, 50], ..PmPlacement::default() };
+        let second = |window| PmPlacement { window, bounds: [1, 2, 3, 4], ..PmPlacement::default() };
+        for (window, scope) in [(unrelated, Some(10)), (foreign, Some(10)), (owned, None)] {
+            let batch = [Ok(first), Ok(second(window))];
+            assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], scope), Err(EPERM));
+            assert_eq!(windows.pm_window(owner).unwrap().bounds, [0; 4]);
+            assert_eq!(windows.pm_window(window).unwrap().bounds, [0; 4]);
+        }
+        let batch = [Ok(first), Ok(second(owned))];
+        assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], Some(10)), Ok(()));
+        assert_eq!(windows.pm_window(owner).unwrap().bounds, first.bounds);
+        assert_eq!(windows.pm_window(owned).unwrap().bounds, second(owned).bounds);
     }
 
     #[test]

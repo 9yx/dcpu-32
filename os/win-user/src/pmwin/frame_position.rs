@@ -7,21 +7,36 @@ use super::{Thread, WindowPos};
 pub(super) struct FramePositionSave {
     handle: u32,
     saved: Option<Vec<WindowPos>>,
+    failed: bool,
 }
 
 impl Thread<'_> {
     pub fn accepts_frame_positions(&self, handle: u32) -> bool {
-        self.frame_position_save.as_ref().is_some_and(|active| active.handle == handle && active.saved.is_none())
+        self.frame_position_save.as_ref().is_some_and(|active| active.handle == handle && active.saved.is_none() && !active.failed)
     }
 
     /// Runs one frame adjustment and restores an enclosing adjustment if the callback reenters PM.
     pub fn collect_frame_positions(
         &mut self, adjust: impl FnOnce(&mut Self, u32),
     ) -> Option<Vec<WindowPos>> {
-        let handle = self.next_handle()?;
-        let outer = self.frame_position_save.replace(FramePositionSave { handle, saved: None });
+        self.collect_frame_positions_checked(adjust).ok().flatten()
+    }
+
+    pub fn collect_frame_positions_checked(
+        &mut self, adjust: impl FnOnce(&mut Self, u32),
+    ) -> Result<Option<Vec<WindowPos>>, ()> {
+        let handle = self.next_handle().ok_or(())?;
+        let outer = self.frame_position_save.replace(FramePositionSave { handle, saved: None, failed: false });
         adjust(self, handle);
-        core::mem::replace(&mut self.frame_position_save, outer)?.saved
+        let active = core::mem::replace(&mut self.frame_position_save, outer).ok_or(())?;
+        if active.failed { return Err(()); }
+        Ok(active.saved)
+    }
+
+    pub fn reject_frame_positions(&mut self, handle: u32) {
+        if let Some(active) = self.frame_position_save.as_mut().filter(|active| active.handle == handle) {
+            active.failed = true;
+        }
     }
 
     /// Accepts one nonempty submission per active handle.
