@@ -964,7 +964,8 @@ static void check_wide_characters(void) {
     check(wadd_wch(window, &cell) == OK && getcurx(window) == 1);
     check(mvwinnwstr(window, 0, 0, result, 4) == 4 && wcscmp(result, L"X\u0301\u0301X") == 0);
     check(mvwaddstr(window, 1, 0, "\xd0\x96\xcc\x81") == OK && getcurx(window) == 1);
-    char encoded[5];
+    char encoded[5] = { '#', '#', '#', '#', '#' };
+    check(mvwinnstr(window, 1, 0, encoded, 1) == ERR && encoded[0] == '\0' && encoded[1] == '#');
     check(mvwinnstr(window, 1, 0, encoded, 4) == 4 && strcmp(encoded, "\xd0\x96\xcc\x81") == 0);
     FILE *snapshot = tmpfile();
     check(snapshot != NULL && putwin(window, snapshot) == OK && fseek(snapshot, 0, SEEK_SET) == 0);
@@ -976,6 +977,13 @@ static void check_wide_characters(void) {
     check(mvwin_wch(window, 0, 0, &read) == OK);
     check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0416\u0301") == 0);
     check(delwin(restored) == OK);
+
+    check(setlocale(LC_CTYPE, "ru_RU.CP1251") != NULL);
+    check(mvwaddnwstr(window, 1, 2, L"\u0416\u044f", 2) == OK);
+    check(mvwinnstr(window, 1, 2, encoded, 2) == 2 && strcmp(encoded, "\xc6\xff") == 0);
+    check(setlocale(LC_CTYPE, "C") != NULL);
+    check(mvwinnstr(window, 1, 2, encoded, 2) == ERR && encoded[0] == '\0');
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
 
     check(werase(window) == OK && setcchar(&cell, L"\u754c\u0301", WA_BOLD, 0, NULL) == OK);
     check(mvwadd_wch(window, 0, 0, &cell) == OK && getcurx(window) == 2);

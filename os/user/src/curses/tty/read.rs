@@ -1,7 +1,7 @@
 //! Read a single window line, clipped at both the window edge and the caller's limit.
 use core::{ffi::{c_char, c_int}, ptr, slice};
 
-use crate::ffi::Wchar;
+use crate::ffi::{MbState, Wchar, wcrtomb};
 
 use super::{wmove, CChar, Cell, Window, ERR, OK};
 use super::super::screen::logical_cell;
@@ -78,28 +78,37 @@ pub unsafe extern "C" fn winnstr(window: *mut Window, output: *mut c_char, count
     }
     let limit = usize::try_from(count).unwrap_or(usize::MAX);
     let mut length = 0;
+    let mut ok = true;
+    let mut state = MbState::default();
     'cells: for cell in window.line_characters() {
+        if length == limit {
+            break;
+        }
         if !cell.is_wide() {
-            if length == limit {
-                break;
-            }
             unsafe { output.add(length).write(cell.packed as u8 as c_char) };
             length += 1;
             continue;
         }
         for code in cell.text.into_iter().take_while(|&code| code != 0) {
-            let Some(character) = char::from_u32(code) else { break 'cells };
-            let mut buffer = [0; 4];
-            let bytes = character.encode_utf8(&mut buffer).as_bytes();
-            if bytes.len() > limit - length {
+            if length == limit {
                 break 'cells;
             }
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.add(length).cast(), bytes.len()) };
-            length += bytes.len();
+            let mut buffer = [0; 4];
+            let size = unsafe { wcrtomb(buffer.as_mut_ptr().cast(), code as Wchar, &mut state) };
+            let Some(bytes) = buffer.get(..size) else {
+                ok = false;
+                break 'cells;
+            };
+            if size > limit - length {
+                ok = length != 0;
+                break 'cells;
+            }
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.add(length).cast(), size) };
+            length += size;
         }
     }
     unsafe { output.add(length).write(0) };
-    length as c_int
+    if ok { length as c_int } else { ERR }
 }
 
 #[no_mangle]
