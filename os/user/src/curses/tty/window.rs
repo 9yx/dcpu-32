@@ -1,7 +1,7 @@
 //! Shared storage and refresh state for Curses window hierarchies.
-use core::{ffi::c_int, ptr};
+use core::{ffi::c_int, ptr, slice};
 
-use super::{Placement, Window, ERR, OK};
+use super::{Placement, Screen, Window, ERR, OK};
 
 impl Window {
     pub(super) unsafe fn derive(
@@ -197,6 +197,58 @@ pub unsafe extern "C" fn touchwin(window: *mut Window) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn touchline(window: *mut Window, start: c_int, count: c_int) -> c_int {
     unsafe { wtouchln(window, start, count, 1) }
+}
+
+impl Screen {
+    fn mark_redraw(&mut self, row: usize, col: usize, rows: usize, cols: usize) {
+        let redraw = unsafe { slice::from_raw_parts_mut(self.redraw, self.grid.storage_len()) };
+        for row in row..row + rows {
+            let start = self.grid.offset(row, col);
+            redraw[start..start + cols].fill(true);
+        }
+        self.painted = None;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wredrawln(window: *mut Window, start: c_int, count: c_int) -> c_int {
+    let (Some(window), Ok(count)) = (unsafe { window.as_mut() }, usize::try_from(count)) else {
+        return ERR;
+    };
+    let start = start.max(0) as usize;
+    if start >= window.grid.rows {
+        return ERR;
+    }
+    let end = (start + count).min(window.grid.rows);
+    if start == end {
+        return OK;
+    }
+    window.changed(start..end);
+    let screen = unsafe { &mut *window.owner };
+    match window.placement {
+        Placement::Window(row, col) => {
+            let top = if window.physical { 0 } else { screen.top };
+            screen.mark_redraw(top + row + start, col, end - start, window.grid.cols);
+        }
+        Placement::Pad(Some(view)) => {
+            let first = start.max(view.source.0);
+            let last = end.min(view.source.0 + view.rows);
+            if first < last {
+                let row = screen.top + view.target.0 + first - view.source.0;
+                screen.mark_redraw(row, view.target.1, last - first, view.cols);
+            }
+        }
+        Placement::Pad(None) => {}
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn redrawwin(window: *mut Window) -> c_int {
+    let Some(win) = (unsafe { window.as_ref() }) else {
+        return ERR;
+    };
+    unsafe { wredrawln(window, 0, win.grid.rows as c_int) }
 }
 
 #[no_mangle]

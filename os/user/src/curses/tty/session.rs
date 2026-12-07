@@ -105,13 +105,19 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     program.c_iflag &= !crate::termios::ICRNL;
     program.c_cc[VMIN] = 1;
     program.c_cc[VTIME] = 0;
-    let address = malloc(size_of::<Screen>()).cast::<Screen>();
+    let bytes = size_of::<Screen>().checked_add(grid.storage_len())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    let address = malloc(bytes).cast::<Screen>();
     let address = core::ptr::NonNull::new(address)?.as_ptr();
     unsafe {
+        let redraw = address.add(1).cast::<bool>();
+        redraw.write_bytes(0, grid.storage_len());
         address.write(Screen {
             key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
             terminal, input_fd, input_tty, typeahead_fd: input_fd, colors: None, labels,
-            grid, area, top, pending: allocate_cells(grid),
+            grid, area, top, pending: allocate_cells(grid), redraw,
             visible: ptr::null_mut(), standard: ptr::null_mut(), windows: ptr::null_mut(),
             cursor: Some((0, 0)), cursor_visibility: None, shell, program, saved: None, applied: shell,
             active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),

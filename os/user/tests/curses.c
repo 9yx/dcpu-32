@@ -257,6 +257,74 @@ static void check_string_parameters(void) {
     check(tiparm(tigetstr("pfkey"), 1, "key") == NULL);
 }
 
+static size_t read_terminal_output(int master, char *bytes, size_t capacity) {
+    struct pollfd input = { .fd = master, .events = POLLIN };
+    size_t length = 0;
+    for (;;) {
+        int ready = poll(&input, 1, 0);
+        check(ready >= 0);
+        if (ready == 0)
+            break;
+        check((input.revents & POLLIN) != 0 && length < capacity - 1);
+        ssize_t count = read(master, bytes + length, capacity - 1 - length);
+        check(count > 0);
+        length += (size_t)count;
+    }
+    bytes[length] = 0;
+    return length;
+}
+
+static void check_redraw(void) {
+    int master, gate[2];
+    FILE *terminal = open_terminal(&master, 9, 35);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL);
+    WINDOW *window = newwin(3, 8, 2, 4);
+    WINDOW *neighbor = newwin(1, 10, 3, 16);
+    check(window != NULL && neighbor != NULL);
+    for (int row = 0; row < 3; ++row)
+        check(wmove(window, row, 0) == OK && waddstr(window, "REDRAW") == OK && waddch(window, '1' + row) == OK);
+    check(waddstr(neighbor, "NEIGHBOR") == OK);
+    check(wnoutrefresh(window) == OK && wnoutrefresh(neighbor) == OK && doupdate() == OK);
+    char output[512], byte;
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "REDRAW2") != NULL);
+
+    const char damage[] = "\033[04;5Hbroken";
+    check(write(fileno(terminal), damage, sizeof(damage) - 1) == sizeof(damage) - 1);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "broken") != NULL);
+    check(wredrawln(window, 1, 1) == OK && is_linetouched(window, 1) && !is_linetouched(window, 0));
+    check((mvwinch(curscr, 3, 4) & A_CHARTEXT) == 'R');
+    check(pipe(gate) == 0 && typeahead(gate[0]) == OK && write(gate[1], "p", 1) == 1);
+    check(wnoutrefresh(window) == OK && doupdate() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) == 0);
+    check(read(gate[0], &byte, 1) == 1 && byte == 'p');
+    check(doupdate() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "REDRAW2") != NULL);
+    check(strstr(output, "REDRAW1") == NULL && strstr(output, "REDRAW3") == NULL);
+    check(strstr(output, "NEIGHBOR") == NULL && strstr(output, "\033[02J") == NULL);
+    check(doupdate() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "REDRAW") == NULL);
+    check(close(gate[0]) == 0 && close(gate[1]) == 0 && typeahead(-1) == OK);
+
+    check(redrawwin(window) == OK && wrefresh(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "REDRAW1") != NULL && strstr(output, "REDRAW2") != NULL && strstr(output, "REDRAW3") != NULL);
+    check(strstr(output, "NEIGHBOR") == NULL && strstr(output, "\033[02J") == NULL);
+    check(wredrawln(window, 3, 1) == ERR && wredrawln(window, 0, -1) == ERR);
+
+    WINDOW *pad = newpad(4, 10);
+    check(pad != NULL && wmove(pad, 1, 0) == OK && waddstr(pad, "XPA-111Z") == OK);
+    check(wmove(pad, 2, 0) == OK && waddstr(pad, "XPA-222Z") == OK);
+    check(prefresh(pad, 1, 1, 6, 8, 7, 13) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "PA-111") != NULL);
+    check(wredrawln(pad, 0, 2) == OK && prefresh(pad, 1, 1, 6, 8, 7, 13) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "PA-111") != NULL && strstr(output, "PA-222") == NULL);
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_typeahead(void) {
     int master, signal_pipe[2], status;
     FILE *terminal = open_terminal(&master, 24, 25);
@@ -1707,6 +1775,7 @@ void _start(void) {
     check_screen_size();
     check_filter();
     check_typeahead();
+    check_redraw();
     check_terminal_alerts();
     check_relative_cursor();
     struct termios before, during, after;

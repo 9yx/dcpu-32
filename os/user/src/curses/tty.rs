@@ -219,6 +219,7 @@ pub struct Screen {
     area: Grid,
     top: usize,
     pending: *mut u32,
+    redraw: *mut bool,
     visible: *mut Window,
     standard: *mut Window,
     windows: *mut Window,
@@ -354,6 +355,7 @@ impl Screen {
         }
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let visible = unsafe { cells_mut(current.cells, current.grid) };
+        let redraw = unsafe { slice::from_raw_parts_mut(self.redraw, self.grid.storage_len()) };
         if let Some(row) = self.labels.as_ref().and_then(slk::Labels::forced_row) {
             visible[self.grid.row_range(row)].fill(u32::MAX);
         }
@@ -374,6 +376,7 @@ impl Screen {
                     output.optional(&self.terminal, b"home", 1)?;
                     output.capability(erase, 1)?;
                     visible.fill(BLANK);
+                    redraw.fill(false);
                 } else {
                     rewrite_line = true;
                 }
@@ -381,6 +384,7 @@ impl Screen {
                 let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
                 output.capability(clear, self.grid.rows as u32)?;
                 visible.fill(BLANK);
+                redraw.fill(false);
             }
             physical_cursor = (0, 0);
         }
@@ -390,8 +394,9 @@ impl Screen {
         let mut deferred = false;
         let mut checked_bytes = 0;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
-        for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
-            .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
+        for (row, ((wanted, shown), damaged)) in pending.chunks_exact(self.grid.cols)
+            .zip(visible.chunks_exact_mut(self.grid.cols))
+            .zip(redraw.chunks_exact_mut(self.grid.cols)).enumerate()
         {
             if typeahead_fd >= 0 && row != 0 && row % 5 == 0
                 && (output.length != 0 || output.written != checked_bytes)
@@ -409,7 +414,8 @@ impl Screen {
                 let changed_end = if rewrite_line {
                     wanted.len()
                 } else {
-                    wanted.iter().zip(shown.iter()).rposition(|(&cell, &old)| display_cell(cell) != old)
+                    wanted.iter().zip(shown.iter()).zip(damaged.iter())
+                        .rposition(|((&cell, &old), &damaged)| damaged || display_cell(cell) != old)
                         .map_or(0, |col| col + 1)
                 };
                 let caret = self.cursor.map(|(_, col)| col);
@@ -425,7 +431,7 @@ impl Screen {
                 }
                 let mut end = 0;
                 while end < limit {
-                    if !filtered && display_cell(wanted[end]) == shown[end] {
+                    if !filtered && !damaged[end] && display_cell(wanted[end]) == shown[end] {
                         end += 1;
                         continue;
                     }
@@ -434,7 +440,7 @@ impl Screen {
                     }
                     while end < limit {
                         let cell = display_cell(wanted[end]);
-                        if !filtered && cell == shown[end] {
+                        if !filtered && !damaged[end] && cell == shown[end] {
                             break;
                         }
                         let style = cell & (RENDITION_MASK & !A_ALTCHARSET);
@@ -467,6 +473,7 @@ impl Screen {
                         }
                         output.write_byte(byte)?;
                         shown[end] = cell;
+                        damaged[end] = false;
                         end += 1;
                     }
                     physical_cursor = (row, end.min(self.grid.cols - 1));
