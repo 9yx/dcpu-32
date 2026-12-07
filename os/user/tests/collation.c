@@ -65,6 +65,14 @@ static void check_glob(locale_t unicode) {
     CHECK(glob("/tmp/collation-[[=a=]]", 0, NULL, &equivalent) == 0);
     CHECK(equivalent.gl_pathc == 1 && strcmp(equivalent.gl_pathv[0], umlaut) == 0);
     globfree(&equivalent);
+    CHECK(mkdir("/tmp/glob-ä", 0700) == 0);
+    const char *const escaped_slash = "/tmp/glob-[[=a=]]\\/";
+    CHECK(glob(escaped_slash, 0, NULL, &equivalent) == 0);
+    CHECK(equivalent.gl_pathc == 1 && strcmp(equivalent.gl_pathv[0], "/tmp/glob-ä/") == 0);
+    globfree(&equivalent);
+    CHECK(glob(escaped_slash, GLOB_NOESCAPE, NULL, &equivalent) == GLOB_NOMATCH);
+    globfree(&equivalent);
+    CHECK(rmdir("/tmp/glob-ä") == 0);
     CHECK(uselocale(LC_GLOBAL_LOCALE) == unicode);
     globfree(&sorted);
     globfree(&original);

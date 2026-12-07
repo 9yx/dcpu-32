@@ -106,16 +106,22 @@ impl<'a> Pattern<'a> {
         Self { flags: self.flags | FNM_PERIOD, ..self }
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn pathname_component(self, start: usize, end: usize) -> Self {
+        let component = self.slice(start, end);
+        // A quoted slash still separates pathname components.
+        if self.text.get(end) == Some(&b'/') && self.flags & FNM_NOESCAPE == 0
+            && component.text.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
+        {
+            return self.slice(start, end - 1);
+        }
+        component
+    }
+
     /// Return the literal bytes of a path component if it has no active wildcard.
     /// An incomplete escape represents a pattern that cannot match a name.
     #[cfg(target_arch = "dcpu32")]
-    pub(crate) fn component(mut self, followed_by_slash: bool, dest: &mut [u8]) -> Component<'a> {
-        // A quoted slash still separates pathname components.
-        if followed_by_slash && self.flags & FNM_NOESCAPE == 0
-            && self.text.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 1
-        {
-            self = self.slice(0, self.text.len() - 1);
-        }
+    pub(crate) fn component(self, dest: &mut [u8]) -> Component<'a> {
         let (mut at, mut len) = (0, 0);
         while at < self.text.len() {
             if self.unquoted(at) && (matches!(self.text[at], b'*' | b'?')

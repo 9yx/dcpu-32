@@ -120,13 +120,13 @@ where
 
             let end = bytes[at..].iter().position(|&byte| byte == b'/')
                 .map_or(bytes.len(), |offset| at + offset);
-            let component = self.pattern.slice(at, end);
+            let component = self.pattern.pathname_component(at, end);
             if let Some(record) = self.collation {
                 if component.has_collating_wildcard(record).map_err(|_| Error::NoSpace)? {
                     return self.scan(len, end, component);
                 }
             }
-            match component.component(end < bytes.len(), &mut self.path[len..PATH_MAX - 1]) {
+            match component.component(&mut self.path[len..PATH_MAX - 1]) {
                 Component::Literal(n) => {
                     if n != 0 {
                         kind = None;
