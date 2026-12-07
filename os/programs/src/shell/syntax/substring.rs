@@ -1,6 +1,6 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern, Error, Output, Fields, Lexer, WordMode,
+    name_byte, pattern, Error, Output, Fields, Lexer, WordMode, SCALAR_BYTES,
 };
 use crate::shell::parameters::decimal;
 
@@ -25,7 +25,7 @@ impl Lexer<'_, '_, '_> {
         self.at += 1; // The opening brace.
         let tail = &self.line[self.at..];
         let split = !quoted && fields.arguments.is_some();
-        let mut value_buffer = [0; 10];
+        let mut value_buffer = [0; SCALAR_BYTES];
         if let Some(rest) = tail.strip_prefix(b"#") {
             let len = parameter_len(rest, true);
             if len != 0 && rest.get(len) == Some(&b'}') {
@@ -35,7 +35,7 @@ impl Lexer<'_, '_, '_> {
                     b"@" | b"*" => self.expansion.values.len(),
                     _ => self.expansion.required_scalar(key, &mut value_buffer)?.map_or(0, |value| self.expansion.character_count(value)),
                 };
-                let value = decimal(length as u32, &mut value_buffer);
+                let value = decimal(length as u32, value_buffer.first_chunk_mut().unwrap());
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 return Ok(false);
             }

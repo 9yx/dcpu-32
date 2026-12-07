@@ -44,6 +44,29 @@ chmod 644 /tmp/report
 report
 hash -r
 hash
+sh -h -c '
+    PATH=/tmp:/tools:/bin
+    /bin/printf "hash-flags=<%s>\n" "$-"
+    /bin/chmod 755 /tmp/report
+    report
+    hash
+    /bin/chmod 644 /tmp/report
+    report
+    PATH=/tools:/bin
+    hash
+    PATH=/tmp:/bin command -v report >/dev/null || /bin/printf "hash-scoped-miss\n"
+    command report
+    hash
+    set +h
+    hash -r
+    report
+    hash
+    /bin/printf "hash-disabled=<%s>\n" "$-"
+    set -h
+    PATH=/hash-loop:/tools:/bin
+    report
+    /bin/printf "hash-search-error=%s\n" "$?"
+'
 PATH=$saved_path
 PATH=/missing command -v printf
 printf 'query-miss=%s\n' "$?"
@@ -270,6 +293,17 @@ first
 environment=/tmp:/tools:/bin:
 first
 environment=/tmp:/tools:/bin:
+hash-flags=<h>
+first
+/tmp/report
+environment=/tmp:/tools:/bin:
+hash-scoped-miss
+environment=/tools:/bin:
+/tools/report
+environment=/tools:/bin:
+hash-disabled=<>
+sh: report: cannot execute
+hash-search-error=126
 query-miss=1
 /bin/printf
 standard
@@ -310,6 +344,7 @@ set +o nounset
 set +o monitor
 set +o ignoreeof
 set +o nolog
+set +o hashall
 set +o notify
 set +o allexport
 set +o verbose
@@ -470,6 +505,11 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
+        link = tarfile.TarInfo("hash-loop")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "hash-loop"
+        link.mode = 0o777
+        archive.addfile(link)
         for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe", "id", "wc"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")

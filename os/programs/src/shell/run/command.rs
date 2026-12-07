@@ -1,7 +1,7 @@
 //! Resolve a command name without invoking a shell function.
 use super::{Edits, Flow, Shell, Terminal, Vec, Work, diagnostic, functions,
             is_builtin, is_special_builtin, write_all};
-use dcpu32_user::{AT_EACCESS, AT_FDCWD, PATH_MAX, X_OK, faccessat, getcwd, stat,
+use dcpu32_user::{AT_EACCESS, AT_FDCWD, EACCES, ENOENT, ENOTDIR, PATH_MAX, X_OK, faccessat, getcwd, stat,
                    stat::{S_IFMT, S_IFREG}};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,8 +164,8 @@ fn describe(utility: &[u8], name: &[u8], path: &[u8], remembered: Option<&[u8]>,
         b" is a shell builtin"
     } else {
         let mut buffer = [0; PATH_MAX];
-        let length = remembered.and_then(|candidate| executable(candidate, path, &mut buffer, true))
-            .or_else(|| executable(name, path, &mut buffer, true));
+        let length = remembered.and_then(|candidate| executable(candidate, path, &mut buffer, Lookup::Describe))
+            .or_else(|| executable(name, path, &mut buffer, Lookup::Describe));
         let Some(length) = length else {
             if query == Query::Verbose {
                 diagnostic(utility, name, b"not found");
@@ -187,12 +187,20 @@ pub(super) fn reserved(name: &[u8]) -> bool {
         b"case" | b"esac" | b"while" | b"until" | b"for" | b"in" | b"{" | b"}" | b"!")
 }
 
-pub(super) fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX], absolute_output: bool) -> Option<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lookup {
+    Describe,
+    ExplicitHash,
+    AutomaticHash,
+}
+
+pub(super) fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX], lookup: Lookup) -> Option<usize> {
     if name.is_empty() {
         return None;
     }
     let has_slash = name.contains(&b'/');
     let candidates = if has_slash { b"".as_slice() } else { path };
+    let absolute_output = lookup == Lookup::Describe;
     let mut cwd = [0; PATH_MAX];
     for directory in candidates.split(|&byte| byte == b':') {
         let directory = if !absolute_output && !has_slash && directory.is_empty() { b"." } else { directory };
@@ -222,10 +230,17 @@ pub(super) fn executable(name: &[u8], path: &[u8], output: &mut [u8; PATH_MAX], 
         }
         if used != 0 && used < PATH_MAX {
             let candidate = &output[..used];
-            if stat(candidate).is_ok_and(|info| info.st_mode & S_IFMT == S_IFREG)
-                && faccessat(AT_FDCWD, candidate, X_OK, AT_EACCESS).is_ok()
-            {
-                return Some(used);
+            let access = match stat(candidate) {
+                Ok(info) if info.st_mode & S_IFMT == S_IFREG => faccessat(AT_FDCWD, candidate, X_OK, AT_EACCESS),
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            };
+            match access {
+                Ok(()) => return Some(used),
+                Err(ENOENT | ENOTDIR | EACCES) => continue,
+                // execvp stops on these errors, so a later entry cannot be cached.
+                Err(_) if lookup == Lookup::AutomaticHash => return None,
+                Err(_) => (),
             }
         }
     }

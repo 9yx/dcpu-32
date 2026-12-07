@@ -6,7 +6,7 @@ mod arithmetic;
 #[cfg(target_arch = "dcpu32")]
 pub(super) mod alias;
 mod case;
-use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
+use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse, SCALAR_BYTES}, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
 mod dollar_quote;
@@ -1146,7 +1146,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                 }
             }
             _ => {
-                let mut buffer = [0; 10];
+                let mut buffer = [0; SCALAR_BYTES];
                 if let Some(value) = expansion.required_scalar(parameter, &mut buffer)? {
                     Self::value(data, &mut self.used, fields, value, ifs)?;
                 }

@@ -195,6 +195,7 @@ struct ShortOptions {
     notify: bool,
     ignore_eof: bool,
     nolog: bool,
+    hash_all: bool,
     noclobber: bool,
     errexit: bool,
     noglob: bool,
@@ -206,7 +207,7 @@ struct ShortOptions {
 }
 
 impl ShortOptions {
-    const FLAGS: &'static [u8] = b"abCefmnuvx";
+    const FLAGS: &'static [u8] = b"abCefhmnuvx";
 
     fn apply(&mut self, word: &[u8]) -> bool {
         let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
@@ -230,6 +231,7 @@ impl ShortOptions {
             b'C' => &mut self.noclobber,
             b'e' => &mut self.errexit,
             b'f' => &mut self.noglob,
+            b'h' => &mut self.hash_all,
             b'n' => &mut self.noexec,
             b'u' => &mut self.nounset,
             b'v' => &mut self.verbose,
@@ -254,6 +256,7 @@ impl ShortOptions {
             b"noclobber" => b'C',
             b"errexit" => b'e',
             b"noglob" => b'f',
+            b"hashall" => b'h',
             b"monitor" => b'm',
             b"noexec" => b'n',
             b"nounset" => b'u',
@@ -387,6 +390,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         notify: short.notify,
         ignore_eof: short.ignore_eof,
         nolog: short.nolog,
+        hash_all: short.hash_all,
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -461,6 +465,7 @@ struct Shell<'a> {
     notify: bool,
     ignore_eof: bool,
     nolog: bool,
+    hash_all: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -547,6 +552,7 @@ impl Shell<'_> {
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             ignore_eof: self.ignore_eof,
             nolog: self.nolog,
+            hash_all: self.hash_all,
             notify: self.notify,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
@@ -1459,6 +1465,7 @@ impl Shell<'_> {
             monitor: Some(self.monitor),
             ignore_eof: self.ignore_eof,
             nolog: self.nolog,
+            hash_all: self.hash_all,
             notify: self.notify,
         };
         let mut pipefail = self.pipefail;
@@ -1503,6 +1510,7 @@ impl Shell<'_> {
         self.monitor = short.monitor.unwrap_or(self.monitor);
         self.ignore_eof = short.ignore_eof;
         self.nolog = short.nolog;
+        self.hash_all = short.hash_all;
         self.notify = short.notify;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
@@ -1515,6 +1523,7 @@ impl Shell<'_> {
                 (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
                 (b"monitor\n", self.monitor), (b"ignoreeof\n", self.ignore_eof),
                 (b"nolog\n", self.nolog),
+                (b"hashall\n", self.hash_all),
                 (b"notify\n", self.notify),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
@@ -1593,6 +1602,24 @@ impl Shell<'_> {
             }
         }
         let pipes = &endpoints[..n - 1];
+        if self.hash_all {
+            match work {
+                Work::Pipeline(pipeline) => {
+                    for stage in 0..n {
+                        if pipeline.assignments(stage, line).len() == 0
+                            && pipeline.redirections(stage).next().is_none()
+                        {
+                            if let Some(name) = pipeline.args(stage).next().filter(|name| !functions::defined(name)) {
+                                self.remember_external_command(name);
+                            }
+                        }
+                    }
+                }
+                Work::Utility { name, standard_path: false, temporary, .. }
+                    if !temporary.is_some_and(Edits::overrides_path) => self.remember_external_command(name),
+                _ => (),
+            }
+        }
         let mut launch = match (job_control || background)
             .then(|| Launch::new(terminal, job_control)).transpose()
         {

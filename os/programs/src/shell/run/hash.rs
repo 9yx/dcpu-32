@@ -51,6 +51,28 @@ impl CommandHash {
 }
 
 impl Shell<'_> {
+    pub(super) fn remember_external_command(&self, name: &[u8]) {
+        if name.contains(&b'/') || command::reserved(name) || is_builtin(name)
+            || self.remembered_command(name, None).is_some()
+        {
+            return;
+        }
+        let path = command_path(self.variables.view().value(b"PATH"), false);
+        // A later chdir can change the result of a search with relative entries.
+        if !path.split(|&byte| byte == b':').all(|entry| entry.starts_with(b"/")) {
+            return;
+        }
+        let mut candidate = [0; PATH_MAX];
+        if let Some(length) = command::executable(name, path, &mut candidate, command::Lookup::AutomaticHash) {
+            let revision = self.variables.path_revision();
+            let mut commands = STORAGE.command_hash.borrow_mut();
+            if commands.revision != revision {
+                commands.clear(revision);
+            }
+            let _ = commands.remember(name, &candidate[..length]);
+        }
+    }
+
     pub(super) fn remembered_command(&self, name: &[u8], temporary: Option<&Edits>) -> Option<Ref<'static, [u8]>> {
         if name.contains(&b'/') || temporary.is_some_and(Edits::overrides_path) {
             return None;
@@ -96,7 +118,8 @@ impl Shell<'_> {
             if command::reserved(name) || is_builtin(name) || functions::defined(name) {
                 continue;
             }
-            let error: &[u8] = if let Some(len) = command::executable(name, path, &mut candidate, false) {
+            let result = command::executable(name, path, &mut candidate, command::Lookup::ExplicitHash);
+            let error: &[u8] = if let Some(len) = result {
                 if scoped || name.contains(&b'/') || commands.remember(name, &candidate[..len]) {
                     continue;
                 }

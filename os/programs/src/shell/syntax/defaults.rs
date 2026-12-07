@@ -1,7 +1,7 @@
 //! Lazy words for default values, assignments, alternatives and parameter errors.
 use super::{
     substring::{parameter_len, MAX_NESTING},
-    valid_name, Error, Output, Fields, Lexer, WordMode,
+    valid_name, Error, Output, Fields, Lexer, WordMode, SCALAR_BYTES,
 };
 
 use crate::shell::variables::Bindings;
@@ -23,7 +23,7 @@ impl Lexer<'_, '_, '_> {
         };
         self.at += 1;
 
-        let mut buffer = [0; 10];
+        let mut buffer = [0; SCALAR_BYTES];
         let available = match key {
             b"@" | b"*" => self.expansion.values.len() != 0,
             _ => self.expansion.scalar(key, &mut buffer)

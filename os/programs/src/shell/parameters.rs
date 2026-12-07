@@ -57,6 +57,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub monitor: bool,
     pub ignore_eof: bool,
     pub nolog: bool,
+    pub hash_all: bool,
     pub notify: bool,
     pub errexit: bool,
     pub nounset: bool,
@@ -131,6 +132,7 @@ pub(super) struct Expansion<'a> {
     pub monitor: bool,
     pub ignore_eof: bool,
     pub nolog: bool,
+    pub hash_all: bool,
     pub notify: bool,
     pub errexit: bool,
     pub nounset: bool,
@@ -166,7 +168,7 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, monitor: false, errexit: false,
             nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
-            checking: false, ignore_eof: false, nolog: false, notify: false,
+            checking: false, ignore_eof: false, nolog: false, hash_all: false, notify: false,
             variables: Bindings::Read(View::EMPTY), locale_lookup: None, wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             #[cfg(target_arch = "dcpu32")]
@@ -196,6 +198,7 @@ impl<'a> Expansion<'a> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail, monitor: self.monitor,
             ignore_eof: self.ignore_eof,
             nolog: self.nolog,
+            hash_all: self.hash_all,
             notify: self.notify,
             errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             verbose: self.verbose, xtrace: self.xtrace,
@@ -249,7 +252,7 @@ impl<'a> Expansion<'a> {
     }
 
     pub(super) fn required_scalar<'b>(
-        &'b self, name: &[u8], buffer: &'b mut [u8; 10],
+        &'b self, name: &[u8], buffer: &'b mut [u8; SCALAR_BYTES],
     ) -> Result<Option<&'b [u8]>, Error> {
         let value = self.scalar(name, buffer);
         if value.is_none() {
@@ -270,7 +273,7 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn scalar<'b>(&'b self, name: &[u8], buffer: &'b mut [u8; 10]) -> Option<&'b [u8]> {
+    pub(super) fn scalar<'b>(&'b self, name: &[u8], buffer: &'b mut [u8; SCALAR_BYTES]) -> Option<&'b [u8]> {
         let number = match name {
             b"?" => u32::from(self.status),
             b"!" => self.last_background? as u32,
@@ -280,7 +283,7 @@ impl<'a> Expansion<'a> {
                 let mut used = 0;
                 for (enabled, flag) in [
                     (self.allexport, b'a'), (self.notify, b'b'), (self.noclobber, b'C'), (self.errexit, b'e'),
-                    (self.noglob, b'f'), (self.interactive, b'i'), (self.monitor, b'm'), (self.nounset, b'u'),
+                    (self.noglob, b'f'), (self.hash_all, b'h'), (self.interactive, b'i'), (self.monitor, b'm'), (self.nounset, b'u'),
                     (self.verbose, b'v'), (self.xtrace, b'x'),
                 ] {
                     if enabled {
@@ -299,9 +302,11 @@ impl<'a> Expansion<'a> {
             _ if self.checking => return Some(b"1"),
             _ => return self.variables.view().value(name),
         };
-        Some(decimal(number, buffer))
+        Some(decimal(number, buffer.first_chunk_mut().unwrap()))
     }
 }
+
+pub(super) const SCALAR_BYTES: usize = 11;
 
 pub(super) fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
     let mut start = buffer.len();
