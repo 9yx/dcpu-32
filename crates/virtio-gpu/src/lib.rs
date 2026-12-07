@@ -2,14 +2,19 @@
 #![forbid(unsafe_code)]
 
 mod cursor;
+mod overlay;
 mod resource;
 
 use cursor::Cursor;
+use overlay::{Overlay, PLANES};
 use resource::Resource;
 use std::collections::BTreeMap;
 
 pub const WIDTH: u32 = 2560;
 pub const HEIGHT: u32 = 1440;
+/// DCPU-32 extension. Commands for independently composited overlay planes.
+pub const OVERLAY_FEATURE: u64 = 1 << 23;
+const SET_OVERLAY: u32 = 0x5000;
 const SCREEN: Rect = Rect {
     x: 0,
     y: 0,
@@ -103,6 +108,8 @@ pub struct Gpu {
     screen: Vec<u8>,
     damage: Option<Rect>,
     cursor: Cursor,
+    overlays: [Option<Overlay>; PLANES],
+    primary: Option<Vec<u8>>,
 }
 
 impl Default for Gpu {
@@ -113,6 +120,8 @@ impl Default for Gpu {
             screen: vec![0; WIDTH as usize * HEIGHT as usize * 4],
             damage: Some(SCREEN),
             cursor: Cursor::default(),
+            overlays: Default::default(),
+            primary: None,
         }
     }
 }
@@ -121,6 +130,10 @@ impl Gpu {
     /// Fixed-size scanout, byte order B,G,R,X. Includes the independent cursor plane.
     pub fn screen(&self) -> &[u8] {
         &self.screen
+    }
+
+    pub fn scanout_size(&self) -> Option<(u32, u32)> {
+        self.scanout.map(|(_, source)| (source.width, source.height))
     }
 
     pub fn take_damage(&mut self) -> Option<Rect> {
@@ -138,12 +151,23 @@ impl Gpu {
         ram: &[u8],
         dma_start: usize,
     ) -> Vec<u8> {
+        self.command_negotiated(queue, request, ram, dma_start, 0)
+    }
+
+    pub fn command_negotiated(
+        &mut self,
+        queue: usize,
+        request: &[u8],
+        ram: &[u8],
+        dma_start: usize,
+        features: u64,
+    ) -> Vec<u8> {
         if queue == 1 {
             let _ = self.cursor_command(request);
             return Vec::new();
         }
         let status = self
-            .control(request, ram, dma_start)
+            .control(request, ram, dma_start, features)
             .unwrap_or_else(|error| error);
         let mut response = vec![
             0;
@@ -166,7 +190,7 @@ impl Gpu {
         response
     }
 
-    fn control(&mut self, req: &[u8], ram: &[u8], dma_start: usize) -> Reply<u32> {
+    fn control(&mut self, req: &[u8], ram: &[u8], dma_start: usize, features: u64) -> Reply<u32> {
         req.get(..24).ok_or(INVALID_PARAMETER)?;
         match word(req, 0)? {
             0x0100 => return Ok(DISPLAY_INFO),
@@ -251,6 +275,7 @@ impl Gpu {
                     .ok_or(INVALID_RESOURCE)?
                     .detach()?;
             }
+            SET_OVERLAY if features & OVERLAY_FEATURE != 0 => self.set_overlay(req)?,
             _ => return Err(UNSPEC),
         }
         Ok(OK)
@@ -261,6 +286,12 @@ impl Gpu {
         self.scanout = next;
         self.cursor.viewport = next.map_or((0, 0), |(_, r)| (r.width, r.height));
         self.screen.fill(0);
+        if next.is_none() {
+            self.overlays = Default::default();
+            self.primary = None;
+        } else if let Some(primary) = &mut self.primary {
+            primary.fill(0);
+        }
         self.dirty(SCREEN);
         if let Some((id, source)) = next {
             self.present(id, source, source);
@@ -281,16 +312,88 @@ impl Gpu {
             self.cursor.restore(&mut self.screen);
         }
         let resource = &self.resources[&id];
+        let output = self.primary.as_mut().unwrap_or(&mut self.screen);
         let bytes = area.width as usize * 4;
         for row in 0..area.height {
             let src = pixel_offset(area.x, area.y + row, resource.width);
             let dst = pixel_offset(dest.x, dest.y + row, WIDTH);
-            self.screen[dst..dst + bytes].copy_from_slice(&resource.pixels[src..src + bytes]);
+            output[dst..dst + bytes].copy_from_slice(&resource.pixels[src..src + bytes]);
         }
+        self.repaint_overlays(dest);
         if cursor_overlap {
             self.cursor.draw(&mut self.screen);
         }
         self.dirty(dest);
+    }
+
+    fn viewport(&self) -> Rect {
+        self.scanout.map_or(Rect { width: 0, height: 0, ..SCREEN }, |(_, r)| {
+            Rect { width: r.width, height: r.height, ..SCREEN }
+        })
+    }
+
+    fn repaint_overlays(&mut self, area: Rect) {
+        let Some(primary) = self.primary.as_ref() else { return; };
+        let bytes = area.width as usize * 4;
+        for y in area.y..area.y + area.height {
+            let start = pixel_offset(area.x, y, WIDTH);
+            self.screen[start..start + bytes].copy_from_slice(&primary[start..start + bytes]);
+        }
+        let viewport = self.viewport();
+        for overlay in self.overlays.iter().flatten() {
+            if let Some(overlap) = overlay.bounds(viewport).and_then(|rect| rect.intersect(area)) {
+                overlay.composite(&mut self.screen, overlap);
+            }
+        }
+    }
+
+    fn set_overlay(&mut self, req: &[u8]) -> Reply<()> {
+        if req.len() != 68 { return Err(INVALID_PARAMETER); }
+        let slot = word(req, 24)? as usize;
+        if slot >= PLANES { return Err(INVALID_PARAMETER); }
+        let id = word(req, 28)?;
+        let viewport = self.viewport();
+        let next = if id == 0 {
+            None
+        } else {
+            if self.scanout.is_none() { return Err(INVALID_SCANOUT); }
+            let resource = self.resources.get(&id).ok_or(INVALID_RESOURCE)?;
+            Some(Overlay::snapshot(req, resource)?)
+        };
+        let old_damage = self.overlays[slot].as_ref().and_then(|plane| plane.bounds(viewport));
+        let new_damage = next.as_ref().and_then(|plane| plane.bounds(viewport));
+        let area = match (old_damage, new_damage) {
+            (Some(old), Some(new)) => Some(old.union(new)),
+            (old, new) => old.or(new),
+        };
+        let mut initial = None;
+        if self.primary.is_none() && next.is_some() {
+            let mut primary = Vec::new();
+            primary.try_reserve_exact(self.screen.len()).map_err(|_| OUT_OF_MEMORY)?;
+            initial = Some(primary);
+        }
+        let redraw_cursor = initial.is_some() || self.cursor.bounds().is_some_and(|cursor| {
+            area.is_some_and(|area| cursor.intersect(area).is_some())
+        });
+        if redraw_cursor {
+            self.cursor.restore(&mut self.screen);
+        }
+        if let Some(mut primary) = initial {
+            primary.extend_from_slice(&self.screen);
+            self.primary = Some(primary);
+        }
+        self.overlays[slot] = next;
+        if let Some(area) = area {
+            self.repaint_overlays(area);
+            self.dirty(area);
+        }
+        if redraw_cursor {
+            self.cursor.draw(&mut self.screen);
+        }
+        if self.overlays.iter().all(Option::is_none) {
+            self.primary = None;
+        }
+        Ok(())
     }
 
     fn cursor_command(&mut self, req: &[u8]) -> Reply<()> {

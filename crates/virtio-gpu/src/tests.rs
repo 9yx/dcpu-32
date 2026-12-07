@@ -12,6 +12,83 @@ fn run(gpu: &mut Gpu, ram: &[u8], op: u32, body: &[u32]) -> u32 {
     word(&gpu.command(0, &packet(op, body), ram, 0), 0).unwrap()
 }
 
+fn overlay(gpu: &mut Gpu, body: &[u32]) -> u32 {
+    let response = gpu.command_negotiated(0, &packet(SET_OVERLAY, body), &[], 0, OVERLAY_FEATURE);
+    word(&response, 0).unwrap()
+}
+
+fn pixel(gpu: &Gpu, x: u32, y: u32) -> &[u8] {
+    let start = pixel_offset(x, y, WIDTH);
+    &gpu.screen()[start..start + 3]
+}
+
+#[test]
+fn overlay_layers_clip_scale_blend_and_restore_only_committed_primary() {
+    let mut gpu = Gpu::default();
+    let old = [10, 20, 30, 0];
+    let new = [100, 110, 120, 0];
+    let bottom = [200, 150, 100, 0]; // XRGB: padding byte must be ignored.
+    let upper = [0, 0, 200, 128];
+    let mut ram = [[old; 8].as_flattened(), &bottom, &upper].concat();
+    for (id, format, width, height, address) in [(1, 2, 4, 2, 0), (2, 2, 1, 1, 32), (3, 1, 1, 1, 36)] {
+        assert_eq!(run(&mut gpu, &ram, 0x101, &[id, format, width, height]), OK);
+        assert_eq!(run(&mut gpu, &ram, 0x106, &[id, 1, address, 0, width * height * 4, 0]), OK);
+        assert_eq!(run(&mut gpu, &ram, 0x105, &[0, 0, width, height, 0, 0, id, 0]), OK);
+    }
+    assert_eq!(run(&mut gpu, &ram, 0x103, &[0, 0, 4, 2, 0, 1]), OK);
+    gpu.take_damage();
+
+    let low = [0, 2, 0, 0, 1, 1, (-1i32) as u32, 0, 3, 2, 255];
+    assert_eq!(run(&mut gpu, &ram, SET_OVERLAY, &low), UNSPEC);
+    assert_eq!(gpu.take_damage(), None);
+    assert_eq!(overlay(&mut gpu, &low), OK);
+    assert_eq!(pixel(&gpu, 0, 0), &bottom[..3]);
+    assert_eq!(pixel(&gpu, 2, 0), &old[..3]);
+    assert_eq!(gpu.take_damage(), Some(Rect { x: 0, y: 0, width: 2, height: 2 }));
+
+    let high = [3, 3, 0, 0, 1, 1, 1, 0, 1, 1, 128];
+    assert_eq!(overlay(&mut gpu, &high), OK);
+    assert_eq!(pixel(&gpu, 1, 0), &[150, 112, 125]);
+    let mut invalid = high;
+    invalid[3] = 1;
+    assert_eq!(overlay(&mut gpu, &invalid), INVALID_PARAMETER);
+    assert_eq!(pixel(&gpu, 1, 0), &[150, 112, 125]);
+
+    ram[..4].copy_from_slice(&new);
+    assert_eq!(run(&mut gpu, &ram, 0x105, &[0, 0, 1, 1, 0, 0, 1, 0]), OK);
+    assert_eq!(overlay(&mut gpu, &[0; 11]), OK);
+    assert_eq!(pixel(&gpu, 0, 0), &old[..3]);
+    assert_eq!(pixel(&gpu, 1, 0), &[7, 15, 73]);
+    assert_eq!(run(&mut gpu, &ram, 0x104, &[0, 0, 1, 1, 1, 0]), OK);
+    assert_eq!(pixel(&gpu, 0, 0), &new[..3]);
+    assert_eq!(overlay(&mut gpu, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), OK);
+    assert_eq!(pixel(&gpu, 1, 0), &old[..3]);
+    assert!(gpu.primary.is_none());
+}
+
+#[test]
+fn cursor_stays_above_overlay_and_its_underlay_tracks_plane_removal() {
+    let mut gpu = Gpu::default();
+    let mut ram = [0; 64 * 64 * 4];
+    ram[..4].copy_from_slice(&[50, 100, 150, 128]);
+    for (id, format, width) in [(1, 2, 8), (2, 2, 1), (3, 1, 64)] {
+        assert_eq!(run(&mut gpu, &ram, 0x101, &[id, format, width, width]), OK);
+        assert_eq!(run(&mut gpu, &ram, 0x106, &[id, 1, 0, 0, width * width * 4, 0]), OK);
+    }
+    assert_eq!(run(&mut gpu, &ram, 0x103, &[0, 0, 8, 8, 0, 1]), OK);
+    assert_eq!(run(&mut gpu, &ram, 0x105, &[0, 0, 64, 64, 0, 0, 3, 0]), OK);
+    gpu.command(1, &packet(0x300, &[0, 0, 0, 0, 3, 0, 0, 0]), &ram, 0);
+    let cursor = pixel(&gpu, 0, 0).to_vec();
+    ram[..4].copy_from_slice(&[200, 40, 100, 0]);
+    assert_eq!(run(&mut gpu, &ram, 0x105, &[0, 0, 1, 1, 0, 0, 2, 0]), OK);
+    assert_eq!(overlay(&mut gpu, &[0, 2, 0, 0, 1, 1, 0, 0, 1, 1, 255]), OK);
+    assert_eq!(pixel(&gpu, 0, 0), &[125, 70, 125]);
+    assert_eq!(overlay(&mut gpu, &[0; 11]), OK);
+    assert_eq!(pixel(&gpu, 0, 0), cursor);
+    gpu.command(1, &packet(0x301, &[0, 3, 0, 0, 0, 0, 0, 0]), &ram, 0);
+    assert_eq!(pixel(&gpu, 0, 0), &[0, 0, 0]);
+}
+
 #[test]
 fn display_info_and_fence() {
     let mut gpu = Gpu::default();

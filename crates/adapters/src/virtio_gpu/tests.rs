@@ -124,6 +124,29 @@ fn invalid_features_and_queue_layout_do_not_activate() {
 }
 
 #[test]
+fn overlay_command_requires_the_negotiated_device_feature() {
+    let mut board = Board::new(16 << 20, &[]).unwrap();
+    board.attach_virtio_gpu();
+    let feature = gpu::OVERLAY_FEATURE as u32;
+    assert_eq!(read(&mut board, VIRTIO_GPU + 0x010) & feature, feature);
+    for (enabled, status) in [(0, 0x1200), (feature, 0x1100)] {
+        write(&mut board, VIRTIO_GPU + 0x070, 0);
+        write(&mut board, VIRTIO_GPU + 0x024, 0);
+        write(&mut board, VIRTIO_GPU + 0x020, enabled);
+        initialize(&mut board, Mode::Kernel);
+        let queue = 0x1000;
+        queue_layout(&mut board, Mode::Kernel, 0, queue);
+        write(&mut board, VIRTIO_GPU + 0x044, 1);
+        descriptor(&mut board, queue, 0x2000, 68, 1, 1);
+        descriptor(&mut board, queue + 16, 0x3000, 24, 2, 0);
+        write(&mut board, 0x2000, 0x5000); // Hide plane 0.
+        write(&mut board, queue + 0x100, 1 << 16);
+        write(&mut board, VIRTIO_GPU + 0x050, 0);
+        assert_eq!(read(&mut board, 0x3000), status);
+    }
+}
+
+#[test]
 fn user_dma_cannot_reach_the_kernel_through_queue_or_descriptor_addresses() {
     let mut board = Board::new(USER_DMA_END, &[]).unwrap();
     board.attach_virtio_gpu();

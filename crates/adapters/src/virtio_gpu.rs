@@ -19,6 +19,10 @@ impl Device for Gpu {
     const ID: u32 = 16;
     const QUEUES: usize = 2;
 
+    fn features(&self) -> u64 {
+        gpu::OVERLAY_FEATURE
+    }
+
     fn reset(&mut self) {
         *self = Gpu::default();
     }
@@ -46,7 +50,7 @@ impl Device for Gpu {
         writable: usize,
         ram: &[u8],
         dma_start: usize,
-        _: u64,
+        features: u64,
     ) -> Result<Option<Vec<u8>>, ()> {
         // GET_DISPLAY_INFO includes all 16 heads. Validate before mutating GPU resources.
         let required = if queue == 1 {
@@ -59,7 +63,7 @@ impl Device for Gpu {
         if writable < required {
             return Err(());
         }
-        Ok(Some(Gpu::command(self, queue, request, ram, dma_start)))
+        Ok(Some(Gpu::command_negotiated(self, queue, request, ram, dma_start, features)))
     }
 }
 

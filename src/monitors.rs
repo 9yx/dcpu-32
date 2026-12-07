@@ -13,6 +13,7 @@ pub struct Monitors<'a> {
     events: sdl3::EventPump,
     hgc: Option<hgc_monitor::Monitor>,
     gpu: Option<virtio_monitor::Monitor<'a>>,
+    gpu_buttons: u8,
 }
 
 impl<'a> Monitors<'a> {
@@ -28,6 +29,7 @@ impl<'a> Monitors<'a> {
             events: sdl.event_pump().map_err(|e| e.to_string())?,
             hgc: hgc.then(|| hgc_monitor::Monitor::open(&sdl)).transpose()?,
             gpu,
+            gpu_buttons: 0,
         }))
     }
 
@@ -82,16 +84,22 @@ impl<'a> Monitors<'a> {
             .as_ref()
             .map(|m| m.window())
             .filter(|w| Some(w.id()) == window_id);
-        if let Some(window) = gpu.or(hgc) {
+        let gpu_size = board.virtio_gpu().and_then(|gpu| gpu.scanout_size()).unwrap_or((2560, 1440));
+        if let Some(window) = gpu.filter(|_| board.hgc().is_some() && gpu_size == (720, 348)) {
+            if let Some((key, scan, modifiers)) = hgc_monitor::keyboard_sample(event, window.id()) {
+                board.receive_key(key, scan, modifiers);
+            }
+            if let Some((x, y, action)) = hgc_monitor::pointer_sample(
+                event, window.id(), window.size(), window.size_in_pixels(), &mut self.gpu_buttons,
+            ) {
+                board.receive_pointer(x, y, action, self.gpu_buttons);
+            }
+        } else if let Some(window) = gpu.or(hgc) {
             virtio_input::dispatch(event, board, |x, y| {
                 let (pw, ph) = window.size_in_pixels();
-                if pw == 0 || ph == 0 {
-                    return (0, 0);
-                }
+                if pw == 0 || ph == 0 { return (0, 0); }
                 let viewport = if gpu.is_some() {
-                    let scale = (pw as f64 / 2560.).min(ph as f64 / 1440.);
-                    let (w, h) = ((2560. * scale) as u32, (1440. * scale) as u32);
-                    sdl3::rect::Rect::new(((pw - w) / 2) as i32, ((ph - h) / 2) as i32, w, h)
+                    fit(pw, ph, gpu_size)
                 } else {
                     hgc_monitor::viewport(pw, ph)
                 };
@@ -115,6 +123,12 @@ impl<'a> Monitors<'a> {
         }
         Ok(())
     }
+}
+
+fn fit(width: u32, height: u32, (source_width, source_height): (u32, u32)) -> sdl3::rect::Rect {
+    let scale = (f64::from(width) / f64::from(source_width)).min(f64::from(height) / f64::from(source_height));
+    let (w, h) = ((f64::from(source_width) * scale) as u32, (f64::from(source_height) * scale) as u32);
+    sdl3::rect::Rect::new(((width - w) / 2) as i32, ((height - h) / 2) as i32, w, h)
 }
 
 fn closes(event: &Event) -> bool {

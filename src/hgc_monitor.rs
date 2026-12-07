@@ -187,7 +187,7 @@ fn is_warp_echo(event: &Event, (x, y): (f32, f32)) -> bool {
         if (event_x - x).abs() <= 1.0 && (event_y - y).abs() <= 1.0)
 }
 
-fn pointer_sample(
+pub(super) fn pointer_sample(
     event: &Event,
     monitor_id: u32,
     logical: (u32, u32),
@@ -239,7 +239,7 @@ fn pointer_sample(
     Some((scale(x, area.width(), 719), scale(y, area.height(), 347), action))
 }
 
-fn keyboard_sample(event: &Event, monitor_id: u32) -> Option<(u8, u8, u8)> {
+pub(super) fn keyboard_sample(event: &Event, monitor_id: u32) -> Option<(u8, u8, u8)> {
     let (window_id, scancode, modifiers, released) = match *event {
         Event::KeyDown { window_id, scancode: Some(scan), keymod, .. } => (window_id, scan, keymod, false),
         Event::KeyUp { window_id, scancode: Some(scan), keymod, .. } => (window_id, scan, keymod, true),

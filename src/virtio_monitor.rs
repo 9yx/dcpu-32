@@ -39,6 +39,7 @@ pub struct Monitor<'a> {
     creator: &'a TextureCreator<WindowContext>,
     texture: Option<Texture<'a>>,
     exposed: bool,
+    size: (u32, u32),
     next_frame: Instant,
 }
 
@@ -49,6 +50,7 @@ impl<'a> Monitor<'a> {
             creator,
             texture: None,
             exposed: true,
+            size: (WIDTH, HEIGHT),
             next_frame: Instant::now(),
         }
     }
@@ -67,6 +69,16 @@ impl<'a> Monitor<'a> {
         let now = Instant::now();
         if !force && !self.exposed && now < self.next_frame {
             return Ok(());
+        }
+        let size = gpu.scanout_size().unwrap_or((WIDTH, HEIGHT));
+        if self.size != size {
+            // Hercules uses non-square pels on a 4:3 monitor.
+            let (width, height) = if size == (720, 348) { (640, 480) } else { size };
+            self.canvas.set_logical_size(
+                width, height, sdl3::sys::render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            ).map_err(io::Error::other)?;
+            self.size = size;
+            self.exposed = true;
         }
         let damage = gpu.take_damage();
         if self.texture.is_none() {
@@ -97,7 +109,7 @@ impl<'a> Monitor<'a> {
         }
         self.canvas.clear();
         self.canvas
-            .copy(self.texture.as_ref().unwrap(), None, None)
+            .copy(self.texture.as_ref().unwrap(), Rect::new(0, 0, size.0, size.1), None)
             .map_err(io::Error::other)?;
         if !self.canvas.present() {
             return Err(io::Error::other(sdl3::get_error()));

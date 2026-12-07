@@ -10,7 +10,7 @@ struct Segment {
 pub(super) struct Resource {
     pub width: u32,
     pub height: u32,
-    // Stored in BGRA byte order. Scanout ignores A; cursor uses it.
+    // Stored in BGRA byte order. Cursor and overlay composition can use alpha.
     pub pixels: Vec<u8>,
     format: u32,
     backing: Vec<Segment>,
@@ -19,6 +19,10 @@ pub(super) struct Resource {
 }
 
 impl Resource {
+    pub(super) fn has_alpha(&self) -> bool {
+        !matches!(self.format, 2 | 4 | 68 | 134)
+    }
+
     pub fn new(format: u32, width: u32, height: u32, budget: usize) -> Reply<Self> {
         if width == 0 || height == 0 || !matches!(format, 1..=4 | 67 | 68 | 121 | 134) {
             return Err(INVALID_PARAMETER);
@@ -154,7 +158,7 @@ fn normalize(format: u32, pixels: &mut [u8]) {
 impl Resource {
     pub fn cursor_image(&self) -> Vec<u8> {
         let mut image = self.pixels.clone();
-        if matches!(self.format, 2 | 4 | 68 | 134) {
+        if !self.has_alpha() {
             for alpha in image.iter_mut().skip(3).step_by(4) {
                 *alpha = 255;
             }
