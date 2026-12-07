@@ -23,9 +23,10 @@ const ARCHIVE_RAM: u32 = 32 << 20;
 const GRAPHICS_RAM: u32 = 40 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
-// TexFAT link transactions retain several directory and sector records on the stack.
-// Archive walks and private smoltcp stack construction require the larger service stack.
-const SERVICE_STACK_BYTES: u32 = 128 * 1024;
+// exFAT link transactions retain several directory and sector records on the stack.
+const ARCHIVE_STACK_BYTES: u32 = 256 * 1024;
+// Private smoltcp stack construction also needs more than an application stack.
+const NETWORK_STACK_BYTES: u32 = 128 * 1024;
 
 fn layout(file: &[u8]) -> Result<Layout<'_>, String> {
     layout_with_options(file, LoadOptions::new(USER_STACK))
@@ -127,13 +128,13 @@ fn build_with_clients(
         .into_iter()
         .chain(archive.map(|file| {
             let mut options = LoadOptions::new(USER_STACK);
-            options.stack_size = SERVICE_STACK_BYTES;
+            options.stack_size = ARCHIVE_STACK_BYTES;
             layout_with_options(file, options)
         }))
         .chain(graphics.map(layout))
         .chain(network.as_ref().map(|driver| {
             let mut options = LoadOptions::new(USER_STACK);
-            if driver.service { options.stack_size = SERVICE_STACK_BYTES; }
+            if driver.service { options.stack_size = NETWORK_STACK_BYTES; }
             layout_with_options(driver.image, options)
         }))
         .chain(extra)
@@ -449,9 +450,9 @@ mod tests {
             for page in [vm::P9_MMIO, vm::BLK_MMIO] {
                 assert_eq!(pte(&image, root, page), if slot as usize == ARCHIVE_SLOT { page | 0x17 } else { 0 });
             }
-            let extended_stack = pte(&image, root, USER_STACK - SERVICE_STACK_BYTES);
+            let extended_stack = pte(&image, root, USER_STACK - ARCHIVE_STACK_BYTES);
             assert_eq!(extended_stack != 0, slot as usize == ARCHIVE_SLOT);
-            assert_eq!(pte(&image, root, USER_STACK - SERVICE_STACK_BYTES - PAGE), 0);
+            assert_eq!(pte(&image, root, USER_STACK - ARCHIVE_STACK_BYTES - PAGE), 0);
         }
     }
 
@@ -535,6 +536,8 @@ mod tests {
             }
             assert_eq!(pte(&image, service, ETHERNET), ETHERNET | 0x17);
             assert_eq!(pte(&image, service, ENTROPY), ENTROPY | 0x13);
+            assert_ne!(pte(&image, service, USER_STACK - NETWORK_STACK_BYTES), 0);
+            assert_eq!(pte(&image, service, USER_STACK - NETWORK_STACK_BYTES - PAGE), 0);
             assert_eq!(pte(&image, next_client, ETHERNET), 0);
             assert_eq!(pte(&image, next_client, ENTROPY), 0);
         }

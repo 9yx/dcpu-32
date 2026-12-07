@@ -12,7 +12,7 @@ bins = Path(binary_dir)
 
 def execute(image, volume, events=None):
     flags = [] if events is None else ["--events", str(events)]
-    result = run([emulator, "run", str(image), "100000000", "--ram-mib", "16",
+    result = run([emulator, "run", str(image), "180000000", "--ram-mib", "32",
                   "--disk-ro", str(volume), *flags], capture_output=True, timeout=30)
     assert result.returncode == 0 and b"Halted " in result.stderr, result
     return result.stdout

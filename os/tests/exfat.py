@@ -12,6 +12,9 @@ from time import monotonic, sleep
 from zlib import crc32
 
 
+GUEST_RAM_MIB = "32"
+
+
 def fixture(path, programs, text, proc_collision=False):
     with path.open("wb") as disk:
         disk.truncate(16 << 20)
@@ -82,7 +85,7 @@ def check_touch_range(directory, emulator, image, touch_binary):
 
     def check(commands, expected):
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-        result = run([emulator, "run", image, "85000000", "--ram-mib", "32",
+        result = run([emulator, "run", image, "85000000", "--ram-mib", GUEST_RAM_MIB,
                       "--rtc-us", "1700000000000000", "--disk", str(disk),
                       "--events", str(events)], capture_output=True)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
@@ -141,7 +144,7 @@ test "$?" -eq 1 && /bin/cat /tmp/copy-errors /range-copy || exit 1
     ], payload)
     commands = b". /bin/copy-times\nexit $?\n"
     events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-    result = run([emulator, "run", image, "85000000", "--ram-mib", "32",
+    result = run([emulator, "run", image, "85000000", "--ram-mib", GUEST_RAM_MIB,
                   "--rtc-us", "1700000000000000", "--disk", str(disk),
                   "--events", str(events)], capture_output=True, check=True)
     assert b"Halted " in result.stderr, result
@@ -614,7 +617,7 @@ def check_sync_command(emulator, profile, disk, prefix, boot, text):
     saved = prefix + b"/sync-result"
     command = (b"{ " + cat + b" " + prefix + b"/hello >&3 && " + prefix +
                b"/bin/sync && pwd; read hold; } 3>" + saved)
-    with Popen([emulator, "run", profile, "1000000000", "--ram-mib", "16",
+    with Popen([emulator, "run", profile, "1000000000", "--ram-mib", GUEST_RAM_MIB,
                 "--disk", str(disk), "--console"], stdin=PIPE, stdout=PIPE,
                stderr=PIPE, bufsize=0) as process:
         try:
@@ -639,7 +642,7 @@ def check_sync_command(emulator, profile, disk, prefix, boot, text):
 
 def stop_during_update(emulator, image, disk):
     with disk.open("rb", buffering=0) as backing, Popen(
-        [emulator, "run", image, "1000000000", "--ram-mib", "16",
+        [emulator, "run", image, "1000000000", "--ram-mib", GUEST_RAM_MIB,
          "--rtc-us", "1700000000000000", "--disk", str(disk), "--console"],
         stdin=PIPE, stdout=PIPE, stderr=PIPE, bufsize=0,
     ) as process:
@@ -692,10 +695,10 @@ with TemporaryDirectory() as directory:
     text = b"isolated exFAT POSIX read\n"
     programs = [("cat", Path(cat).read_bytes()), ("exfat-probe", Path(probe).read_bytes())]
     fixture(disk, programs, text)
-    def boot(commands, mode, image_path=image, steps=55_000_000, ram_mib=16):
+    def boot(commands, mode, image_path=image, steps=55_000_000):
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
         return run(
-            [emulator, "run", image_path, str(steps), "--ram-mib", str(ram_mib),
+            [emulator, "run", image_path, str(steps), "--ram-mib", GUEST_RAM_MIB,
              "--rtc-us", "1700000000000000", mode, str(disk),
              "--events", str(events)], capture_output=True, check=True,
         )
@@ -713,7 +716,7 @@ with TemporaryDirectory() as directory:
     def check_mapped_writeback(prefix, profile, option, steps=55_000_000):
         command = prefix + b"/bin/exfat-probe --map-write" + option
         events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\n"))
-        result = run([emulator, "run", profile, str(steps), "--ram-mib", "16",
+        result = run([emulator, "run", profile, str(steps), "--ram-mib", GUEST_RAM_MIB,
                       "--rtc-us", "1700000000000000", "--disk", str(disk), "--events", str(events)],
                      capture_output=True)
         assert result.returncode == 1 and b"Waiting " in result.stderr, result
@@ -741,7 +744,7 @@ with TemporaryDirectory() as directory:
     disk.write_bytes(regular_disk.read_bytes())
     deep_steps = 160_000_000
     result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk",
-                  steps=deep_steps, ram_mib=32)
+                  steps=deep_steps)
     assert result.stdout == (b"$ : > /deep-create-probe\n$ /bin/exfat-probe\n"
                              b"exFAT deep create ok\n$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
@@ -750,10 +753,10 @@ with TemporaryDirectory() as directory:
     else:
         prefix, profile = b"", image
     command = prefix + b"/bin/exfat-probe"
-    result = boot(command + b"\nexit $?\n", "--disk-ro", profile, steps=deep_steps, ram_mib=32)
+    result = boot(command + b"\nexit $?\n", "--disk-ro", profile, steps=deep_steps)
     assert result.stdout == (b"$ " + command + b"\nexFAT deep create ok\n"
                              b"$ exit $?\nconsole: stopped\n"), result
-    result = boot(command + b"\nexit $?\n", "--disk", profile, steps=deep_steps, ram_mib=32)
+    result = boot(command + b"\nexit $?\n", "--disk", profile, steps=deep_steps)
     assert result.stdout == (b"$ " + command + b"\nexFAT deep unlink ok\n"
                              b"$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
