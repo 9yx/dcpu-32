@@ -566,7 +566,7 @@ impl Shell<'_> {
             hash_all: self.hash_all,
             vi_mode: self.vi_mode,
             notify: self.notify,
-            allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
+            allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, defer_redirections: true, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
@@ -1123,6 +1123,24 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
+    fn install_redirection(
+        &mut self, redirect: syntax::Redirection<'_>, key: Option<usize>, here: Option<Here<'_>>,
+    ) -> Result<Option<u8>, Failure> {
+        if let Some(key) = key {
+            return self.install_document(redirect.fd, key, here).map_err(|error| match error {
+                Failure::Io => redirect.io_error(),
+                error => error,
+            });
+        }
+        let mut expansion = self.expansion(true, None, here);
+        let operand = syntax::expand_redirection(redirect.operand, &mut expansion).map_err(Failure::Expansion)?;
+        let status = expansion.capture_status;
+        let redirect = syntax::Redirection { operand: &operand, ..redirect };
+        redirect.apply(self.noclobber).map_err(|_| redirect.io_error())?;
+        Ok(status)
+    }
+
+    #[inline(never)]
     fn install_document(&mut self, fd: i32, key: usize, here: Option<Here<'_>>) -> Result<Option<u8>, Failure> {
         let body = here.and_then(|here| here.body(key)).ok_or(Failure::Io)?;
         let source = body.normalize().map_err(Failure::Expansion)?;
@@ -1239,9 +1257,9 @@ impl Shell<'_> {
                     pipeline.redirections(0).any(|redirect| redirect.fd == 2)
                 });
                 let mut saved = SavedDescriptors::new();
-                let redirected = redirection::apply(pipeline.redirects(0), self.noclobber,
+                let redirected = redirection::apply(pipeline.redirects(0, Some(line)),
                     |fd| if keep_redirects { Ok(()) } else { saved.save(fd) },
-                    |fd, key| self.install_document(fd, key, here));
+                    |redirect, key| self.install_redirection(redirect, key, here));
                 let mut flow = Flow::Continue;
                 if let Ok(document_status) = redirected {
                     let terminal = self.terminal;
@@ -1897,8 +1915,8 @@ impl Shell<'_> {
         let trace = trace::Target::new(self.xtrace, || {
             pipeline.redirections(stage).any(|redirect| redirect.fd == 2)
         });
-        let document_status = match redirection::apply(pipeline.redirects(stage), self.noclobber,
-            |_| Ok(()), |fd, key| self.install_document(fd, key, here))
+        let document_status = match redirection::apply(pipeline.redirects(stage, Some(line)),
+            |_| Ok(()), |redirect, key| self.install_redirection(redirect, key, here))
         {
             Ok(status) => status,
             Err(Failure::Io) => exit(1),

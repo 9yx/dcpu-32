@@ -114,6 +114,37 @@ printf 'confirmations-ok\n'
         expect(run(image, volume, 260_000_000, "--events", events), expected)
 
 
+def check_redirection_order(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "test", "cat", "echo")}
+    script = br"""set -e
+: >/tmp/first >"$(if test -f /tmp/first; then echo /tmp/second; else echo /tmp/early; fi)"
+test -f /tmp/second
+test ! -e /tmp/early
+cat /data 3>/tmp/external >"$(if test -f /tmp/external; then echo /tmp/output; else echo /tmp/early; fi)"
+cat /tmp/output
+cat <<BODY >"$(if test -f /tmp/from-here; then echo /tmp/here-output; else echo /tmp/early; fi)"
+$(echo here-document; : >/tmp/from-here)
+BODY
+cat /tmp/here-output
+if pwd </missing >"$(echo side-effect >/tmp/ran; echo /tmp/unused)"; then
+    exit 3
+fi
+test ! -e /tmp/ran
+if >"$(echo /tmp/status; exit 7)"; then
+    exit 4
+else
+    test "$?" -eq 7
+fi
+echo redirections-ok
+"""
+    disk(volume, programs, {"redirection-order": script, "data": b"external data\n"})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /redirection-order\nexit 0\n"))
+    expected = (b"$ sh /redirection-order\nexternal data\nhere-document\nsh: /missing: cannot open input\n"
+                b"redirections-ok\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -479,6 +510,7 @@ exit $?
             check_stty(shell_images, volume, temp / "stty.events")
             check_link(shell_images, volume, temp / "link.events", args.bins)
             check_file_confirmations(shell_images, volume, temp / "confirmations.events", args.bins)
+            check_redirection_order(shell_images, volume, temp / "redirections.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

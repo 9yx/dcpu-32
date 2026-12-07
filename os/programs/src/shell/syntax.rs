@@ -119,6 +119,7 @@ struct RedirectWord {
     fd: i32,
     kind: RedirectKind,
     operand: Word,
+    source: Word,
     document: Option<usize>,
 }
 
@@ -451,6 +452,7 @@ impl Pipeline {
                 Token::Absent => present = true,
                 Token::Redirect { fd, kind } => {
                     lexer.at = skip_layout(line, lexer.at, false);
+                    let start = lexer.at;
                     let (operand, document) = if matches!(kind, RedirectKind::HereDocument | RedirectKind::HereDocumentTabs) {
                         let here = lexer.expansion.here.ok_or(Error::Unsupported)?;
                         let at = lexer.at;
@@ -458,19 +460,20 @@ impl Pipeline {
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
-                        #[cfg(target_arch = "dcpu32")]
-                        let operand_start = lexer.at;
-                        let Token::Word(operand) = lexer.next_token(&mut Output(&mut self.text), None, None, stage.function.1 != 0)? else {
+                        let defer = lexer.expansion.defer_redirections || stage.function.1 != 0;
+                        let Token::Word(operand) = lexer.next_token(&mut Output(&mut self.text), None, None, defer)? else {
                             return Err(Error::Syntax);
                         };
                         #[cfg(target_arch = "dcpu32")]
                         if let Some(here) = lexer.expansion.here {
-                            here.alias(line, operand_start, lexer.at, false)?;
+                            here.alias(line, start, lexer.at, false)?;
                         }
                         (operand, None)
                     };
                     self.redirects.try_reserve(1).map_err(|_| Error::Limit)?;
-                    self.redirects.push(RedirectWord { fd, kind, operand, document });
+                    self.redirects.push(RedirectWord {
+                        fd, kind, operand, source: Word { start, end: lexer.at }, document,
+                    });
                     stage.end_redirect = self.redirects.len();
                     present = true;
                 }
@@ -616,15 +619,20 @@ impl Pipeline {
     }
 
     pub fn redirections(&self, index: usize) -> impl Iterator<Item = Redirection<'_>> {
-        self.redirects(index).map(|(redirect, _)| redirect)
+        self.redirects(index, None).map(|(redirect, _)| redirect)
     }
 
-    pub(super) fn redirects(&self, index: usize) -> impl Iterator<Item = (Redirection<'_>, Option<usize>)> {
+    pub(super) fn redirects<'a>(
+        &'a self, index: usize, line: Option<&'a [u8]>,
+    ) -> impl Iterator<Item = (Redirection<'a>, Option<usize>)> {
         let stage = self.stages[index];
-        self.redirects[stage.first_redirect..stage.end_redirect].iter().map(|redirect| (
-            Redirection { fd: redirect.fd, kind: redirect.kind, operand: redirect.operand.get(&self.text) },
-            redirect.document,
-        ))
+        self.redirects[stage.first_redirect..stage.end_redirect].iter().map(move |redirect| {
+            let operand = match (line, redirect.document) {
+                (Some(line), None) => redirect.source.get(line),
+                _ => redirect.operand.get(&self.text),
+            };
+            (Redirection { fd: redirect.fd, kind: redirect.kind, operand }, redirect.document)
+        })
     }
 }
 
@@ -777,6 +785,17 @@ pub(super) fn expand_here(
     let mut output = Vec::new();
     let len = Lexer::new(body, 0, expansion, 0).here_body(&mut Output(&mut output))?;
     output.truncate(len);
+    Ok(output)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(super) fn expand_redirection(source: &[u8], expansion: &mut Expansion<'_>) -> Result<Vec<u8>, Error> {
+    let mut output = Vec::new();
+    let mut lexer = Lexer::new(source, 0, expansion, 0);
+    let Token::Word(word) = lexer.next(&mut Output(&mut output), None, None)? else {
+        return Err(Error::Syntax);
+    };
+    output.truncate(word.end);
     Ok(output)
 }
 
@@ -1515,7 +1534,7 @@ mod tests {
         for (value, literal, fd) in [(b"first\n".as_slice(), false, 0), (b"$literal\n", true, 3)] {
             let command = list.next().unwrap().unwrap().text(source);
             pipeline.load_single(command, &mut Expansion::syntax_at(0, here)).unwrap();
-            let (redirect, key) = pipeline.redirects(0).next().unwrap();
+            let (redirect, key) = pipeline.redirects(0, None).next().unwrap();
             assert_eq!(redirect.fd, fd);
             let body = here.unwrap().body(key.unwrap()).unwrap();
             assert_eq!(body.literal, literal);

@@ -143,6 +143,7 @@ pub(super) struct Expansion<'a> {
     pub verbose: bool,
     pub xtrace: bool,
     pub checking: bool,
+    pub defer_redirections: bool,
     pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
@@ -170,7 +171,7 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, monitor: false, errexit: false,
             nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
-            checking: false, ignore_eof: false, nolog: false, hash_all: false, vi_mode: false, notify: false,
+            checking: false, defer_redirections: false, ignore_eof: false, nolog: false, hash_all: false, vi_mode: false, notify: false,
             variables: Bindings::Read(View::EMPTY), locale_lookup: None, wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             #[cfg(target_arch = "dcpu32")]

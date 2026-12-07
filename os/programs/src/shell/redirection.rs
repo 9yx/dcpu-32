@@ -14,34 +14,15 @@ pub(super) enum Failure {
 
 pub(super) fn apply<'a>(
     redirects: impl Iterator<Item = (Redirection<'a>, Option<usize>)>,
-    noclobber: bool,
     mut save: impl FnMut(i32) -> Result<(), u32>,
-    mut document: impl FnMut(i32, usize) -> Result<Option<u8>, Failure>,
+    mut evaluate: impl FnMut(Redirection<'a>, Option<usize>) -> Result<Option<u8>, Failure>,
 ) -> Result<Option<u8>, Failure> {
     let mut status = None;
     for (redirect, key) in redirects {
-        let result = save(redirect.fd).map_err(|_| Failure::Io).and_then(|()| {
-            if let Some(key) = key {
-                document(redirect.fd, key)
-            } else {
-                redirect.apply(noclobber).map(|()| None).map_err(|_| Failure::Io)
-            }
-        });
-        match result {
-            Ok(last) => status = last.or(status),
-            Err(Failure::Expansion(error)) => return Err(Failure::Expansion(error)),
-            Err(Failure::Io) => {
-                let message = match redirect.kind {
-                    RedirectKind::Input => b"cannot open input".as_slice(),
-                    RedirectKind::ReadWrite => b"cannot open for reading and writing",
-                    RedirectKind::HereDocument | RedirectKind::HereDocumentTabs => b"cannot install here-document",
-                    RedirectKind::DuplicateInput | RedirectKind::DuplicateOutput => b"cannot redirect descriptor",
-                    _ => b"cannot open output",
-                };
-                diagnostic(b"sh", redirect.operand, message);
-                return Err(Failure::Io);
-            }
+        if save(redirect.fd).is_err() {
+            return Err(redirect.io_error());
         }
+        status = evaluate(redirect, key)?.or(status);
     }
     Ok(status)
 }
@@ -98,7 +79,19 @@ fn open_noclobber(path: &[u8]) -> Result<i32, u32> {
 }
 
 impl Redirection<'_> {
-    fn apply(self, noclobber: bool) -> Result<(), u32> {
+    pub(super) fn io_error(self) -> Failure {
+        let message = match self.kind {
+            RedirectKind::Input => b"cannot open input".as_slice(),
+            RedirectKind::ReadWrite => b"cannot open for reading and writing",
+            RedirectKind::HereDocument | RedirectKind::HereDocumentTabs => b"cannot install here-document",
+            RedirectKind::DuplicateInput | RedirectKind::DuplicateOutput => b"cannot redirect descriptor",
+            _ => b"cannot open output",
+        };
+        diagnostic(b"sh", self.operand, message);
+        Failure::Io
+    }
+
+    pub(super) fn apply(self, noclobber: bool) -> Result<(), u32> {
         use RedirectKind::*;
         let fd = match self.kind {
             Input => open(self.operand, O_RDONLY),
