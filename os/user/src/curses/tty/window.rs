@@ -1,7 +1,7 @@
 //! Shared storage and refresh state for Curses window hierarchies.
 use core::{ffi::c_int, ptr};
 
-use super::{Placement, Window, ERR, OK};
+use super::{screen, Placement, Window, ERR, OK};
 
 impl Window {
     pub(super) unsafe fn derive(
@@ -19,10 +19,37 @@ impl Window {
             Placement::Pad(_) => Placement::Pad(None),
         };
         let child = Self::with_cells(grid, placement, unsafe { window.cells.add(offset) }, parent, origin);
-        if !child.is_null() {
-            window.children += 1;
+        if let Some(child_window) = unsafe { child.as_mut() } {
+            child_window.next_sibling = window.first_child;
+            window.first_child = child;
         }
         child
+    }
+
+    unsafe fn remap_subtree(root: *mut Self) {
+        let mut current = root;
+        unsafe {
+            loop {
+                let window = &mut *current;
+                let parent = &*window.parent;
+                let (row, col) = window.parent_origin;
+                window.cells = parent.cells.add(parent.grid.offset(row, col));
+                window.touch();
+
+                if !window.first_child.is_null() {
+                    current = window.first_child;
+                    continue;
+                }
+                // Ascend until there is another sibling inside this subtree.
+                while current != root && (*current).next_sibling.is_null() {
+                    current = (*current).parent;
+                }
+                if current == root {
+                    return;
+                }
+                current = (*current).next_sibling;
+            }
+        }
     }
 
     fn touch(&mut self) {
@@ -73,6 +100,38 @@ pub unsafe extern "C" fn subwin(
         return ptr::null_mut();
     }
     unsafe { derwin(parent, rows, cols, row - top as c_int, col - left as c_int) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvderwin(window: *mut Window, row: c_int, col: c_int) -> c_int {
+    let Some(derived) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    let Some(parent) = (unsafe { derived.parent.as_ref() }) else {
+        return ERR;
+    };
+    if parent.grid.subgrid(derived.grid.rows as c_int, derived.grid.cols as c_int, row, col).is_none() {
+        return ERR;
+    }
+    derived.sync_up();
+    derived.parent_origin = (row as usize, col as usize);
+    unsafe { Window::remap_subtree(window) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwin(window: *mut Window, row: c_int, col: c_int) -> c_int {
+    let (Some(window), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
+        return ERR;
+    };
+    if !matches!(window.placement, Placement::Window(..))
+        || screen.grid.subgrid(window.grid.rows as c_int, window.grid.cols as c_int, row, col).is_none()
+    {
+        return ERR;
+    }
+    window.placement = Placement::Window(row as usize, col as usize);
+    window.touch();
+    OK
 }
 
 #[no_mangle]

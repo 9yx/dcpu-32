@@ -58,6 +58,8 @@ WINDOW *newwin(int rows, int cols, int row, int col);
 WINDOW *subwin(WINDOW *parent, int rows, int cols, int row, int col);
 WINDOW *derwin(WINDOW *parent, int rows, int cols, int row, int col);
 WINDOW *dupwin(WINDOW *window);
+int mvwin(WINDOW *window, int row, int col);
+int mvderwin(WINDOW *window, int row, int col);
 int getbegy(const WINDOW *window);
 int getbegx(const WINDOW *window);
 int getcury(const WINDOW *window);

@@ -36,7 +36,8 @@ pub struct Window {
     cells: *mut u32,
     parent: *mut Self,
     parent_origin: (usize, usize),
-    children: usize,
+    first_child: *mut Self,
+    next_sibling: *mut Self,
     attributes: u32,
     timeout: c_int,
     keypad: bool,
@@ -91,7 +92,8 @@ impl Window {
             let dirty = window.add(1).cast::<bool>();
             dirty.write_bytes(1, grid.rows);
             window.write(Self {
-                grid, placement, cells, parent, parent_origin, children: 0, attributes: 0,
+                grid, placement, cells, parent, parent_origin, first_child: ptr::null_mut(),
+                next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
                 leave_cursor: false, sync_on_change: false, dirty,
             });
@@ -117,7 +119,11 @@ impl Window {
     unsafe fn release(window: *mut Self) {
         unsafe {
             if let Some(parent) = (*window).parent.as_mut() {
-                parent.children -= 1;
+                let mut link = &mut parent.first_child;
+                while *link != window {
+                    link = &mut (**link).next_sibling;
+                }
+                *link = (*window).next_sibling;
             } else {
                 free((*window).cells.cast());
             }
@@ -493,7 +499,7 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
 pub unsafe extern "C" fn delwin(window: *mut Window) -> c_int {
     if window.is_null() || window == unsafe { stdscr }
         || unsafe { screen() }.is_some_and(|screen| window == screen.visible)
-        || unsafe { (*window).children != 0 }
+        || unsafe { !(*window).first_child.is_null() }
     {
         return ERR;
     }

@@ -550,6 +550,55 @@ static void check_window_duplicate(void) {
     check(delwin(pad_copy) == OK);
 }
 
+static void check_window_movement(void) {
+    WINDOW *parent = newwin(5, 10, 1, 55);
+    check(parent != NULL && mvderwin(parent, 0, 0) == ERR);
+    WINDOW *middle = derwin(parent, 3, 4, 1, 1);
+    WINDOW *sibling = derwin(parent, 1, 2, 0, 0);
+    check(middle != NULL && sibling != NULL);
+    WINDOW *leaf = derwin(middle, 1, 2, 1, 0);
+    WINDOW *second = derwin(middle, 1, 2, 2, 2);
+    check(leaf != NULL && second != NULL);
+    check(wmove(parent, 2, 1) == OK && waddch(parent, 'O') == OK);
+    check(wmove(parent, 3, 4) == OK && waddch(parent, 'N') == OK);
+    check(wmove(parent, 4, 6) == OK && waddch(parent, 'T') == OK);
+    check(wrefresh(parent) == OK && wrefresh(middle) == OK);
+    check(wrefresh(leaf) == OK && wrefresh(second) == OK && wrefresh(sibling) == OK);
+    check_cell(leaf, 0, 0, L'O', WA_NORMAL);
+    check(mvderwin(middle, 3, 4) == ERR && mvderwin(middle, 2, INT_MAX) == ERR);
+    check(!is_wintouched(middle) && !is_wintouched(leaf) && !is_wintouched(parent));
+    check(mvderwin(middle, 2, 4) == OK);
+    check(getpary(middle) == 2 && getparx(middle) == 4);
+    check(getbegy(middle) == 2 && getbegx(middle) == 56 && !is_wintouched(sibling));
+    check_cell(leaf, 0, 0, L'N', WA_NORMAL);
+    check_cell(second, 0, 0, L'T', WA_NORMAL);
+    check(waddch(leaf, 'Q') == OK);
+    check_cell(parent, 3, 4, L'Q', WA_NORMAL);
+    check_cell(parent, 2, 1, L'O', WA_NORMAL);
+    check(wrefresh(parent) == OK && wrefresh(middle) == OK && is_wintouched(leaf));
+    check(wrefresh(leaf) == OK);
+    check_cell(curscr, 3, 56, L'Q', WA_NORMAL);
+
+    check(mvwin(middle, 8, 60) == OK);
+    check(getbegy(middle) == 8 && getbegx(middle) == 60);
+    check(getpary(middle) == 2 && getparx(middle) == 4);
+    check(mvwin(middle, LINES - 2, 60) == ERR && mvwin(middle, -1, 60) == ERR);
+    check(mvwin(middle, INT_MAX, 60) == ERR && getbegy(middle) == 8);
+    check(wrefresh(middle) == OK);
+    check_cell(curscr, 9, 60, L'Q', WA_NORMAL);
+    check(delwin(leaf) == OK && delwin(middle) == ERR);
+    check(delwin(second) == OK && delwin(middle) == OK);
+    check(delwin(parent) == ERR && delwin(sibling) == OK && delwin(parent) == OK);
+
+    WINDOW *pad = newpad(3, 8);
+    WINDOW *part = subpad(pad, 1, 2, 0, 0);
+    check(pad != NULL && part != NULL && mvwin(pad, 0, 0) == ERR);
+    check(wmove(pad, 2, 6) == OK && waddch(pad, 'P') == OK);
+    check(mvderwin(part, 2, 6) == OK && prefresh(part, 0, 0, 18, 55, 18, 56) == OK);
+    check_cell(curscr, 18, 55, L'P', WA_NORMAL);
+    check(delwin(part) == OK && delwin(pad) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -598,6 +647,7 @@ void _start(void) {
     check_touched_lines();
     check_window_copy();
     check_window_duplicate();
+    check_window_movement();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
