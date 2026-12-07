@@ -67,6 +67,8 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub source_depth: u8,
     pub function_depth: u8,
     pub evaluating: bool,
+    #[cfg(target_arch = "dcpu32")]
+    pub history: Option<&'a mut super::run::history::History>,
     pub execution_depth: u8,
 }
 
@@ -138,6 +140,8 @@ pub(super) struct Expansion<'a> {
     pub user_home: Option<HomeLookup>,
     pub capture: Option<&'a mut dyn CommandCapture>,
     pub capture_status: Option<u8>,
+    #[cfg(target_arch = "dcpu32")]
+    pub history: Option<&'a mut super::run::history::History>,
     pub here: Option<Here<'a>>,
     pub command_depth: u8,
     pub source_depth: u8,
@@ -155,6 +159,8 @@ impl<'a> Expansion<'a> {
             checking: false, ignore_eof: false, notify: false,
             variables: Bindings::Read(View::EMPTY), locale_lookup: None, wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
+            #[cfg(target_arch = "dcpu32")]
+            history: None,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
         }
     }
@@ -181,6 +187,8 @@ impl<'a> Expansion<'a> {
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
             function_depth: self.function_depth,
             evaluating: self.evaluating,
+            #[cfg(target_arch = "dcpu32")]
+            history: self.history.as_deref_mut(),
             execution_depth: self.execution_depth,
         };
         capture.run(context, source, output)

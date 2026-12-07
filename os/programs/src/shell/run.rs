@@ -10,6 +10,7 @@ mod read;
 pub(super) mod traps;
 mod wordexp;
 mod trace;
+pub(super) mod history;
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -401,6 +402,8 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         execution_depth: 0,
         signal_prompt: false,
         running_trap: false,
+        history: history::History::new(),
+        skip_history: false,
     };
     if traps::initialize(shell.interactive, prompt).is_err() {
         diagnostic(NAME, b"", b"cannot read signal dispositions");
@@ -471,6 +474,8 @@ struct Shell<'a> {
     execution_depth: u8,
     signal_prompt: bool,
     running_trap: bool,
+    history: history::History,
+    skip_history: bool,
 }
 
 fn lookup_pattern_locale(
@@ -538,6 +543,7 @@ impl Shell<'_> {
                 |_, _| Err(Error::Parameter)
             }),
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
+            history: Some(&mut self.history),
             command_depth: self.command_depth, here,
             source_depth: self.source_depth,
             function_depth: self.function_depth,
@@ -673,6 +679,12 @@ impl Shell<'_> {
                     continue 'command;
                 }
                 let validate = pass == InputPass::Validate || self.noexec;
+                if prompt {
+                    self.skip_history = false;
+                    if !validate && !overflow && !command_line.trim_ascii().is_empty() {
+                        self.initialize_history();
+                    }
+                }
                 let result = if overflow {
                     Err(Error::Limit)
                 } else if validate {
@@ -680,6 +692,9 @@ impl Shell<'_> {
                 } else {
                     self.line(&command_line, interactive)
                 };
+                if prompt && !validate && !self.skip_history && matches!(&result, Ok(flow) if *flow != Flow::Empty) {
+                    self.history.record(&command_line);
+                }
                 match result {
                     Ok(Flow::Empty) => (),
                     Ok(Flow::Continue | Flow::Validate | Flow::StoppedJob) => executed = true,
@@ -1230,6 +1245,7 @@ impl Shell<'_> {
                 let notify = self.asynchronous_notices();
                 super::wait::run(&mut self.jobs, args, notify)
             }
+            b"fc" => return self.with_script_assignments(b"fc", temporary, |shell| shell.fc_builtin(args, interactive)),
             b"kill" => {
                 foreground::refresh(&mut self.jobs);
                 crate::kill_command::run(args, |operand| {
@@ -1677,6 +1693,7 @@ impl Shell<'_> {
         self.terminal = None;
         self.loop_depth = 0;
         self.jobs.clear();
+        self.history.detach();
     }
 
     fn child(
@@ -1771,6 +1788,9 @@ impl Shell<'_> {
             } else if matches!(command, b"jobs" | b"wait" | b"kill" | b"read") {
                 self.jobs.clear();
             }
+            if command == b"fc" {
+                self.history.detach();
+            }
             self.loop_depth = 0;
             if command == b"command" {
                 self.command_builtin(args, None, None, false, true);
@@ -1844,7 +1864,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type" | b"hash")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"fc" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type" | b"hash")
         || is_special_builtin(name)
 }
 

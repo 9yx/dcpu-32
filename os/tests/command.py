@@ -561,12 +561,12 @@ exit 0
             archive.addfile(entry, BytesIO(contents))
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
-        result = run([emulator, "run", image, "1600000000", "--ram-mib", "16",
-                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=75)
+        result = run([emulator, "run", image, "2400000000", "--ram-mib", "32",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=120)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
         events.write_text("".join(f"0 rx {byte}\n" for byte in b". /dot-error\n"))
-        result = run([emulator, "run", image, "90000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "90000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout.count(b"sh: cannot read commands\n") == 2, result

@@ -109,6 +109,34 @@ def asynchronous_notification(master):
     command_at_prompt(master, b"set +b")
 
 
+def command_history(master):
+    first = b"""printf 'history=%s\\n' first"""
+    second = b"""printf 'history=%s\\n' second"""
+    command_at_prompt(master, first)
+    command_at_prompt(master, second)
+    listed = command_at_prompt(master, b"fc -lr -2 -1")
+    line = re.search(rb"\r\n([1-9][0-9]*)\t" + re.escape(second) + rb"\r\n", listed)
+    assert line, listed
+    assert str(int(line[1]) - 1).encode() + b"\t" + first + b"\r\n" in listed[line.end():], listed
+
+    repeated = command_at_prompt(master, b"fc -s second=repeated printf")
+    assert b"\r\nhistory=repeated\r\n" in repeated, repeated
+    replayed = command_at_prompt(master, b"fc -ln -1 -1")
+    assert b"\r\n\t" + second.replace(b"second", b"repeated") + b"\r\n" in replayed, replayed
+    captured = command_at_prompt(master, b'printf \'captured=<%s>\\n\' "$(fc -ln -2 -2)"')
+    assert b"\r\ncaptured=<\t" + second.replace(b"second", b"repeated") + b">\r\n" in captured, captured
+
+    edited = command_at_prompt(master, b"FCEDIT=/fc-editor fc printf")
+    assert b"\r\nhistory=edited\r\n" in edited, edited
+    unchanged = command_at_prompt(master, b"fc -e /fc-reject -1; printf 'editor=%s\\n' \"$?\"")
+    assert b"\r\neditor=19\r\n" in unchanged and b"\r\nhistory=edited\r\n" not in unchanged, unchanged
+
+    persisted = command_at_prompt(master, b"""printf '%s\\n' 'printf "history=%s\\n" saved' 'exit 0' | HISTFILE=/tmp/fc-history sh -i 2>/dev/null""")
+    assert b"\r\nhistory=saved\r\n" in persisted, persisted
+    loaded = command_at_prompt(master, b"""printf '%s\\n' 'fc -s printf' 'exit 0' | HISTFILE=/tmp/fc-history sh -i 2>/dev/null""")
+    assert b"\r\nhistory=saved\r\n" in loaded, loaded
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -559,7 +587,7 @@ def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     # Keep enough RAM for eight concurrent stages and for the process-limit probe.
     command = [
-        emulator, "run", image, "500000000", "--ram-mib", "32",
+        emulator, "run", image, "750000000", "--ram-mib", "32",
         "--console", "--disk-ro", str(archive),
     ]
     try:
@@ -611,8 +639,13 @@ def run(image, archive, check_fork_failure):
                 background_script_input(master)
                 monitor_option(master)
                 asynchronous_notification(master)
+                command_history(master)
                 ignore_eof(master, explicit_exit=check_fork_failure)
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
+            except AssertionError as error:
+                if guest.poll() is not None:
+                    raise AssertionError((error, guest.stderr.read())) from error
+                raise
             finally:
                 if guest.poll() is None:
                     guest.kill()
@@ -630,7 +663,7 @@ def interrupt_at_read(image, events):
     command = b"read LINE; pwd\n"
     initial = uart_bytes(0, command)
     events.write_text(initial)
-    args = [image, "4000000", "--ram-mib", "16", "--events", str(events)]
+    args = [image, "4000000", "--ram-mib", "32", "--events", str(events)]
     requests = []
     previous = None
     with subprocess.Popen([emulator, "trace", *args], stdout=subprocess.PIPE) as trace:
@@ -655,7 +688,7 @@ def interrupt_during_launch(image, archive, events):
     initial = uart_bytes(0, command)
     events.write_text(initial)
     args = [
-        image, "6000000", "--ram-mib", "16",
+        image, "6000000", "--ram-mib", "32",
         "--disk-ro", str(archive), "--events", str(events),
     ]
     handoff = None
@@ -706,6 +739,15 @@ with tempfile.TemporaryDirectory() as tmp:
         entry.mode = 0o644
         entry.size = len(script)
         disk.addfile(entry, BytesIO(script))
+        scripts = {
+            "fc-editor": b"""#!/bin/sh\nprintf '%s\\n' 'printf "history=%s\\n" edited' >| "$1"\n""",
+            "fc-reject": b"#!/bin/sh\nexit 19\n",
+        }
+        for name, script in scripts.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(script)
+            entry.mode = 0o755
+            disk.addfile(entry, BytesIO(script))
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)

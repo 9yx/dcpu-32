@@ -72,7 +72,7 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn with_script_assignments(
+    pub(super) fn with_script_assignments(
         &mut self, utility: &[u8], temporary: Option<&Edits>, execute: impl FnOnce(&mut Self) -> Flow,
     ) -> Flow {
         let Some(overlay) = temporary else { return execute(self) };

@@ -63,6 +63,10 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
     {
         exit(1);
     }
+    let mut history = context.history.map_or_else(super::history::History::new, |history| {
+        core::mem::replace(history, super::history::History::new())
+    });
+    history.detach();
     let mut shell = Shell {
         variables: context.variables.child().unwrap_or_else(|| {
             diagnostic(b"sh", b"", b"command exceeds shell limits");
@@ -98,6 +102,8 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         execution_depth: context.execution_depth + 1,
         signal_prompt: false,
         running_trap: false,
+        history,
+        skip_history: false,
     };
     shell.script(source, false, false);
     shell.run_exit_trap();
