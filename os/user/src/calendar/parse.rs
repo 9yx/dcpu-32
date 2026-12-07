@@ -1,7 +1,7 @@
 //! Locale-aware byte-oriented calendar parsing.
 
 use core::ffi::CStr;
-use crate::encoding::{conversion::decode_utf8, Charmap};
+use crate::encoding::{case::CaseMapping, conversion::decode_utf8, Charmap};
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
@@ -46,6 +46,7 @@ struct ParseSyntax<'a> {
     zones: [&'a [u8]; 2],
     locale: &'a TimeLocale,
     space_width: fn(&[u8]) -> usize,
+    literal_case: CaseMapping,
 }
 
 impl ParseSyntax<'_> {
@@ -57,6 +58,17 @@ impl ParseSyntax<'_> {
             }
             *input = &input[width..];
         }
+    }
+
+    fn match_template_literal(self, input: &mut &[u8], format: &mut &[u8]) -> Option<()> {
+        let (expected, format_width) = self.literal_case.decode(format)?;
+        let (actual, input_width) = self.literal_case.decode(input)?;
+        if !self.literal_case.equivalent(expected, actual) {
+            return None;
+        }
+        *format = &format[format_width..];
+        *input = &input[input_width..];
+        Some(())
     }
 }
 
@@ -81,7 +93,8 @@ pub(crate) fn parse_with_whitespace<'a>(
     space_width: fn(&[u8]) -> usize,
 ) -> Option<(ParsedTime, &'a [u8])> {
     let mut state = ParseState::default();
-    state.directives(&mut input, pattern, ParseSyntax { zones, locale, space_width })?;
+    let syntax = ParseSyntax { zones, locale, space_width, literal_case: CaseMapping::PORTABLE };
+    state.directives(&mut input, pattern, syntax)?;
     Some((state.finish(locale)?, input))
 }
 
@@ -99,15 +112,15 @@ pub fn parse_template(input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> Templa
 pub fn parse_template_localized(
     input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
 ) -> TemplateMatch {
-    parse_template_with_whitespace(input, pattern, zones, locale, portable_space_width)
+    parse_template_with_ctype(input, pattern, zones, locale, portable_space_width, CaseMapping::PORTABLE)
 }
 
-pub(crate) fn parse_template_with_whitespace(
+pub(crate) fn parse_template_with_ctype(
     mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
-    space_width: fn(&[u8]) -> usize,
+    space_width: fn(&[u8]) -> usize, literal_case: CaseMapping,
 ) -> TemplateMatch {
     let mut state = ParseState { template: true, ..ParseState::default() };
-    let syntax = ParseSyntax { zones, locale, space_width };
+    let syntax = ParseSyntax { zones, locale, space_width, literal_case };
     if state.directives(&mut input, pattern, syntax).is_none() {
         return TemplateMatch::NoMatch;
     }
@@ -136,17 +149,13 @@ impl ParseState {
                 format = &format[space..];
                 continue;
             }
+            if self.template && directive != b'%' {
+                syntax.match_template_literal(input, &mut format)?;
+                continue;
+            }
             format = &format[1..];
             if directive != b'%' {
-                if self.template {
-                    let (&byte, rest) = input.split_first()?;
-                    if !byte.eq_ignore_ascii_case(&directive) {
-                        return None;
-                    }
-                    *input = rest;
-                } else {
-                    literal(input, directive)?;
-                }
+                literal(input, directive)?;
             } else {
                 if format.first().is_some_and(|b| matches!(b, b'+' | b'0')) {
                     format = &format[1..];

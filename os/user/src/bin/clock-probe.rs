@@ -871,28 +871,34 @@ fn check_localized_name_case() {
     rmdir(dir).unwrap();
 }
 
-fn check_localized_calendar_whitespace() {
+fn check_localized_calendar_input() {
     use core::{ffi::CStr, mem::MaybeUninit};
     use dcpu32_user::{
         encoding::conversion::LocaleCodeset,
         ffi::{getdate, isspace, setenv, setlocale, strptime, unsetenv, Tm, LC_CTYPE},
-        locale_data::classes::{write_class_record, Class},
+        locale_data::classes::{complete_mask, write_class_record, Class},
         mkdir, open_mode, rmdir, unlink, O_CREAT, O_EXCL, O_WRONLY,
     };
 
     let dir = b"/tmp/calendar-ctype";
     let path = b"/tmp/calendar-ctype/LC_CTYPE";
     let mask = b"/tmp/calendar-mask";
+    let legacy_mask = b"/tmp/calendar-mask-cp1251";
     mkdir(dir, 0o700).unwrap();
     let mut record = [0; 128];
     let codeset = LocaleCodeset::named(b"CP1251").unwrap();
-    let classes = [(' ', Class::Space.bit()), ('\u{a0}', Class::Space.bit())];
-    let bytes = write_class_record(codeset, b"", classes.into_iter(),
-        [core::iter::empty(), core::iter::empty()],
+    let classes = b"\t\n\x0b\x0c\r ".iter().map(|&byte| (char::from(byte), Class::Space.bit())).chain([
+        ('\u{a0}', Class::Space.bit()),
+        ('Б', complete_mask('Б', Class::Upper.bit(), 0).unwrap()),
+        ('а', complete_mask('а', Class::Lower.bit(), 0).unwrap()),
+    ]);
+    let bytes = write_class_record(codeset, b"", classes,
+        [[('Б', 'а')].into_iter(), [('а', 'Б')].into_iter()],
         core::iter::empty::<(&[u8], core::iter::Empty<char>)>(), &mut record).unwrap();
     for (name, data) in [
         (path.as_slice(), bytes),
-        (mask.as_slice(), "%Y\u{2003}%m-%d\n".as_bytes()),
+        (mask.as_slice(), "Ⱥ\u{2003}%Y\u{2003}%m-%d\n".as_bytes()),
+        (legacy_mask.as_slice(), b"\xc1 %Y %m-%d\n"),
     ] {
         let fd = open_mode(name, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
         assert_eq!(write(fd, data), Ok(data.len()));
@@ -914,11 +920,18 @@ fn check_localized_calendar_whitespace() {
             assert_eq!((tm.tm_year, tm.tm_mon), (124, 0));
         }
 
-        assert!(!setlocale(LC_CTYPE, c"C.UTF-8".as_ptr()).is_null());
-        let text = c"\u{2003}2024\u{2003}01-02\u{2003}";
-        assert!(strptime(text.as_ptr(), c"%n%Y".as_ptr(), &mut tm).is_null());
-        assert_eq!(setenv(c"DATEMSK".as_ptr(), c"/tmp/calendar-mask".as_ptr(), 1), 0);
         assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
+        assert_eq!(setenv(c"DATEMSK".as_ptr(), c"/tmp/calendar-mask-cp1251".as_ptr(), 1), 0);
+        let parsed = getdate(c"\xe0 2024 01-02".as_ptr());
+        assert!(!parsed.is_null(), "getdate must use the installed case mapping");
+        assert_eq!(((*parsed).tm_year, (*parsed).tm_mon, (*parsed).tm_mday), (124, 0, 2));
+        assert!(getdate(c"\xe1 2024 01-02".as_ptr()).is_null());
+
+        assert!(!setlocale(LC_CTYPE, c"C.UTF-8".as_ptr()).is_null());
+        assert!(strptime(c"\u{2003}2024".as_ptr(), c"%n%Y".as_ptr(), &mut tm).is_null());
+        assert!(strptime(c"ⱥ 2024".as_ptr(), c"Ⱥ %Y".as_ptr(), &mut tm).is_null());
+        assert_eq!(setenv(c"DATEMSK".as_ptr(), c"/tmp/calendar-mask".as_ptr(), 1), 0);
+        let text = c"\u{2003}ⱥ\u{2003}2024\u{2003}01-02\u{2003}";
         let parsed = getdate(text.as_ptr());
         assert!(!parsed.is_null());
         assert_eq!(((*parsed).tm_year, (*parsed).tm_mon, (*parsed).tm_mday), (124, 0, 2));
@@ -929,6 +942,7 @@ fn check_localized_calendar_whitespace() {
     }
     unlink(path).unwrap();
     unlink(mask).unwrap();
+    unlink(legacy_mask).unwrap();
     rmdir(dir).unwrap();
 }
 
@@ -1182,7 +1196,7 @@ fn run() -> i32 {
     check_wcsftime();
     check_strptime();
     check_localized_name_case();
-    check_localized_calendar_whitespace();
+    check_localized_calendar_input();
     check_calendar_text();
     check_getdate();
     check_locale();

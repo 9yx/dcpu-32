@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::{mem::MaybeUninit, ptr, slice};
 
-use crate::calendar::parse::{parse_template_with_whitespace, ParsedTime, TemplateMatch};
+use crate::calendar::parse::{parse_template_with_ctype, ParsedTime, TemplateMatch};
 use crate::encoding::conversion::LocaleCodeset;
 use crate::{O_CLOEXEC, O_NONBLOCK, O_RDONLY};
 use crate::stat::{S_IFMT, S_IFREG};
@@ -85,6 +85,7 @@ unsafe fn find_template(
     stream: *mut File, input: &[u8], zones: [&[u8]; 2],
 ) -> Result<ParsedTime, c_int> {
     let locale = super::super::locale::time_locale();
+    let literal_case = super::super::wctype::locale_regex_case();
     let space_width = |input: &[u8]| {
         let codeset = LocaleCodeset::for_charmap(super::super::locale::charmap());
         codeset.decode_first(input).map_or(0, |(character, width)| {
@@ -105,7 +106,7 @@ unsafe fn find_template(
             });
         }
         let bytes = unsafe { slice::from_raw_parts(line.cast::<u8>(), length as usize) };
-        match parse_template_with_whitespace(input, bytes, zones, locale, space_width) {
+        match parse_template_with_ctype(input, bytes, zones, locale, space_width, literal_case) {
             TemplateMatch::Date(date) => break Ok(date),
             TemplateMatch::Invalid => break Err(INVALID),
             TemplateMatch::NoMatch => {}
