@@ -307,21 +307,24 @@ impl Lexer<'_, '_, '_> {
                         Self::push(data, &mut self.used, byte)?;
                     }
                 }
-                b'$' if quote == 0 && self.peek() == Some(b'\'') => {
+                b'$' if quote == 0 && self.line.get(self.after_line_continuations(self.at)) == Some(&b'\'') => {
                     self.dollar_quote(Some(data))?;
                     literal = true;
                 }
                 b'$' if quote != b'\'' => {
+                    self.skip_line_continuations();
+                    let opener = self.at;
                     match self.peek() {
                         Some(b'{') => {
                             self.at += 1;
                             self.skip_replacement(b'}', quote != 0, 1)?;
                         }
-                        Some(b'(') if self.line[self.at..].starts_with(b"((") => self.arithmetic_body(None, 1)?,
+                        Some(b'(') if self.has_arithmetic_open() => self.arithmetic_body(None, 1)?,
                         Some(b'(') => { self.command_source()?; }
                         _ => (),
                     }
-                    for &byte in &self.line[before..self.at] {
+                    Self::push(data, &mut self.used, b'$')?;
+                    for &byte in &self.line[opener..self.at] {
                         Self::push(data, &mut self.used, byte)?;
                     }
                 }

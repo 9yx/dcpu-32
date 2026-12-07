@@ -124,7 +124,7 @@ impl Lexer<'_, '_, '_> {
                             let trim = matches!(tail.get(parameter_len(tail, true)), Some(b'#' | b'%'));
                             self.skip_replacement(b'}', !trim && (quote != 0 || inherited_quote), depth + 1)?;
                         }
-                        Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+                        Some(b'(') if self.has_arithmetic_open() => {
                             self.arithmetic_body(None, depth + 1)?;
                         }
                         Some(b'(') => { self.command_source()?; }

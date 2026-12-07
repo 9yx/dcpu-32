@@ -92,6 +92,18 @@ void _start(void)
     CHECK(strcmp(result.we_wordv[7], "$WE_\\\nVALUE") == 0);
     wordfree(&result);
 
+    CHECK(wordexp("$\\\n'one\\ttwo' \"$(\\\n(3+4)\\\n)\" $(\\\n(2+$(\\\n(3+4))))",
+                  &result, WRDE_NOCMD) == 0);
+    CHECK(result.we_wordc == 3);
+    CHECK(strcmp(result.we_wordv[0], "one\ttwo") == 0);
+    CHECK(strcmp(result.we_wordv[1], "7") == 0);
+    CHECK(strcmp(result.we_wordv[2], "9") == 0);
+    wordfree(&result);
+    CHECK(wordexp("\"$\\\n(pwd)\"", &result, 0) == 0);
+    CHECK(result.we_wordc == 1 && strcmp(result.we_wordv[0], "/wordexp") == 0);
+    wordfree(&result);
+    error("$\\\n(pwd)", WRDE_NOCMD, WRDE_CMDSUB);
+
     error("$WE_UNSET", WRDE_UNDEF, WRDE_BADVAL);
     error("${#WE_UNSET}", WRDE_UNDEF, WRDE_BADVAL);
     error("${WE_UNSET:?bad}", WRDE_UNDEF, WRDE_BADVAL);

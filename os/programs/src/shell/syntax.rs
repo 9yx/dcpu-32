@@ -1000,7 +1000,8 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             }
             let quoted = quote != 0 || mode.inherited_quote;
             let opens_quote = quote == 0 && (byte == b'"' || (byte == b'\'' && !mode.inherited_quote));
-            let dollar_quote = !quoted && byte == b'$' && self.line.get(self.at + 1) == Some(&b'\'');
+            let dollar_quote = !quoted && byte == b'$'
+                && self.line.get(self.after_line_continuations(self.at + 1)) == Some(&b'\'');
             let split = mode.replacement && !quoted && fields.arguments.is_some();
             if fields.whitespace && byte != b'$' && (!split || opens_quote || byte == b'\\') {
                 fields.flush(self.used)?;
@@ -1127,7 +1128,11 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn skip_line_continuations(&mut self) {
-        self.at += continued_prefix(&self.line[self.at..], |_| false);
+        self.at = self.after_line_continuations(self.at);
+    }
+
+    fn after_line_continuations(&self, at: usize) -> usize {
+        at + continued_prefix(&self.line[at..], |_| false)
     }
 
     fn push(data: &mut Output<'_>, used: &mut usize, byte: u8) -> Result<(), Error> {
@@ -1147,7 +1152,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         }
         match self.peek() {
             Some(b'{') => return self.braced_parameter(data, quoted_bits, fields, quoted, depth),
-            Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+            Some(b'(') if self.has_arithmetic_open() => {
                 return self.arithmetic(data, fields, quoted, depth);
             }
             Some(b'(') => return self.command(data, fields, quoted),
@@ -1556,7 +1561,7 @@ mod tests {
 
     #[test]
     fn here_documents_stay_with_their_redirections_across_command_boundaries() {
-        let source = b"cat <<A; cat 3<<-'B' <&3\nfirst\nA\n\t$literal\n\tB\ncat";
+        let source = b"cat <<A; cat 3<<-$\\\n'B' <&3\nfirst\nA\n\t$literal\n\tB\ncat";
         let documents = Documents::new(source);
         let here = Some(documents.root());
         CommandList::new(source, here).validate().unwrap();

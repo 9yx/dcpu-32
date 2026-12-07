@@ -4,6 +4,7 @@ use super::{Error, Output, Lexer};
 impl Lexer<'_, '_, '_> {
     // The dollar has already been consumed. With no destination, scan only.
     pub(super) fn dollar_quote(&mut self, mut output: Option<&mut Output<'_>>) -> Result<(), Error> {
+        self.skip_line_continuations();
         self.at += 1;
         while let Some(byte) = self.peek() {
             self.at += 1;

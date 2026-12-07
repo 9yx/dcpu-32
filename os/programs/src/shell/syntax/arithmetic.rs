@@ -3,6 +3,11 @@ use super::{substring::MAX_NESTING, Error, Output, Fields, Lexer};
 use crate::shell::{arithmetic, variables::Bindings};
 
 impl Lexer<'_, '_, '_> {
+    // The cursor is on the first opening parenthesis.
+    pub(super) fn has_arithmetic_open(&self) -> bool {
+        self.line.get(self.after_line_continuations(self.at + 1)) == Some(&b'(')
+    }
+
     #[inline(never)]
     pub(super) fn arithmetic(
         &mut self, data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool, depth: u8,
@@ -32,7 +37,9 @@ impl Lexer<'_, '_, '_> {
         if depth > MAX_NESTING {
             return Err(Error::Limit);
         }
-        self.at += 2; // The opening parentheses.
+        self.at += 1;
+        self.skip_line_continuations();
+        self.at += 1;
         let mut parens = 0;
         let mut fields = Fields { arguments: None, count: 0, start: self.used, keep_empty: false, whitespace: false };
         while let Some(mut byte) = self.peek() {
@@ -41,14 +48,17 @@ impl Lexer<'_, '_, '_> {
                 0 => return Err(Error::Syntax),
                 b'(' => parens += 1,
                 b')' if parens != 0 => parens -= 1,
-                b')' => match self.peek() {
-                    Some(b')') => {
-                        self.at += 1;
-                        return Ok(());
+                b')' => {
+                    self.skip_line_continuations();
+                    match self.peek() {
+                        Some(b')') => {
+                            self.at += 1;
+                            return Ok(());
+                        }
+                        None => return Err(Error::Incomplete),
+                        _ => return Err(Error::Arithmetic),
                     }
-                    None => return Err(Error::Incomplete),
-                    _ => return Err(Error::Arithmetic),
-                },
+                }
                 b'\\' => {
                     let escaped = self.peek().ok_or(Error::EscapedNewline)?;
                     if escaped == b'\n' {
@@ -64,12 +74,13 @@ impl Lexer<'_, '_, '_> {
                     if let Some(buffer) = data.as_mut() {
                         self.parameter(buffer, None, &mut fields, true, depth)?;
                     } else {
+                        self.skip_line_continuations();
                         match self.peek() {
                             Some(b'{') => {
                                 self.at += 1;
                                 self.skip_replacement(b'}', true, depth + 1)?;
                             }
-                            Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+                            Some(b'(') if self.has_arithmetic_open() => {
                                 self.arithmetic_body(None, depth + 1)?;
                             }
                             Some(b'(') => { self.command_source()?; }
