@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use dcpu32_user::termios::Termios;
 
-pub(super) const MAX_JOBS: usize = 8;
+pub(super) const MAX_JOBS: usize = MAX_TASKS;
 // Keep the POSIX minimum CHILD_MAX worth of completed process IDs.
 const SAVED_STATUSES: usize = 25;
 
@@ -240,8 +240,8 @@ impl Jobs {
 
     pub(super) fn retain(&mut self, mut job: Job) -> usize {
         if job.id == 0 {
-            // The kernel has eight task slots including the shell and service.
-            // A finished job can still occupy a slot if a notice failed.
+            // An unfinished job occupies at least one kernel task slot.
+            // Reclaim a finished entry when a notice could not be written.
             job.id = 1 + self.slots.iter().position(JobSlot::is_empty)
                 .or_else(|| self.slots.iter().position(|slot| {
                     slot.as_ref().is_some_and(|job| job.status().is_some())

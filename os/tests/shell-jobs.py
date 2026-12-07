@@ -210,6 +210,28 @@ def wide_pipelines(master):
     assert b"cat: /tmp/too-wide-pipeline:" in command_at_prompt(master, b"cat /tmp/too-wide-pipeline")
 
 
+def many_jobs(master):
+    pids = []
+    for job in range(1, 13):
+        command = f"job-probe self-stop slot-{job}".encode()
+        started = command_at_prompt(master, command + b" &")
+        announcement = re.search(rb"\[" + str(job).encode() + rb"\] ([1-9][0-9]*)\r\n", started)
+        assert announcement, started
+        pids.append(announcement[1])
+        wait_for_job(master, b"Stopped (SIGSTOP) " + command)
+
+    listed = command_at_prompt(master, b"jobs")
+    assert listed.count(b"Stopped (SIGSTOP) job-probe self-stop slot-") == len(pids), listed
+    command_at_prompt(master, b"bg %12")
+    command_at_prompt(master, b"wait " + pids[-1])
+    assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
+
+    for job in range(1, 12):
+        resumed = command_at_prompt(master, f"fg %{job}".encode())
+        assert f"job-probe self-stop slot-{job}\r\n".encode() in resumed, resumed
+    assert b"Stopped" not in command_at_prompt(master, b"jobs")
+
+
 def wait_for_background(master):
     started = command_at_prompt(master, b"exit 37 &")
     if b"Done(37)" not in started:
@@ -464,7 +486,7 @@ def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     # Keep enough RAM for eight concurrent stages and for the process-limit probe.
     command = [
-        emulator, "run", image, "350000000", "--ram-mib", "32",
+        emulator, "run", image, "500000000", "--ram-mib", "32",
         "--console", "--disk-ro", str(archive),
     ]
     try:
@@ -500,6 +522,7 @@ def run(image, archive, check_fork_failure):
                 stop_and_resume(master)
                 long_jobs(master)
                 wide_pipelines(master)
+                many_jobs(master)
                 suspend_terminal_reader(master)
                 time_foreground_job(master)
                 background_jobs(master)
