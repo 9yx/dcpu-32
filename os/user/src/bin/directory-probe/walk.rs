@@ -111,6 +111,19 @@ fn deep_relative_paths() {
     let leaf = openat(directory, b"leaf", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap();
     close(leaf).unwrap();
     assert_eq!(fstatat(directory, b"leaf", 0).unwrap().st_mode & 0o777, 0o640);
+    fchdir(directory).unwrap();
+    assert_eq!(getcwd(&mut [0; PATH_MAX]), Err(dcpu32_user::ERANGE));
+    let mut buffer = [0x55; 2 * PATH_MAX];
+    let path = getcwd(&mut buffer).unwrap();
+    assert_eq!(path.len(), root.len() + (directories.len() - 1) * (name.len() + 1));
+    assert!(path.starts_with(root));
+    for component in path[root.len() + 1..].split(|&byte| byte == b'/') {
+        assert_eq!(component, name);
+    }
+    let len = path.len();
+    assert_eq!(buffer[len], 0);
+    assert_eq!(fstatat(dcpu32_user::AT_FDCWD, b"leaf", 0).unwrap().st_mode & 0o777, 0o640);
+    chdir(b"/").unwrap();
     let parent = directories[directories.len() - 2];
     close(openat(parent, b"after", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap()).unwrap();
     let mut seen = 0;

@@ -1228,7 +1228,17 @@ pub(crate) unsafe fn getcwd_into(buffer: *mut u8, len: usize) -> Result<usize, u
         return Err(crate::EINVAL);
     }
     let size = len.min(crate::CWD_MAX);
-    let count = unsafe { crate::transport::call_buffer(GETCWD, 0, buffer, size) }?;
+    let count = match unsafe { crate::transport::call_buffer(GETCWD, 0, buffer, size) } {
+        Err(crate::ENAMETOOLONG) | Err(crate::ERANGE) if len > size => {
+            if len > isize::MAX as usize {
+                return Err(crate::EINVAL);
+            }
+            let output = unsafe { core::slice::from_raw_parts_mut(buffer.cast(), len) };
+            return crate::walk::cwd_from_parents(output);
+        }
+        Err(crate::ENAMETOOLONG) => return Err(crate::ERANGE),
+        result => result?,
+    };
     if !(2..=size).contains(&count) {
         return Err(EIO);
     }

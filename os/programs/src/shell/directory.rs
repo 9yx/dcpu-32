@@ -1,7 +1,7 @@
 //! Working-directory builtins and the environment exported to commands.
 use crate::{io::{diagnostic, write_all}, path::logical_path, pwd::valid_logical};
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
-use dcpu32_user::{chdir, faccessat, getcwd, stat, AT_EACCESS, AT_FDCWD, X_OK, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX};
+use dcpu32_user::{chdir, faccessat, getcwd, stat, AT_EACCESS, AT_FDCWD, X_OK, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, ERANGE, PATH_MAX};
 
 use super::variables::{Edits, Variables};
 
@@ -43,7 +43,7 @@ pub(super) fn cd<'a>(
     };
     let old = match old {
         Ok(path) => path,
-        Err(ENOENT | ENAMETOOLONG) => &[],
+        Err(ENOENT | ENAMETOOLONG | ERANGE) => &[],
         Err(_) => {
             diagnostic(b"cd", b"", b"cannot read working directory");
             return failure;

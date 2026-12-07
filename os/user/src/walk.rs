@@ -1,5 +1,5 @@
 //! POSIX directory traversal over the guest filesystem client.
-use core::ffi::CStr;
+use core::{ffi::CStr, mem::MaybeUninit};
 
 use crate::{
     allocator::Buffer,
@@ -199,6 +199,61 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _ = close(self.0);
     }
+}
+
+/// Reconstruct paths that exceed the service's pathname buffer. Each lookup
+/// is relative to an open directory, so no request contains a long path.
+pub(crate) fn cwd_from_parents(output: &mut [MaybeUninit<u8>]) -> Result<usize, u32> {
+    use crate::{dirent::{DT_DIR, DT_UNKNOWN}, stat, ERANGE, O_CLOFORK, O_SEARCH};
+
+    const FLAGS: u32 = O_DIRECTORY | O_CLOEXEC | O_CLOFORK;
+    let root = Identity::from(stat(b"/")?);
+    let mut child = Directory(open(b".", O_SEARCH | FLAGS)?);
+    let mut identity = Identity::from(fstat(child.0)?);
+    let end = output.len();
+    let mut start = end - 1;
+    output[start].write(0);
+    let mut entries = [DirEntry::EMPTY; 4];
+    while identity != root {
+        let parent = Directory(openat(child.0, b"..", O_RDONLY | FLAGS, 0)?);
+        let parent_identity = Identity::from(fstat(parent.0)?);
+        if parent_identity == identity {
+            return Err(ENOENT);
+        }
+        let name = 'find: loop {
+            let count = read_dir(parent.0, &mut entries, 0)?;
+            if count == 0 {
+                return Err(ENOENT);
+            }
+            for entry in &entries[..count] {
+                let name = entry.name();
+                if matches!(name, b"" | b"." | b"..") || !matches!(entry.d_type, DT_DIR | DT_UNKNOWN) {
+                    continue;
+                }
+                match fstatat(parent.0, name, AT_SYMLINK_NOFOLLOW) {
+                    Ok(info) if Identity::from(info) == identity && info.st_mode & S_IFMT == S_IFDIR => {
+                        break 'find name;
+                    }
+                    Ok(_) | Err(ENOENT) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let slash = start.checked_sub(1 + name.len()).ok_or(ERANGE)?;
+        output[slash].write(b'/');
+        for (byte, &value) in output[slash + 1..start].iter_mut().zip(name) {
+            byte.write(value);
+        }
+        start = slash;
+        child = parent;
+        identity = parent_identity;
+    }
+    if start == end - 1 {
+        start = start.checked_sub(1).ok_or(ERANGE)?;
+        output[start].write(b'/');
+    }
+    output.copy_within(start.., 0);
+    Ok(end - start)
 }
 
 struct Walker<F> {
