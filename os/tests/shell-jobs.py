@@ -222,11 +222,15 @@ def many_jobs(master):
 
     listed = command_at_prompt(master, b"jobs")
     assert listed.count(b"Stopped (SIGSTOP) job-probe self-stop slot-") == len(pids), listed
-    command_at_prompt(master, b"bg %12")
-    command_at_prompt(master, b"wait " + pids[-1])
-    assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
+    resumed = command_at_prompt(master, b"bg -- %11 %12")
+    assert b"[11] job-probe self-stop slot-11\r\n" in resumed, resumed
+    assert b"[12] job-probe self-stop slot-12\r\n" in resumed, resumed
+    assert b"status=" + pids[-1] + b"\r\n" in command_at_prompt(master, b"job-probe $!")
+    for pid in pids[-2:]:
+        command_at_prompt(master, b"wait " + pid)
+        assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
 
-    for job in range(1, 12):
+    for job in range(1, 11):
         resumed = command_at_prompt(master, f"fg %{job}".encode())
         assert f"job-probe self-stop slot-{job}\r\n".encode() in resumed, resumed
     assert b"Stopped" not in command_at_prompt(master, b"jobs")

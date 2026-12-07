@@ -257,13 +257,21 @@ pub(super) fn wait(
 pub(super) fn resume<'a>(
     jobs: &mut Jobs,
     terminal: Option<Terminal>,
-    args: impl Iterator<Item = &'a [u8]>,
+    mut args: impl Iterator<Item = &'a [u8]>,
 ) -> (u8, bool) {
     let Some(terminal) = terminal else {
         diagnostic(b"sh", b"fg", b"job control requires the foreground shell");
         return (1, false);
     };
-    let mut job = match take_job(jobs, b"fg", args) {
+    let operand = match args.next() {
+        Some(b"--") => args.next(),
+        operand => operand,
+    };
+    if args.next().is_some() {
+        diagnostic(b"sh", b"fg", b"expected at most one job ID");
+        return (2, false);
+    }
+    let mut job = match take_job(jobs, b"fg", operand) {
         Ok(job) => job,
         Err(status) => return (status, false),
     };
@@ -307,17 +315,7 @@ fn continue_group(job: &mut Job) -> Result<(), u32> {
     Ok(())
 }
 
-fn take_job<'a>(
-    jobs: &mut Jobs, command: &[u8], mut args: impl Iterator<Item = &'a [u8]>,
-) -> Result<Job, u8> {
-    let operand = match args.next() {
-        Some(b"--") => args.next(),
-        operand => operand,
-    };
-    if args.next().is_some() {
-        diagnostic(b"sh", command, b"expected at most one job ID");
-        return Err(2);
-    }
+fn take_job(jobs: &mut Jobs, command: &[u8], operand: Option<&[u8]>) -> Result<Job, u8> {
     refresh(jobs);
     let selected = match operand {
         Some(operand) => jobs.select(operand),
@@ -335,14 +333,26 @@ fn take_job<'a>(
 pub(super) fn resume_background<'a>(
     jobs: &mut Jobs,
     terminal: Option<Terminal>,
-    args: impl Iterator<Item = &'a [u8]>,
+    mut args: impl Iterator<Item = &'a [u8]>,
     last: &mut Option<i32>,
 ) -> u8 {
     if terminal.is_none() {
         diagnostic(b"sh", b"bg", b"job control requires the foreground shell");
         return 1;
     }
-    let mut job = match take_job(jobs, b"bg", args) {
+    let first = match args.next() {
+        Some(b"--") => args.next(),
+        operand => operand,
+    };
+    let mut status = resume_background_job(jobs, first, last);
+    for operand in args {
+        status |= resume_background_job(jobs, Some(operand), last);
+    }
+    status
+}
+
+fn resume_background_job(jobs: &mut Jobs, operand: Option<&[u8]>, last: &mut Option<i32>) -> u8 {
+    let mut job = match take_job(jobs, b"bg", operand) {
         Ok(job) => job,
         Err(status) => return status,
     };
@@ -362,7 +372,7 @@ pub(super) fn resume_background<'a>(
         .and_then(|()| write_all(1, b"] "))
         .and_then(|()| write_all(1, job.command()))
         .and_then(|()| write_all(1, b"\n"));
-    jobs.retain(job);
+    jobs.restore_background(job);
     u8::from(output.is_err())
 }
 

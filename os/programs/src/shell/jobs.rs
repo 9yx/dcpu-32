@@ -263,6 +263,13 @@ impl Jobs {
         self.slots[id - 1] = JobSlot::Active(job);
     }
 
+    pub(super) fn restore_background(&mut self, mut job: Job) {
+        // Make it current without registering the same PID a second time.
+        self.order += 1;
+        job.order = self.order;
+        self.restore(job);
+    }
+
     pub(super) fn record(&mut self, pid: i32, status: i32) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let Some(job) = slot.as_mut() else { continue; };
@@ -453,5 +460,23 @@ mod tests {
         assert_eq!(jobs.collect(WaitTarget::Process(100)), WaitStatus::Unknown);
         assert_eq!(jobs.collect(WaitTarget::Process(101)), WaitStatus::Complete(37));
         assert_eq!(jobs.collect(WaitTarget::Process(125)), WaitStatus::Complete(42));
+    }
+
+    #[test]
+    fn background_resume_does_not_make_an_old_pid_new_again() {
+        let mut jobs = Jobs::new();
+        let old = jobs.retain(Job::new(Some(3), &[3], b"old".to_vec(), PipelineStatus::default()));
+        jobs.record(3, (19 << 8) | 0x7f);
+        for pid in 100..125 {
+            jobs.retain(Job::new(None, &[pid], b"child".to_vec(), PipelineStatus::default()));
+            jobs.record(pid, 37 << 8);
+        }
+        let mut job = jobs.take(old).unwrap();
+        job.resumed(|_| true);
+        jobs.restore_background(job);
+        jobs.record(3, 0);
+        jobs.reported(old);
+        assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Unknown);
+        assert_eq!(jobs.collect(WaitTarget::Process(100)), WaitStatus::Complete(37));
     }
 }
