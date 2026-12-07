@@ -163,6 +163,7 @@ const OPEN: u32 = 2;
 static LOCKS: [crate::pthread::Mutex; STREAM_MAX] = [const { crate::pthread::Mutex::recursive() }; STREAM_MAX];
 
 pub(crate) fn reset_stream_locks_in_child() {
+    process::reset_pipe_lock_in_child();
     for lock in &LOCKS { lock.reset_in_child(); }
     for state in &CLAIMED[3..] {
         let _ = state.compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed);
@@ -447,8 +448,8 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
 
 fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
     let flushed = file.flush(index);
-    if file.child != 0 { process::remove_pipe(index); }
     let closed = match core::mem::replace(&mut file.backing, Backing::Closed) {
+        Backing::Descriptor(fd) if file.child != 0 => process::close_pipe(index, fd),
         Backing::Descriptor(fd) => crate::close(fd),
         Backing::Memory(buffer) => {
             buffer.close();

@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #define TEXT_(n) #n
 #define TEXT(n) TEXT_(n)
@@ -61,7 +62,34 @@ static void check_close(enum operation op) {
     check(access("/tmp/unexpected-reopen", F_OK) == -1 && errno == ENOENT);
 }
 
+static void arrive(pthread_barrier_t *barrier) {
+    int result = pthread_barrier_wait(barrier);
+    check(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static void *concurrent_pipe(void *argument) {
+    pthread_barrier_t *barrier = argument;
+    arrive(barrier);
+    FILE *stream = popen("while read line; do :; done", "w");
+    check(stream != NULL);
+    arrive(barrier);
+    check(fwide(stream, 1) < 0);
+    check(pclose(stream) == 0);
+    return NULL;
+}
+
+static void check_concurrent_pipes(void) {
+    pthread_barrier_t barrier;
+    pthread_t first, second;
+    check(pthread_barrier_init(&barrier, NULL, 2) == 0);
+    check(pthread_create(&first, NULL, concurrent_pipe, &barrier) == 0);
+    check(pthread_create(&second, NULL, concurrent_pipe, &barrier) == 0);
+    check(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
+    check(pthread_barrier_destroy(&barrier) == 0);
+}
+
 void _start(void) {
+    check_concurrent_pipes();
     int input[2];
     check(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO);
     check(close(input[0]) == 0);
@@ -70,7 +98,7 @@ void _start(void) {
     check_close(REOPEN);
     check(close(input[1]) == 0 && close(STDIN_FILENO) == 0);
     FILE *file = popen("exit 37", "r");
-    check(file != NULL && pclose(file) == (37 << 8));
+    check(file != NULL && fwide(file, 0) < 0 && pclose(file) == (37 << 8));
     static const char ok[] = "cancel-pclose ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);

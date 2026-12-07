@@ -2,15 +2,37 @@
 
 use core::{ffi::{c_char, c_int}, ptr, sync::atomic::{AtomicI32, Ordering}};
 
-use super::{c_string, finish, free_slot, report, with_closing_file, Buffering, File, EOF, READ, STREAM_MAX, WRITE};
-use crate::{close, ffi::command::spawn_shell, pipe2, spawn::FileActions, EINVAL, O_CLOEXEC};
+use super::{c_string, finish, free_slot, report, with_closing_file, Buffering, File, Orientation, EOF, READ, STREAM_MAX, WRITE};
+use crate::{close, ffi::command::spawn_shell, pipe2, pthread::Mutex, spawn::FileActions, EINVAL, O_CLOEXEC};
 
 // Spawn actions need only descriptors. Reading a FILE here could block
 // behind a pclose waiting for the very pipe that the child would inherit.
 static PIPE_FDS: [AtomicI32; STREAM_MAX] = [const { AtomicI32::new(-1) }; STREAM_MAX];
+static PIPE_LOCK: Mutex = Mutex::new();
 
-pub(super) fn remove_pipe(index: usize) {
-    PIPE_FDS[index].store(-1, Ordering::Release);
+struct PipeGuard;
+
+impl PipeGuard {
+    fn lock() -> Result<Self, u32> {
+        PIPE_LOCK.lock().map(|()| Self)
+    }
+}
+
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        let _ = PIPE_LOCK.unlock();
+    }
+}
+
+pub(super) fn reset_pipe_lock_in_child() {
+    PIPE_LOCK.reset_in_child();
+}
+
+pub(super) fn close_pipe(index: usize, fd: c_int) -> Result<(), u32> {
+    let _guard = PipeGuard::lock()?;
+    let result = close(fd);
+    PIPE_FDS[index].store(-1, Ordering::Relaxed);
+    result
 }
 
 /// # Safety
@@ -29,6 +51,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         if command.is_null() {
             return Err(EINVAL);
         }
+        // Keep creation, the spawn descriptor snapshot, and publication in
+        // the same critical section, including for pipes without FD_CLOEXEC.
+        let _guard = PipeGuard::lock()?;
         let flags = if mode.len() == 2 { O_CLOEXEC } else { 0 };
         let (reader, writer) = pipe2(flags)?;
         let (parent, child) = if access == READ { (reader, writer) } else { (writer, reader) };
@@ -36,7 +61,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         let spawned = (|| {
             let mut actions = FileActions::new();
             for entry in &PIPE_FDS[3..] {
-                let fd = entry.load(Ordering::Acquire);
+                let fd = entry.load(Ordering::Relaxed);
                 if fd >= 0 { actions.add_close(fd)?; }
             }
             actions.add_close(parent)?;
@@ -50,8 +75,9 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
         let _ = close(child);
         let pid = spawned.inspect_err(|_| { let _ = close(parent); })?;
         let mut file = File::new(parent, access, Buffering::Full);
+        file.orientation = Orientation::Byte;
         file.child = pid;
-        PIPE_FDS[reservation.0].store(parent, Ordering::Release);
+        PIPE_FDS[reservation.0].store(parent, Ordering::Relaxed);
         Ok(reservation.install(file))
     })(), ptr::null_mut())
 }
