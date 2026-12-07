@@ -25,6 +25,17 @@ typedef struct {
 #define A_REVERSE (1U << 9)
 #define A_UNDERLINE (1U << 10)
 #define A_STANDOUT (1U << 11)
+#define A_COLOR 0x7fff0000U
+#define COLOR_PAIR(pair) (((chtype)(pair) << 16) & A_COLOR)
+#define PAIR_NUMBER(cell) ((int)(((chtype)(cell) & A_COLOR) >> 16))
+#define COLOR_BLACK 0
+#define COLOR_RED 1
+#define COLOR_GREEN 2
+#define COLOR_YELLOW 3
+#define COLOR_BLUE 4
+#define COLOR_MAGENTA 5
+#define COLOR_CYAN 6
+#define COLOR_WHITE 7
 #define WA_NORMAL A_NORMAL
 #define WA_BOLD A_BOLD
 #define WA_REVERSE A_REVERSE
@@ -52,6 +63,8 @@ extern WINDOW *stdscr;
 extern WINDOW *curscr;
 extern int LINES;
 extern int COLS;
+extern int COLORS;
+extern int COLOR_PAIRS;
 
 WINDOW *initscr(void);
 int endwin(void);
@@ -120,6 +133,11 @@ int mvwchgat(WINDOW *window, int row, int col, int count, attr_t attributes, sho
              const void *options);
 chtype termattrs(void);
 attr_t term_attrs(void);
+bool has_colors(void);
+bool can_change_color(void);
+int start_color(void);
+int init_pair(short pair, short foreground, short background);
+int pair_content(short pair, short *foreground, short *background);
 void wbkgdset(WINDOW *window, chtype background);
 int wbkgd(WINDOW *window, chtype background);
 chtype getbkgd(WINDOW *window);

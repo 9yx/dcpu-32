@@ -43,6 +43,9 @@ def create_archive(path):
         127: b"%p1%s",                      # malformed numeric vpa
         225: b"\x1b[34~",                    # kf20
         268: b"\x1b[85~",                    # kf63
+        297: b"\x1b[39;49m",                 # op
+        359: b"\x1b[3%p1%dm",                # setaf
+        360: b"\x1b[4%p1%dm",                # setab
         361: b"%p2%Pa%p3%Pb%ga%s:%gb%s",    # pfxl with indirect string arguments
     }
     offsets = [-1] * (max(capabilities) + 1)
@@ -51,12 +54,13 @@ def create_archive(path):
         offsets[index] = len(strings)
         strings.extend(value + b"\0")
     offsets[8] = offsets[115]               # hpa points to the same entry as pfkey
-    header = struct.pack("<6h", 0o432, len(names), 2, 1, len(offsets), len(strings))
+    numbers = [93, *([-1] * 12), 8, 64]
+    header = struct.pack("<6h", 0o432, len(names), 2, len(numbers), len(offsets), len(strings))
     prefix = header + names + b"\0\x01"
     prefix += bytes(len(prefix) % 2)
-    legacy = prefix + struct.pack(f"<{1 + len(offsets)}h", 93, *offsets) + strings
+    legacy = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     offsets[5] = len(strings)
-    invalid = prefix + struct.pack(f"<{1 + len(offsets)}h", 93, *offsets) + strings
+    invalid = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
     wide = struct.pack("<6h", 0o1036, len(names), 0, 14, 0, 0) + names
     wide += bytes(len(wide) % 2)
@@ -91,6 +95,9 @@ for image in images:
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
             assert b"\x1b[01;07mS" in output, output
+            assert b"\x1b[31m\x1b[44mC" in output, output
+            assert b"\x1b[32m\x1b[40mW" in output, output
+            assert b"\x1b[36m\x1b[43mC" in output, output
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
             before_erase, erase = output.split(b"ERASE-BEGIN", 1)
             assert before_erase.count(b"\x1b[02J") == 1 and before_erase.count(b"DCPU-32") == 1, output

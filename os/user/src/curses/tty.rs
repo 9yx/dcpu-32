@@ -10,10 +10,11 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap},
-    screen::{Grid, Viewport, BLANK},
+    screen::{with_color_fallback, Grid, Viewport, BLANK, COLOR_MASK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod color;
 mod copy;
 mod edit;
 mod pad;
@@ -21,6 +22,7 @@ mod read;
 mod rendition;
 mod wide;
 mod window;
+pub use color::*;
 pub use copy::*;
 pub use edit::*;
 pub use pad::*;
@@ -36,6 +38,7 @@ const A_REVERSE: u32 = 1 << 9;
 const A_UNDERLINE: u32 = 1 << 10;
 const A_STANDOUT: u32 = 1 << 11;
 const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE | A_STANDOUT;
+const RENDITION_MASK: u32 = ATTRIBUTES | COLOR_MASK;
 const RENDITIONS: [(u32, &[u8]); 4] = [
     (A_BOLD, b"bold"), (A_UNDERLINE, b"smul"), (A_REVERSE, b"rev"), (A_STANDOUT, b"smso"),
 ];
@@ -144,9 +147,13 @@ impl Window {
     fn put(&mut self, cell: u32) -> c_int {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         let mut changed = 0..0;
-        let ok = self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut changed);
+        let ok = self.grid.put(cells, self.styled(cell), &mut changed);
         self.changed(changed);
         status(ok)
+    }
+
+    fn styled(&self, cell: u32) -> u32 {
+        with_color_fallback((cell & (RENDITION_MASK | 0xff)) | (self.attributes & ATTRIBUTES), self.attributes)
     }
 
     fn set_background(&mut self, cell: u32, apply: bool) {
@@ -156,7 +163,7 @@ impl Window {
             byte @ b' '..=b'~' => byte,
             _ => old as u8,
         };
-        self.grid.background = u32::from(character) | (cell & ATTRIBUTES);
+        self.grid.background = u32::from(character) | (cell & RENDITION_MASK);
         self.attributes &= !(old & ATTRIBUTES);
         if apply {
             let cells = unsafe { cells_mut(self.cells, self.grid) };
@@ -185,6 +192,7 @@ unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
 
 struct Screen {
     terminal: Terminal,
+    colors: Option<color::ColorState>,
     key_map: Option<KeyMap>,
     grid: Grid,
     pending: *mut u32,
@@ -266,7 +274,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let pending = allocate_cells(grid);
     let visible = Window::allocate(grid, Placement::Window(0, 0));
     let mut screen = Screen {
-        key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: Some((0, 0)),
+        key_map: terminal.key_map(), terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
@@ -350,6 +358,7 @@ impl Screen {
             physical_cursor = (0, 0);
         }
         let mut attributes = None;
+        let mut colored = false;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
         for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
@@ -366,14 +375,22 @@ impl Screen {
                     if cell == shown[end] {
                         break;
                     }
-                    let style = cell & ATTRIBUTES;
+                    let style = cell & RENDITION_MASK;
                     if supports_attributes && attributes != Some(style) {
                         output.optional(&self.terminal, b"sgr0", 1)?;
+                        if colored {
+                            output.optional(&self.terminal, b"op", 1)?;
+                        }
                         for (flag, code) in RENDITIONS {
                             if style & flag != 0 {
                                 output.optional(&self.terminal, code, 1)?;
                             }
                         }
+                        colored = if let Some(colors) = &self.colors {
+                            colors.emit(style, &mut self.terminal, &mut output, &mut sequence)?
+                        } else {
+                            false
+                        };
                         attributes = Some(style);
                     }
                     output.write_byte(cell as u8)?;
@@ -385,6 +402,9 @@ impl Screen {
         }
         if attributes.is_some() {
             output.optional(&self.terminal, b"sgr0", 1)?;
+            if colored {
+                output.optional(&self.terminal, b"op", 1)?;
+            }
         }
         if let Some(cursor) = self.cursor {
             output.cursor(&mut self.terminal, cursor, &mut sequence)?;
@@ -403,7 +423,7 @@ fn display_cell(cell: u32) -> u32 {
     if matches!(cell as u8, b' '..=b'~') {
         cell
     } else {
-        (cell & ATTRIBUTES) | BLANK
+        (cell & RENDITION_MASK) | BLANK
     }
 }
 

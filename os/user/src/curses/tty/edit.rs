@@ -1,7 +1,7 @@
 //! Cursor-relative edits through the Curses window API.
 use core::ffi::c_int;
 
-use super::{cells_mut, status, wmove, CChar, Window, ATTRIBUTES, ERR, OK};
+use super::{cells_mut, status, wmove, CChar, Window, RENDITION_MASK, ERR, OK};
 
 unsafe fn write_cells<T>(
     window: *mut Window, input: *const T, count: c_int, decode: impl Fn(T) -> Result<Option<u32>, ()>,
@@ -36,7 +36,7 @@ unsafe fn write_cells<T>(
 
 #[no_mangle]
 pub unsafe extern "C" fn waddchnstr(window: *mut Window, input: *const u32, count: c_int) -> c_int {
-    unsafe { write_cells(window, input, count, |cell| Ok((cell != 0).then_some(cell & (ATTRIBUTES | 0xff)))) }
+    unsafe { write_cells(window, input, count, |cell| Ok((cell != 0).then_some(cell & (RENDITION_MASK | 0xff)))) }
 }
 
 #[no_mangle]
@@ -90,7 +90,8 @@ pub unsafe extern "C" fn winsch(window: *mut Window, cell: u32) -> c_int {
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     let mut dirty = 0..0;
-    let ok = window.grid.insert_cell(cells, (cell & (ATTRIBUTES | 0xff)) | window.attributes, &mut dirty);
+    let cell = window.styled(cell);
+    let ok = window.grid.insert_cell(cells, cell, &mut dirty);
     window.changed(dirty);
     status(ok)
 }

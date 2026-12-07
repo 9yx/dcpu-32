@@ -3,6 +3,11 @@
 use core::ops::Range;
 
 pub const BLANK: u32 = b' ' as u32;
+pub(super) const COLOR_MASK: u32 = 0x7fff_0000;
+
+pub(super) fn with_color_fallback(cell: u32, fallback: u32) -> u32 {
+    if cell & COLOR_MASK == 0 { cell | (fallback & COLOR_MASK) } else { cell }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Viewport {
@@ -179,12 +184,16 @@ impl Grid {
     }
 
     pub fn apply_background(&self, cells: &mut [u32], old: u32, dirty: &mut Range<usize>) {
-        let old_attributes = old & !0xff;
-        let new_attributes = self.background & !0xff;
+        let old_attributes = old & !(0xff | COLOR_MASK);
+        let new_attributes = self.background & !(0xff | COLOR_MASK);
         for row in 0..self.rows {
             for cell in &mut cells[self.row_range(row)] {
                 let character = if *cell as u8 == old as u8 { self.background as u8 } else { *cell as u8 };
-                *cell = (*cell & !0xff & !old_attributes) | new_attributes | u32::from(character);
+                let mut next = (*cell & !0xff & !old_attributes) | new_attributes | u32::from(character);
+                if next & COLOR_MASK == old & COLOR_MASK {
+                    next &= !COLOR_MASK;
+                }
+                *cell = with_color_fallback(next, self.background);
             }
         }
         *dirty = 0..self.rows;
@@ -213,11 +222,13 @@ impl Grid {
     }
 
     fn render(&self, cell: u32) -> u32 {
-        if cell as u8 == b' ' {
-            (cell & !0xff) | self.background
+        let background = self.background & !COLOR_MASK;
+        let cell = if cell as u8 == b' ' {
+            (cell & !0xff) | background
         } else {
-            cell | (self.background & !0xff)
-        }
+            cell | (background & !0xff)
+        };
+        with_color_fallback(cell, self.background)
     }
 
     pub fn delete_cell(&self, cells: &mut [u32]) {

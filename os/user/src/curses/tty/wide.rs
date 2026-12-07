@@ -4,7 +4,10 @@ use core::ffi::{c_int, c_short, c_void};
 
 use crate::ffi::{btowc, iswcntrl, wcwidth, wctob, Wchar, Wint};
 
-use super::{ungetch, wbkgd, wbkgdset, wgetch, winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
+use super::{
+    color::{pair_bits, pair_number, window_pair}, ungetch, wbkgd, wbkgdset, wgetch,
+    winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK,
+};
 
 const KEY_CODE_YES: c_int = 0x100;
 
@@ -22,7 +25,7 @@ impl CChar {
     }
 
     pub(super) fn from_cell(cell: u32) -> Self {
-        Self::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)
+        Self::new(Wchar::from(cell as u8), cell & ATTRIBUTES, pair_number(cell))
     }
 
     pub(super) fn to_cell(self) -> Result<Option<u32>, ()> {
@@ -30,15 +33,16 @@ impl CChar {
             return Ok(None);
         }
         let byte = wctob(self.characters[0] as Wint);
-        if self.pair != 0 || self.characters[1] != 0 || byte == -1 {
+        if !window_pair(self.pair) || self.characters[1] != 0 || byte == -1 {
             return Err(());
         }
-        Ok(Some(byte as u32 | (self.attributes & ATTRIBUTES)))
+        Ok(Some(byte as u32 | (self.attributes & ATTRIBUTES) | pair_bits(self.pair)))
     }
 
     fn background(self) -> Option<u32> {
         let byte = wctob(self.characters[0] as Wint);
-        (self.pair == 0 && matches!(byte, 0 | 32..=126)).then_some(byte as u32 | (self.attributes & ATTRIBUTES))
+        (window_pair(self.pair) && matches!(byte, 0 | 32..=126))
+            .then_some(byte as u32 | (self.attributes & ATTRIBUTES) | pair_bits(self.pair))
     }
 }
 
@@ -63,7 +67,7 @@ pub unsafe extern "C" fn wgetbkgrnd(window: *mut Window, output: *mut CChar) -> 
         return ERR;
     };
     let background = window.grid.background;
-    *output = CChar::new(Wchar::from(background as u8), background & ATTRIBUTES, 0);
+    *output = CChar::from_cell(background);
     OK
 }
 
@@ -134,13 +138,13 @@ pub unsafe extern "C" fn wadd_wch(window: *mut Window, input: *const CChar) -> c
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    if value.pair != 0 {
+    if !window_pair(value.pair) {
         return ERR;
     }
     if value.characters[0] == 0 {
         return OK;
     }
-    put(window, value.characters[0], value.attributes & ATTRIBUTES)
+    put(window, value.characters[0], (value.attributes & ATTRIBUTES) | pair_bits(value.pair))
 }
 
 #[no_mangle]
@@ -148,7 +152,7 @@ pub unsafe extern "C" fn wins_wch(window: *mut Window, input: *const CChar) -> c
     let Some(value) = (unsafe { input.as_ref() }) else {
         return ERR;
     };
-    if window.is_null() || value.pair != 0 {
+    if window.is_null() || !window_pair(value.pair) {
         return ERR;
     }
     if value.characters[0] == 0 {
@@ -158,7 +162,7 @@ pub unsafe extern "C" fn wins_wch(window: *mut Window, input: *const CChar) -> c
     if byte == -1 {
         return ERR;
     }
-    unsafe { winsch(window, byte as u32 | value.attributes) }
+    unsafe { winsch(window, byte as u32 | (value.attributes & ATTRIBUTES) | pair_bits(value.pair)) }
 }
 
 #[no_mangle]

@@ -2,11 +2,14 @@
 use core::{ffi::{c_int, c_short, c_void}, ptr};
 
 use super::super::terminfo::cur_term;
-use super::{cells_mut, screen, wmove, Window, ATTRIBUTES, A_STANDOUT, ERR, OK, RENDITIONS};
+use super::{
+    cells_mut, color::{pair_bits, pair_number, window_pair}, screen, wmove, Window,
+    ATTRIBUTES, A_STANDOUT, COLOR_MASK, ERR, OK, RENDITIONS,
+};
 
 #[no_mangle]
 pub unsafe extern "C" fn wattrset(window: *mut Window, attributes: c_int) -> c_int {
-    unsafe { wattr_set(window, attributes as u32, 0, ptr::null_mut()) }
+    unsafe { wattr_set(window, attributes as u32, pair_number(attributes as u32), ptr::null_mut()) }
 }
 
 #[no_mangle]
@@ -16,10 +19,10 @@ pub unsafe extern "C" fn wattr_set(
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    if pair != 0 || !options.is_null() {
+    if !window_pair(pair) || !options.is_null() {
         return ERR;
     }
-    window.attributes = attributes & ATTRIBUTES;
+    window.attributes = (attributes & ATTRIBUTES) | pair_bits(pair);
     OK
 }
 
@@ -34,10 +37,10 @@ pub unsafe extern "C" fn wattr_get(
         return ERR;
     }
     if !attributes.is_null() {
-        unsafe { attributes.write(window.attributes) };
+        unsafe { attributes.write(window.attributes & ATTRIBUTES) };
     }
     if !pair.is_null() {
-        unsafe { pair.write(0) };
+        unsafe { pair.write(pair_number(window.attributes)) };
     }
     OK
 }
@@ -68,19 +71,30 @@ pub unsafe extern "C" fn wattr_off(window: *mut Window, attributes: u32, options
 
 #[no_mangle]
 pub unsafe extern "C" fn wcolor_set(window: *mut Window, pair: c_short, options: *mut c_void) -> c_int {
-    if window.is_null() || pair != 0 || !options.is_null() {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    if !window_pair(pair) || !options.is_null() {
         return ERR;
     }
+    window.attributes = (window.attributes & ATTRIBUTES) | pair_bits(pair);
     OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wattron(window: *mut Window, attributes: c_int) -> c_int {
+    let pair = pair_number(attributes as u32);
+    if pair != 0 && unsafe { wcolor_set(window, pair, ptr::null_mut()) } == ERR {
+        return ERR;
+    }
     unsafe { wattr_on(window, attributes as u32, ptr::null_mut()) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wattroff(window: *mut Window, attributes: c_int) -> c_int {
+    if attributes as u32 & COLOR_MASK != 0 && unsafe { wcolor_set(window, 0, ptr::null_mut()) } == ERR {
+        return ERR;
+    }
     unsafe { wattr_off(window, attributes as u32, ptr::null_mut()) }
 }
 
@@ -101,14 +115,14 @@ pub unsafe extern "C" fn wchgat(
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    if count < -1 || pair != 0 || !options.is_null() {
+    if count < -1 || !window_pair(pair) || !options.is_null() {
         return ERR;
     }
     let range = window.grid.cursor_range(count);
     if !range.is_empty() {
         let cells = unsafe { cells_mut(window.cells, window.grid) };
         for cell in &mut cells[range] {
-            *cell = (*cell & 0xff) | (attributes & ATTRIBUTES);
+            *cell = (*cell & 0xff) | (attributes & ATTRIBUTES) | pair_bits(pair);
         }
         window.changed(window.grid.row..window.grid.row + 1);
     }

@@ -74,7 +74,7 @@ static void check_terminfo(void) {
     check(setupterm(NULL, 1, &status) == OK && status == 1);
     TERMINAL *file = cur_term;
     check(file != NULL && tigetflag("am") == 1 && tigetflag("bw") == 0);
-    check(tigetnum("cols") == 93 && tigetnum("colors") == -1);
+    check(tigetnum("cols") == 93 && tigetnum("colors") == 8);
     check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
     const char *clear = tigetstr("clear");
     check(clear != NULL && clear != (char *)-1 && strcmp(clear, "\033[H\033[02J") == 0);
@@ -778,6 +778,47 @@ static void check_window_rendition(void) {
     check(delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_window_colors(void) {
+    check(has_colors() && !can_change_color() && COLORS == 0 && COLOR_PAIRS == 0);
+    check(init_pair(1, COLOR_RED, COLOR_BLUE) == ERR);
+    check(start_color() == OK && COLORS == 8 && COLOR_PAIRS == 64);
+    check(init_pair(0, COLOR_RED, COLOR_BLUE) == ERR);
+    check(init_pair(COLOR_PAIRS, COLOR_RED, COLOR_BLUE) == ERR);
+    check(init_pair(1, COLORS, COLOR_BLUE) == ERR);
+    check(init_pair(1, COLOR_RED, COLOR_BLUE) == OK);
+    check(init_pair(2, COLOR_GREEN, COLOR_BLACK) == OK);
+    check(start_color() == OK);
+    short foreground, background, pair;
+    check(pair_content(1, &foreground, &background) == OK);
+    check(foreground == COLOR_RED && background == COLOR_BLUE);
+
+    WINDOW *window = newwin(2, 7, 17, 61);
+    check(window != NULL && wattr_set(window, WA_NORMAL, 1, NULL) == OK);
+    check(waddch(window, 'C') == OK);
+    check(waddch(window, 'N' | COLOR_PAIR(2) | A_BOLD) == OK);
+    check(PAIR_NUMBER(mvwinch(window, 0, 0)) == 1);
+    check(mvwinch(window, 0, 1) == ('N' | COLOR_PAIR(2) | A_BOLD));
+    check(wmove(window, 0, 2) == OK);
+    cchar_t cell;
+    check(setcchar(&cell, L"W", WA_NORMAL, 2, NULL) == OK && wadd_wch(window, &cell) == OK);
+    check(wcolor_set(window, 0, NULL) == OK && waddch(window, 'D') == OK);
+    check(mvwinch(window, 0, 3) == 'D');
+    check(mvwin_wch(window, 0, 2, &cell) == OK);
+    wchar_t text[2];
+    attr_t attributes;
+    check(getcchar(&cell, text, &attributes, &pair, NULL) == OK);
+    check(text[0] == L'W' && attributes == WA_NORMAL && pair == 2);
+    check(wattr_get(window, &attributes, &pair, NULL) == OK && pair == 0);
+    check(mvwchgat(window, 0, 1, 1, WA_NORMAL, 1, NULL) == OK);
+    check(winch(window) == ('N' | COLOR_PAIR(1)));
+    check(wrefresh(window) == OK);
+    check(PAIR_NUMBER(mvwinch(curscr, 17, 61)) == 1);
+    check(init_pair(1, COLOR_CYAN, COLOR_YELLOW) == OK);
+    check(pair_content(1, &foreground, &background) == OK);
+    check(foreground == COLOR_CYAN && background == COLOR_YELLOW);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -831,6 +872,7 @@ void _start(void) {
     check_window_extraction();
     check_window_cell_arrays();
     check_window_rendition();
+    check_window_colors();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

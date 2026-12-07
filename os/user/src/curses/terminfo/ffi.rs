@@ -131,6 +131,19 @@ impl Terminal {
         self.string(code, index)?.strip_suffix(&[0])
     }
 
+    pub(crate) fn numeric_capability(&self, code: &[u8]) -> Option<i32> {
+        let index = names::NUMBERS.iter().position(|&name| name == code)?;
+        self.number(code, index)
+    }
+
+    pub(crate) fn expand_capability(
+        &mut self, code: &[u8], arguments: [i32; 9], output: &mut [u8],
+    ) -> Option<usize> {
+        let index = names::STRINGS.iter().position(|&name| name == code)?;
+        let capability = Self::string_in(&self.description, code, index)?.strip_suffix(&[0])?;
+        parameter::expand(capability, arguments, &mut self.parameters, output)
+    }
+
     pub(crate) fn key_map(&self) -> Option<KeyMap> {
         let Description::File(file) = &self.description else { return None };
         Some(KeyMap::from_capabilities(names::STRINGS, |index| {
