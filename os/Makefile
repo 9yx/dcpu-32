@@ -21,7 +21,7 @@ LOCALE_SOURCES := $(addprefix usr/share/i18n/locales/,de_DE en_US)
 SHELL_ETC := passwd group hosts networks protocols services console-login
 SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
 TEXT_EXTRAS := bc compress uncompress zcat
-SHELL_C_TOOLS := awk m4
+SHELL_C_TOOLS := awk m4 yacc
 SHELL_TOOLS := sh cat dd $(SHELL_C_TOOLS) gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp make sccs
 SHELL_TOOLS += $(if $(wildcard programs/src/bin/bpfprof.rs),bpfprof)
@@ -33,6 +33,11 @@ AWK_OBJECTS := $(addprefix $(OUT)/awk/,$(addsuffix .o,awkgram.tab b lex lib main
 M4_SRC := programs/third-party/openbsd-m4
 M4_LICENSE := usr/share/licenses/openbsd-m4/LICENSE
 M4_OBJECTS := $(addprefix $(OUT)/m4/,$(addsuffix .o,eval expr look main misc gnum4 trace tokenizer parser ohash strtonum guest))
+YACC_SRC := programs/third-party/openbsd-yacc
+YACC_LICENSE := usr/share/licenses/openbsd-yacc/LICENSE
+YACC_OBJECTS := $(addprefix $(OUT)/yacc/,$(addsuffix .o,closure error lalr lr0 main mkpar output reader skeleton symtab verbose warshall))
+YACC_LIBRARY_OBJECTS := $(addprefix $(OUT)/yacc/,liby-main.o liby-error.o)
+YACC_LIBRARY := $(OUT)/yacc/liby.a
 GUEST_C_RUNTIME := $(addprefix $(BINS)/examples/,libdcpu32crt.rlib libdcpu32c.a)
 GUEST_C_TOOLCHAIN := $(OUT)/guest-c/toolchain
 
@@ -50,7 +55,7 @@ boot-9p-binaries:
 image-tool:
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 
-shell-programs: $(addprefix $(BINS)/,$(SHELL_C_TOOLS))
+shell-programs: $(addprefix $(BINS)/,$(SHELL_C_TOOLS)) $(YACC_LIBRARY)
 	$(GUEST) build $(FLAGS) -p dcpu32-programs $(addprefix --bin ,$(filter-out $(SHELL_C_TOOLS) $(TEXT_EXTRAS),$(SHELL_TOOLS)))
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --features text-extras $(addprefix --bin ,$(TEXT_EXTRAS))
 
@@ -68,7 +73,7 @@ $(GUEST_C_TOOLCHAIN): guest-c-toolchain
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	{ printf '%s\n' "$$llvm_bin" "$$plugin" "$$linker"; \
-	  stat -Lc '%n %s %y %z' "$$llvm_bin/clang" "$$llvm_bin/llc" "$$plugin" "$$linker"; } > "$$temp"; \
+	  stat -Lc '%n %s %y %z' "$$llvm_bin/clang" "$$llvm_bin/llc" "$$llvm_bin/llvm-ar" "$$plugin" "$$linker"; } > "$$temp"; \
 	if ! cmp -s "$$temp" "$@"; then mv "$$temp" "$@"; fi
 
 define compile-guest-c
@@ -95,13 +100,25 @@ $(M4_SRC)/parser.c $(M4_SRC)/tokenizer.c:
 $(OUT)/m4/%.o: $(M4_SRC)/%.c $(GUEST_C_TOOLCHAIN) Makefile
 	$(compile-guest-c)
 
--include $(addsuffix .d,$(AWK_OBJECTS) $(M4_OBJECTS))
+$(OUT)/yacc/%.o: $(YACC_SRC)/%.c $(GUEST_C_TOOLCHAIN) Makefile
+	$(compile-guest-c)
+
+$(YACC_LIBRARY): $(YACC_LIBRARY_OBJECTS) $(GUEST_C_TOOLCHAIN)
+	@set -e; \
+	llvm_bin=$$(sed -n '1p' "$(GUEST_C_TOOLCHAIN)"); \
+	temp="$@.$$$$.tmp"; \
+	trap 'rm -f -- "$$temp"' EXIT; \
+	"$$llvm_bin/llvm-ar" rcs "$$temp" $(foreach input,$(YACC_LIBRARY_OBJECTS),"$(input)"); \
+	mv "$$temp" "$@"
+
+-include $(addsuffix .d,$(AWK_OBJECTS) $(M4_OBJECTS) $(YACC_OBJECTS) $(YACC_LIBRARY_OBJECTS))
 
 $(GUEST_C_RUNTIME): c-runtime
 	@test -f "$@"
 
 $(BINS)/awk: $(AWK_OBJECTS)
 $(BINS)/m4: $(M4_OBJECTS)
+$(BINS)/yacc: $(YACC_OBJECTS)
 
 $(addprefix $(BINS)/,$(SHELL_C_TOOLS)): $(GUEST_C_RUNTIME) $(GUEST_C_TOOLCHAIN)
 	@set -e; \
@@ -138,7 +155,7 @@ $(OUT)/primary-equivalences.bin: Makefile Cargo.toml Cargo.lock collation/Cargo.
 	cargo run --locked --target-dir "$(OUT)" --release -p dcpu32-collation --example primary-equivalences > "$$temp"; \
 	mv "$$temp" "$@"
 
-$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin $(AWK_SRC)/LICENSE $(M4_SRC)/LICENSE
+$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin $(AWK_SRC)/LICENSE $(M4_SRC)/LICENSE $(YACC_SRC)/LICENSE
 	@set -e; \
 	tzdata=; \
 	if test -n "$(TZDATA_DIR)" && test -d "$(TZDATA_DIR)"; then \
@@ -146,7 +163,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	fi; \
 	inputs=$$(printf '%s\n' "$$tzdata" "$(SHELL_TOOLS)"); \
 	if test -f "$@" && test -f "$@.inputs" && test "$$(cat "$@.inputs")" = "$$inputs"; then \
-	    stale=$$(find Makefile $(SHELL_FILES) "$(AWK_SRC)/LICENSE" "$(M4_SRC)/LICENSE" "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
+	    stale=$$(find Makefile $(SHELL_FILES) "$(AWK_SRC)/LICENSE" "$(M4_SRC)/LICENSE" "$(YACC_SRC)/LICENSE" "$(YACC_LIBRARY)" "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
 	        \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
 	    if test -z "$$stale" && test -n "$$tzdata"; then \
 	        stale=$$(find "$$tzdata" \( -name posix -o -name right \) -prune -o \
@@ -162,6 +179,8 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
 	install -D -m 644 "$(AWK_SRC)/LICENSE" "$(SHELL_ROOT)/$(AWK_LICENSE)"; \
 	install -D -m 644 "$(M4_SRC)/LICENSE" "$(SHELL_ROOT)/$(M4_LICENSE)"; \
+	install -D -m 644 "$(YACC_SRC)/LICENSE" "$(SHELL_ROOT)/$(YACC_LICENSE)"; \
+	install -D -m 644 "$(YACC_LIBRARY)" "$(SHELL_ROOT)/usr/lib/liby.a"; \
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
 	install -D -m 644 "$(OUT)/primary-equivalences.bin" "$(SHELL_ROOT)/$(PRIMARY_EQUIVALENCES)"; \
 	install -D -m 644 $(addprefix rootfs/,$(LOCALE_SOURCES)) -t "$(SHELL_ROOT)/usr/share/i18n/locales"; \
@@ -171,7 +190,8 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS) $(SCCS_COMMANDS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
 	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES) \
-	    usr/share/licenses usr/share/licenses/one-true-awk "$(AWK_LICENSE)" usr/share/licenses/openbsd-m4 "$(M4_LICENSE)"; \
+	    usr/share/licenses usr/share/licenses/one-true-awk "$(AWK_LICENSE)" usr/share/licenses/openbsd-m4 "$(M4_LICENSE)" \
+	    usr/share/licenses/openbsd-yacc "$(YACC_LICENSE)" usr/lib usr/lib/liby.a; \
 	if test -n "$$tzdata"; then \
 	    tar --format=ustar --append --hard-dereference --numeric-owner --owner=0 --group=0 --sort=name \
 	        --exclude=./posix --exclude=./right --transform='flags=rh;s,^\.$$,usr/share/zoneinfo,;s,^\./,usr/share/zoneinfo/,' \
@@ -387,6 +407,7 @@ shell-check: shell-image emulator test-binaries
 	python3 tests/bc.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/awk.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/m4.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/yacc.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/more.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/man.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/ctags.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
