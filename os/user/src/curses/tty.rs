@@ -15,10 +15,12 @@ use super::{
 };
 
 mod copy;
+mod edit;
 mod pad;
 mod wide;
 mod window;
 pub use copy::*;
+pub use edit::*;
 pub use pad::*;
 pub use wide::*;
 pub use window::*;

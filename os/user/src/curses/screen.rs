@@ -118,8 +118,23 @@ impl Grid {
             return true;
         }
         let rows = self.scroll_top..self.scroll_bottom + 1;
-        let count = (lines.unsigned_abs() as usize).min(rows.len());
-        if lines > 0 {
+        self.shift_rows(cells, rows.clone(), lines.unsigned_abs() as usize, lines < 0);
+        mark_dirty(dirty, rows);
+        true
+    }
+
+    pub fn edit_lines(&self, cells: &mut [u32], lines: i32) -> Range<usize> {
+        if lines == 0 {
+            return 0..0;
+        }
+        let rows = self.row..self.rows;
+        self.shift_rows(cells, rows.clone(), lines.unsigned_abs() as usize, lines > 0);
+        rows
+    }
+
+    fn shift_rows(&self, cells: &mut [u32], rows: Range<usize>, count: usize, down: bool) {
+        let count = count.min(rows.len());
+        if !down {
             for row in rows.start..rows.end - count {
                 cells.copy_within(self.row_range(row + count), self.offset(row, 0));
             }
@@ -130,8 +145,6 @@ impl Grid {
             }
             self.fill_rows(cells, rows.start..rows.start + count);
         }
-        mark_dirty(dirty, rows);
-        true
     }
 
     fn fill_rows(&self, cells: &mut [u32], rows: Range<usize>) {
@@ -183,16 +196,56 @@ impl Grid {
                 return (0..spaces).all(|_| self.put(cells, (cell & !0xff) | BLANK, dirty));
             }
             b' '..=b'~' => {
-                cells[self.offset(self.row, self.col)] = if cell as u8 == b' ' {
-                    (cell & !0xff) | self.background
-                } else {
-                    cell | (self.background & !0xff)
-                };
+                cells[self.offset(self.row, self.col)] = self.render(cell);
                 mark_dirty(dirty, self.row..self.row + 1);
                 return self.move_to(self.row, self.col + 1) || self.advance_line(cells, dirty);
             }
             _ => return false,
         }
+        true
+    }
+
+    fn render(&self, cell: u32) -> u32 {
+        if cell as u8 == b' ' {
+            (cell & !0xff) | self.background
+        } else {
+            cell | (self.background & !0xff)
+        }
+    }
+
+    pub fn delete_cell(&self, cells: &mut [u32]) {
+        let start = self.offset(self.row, self.col);
+        let end = self.row_range(self.row).end;
+        cells.copy_within(start + 1..end, start);
+        cells[end - 1] = self.background;
+    }
+
+    pub fn insert_cell(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
+        let byte = cell as u8;
+        let attributes = cell & !0xff;
+        let blanks = [attributes | BLANK; 8];
+        let caret = [attributes | u32::from(b'^'), attributes | u32::from(byte ^ 0x40)];
+        let insert = match byte {
+            8 | b'\r' => return true,
+            b'\n' => {
+                let cursor = (self.row, self.col);
+                let ok = self.put(cells, cell, dirty);
+                (self.row, self.col) = cursor;
+                return ok;
+            }
+            b'\t' => &blanks[..8 - self.col % 8],
+            b' '..=b'~' => core::slice::from_ref(&cell),
+            0..=31 | 127 => &caret,
+            _ => return false,
+        };
+        let count = insert.len().min(self.cols - self.col);
+        let start = self.offset(self.row, self.col);
+        let end = self.row_range(self.row).end;
+        cells.copy_within(start..end - count, start + count);
+        for (target, cell) in cells[start..start + count].iter_mut().zip(insert) {
+            *target = self.render(*cell);
+        }
+        mark_dirty(dirty, self.row..self.row + 1);
         true
     }
 }
@@ -209,6 +262,20 @@ fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserting_newline_clears_and_scrolls_without_moving_cursor() {
+        let mut grid = Grid::new(2, 4).unwrap();
+        let mut cells = b"abcdEFGH".map(u32::from);
+        grid.background = u32::from(b'.');
+        grid.scroll_enabled = true;
+        assert!(grid.move_to(1, 2));
+        let mut dirty = 0..0;
+        assert!(grid.insert_cell(&mut cells, u32::from(b'\n'), &mut dirty));
+        assert_eq!(cells, b"EF......".map(u32::from));
+        assert_eq!((grid.row, grid.col), (1, 2));
+        assert_eq!(dirty, 0..2);
+    }
 
     #[test]
     fn strided_subgrid_scroll_and_clear_preserve_neighbor_cells() {

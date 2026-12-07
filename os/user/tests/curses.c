@@ -599,6 +599,61 @@ static void check_window_movement(void) {
     check(delwin(part) == OK && delwin(pad) == OK);
 }
 
+static void check_window_editing(void) {
+    WINDOW *parent = newwin(4, 8, 8, 60);
+    check(parent != NULL);
+    const char *rows[] = {"Labcdef", "Lghijkl", "Lmnopqr", "Lstuvwx"};
+    for (int row = 0; row < 4; row++) {
+        check(wmove(parent, row, 0) == OK && waddstr(parent, rows[row]) == OK);
+        check(waddch(parent, 'R') == (row == 3 ? ERR : OK));
+    }
+    WINDOW *child = derwin(parent, 4, 6, 0, 1);
+    check(child != NULL && syncok(child, true) == OK);
+    check(wrefresh(parent) == OK && untouchwin(child) == OK);
+    wbkgdset(child, '.' | A_REVERSE);
+    check(wattrset(child, A_BOLD) == OK);
+    check(mvwinsch(child, 0, 2, 'X' | A_UNDERLINE) == OK);
+    int y, x;
+    getyx(child, y, x);
+    check(y == 0 && x == 2);
+    check(is_linetouched(child, 0) && !is_linetouched(child, 1) && is_wintouched(parent));
+    check_cell(parent, 0, 3, L'X', WA_BOLD | WA_REVERSE | WA_UNDERLINE);
+    check_cell(parent, 0, 4, L'c', WA_NORMAL);
+    check_cell(parent, 0, 7, L'R', WA_NORMAL);
+    check(mvwdelch(child, 0, 2) == OK);
+    check_current_cell(child, L'c', WA_NORMAL);
+    check_cell(child, 0, 5, L'.', WA_REVERSE);
+    check(mvwinsch(child, 0, 4, 1) == OK);
+    check_cell(child, 0, 4, L'^', WA_BOLD | WA_REVERSE);
+    check_cell(child, 0, 5, L'A', WA_BOLD | WA_REVERSE);
+    check(winsch(child, '\t') == OK);
+    check_current_cell(child, L'.', WA_BOLD | WA_REVERSE);
+    check(mvwdelch(child, 0, 6) == ERR);
+    check_cell(parent, 1, 0, L'L', WA_NORMAL);
+
+    cchar_t cell;
+    check(setcchar(&cell, L"W", WA_UNDERLINE, 0, NULL) == OK);
+    check(mvwins_wch(child, 1, 0, &cell) == OK);
+    check_current_cell(child, L'W', WA_BOLD | WA_REVERSE | WA_UNDERLINE);
+    check(wmove(child, 1, 1) == OK && wsetscrreg(child, 0, 1) == OK);
+    check(winsertln(child) == OK);
+    check_current_cell(child, L'.', WA_REVERSE);
+    check_cell(parent, 2, 1, L'W', WA_BOLD | WA_REVERSE | WA_UNDERLINE);
+    check_cell(parent, 3, 1, L'm', WA_NORMAL);
+    check_cell(parent, 3, 0, L'L', WA_NORMAL);
+    check_cell(parent, 3, 7, L'R', WA_NORMAL);
+    check(wdeleteln(child) == OK);
+    check_current_cell(child, L'g', WA_NORMAL);
+    check_cell(parent, 2, 1, L'm', WA_NORMAL);
+    check_cell(parent, 3, 1, L'.', WA_REVERSE);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 9, 61, L'W', WA_BOLD | WA_REVERSE | WA_UNDERLINE);
+    check(winsdelln(child, INT_MIN) == OK);
+    check_cell(parent, 1, 1, L'.', WA_REVERSE);
+    check_cell(parent, 0, 1, L'a', WA_NORMAL);
+    check(delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -648,6 +703,7 @@ void _start(void) {
     check_window_copy();
     check_window_duplicate();
     check_window_movement();
+    check_window_editing();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

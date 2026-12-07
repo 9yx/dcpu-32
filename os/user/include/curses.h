@@ -92,6 +92,13 @@ int copywin(const WINDOW *source, WINDOW *destination, int source_row, int sourc
 int overlay(const WINDOW *source, WINDOW *destination);
 int overwrite(const WINDOW *source, WINDOW *destination);
 int wmove(WINDOW *window, int row, int col);
+int wdelch(WINDOW *window);
+int mvwdelch(WINDOW *window, int row, int col);
+int winsch(WINDOW *window, chtype cell);
+int mvwinsch(WINDOW *window, int row, int col, chtype cell);
+int winsdelln(WINDOW *window, int lines);
+int wdeleteln(WINDOW *window);
+int winsertln(WINDOW *window);
 int waddch(WINDOW *window, chtype cell);
 int waddnstr(WINDOW *window, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
@@ -132,6 +139,8 @@ int setcchar(cchar_t *cell, const wchar_t *characters, attr_t attributes, short 
 int getcchar(const cchar_t *cell, wchar_t *characters, attr_t *attributes, short *pair,
              void *options);
 int wadd_wch(WINDOW *window, const cchar_t *cell);
+int wins_wch(WINDOW *window, const cchar_t *cell);
+int mvwins_wch(WINDOW *window, int row, int col, const cchar_t *cell);
 int waddnwstr(WINDOW *window, const wchar_t *text, int count);
 int win_wch(WINDOW *window, cchar_t *cell);
 int wget_wch(WINDOW *window, wint_t *key);
@@ -153,6 +162,15 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define getparyx(win, row, col) __dcpu32_curses_coords(win, row, col, getpary, getparx)
 
 #define move(row, col) wmove(stdscr, (row), (col))
+#define delch() wdelch(stdscr)
+#define mvdelch(row, col) mvwdelch(stdscr, (row), (col))
+#define insch(cell) winsch(stdscr, (cell))
+#define mvinsch(row, col, cell) mvwinsch(stdscr, (row), (col), (cell))
+#define ins_wch(cell) wins_wch(stdscr, (cell))
+#define mvins_wch(row, col, cell) mvwins_wch(stdscr, (row), (col), (cell))
+#define insdelln(lines) winsdelln(stdscr, (lines))
+#define deleteln() wdeleteln(stdscr)
+#define insertln() winsertln(stdscr)
 #define addch(cell) waddch(stdscr, (cell))
 #define waddstr(window, text) waddnstr((window), (text), -1)
 #define addstr(text) waddstr(stdscr, (text))

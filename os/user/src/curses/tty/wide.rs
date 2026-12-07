@@ -4,7 +4,7 @@ use core::ffi::{c_int, c_short, c_void};
 
 use crate::ffi::{btowc, iswcntrl, wcwidth, wctob, Wchar, Wint};
 
-use super::{ungetch, wbkgd, wbkgdset, wgetch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
+use super::{ungetch, wbkgd, wbkgdset, wgetch, winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
 
 const KEY_CODE_YES: c_int = 0x100;
 
@@ -126,6 +126,34 @@ pub unsafe extern "C" fn wadd_wch(window: *mut Window, input: *const CChar) -> c
         return OK;
     }
     put(window, value.characters[0], value.attributes & ATTRIBUTES)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wins_wch(window: *mut Window, input: *const CChar) -> c_int {
+    let Some(value) = (unsafe { input.as_ref() }) else {
+        return ERR;
+    };
+    if window.is_null() || value.pair != 0 {
+        return ERR;
+    }
+    if value.characters[0] == 0 {
+        return OK;
+    }
+    let byte = wctob(value.characters[0] as Wint);
+    if byte == -1 {
+        return ERR;
+    }
+    unsafe { winsch(window, byte as u32 | value.attributes) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwins_wch(
+    window: *mut Window, row: c_int, col: c_int, input: *const CChar,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR {
+        return ERR;
+    }
+    unsafe { wins_wch(window, input) }
 }
 
 #[no_mangle]
