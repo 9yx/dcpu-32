@@ -160,6 +160,46 @@ static void check_terminal_alerts(void) {
     check((finish.tv_sec - start.tv_sec) * 1000000000L + finish.tv_nsec - start.tv_nsec >= 9000000);
 }
 
+static void check_relative_cursor(void) {
+    int ends[2], status;
+    check(pipe(ends) == 0 && setupterm("term-wide", ends[1], &status) == OK);
+    check(mvcur(4, 5, 2, 8) == OK);
+    char bytes[16] = {0};
+    struct pollfd input = { .fd = ends[0], .events = POLLIN };
+    check(poll(&input, 1, 0) == 1 && read(ends[0], bytes, sizeof(bytes)) == 10);
+    check(strcmp(bytes, "\033[A\033[A\033[3C") == 0);
+    /* Up is available, but left is missing. Neither command may be sent. */
+    check(mvcur(4, 8, 2, 5) == ERR && poll(&input, 1, 0) == 0);
+    check(mvcur(4, 5, 24, 5) == ERR && poll(&input, 1, 0) == 0);
+    check(del_curterm(cur_term) == OK && close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
+static void check_virtual_cursor(void) {
+    WINDOW *window = newwin(2, 5, 20, 33);
+    check(window != NULL && wmove(window, 1, 1) == OK && wrefresh(window) == OK);
+    int row, col;
+    getsyx(row, col);
+    check(row == 21 && col == 34);
+    check(write(1, "CURSOR-LOW-START", 16) == 16);
+    check(mvcur(21, 34, 24, 1) == ERR && mvcur(21, 34, 21, 34) == OK);
+    check(mvcur(-1, -1, 18, 33) == OK);
+    check(getcury(curscr) == 18 && getcurx(curscr) == 33);
+    getsyx(row, col);
+    check(row == 21 && col == 34);
+
+    setsyx(-1, -1);
+    getsyx(row, col);
+    check(row == -1 && col == -1 && doupdate() == OK);
+    check(getcury(curscr) == 18 && getcurx(curscr) == 33);
+    setsyx(19, 31);
+    setsyx(0, -1);
+    getsyx(row, col);
+    check(row == 19 && col == 31 && doupdate() == OK);
+    check(getcury(curscr) == 19 && getcurx(curscr) == 31);
+    check(write(1, "CURSOR-LOW-END", 14) == 14);
+    check(delwin(window) == OK);
+}
+
 static void check_scrolling(void) {
     WINDOW *window = newwin(4, 8, 8, 3);
     check(window != NULL);
@@ -1067,6 +1107,7 @@ void _start(void) {
     check(curs_set(1) == ERR);
     check_terminfo();
     check_terminal_alerts();
+    check_relative_cursor();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
     check(setenv("TERM", "v-invalid", 1) == 0);
@@ -1127,6 +1168,7 @@ void _start(void) {
     check_window_borders();
     check_window_colors();
     check_terminal_palette();
+    check_virtual_cursor();
     check_input_modes(&before);
     check_input_flush();
     check_line_input();

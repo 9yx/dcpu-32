@@ -80,14 +80,16 @@ def create_archive(path):
     offsets[5] = len(strings)
     invalid = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
-    wide_strings = b"\x1b[%p1%dM\0\x1b[%p1%dL\0"
-    wide_offsets = [-1] * 111
-    wide_offsets[106] = 0                    # dl
-    wide_offsets[110] = wide_strings.index(0) + 1  # il
+    wide_capabilities = {19: b"\x1b[A", 106: b"\x1b[%p1%dM", 110: b"\x1b[%p1%dL", 112: b"\x1b[%p1%dC"}
+    wide_strings = bytearray()
+    wide_offsets = [-1] * (max(wide_capabilities) + 1)
+    for index, value in wide_capabilities.items():
+        wide_offsets[index] = len(wide_strings)
+        wide_strings.extend(value + b"\0")
     wide = struct.pack("<6h", 0o1036, len(names), 0, 14, len(wide_offsets), len(wide_strings)) + names
     wide += bytes(len(wide) % 2)
-    wide += struct.pack("<14i", *([-1] * 13), 65536)
-    wide += struct.pack("<111h", *wide_offsets) + wide_strings
+    wide += struct.pack("<14i", 80, -1, 24, *([-1] * 10), 65536)
+    wide += struct.pack(f"<{len(wide_offsets)}h", *wide_offsets) + wide_strings
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
         for folder in ("usr", "usr/share", directory, f"{directory}/v", f"{directory}/74"):
             entry = tarfile.TarInfo(folder)
@@ -134,6 +136,8 @@ for image in images:
             assert alerts == (b"ALERT-VISUAL" + 2 * b"\x1b[?5h\x1b[?5l"
                               + b"ALERT-AUDIBLE\x07\x07"
                               + b"ALERT-BOTH\x07\x1b[?5h\x1b[?5l"), alerts
+            cursor = output.split(b"CURSOR-LOW-START", 1)[1].split(b"CURSOR-LOW-END", 1)[0]
+            assert cursor == b"\x1b[19;34H\x1b[20;32H", cursor
             assert b"\x1b(0AHHB\x1b(B" in output, output
             assert b"\x1b[01;07mS" in output, output
             assert b"\x1b[31m\x1b[44mC" in output, output

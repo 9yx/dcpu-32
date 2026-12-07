@@ -232,6 +232,9 @@ int wclrtoeol(WINDOW *window);
 int wclrtobot(WINDOW *window);
 int clearok(WINDOW *window, bool enabled);
 int leaveok(WINDOW *window, bool enabled);
+int mvcur(int old_row, int old_col, int row, int col);
+void setsyx(int row, int col);
+void __dcpu32_getsyx(int *row, int *col);
 int curs_set(int visibility);
 int scrollok(WINDOW *window, bool enabled);
 int wsetscrreg(WINDOW *window, int top, int bottom);
@@ -312,6 +315,12 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define getyx(win, row, col) __dcpu32_curses_coords(win, row, col, getcury, getcurx)
 #define getmaxyx(win, row, col) __dcpu32_curses_coords(win, row, col, getmaxy, getmaxx)
 #define getparyx(win, row, col) __dcpu32_curses_coords(win, row, col, getpary, getparx)
+#define getsyx(row, col) do { \
+    int __dcpu32_sy, __dcpu32_sx; \
+    __dcpu32_getsyx(&__dcpu32_sy, &__dcpu32_sx); \
+    (row) = __dcpu32_sy; \
+    (col) = __dcpu32_sx; \
+} while (0)
 
 #define move(row, col) wmove(stdscr, (row), (col))
 #define border(ls, rs, ts, bs, tl, tr, bl, br) wborder(stdscr, (ls), (rs), (ts), (bs), (tl), (tr), (bl), (br))
