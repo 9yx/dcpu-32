@@ -131,6 +131,7 @@ sh -fC -c 'saved=$-; set +Cf; printf "off=<%s>\n" "$-"; set "-$saved" -- -operan
 sh -Cf +fC -c 'printf "startup=<%s>\n" "$-"'
 sh -n /syntax-check
 printf 'valid=%s\n' "$?"
+sh -n /long-source && sh /long-source
 sh -o noexec -s </syntax-error
 printf 'invalid=%s\n' "$?"
 sh -n -c 'printf lost >/tmp/noexec; exit 19'
@@ -271,6 +272,9 @@ off=<>
 restored=<Cf> arg=<-operand>
 startup=<>
 valid=0
+long-line
+long-function
+8193
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -352,7 +356,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe", "id"):
+        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe", "id", "wc"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -379,6 +383,11 @@ PATH=/missing
                                      ("usr/bin/report", report, 0o755),
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
                                      ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),
+                                     ("long-source",
+                                      b" " * 65_536 + b"echo long-line\n"
+                                      + b"long_fn() { " + b" " * 2048 + b"echo long-function; }\nlong_fn\n"
+                                      + b" " * 65_536 + b"cat <<'END' | wc -c\n"
+                                      + b"x" * 8192 + b"\nEND\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
 printf 'file=<%s> arg=<%s> input=<%s>\n' "$0" "$1" "$line"
@@ -426,7 +435,7 @@ exit 0
             archive.addfile(entry, BytesIO(contents))
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
-        result = run([emulator, "run", image, "900000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "1100000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

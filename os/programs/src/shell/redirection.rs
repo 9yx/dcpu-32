@@ -2,8 +2,9 @@
 use super::syntax::{descriptor_number, Error, RedirectKind, Redirection, REDIRECT_FDS};
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::{
-    close, dup2, fcntl, fstat, open, pipe, stat, EBADF, EEXIST, ENOENT, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
-    O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    close, dup2, fcntl, fstat, lseek, open, pipe, stat, temporary::unnamed_file, EBADF, EEXIST, ENOENT,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CREAT, O_EXCL,
+    O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PIPE_BUF, SEEK_SET,
 };
 
 pub(super) enum Failure {
@@ -12,10 +13,10 @@ pub(super) enum Failure {
 }
 
 pub(super) fn apply<'a>(
-    redirects: impl Iterator<Item = (Redirection<'a>, Option<u16>)>,
+    redirects: impl Iterator<Item = (Redirection<'a>, Option<usize>)>,
     noclobber: bool,
     mut save: impl FnMut(i32) -> Result<(), u32>,
-    mut document: impl FnMut(i32, u16) -> Result<Option<u8>, Failure>,
+    mut document: impl FnMut(i32, usize) -> Result<Option<u8>, Failure>,
 ) -> Result<Option<u8>, Failure> {
     let mut status = None;
     for (redirect, key) in redirects {
@@ -48,6 +49,21 @@ pub(super) fn apply<'a>(
 // Feed the bounded document before installing its read end. Nonblocking
 // writes prevent a full pipe from stalling the interpreter before execution.
 pub(super) fn document(target: i32, bytes: &[u8]) -> Result<(), Failure> {
+    if bytes.len() > PIPE_BUF {
+        let file = unnamed_file().map_err(|_| Failure::Io)?;
+        let written = write_all(file, bytes).and_then(|_| lseek(file, 0, SEEK_SET).map(|_| ()));
+        let installed = written.and_then(|_| {
+            if file == target {
+                fcntl(file, F_SETFD, 0).map(|_| ())
+            } else {
+                dup2(file, target).map(|_| ())
+            }
+        });
+        if file == target && installed.is_ok() {
+            return Ok(());
+        }
+        return installed.and(close(file)).map_err(|_| Failure::Io);
+    }
     let (reader, writer) = pipe().map_err(|_| Failure::Io)?;
     let written = fcntl(writer, F_SETFL, O_NONBLOCK).and_then(|_| write_all(writer, bytes));
     if written.and(close(writer)).is_err() {

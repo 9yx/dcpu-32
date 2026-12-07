@@ -3,30 +3,32 @@ use core::cell::RefCell;
 #[cfg(target_arch = "dcpu32")]
 use super::Fields;
 use super::{comment_end, skip_layout, word_break, Error, Lexer, Word, MAX_LINE, MAX_REDIRECTIONS};
+#[cfg(any(target_arch = "dcpu32", test))]
+use super::Vec;
 
 #[derive(Clone, Copy)]
 struct Range {
-    start: u16,
-    end: u16,
+    start: usize,
+    end: usize,
 }
 
 impl Range {
     const EMPTY: Self = Self { start: 0, end: 0 };
     fn get(self, bytes: &[u8]) -> &[u8] {
-        &bytes[usize::from(self.start)..usize::from(self.end)]
+        &bytes[self.start..self.end]
     }
 }
 
 #[derive(Clone, Copy)]
 struct Entry {
-    key: u16,
-    scope: u16,
+    key: usize,
+    scope: usize,
     delimiter: Range,
     literal: bool,
     tabs: bool,
     body: Option<Range>,
-    newline: u16,
-    next: u16,
+    newline: usize,
+    next: usize,
     delimiter_newline: bool,
 }
 
@@ -65,7 +67,7 @@ impl<'a> Documents<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::shell) struct Here<'a> {
     documents: &'a Documents<'a>,
-    scope: u16,
+    scope: usize,
 }
 
 impl<'a> Here<'a> {
@@ -74,13 +76,13 @@ impl<'a> Here<'a> {
     }
 
     pub(super) fn nested(self, line: &[u8], start: usize) -> Self {
-        Self { scope: (self.offset(line) + start) as u16, ..self }
+        Self { scope: self.offset(line) + start, ..self }
     }
 
     pub(super) fn register(
         self, line: &[u8], at: usize, delimiter: &[u8], literal: bool, tabs: bool,
-    ) -> Result<u16, Error> {
-        let key = (self.offset(line) + at) as u16;
+    ) -> Result<usize, Error> {
+        let key = self.offset(line) + at;
         let mut registry = self.documents.registry.borrow_mut();
         if registry.entries[..registry.count].iter().any(|entry| entry.key == key) {
             return Ok(key);
@@ -93,7 +95,7 @@ impl<'a> Here<'a> {
         }
         registry.delimiters.get_mut(start..end).ok_or(Error::Limit)?.copy_from_slice(delimiter);
         registry.entries[count] = Entry {
-            key, scope: self.scope, delimiter: Range { start: start as u16, end: end as u16 },
+            key, scope: self.scope, delimiter: Range { start, end },
             literal, tabs, ..Entry::EMPTY
         };
         registry.used = end;
@@ -105,7 +107,7 @@ impl<'a> Here<'a> {
         let end = self.offset(line) + at;
         let registry = self.documents.registry.borrow();
         if registry.entries[..registry.count].iter().any(|entry| {
-            entry.scope == self.scope && entry.body.is_none() && usize::from(entry.key) < end
+            entry.scope == self.scope && entry.body.is_none() && entry.key < end
         }) {
             Err(Error::Incomplete)
         } else {
@@ -122,12 +124,12 @@ impl<'a> Here<'a> {
         let mut another_line = true;
         for index in 0..registry.count {
             let entry = registry.entries[index];
-            if entry.scope != self.scope || usize::from(entry.key) >= newline {
+            if entry.scope != self.scope || entry.key >= newline {
                 continue;
             }
             if entry.body.is_some() {
-                if usize::from(entry.newline) == newline {
-                    after = usize::from(entry.next);
+                if entry.newline == newline {
+                    after = entry.next;
                     another_line = entry.delimiter_newline;
                 }
                 continue;
@@ -138,9 +140,9 @@ impl<'a> Here<'a> {
             let delimiter = entry.delimiter.get(&registry.delimiters);
             let start = after;
             let (end, next, terminated) = find_delimiter(self.documents.source, start, delimiter, entry.literal, entry.tabs)?;
-            registry.entries[index].body = Some(Range { start: start as u16, end: end as u16 });
-            registry.entries[index].newline = newline as u16;
-            registry.entries[index].next = next as u16;
+            registry.entries[index].body = Some(Range { start, end });
+            registry.entries[index].newline = newline;
+            registry.entries[index].next = next;
             registry.entries[index].delimiter_newline = terminated;
             after = next;
             another_line = terminated;
@@ -149,7 +151,7 @@ impl<'a> Here<'a> {
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
-    pub(in crate::shell) fn body(self, key: u16) -> Option<Body<'a>> {
+    pub(in crate::shell) fn body(self, key: usize) -> Option<Body<'a>> {
         let registry = self.documents.registry.borrow();
         let entry = registry.entries[..registry.count].iter().find(|entry| entry.key == key)?;
         Some(Body {
@@ -159,30 +161,29 @@ impl<'a> Here<'a> {
 
     #[cfg(target_arch = "dcpu32")]
     pub(in crate::shell) fn append_function_documents(
-        self, command: &[u8], output: &mut [u8],
-    ) -> Result<usize, Error> {
+        self, command: &[u8], output: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         let start = self.offset(command);
         let end = start + command.len();
         let registry = self.documents.registry.borrow();
-        let mut written = 0;
+        let mut wrote_separator = false;
         for entry in &registry.entries[..registry.count] {
-            if !(start..end).contains(&usize::from(entry.key)) {
+            if !(start..end).contains(&entry.key) {
                 continue;
             }
             let body = entry.body.ok_or(Error::Incomplete)?;
-            if usize::from(body.start) < end {
+            if body.start < end {
                 continue;
             }
-            if written == 0 {
-                *output.first_mut().ok_or(Error::Limit)? = b'\n';
-                written = 1;
+            let raw = &self.documents.source[body.start..entry.next];
+            output.try_reserve(raw.len() + usize::from(!wrote_separator)).map_err(|_| Error::Limit)?;
+            if !wrote_separator {
+                output.push(b'\n');
+                wrote_separator = true;
             }
-            let raw = &self.documents.source[usize::from(body.start)..usize::from(entry.next)];
-            let next = written + raw.len();
-            output.get_mut(written..next).ok_or(Error::Limit)?.copy_from_slice(raw);
-            written = next;
+            output.extend_from_slice(raw);
         }
-        Ok(written)
+        Ok(())
     }
 }
 
@@ -195,18 +196,17 @@ pub(in crate::shell) struct Body<'a> {
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl Body<'_> {
-    pub(in crate::shell) fn normalize(&self, output: &mut [u8]) -> Result<usize, Error> {
+    pub(in crate::shell) fn normalize(&self) -> Result<Vec<u8>, Error> {
         let mut at = 0;
-        let mut used = 0;
+        let mut output = Vec::new();
+        output.try_reserve_exact(self.bytes.len()).map_err(|_| Error::Limit)?;
         while at < self.bytes.len() {
-            let (len, newline) = logical_line(self.bytes, &mut at, &mut output[used..], self.literal, self.tabs)?;
-            used += len;
+            let (_, newline) = logical_line(self.bytes, &mut at, self.literal, self.tabs, |_, byte| output.push(byte))?;
             if newline {
-                *output.get_mut(used).ok_or(Error::Limit)? = b'\n';
-                used += 1;
+                output.push(b'\n');
             }
         }
-        Ok(used)
+        Ok(output)
     }
 }
 
@@ -232,7 +232,7 @@ pub(super) fn layout(here: Option<Here<'_>>, line: &[u8], mut at: usize) -> Resu
 }
 
 fn logical_line(
-    bytes: &[u8], at: &mut usize, output: &mut [u8], literal: bool, tabs: bool,
+    bytes: &[u8], at: &mut usize, literal: bool, tabs: bool, mut emit: impl FnMut(usize, u8),
 ) -> Result<(usize, bool), Error> {
     let mut used = 0;
     let mut escaped = false;
@@ -249,7 +249,7 @@ fn logical_line(
             continue;
         }
         if !(tabs && used == 0 && byte == b'\t') {
-            *output.get_mut(used).ok_or(Error::Limit)? = byte;
+            emit(used, byte);
             used += 1;
         }
         escaped = !escaped && byte == b'\\';
@@ -261,11 +261,13 @@ fn logical_line(
 fn find_delimiter(
     bytes: &[u8], mut at: usize, delimiter: &[u8], literal: bool, tabs: bool,
 ) -> Result<(usize, usize, bool), Error> {
-    let mut output = [0; MAX_LINE];
     loop {
         let start = at;
-        let (len, newline) = logical_line(bytes, &mut at, &mut output, literal, tabs)?;
-        if &output[..len] == delimiter {
+        let mut matches = true;
+        let (len, newline) = logical_line(bytes, &mut at, literal, tabs, |index, byte| {
+            matches &= delimiter.get(index) == Some(&byte);
+        })?;
+        if matches && len == delimiter.len() {
             return Ok((start, at, newline));
         }
         if !newline {

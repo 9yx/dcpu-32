@@ -72,8 +72,9 @@ pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
     })
 }
 
+/// Create an unnamed read/write temporary file. The caller owns the descriptor.
 #[cfg(target_arch = "dcpu32")]
-pub(crate) fn unnamed_file() -> Result<i32, u32> {
+pub fn unnamed_file() -> Result<i32, u32> {
     crate::transport::call([crate::protocol::TMPFILE, 0, 0, 0]).map(|fd| fd as i32)
 }
 

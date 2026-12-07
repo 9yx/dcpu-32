@@ -1,63 +1,59 @@
 //! Function definitions and invocation in the current shell environment.
-use super::{diagnostic, is_special_builtin, Error, Flow, Here, Shell, Terminal, MAX_LINE, MAX_NESTED_EXECUTION_DEPTH, STORAGE};
+use super::{diagnostic, is_special_builtin, Error, Flow, Here, Shell, Terminal, Vec, MAX_NESTED_EXECUTION_DEPTH, STORAGE};
 use crate::shell::parameters::PositionBuffer;
 
 const MAX_FUNCTIONS: usize = 32;
-const STORE_BYTES: usize = 8192;
 pub(super) const MAX_FUNCTION_DEPTH: usize = 4;
 
 pub(super) struct FunctionFrame {
-    source: [u8; MAX_LINE],
     parameters: PositionBuffer,
 }
 
 impl FunctionFrame {
     pub(super) const fn new() -> Self {
-        Self { source: [0; MAX_LINE], parameters: PositionBuffer::new() }
+        Self { parameters: PositionBuffer::new() }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Entry {
-    start: u16,
-    body: u16,
-    end: u16,
+    start: usize,
+    body: usize,
+    end: usize,
 }
 
 pub(super) struct Functions {
-    bytes: [u8; STORE_BYTES],
+    bytes: Vec<u8>,
     entries: [Entry; MAX_FUNCTIONS],
     count: usize,
-    used: usize,
 }
 
 impl Functions {
     pub(super) const fn new() -> Self {
         Self {
-            bytes: [0; STORE_BYTES],
+            bytes: Vec::new(),
             entries: [Entry { start: 0, body: 0, end: 0 }; MAX_FUNCTIONS],
             count: 0,
-            used: 0,
         }
     }
 
     fn index(&self, name: &[u8]) -> Option<usize> {
         self.entries[..self.count].iter().position(|entry| {
-            &self.bytes[usize::from(entry.start)..usize::from(entry.body)] == name
+            &self.bytes[entry.start..entry.body] == name
         })
     }
 
     fn body(&self, name: &[u8]) -> Option<&[u8]> {
         let entry = self.entries[self.index(name)?];
-        Some(&self.bytes[usize::from(entry.body)..usize::from(entry.end)])
+        Some(&self.bytes[entry.body..entry.end])
     }
 
     pub(super) fn remove(&mut self, name: &[u8]) {
         let Some(index) = self.index(name) else { return; };
         let entry = self.entries[index];
         let len = entry.end - entry.start;
-        self.bytes.copy_within(usize::from(entry.end)..self.used, usize::from(entry.start));
-        self.used -= usize::from(len);
+        self.bytes.copy_within(entry.end.., entry.start);
+        self.bytes.truncate(self.bytes.len() - len);
         self.count -= 1;
         self.entries.copy_within(index + 1..self.count + 1, index);
         for entry in &mut self.entries[index..self.count] {
@@ -70,23 +66,21 @@ impl Functions {
     fn set(&mut self, name: &[u8], source: &[u8]) -> Result<(), Error> {
         let reclaimed = if let Some(index) = self.index(name) {
             let entry = self.entries[index];
-            usize::from(entry.end - entry.start)
+            entry.end - entry.start
         } else if self.count == MAX_FUNCTIONS {
             return Err(Error::Limit);
         } else {
             0
         };
-        if self.used - reclaimed + name.len() + source.len() > self.bytes.len() {
-            return Err(Error::Limit);
-        }
+        self.bytes.try_reserve((name.len() + source.len()).saturating_sub(reclaimed))
+            .map_err(|_| Error::Limit)?;
         self.remove(name);
-        let body = self.used + name.len();
-        let end = body + source.len();
-        self.bytes[self.used..body].copy_from_slice(name);
-        self.bytes[body..end].copy_from_slice(source);
-        self.entries[self.count] = Entry { start: self.used as u16, body: body as u16, end: end as u16 };
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(name);
+        let body = self.bytes.len();
+        self.bytes.extend_from_slice(source);
+        self.entries[self.count] = Entry { start, body, end: self.bytes.len() };
         self.count += 1;
-        self.used = end;
         Ok(())
     }
 }
@@ -121,20 +115,23 @@ impl Shell<'_> {
             return Flow::Continue;
         }
         let mut frame = STORAGE.function_frames[usize::from(self.function_depth)].borrow_mut();
-        let FunctionFrame { source, parameters } = &mut *frame;
-        let len = {
+        let parameters = &mut frame.parameters;
+        let mut source = Vec::new();
+        {
             let functions = STORAGE.functions.borrow();
             let body = functions.body(name).expect("resolved function");
-            source[..body.len()].copy_from_slice(body);
-            body.len()
-        };
+            if source.try_reserve_exact(body.len()).is_err() {
+                return if self.parse_error(Error::Limit, interactive) { Flow::Exit } else { Flow::NextLine };
+            }
+            source.extend_from_slice(body);
+        }
         if !parameters.load(args) {
             return if self.parse_error(Error::Limit, interactive) { Flow::Exit } else { Flow::NextLine };
         }
         self.parameters.swap_buffer(parameters);
         let original_terminal = core::mem::replace(&mut self.terminal, terminal);
         self.function_depth += 1;
-        let result = self.line(&source[..len], interactive);
+        let result = self.line(&source, interactive);
         self.function_depth -= 1;
         self.terminal = original_terminal;
         self.parameters.swap_buffer(parameters);
@@ -149,8 +146,11 @@ impl Shell<'_> {
 }
 
 fn store_definition(name: &[u8], body: &[u8], here: Option<Here<'_>>) -> Result<(), Error> {
-    let mut source = [0; MAX_LINE];
-    source[..body.len()].copy_from_slice(body);
-    let extra = here.map_or(Ok(0), |here| here.append_function_documents(body, &mut source[body.len()..]))?;
-    STORAGE.functions.borrow_mut().set(name, &source[..body.len() + extra])
+    let mut source = Vec::new();
+    source.try_reserve_exact(body.len()).map_err(|_| Error::Limit)?;
+    source.extend_from_slice(body);
+    if let Some(here) = here {
+        here.append_function_documents(body, &mut source)?;
+    }
+    STORAGE.functions.borrow_mut().set(name, &source)
 }

@@ -534,7 +534,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn read_input(&mut self, mut input: CommandInput<'_>, prompt: bool, interactive: bool, pass: InputPass) -> Flow {
-        let mut command_line = [0; MAX_LINE];
+        let mut command_line = Vec::new();
         let mut executed = false;
         'command: loop {
             if pass == InputPass::Execute && !self.noexec {
@@ -548,7 +548,7 @@ impl Shell<'_> {
                 foreground::notify(&mut self.jobs);
                 self.prompt(b"PS1", b"$ ", None);
             }
-            let mut used = 0;
+            command_line.clear();
             loop {
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
@@ -560,13 +560,14 @@ impl Shell<'_> {
                     match byte {
                         Ok(None) => break true,
                         Ok(Some(b'\n')) => break false,
-                        Ok(Some(byte)) => match command_line.get_mut(used) {
-                            Some(dest) => {
-                                *dest = byte;
-                                used += 1;
+                        Ok(Some(byte)) if !overflow => {
+                            if command_line.try_reserve(1).is_ok() {
+                                command_line.push(byte);
+                            } else {
+                                overflow = true;
                             }
-                            None => overflow = true,
-                        },
+                        }
+                        Ok(Some(_)) => (),
                         Err(EINTR) if traps::pending(u32::MAX).is_some() => {
                             let flow = self.run_pending_traps(interactive);
                             if flow != Flow::Continue {
@@ -607,9 +608,9 @@ impl Shell<'_> {
                 let result = if overflow {
                     Err(Error::Limit)
                 } else if validate {
-                    syntax::validate_input(&command_line[..used]).map(|()| Flow::Continue)
+                    syntax::validate_input(&command_line).map(|()| Flow::Continue)
                 } else {
-                    self.line(&command_line[..used], interactive)
+                    self.line(&command_line, interactive)
                 };
                 match result {
                     Ok(Flow::Empty) => (),
@@ -617,15 +618,14 @@ impl Shell<'_> {
                     Ok(Flow::NextLine) if prompt => (),
                     Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
-                        used -= 1;
+                        command_line.pop();
                         if prompt {
                             self.prompt(b"PS2", b"> ", None);
                         }
                         continue;
                     }
-                    Err(Error::Incomplete) if !eof && used < command_line.len() => {
-                        command_line[used] = b'\n';
-                        used += 1;
+                    Err(Error::Incomplete) if !eof && command_line.try_reserve(1).is_ok() => {
+                        command_line.push(b'\n');
                         if prompt {
                             self.prompt(b"PS2", b"> ", None);
                         }
@@ -921,16 +921,14 @@ impl Shell<'_> {
     }
 
     #[inline(never)]
-    fn install_document(&mut self, fd: i32, key: u16, here: Option<Here<'_>>) -> Result<Option<u8>, Failure> {
+    fn install_document(&mut self, fd: i32, key: usize, here: Option<Here<'_>>) -> Result<Option<u8>, Failure> {
         let body = here.and_then(|here| here.body(key)).ok_or(Failure::Io)?;
-        let mut normalized = [0; MAX_LINE];
-        let len = body.normalize(&mut normalized).map_err(Failure::Expansion)?;
-        let source = &normalized[..len];
+        let source = body.normalize().map_err(Failure::Expansion)?;
         if body.literal {
-            redirection::document(fd, source)?;
+            redirection::document(fd, &source)?;
             return Ok(None);
         }
-        self.install_expanded_document(fd, source)
+        self.install_expanded_document(fd, &source)
     }
 
     #[inline(never)]

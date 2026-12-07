@@ -90,9 +90,9 @@ struct Stage {
     end: usize,
     first_redirect: usize,
     end_redirect: usize,
-    compound: (u16, u16),
-    function: (u16, u16),
-    source: (u16, u16),
+    compound: (usize, usize),
+    function: (usize, usize),
+    source: (usize, usize),
     #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
     first_assignment: usize,
     end_assignment: usize,
@@ -121,7 +121,7 @@ struct RedirectWord {
     fd: i32,
     kind: RedirectKind,
     operand: Word,
-    document: Option<u16>,
+    document: Option<usize>,
 }
 
 impl RedirectWord {
@@ -188,20 +188,20 @@ impl Boundary {
 #[cfg(any(target_arch = "dcpu32", test))]
 #[derive(Clone, Copy)]
 pub(super) struct Clause {
-    start: u16,
-    end: u16,
+    start: usize,
+    end: usize,
     pub link: Link,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl Clause {
     pub(super) fn text(self, line: &[u8]) -> &[u8] {
-        &line[self.start as usize..self.end as usize]
+        &line[self.start..self.end]
     }
 
     #[cfg(target_arch = "dcpu32")]
     pub(super) fn through(self, last: Self, line: &[u8]) -> &[u8] {
-        &line[self.start as usize..last.end as usize]
+        &line[self.start..last.end]
     }
 }
 
@@ -247,8 +247,8 @@ impl<'a> CommandList<'a> {
         self.previous = boundary.link;
         self.finished = boundary.ends_line(tail, self.here)?;
         Ok(Some(Clause {
-            start: start as u16,
-            end: (start + boundary.end) as u16,
+            start,
+            end: start + boundary.end,
             link: boundary.link,
         }))
     }
@@ -275,7 +275,7 @@ pub struct Pipeline {
     quoted: [u8; QUOTE_BYTES],
     words: Vec<Word>,
     redirects: [RedirectWord; MAX_REDIRECTIONS],
-    assignments: [(u16, u16); MAX_ARGS],
+    assignments: [(usize, usize); MAX_ARGS],
     stages: [Stage; MAX_STAGES],
     len: usize,
     background_end: Option<usize>,
@@ -349,9 +349,6 @@ impl Pipeline {
     fn parse_prefix_depth(
         &mut self, line: &[u8], expansion: &mut Expansion<'_>, depth: u8,
     ) -> Result<Boundary, Error> {
-        if line.len() > MAX_LINE {
-            return Err(Error::Limit);
-        }
         self.len = 0;
         self.words.clear();
         self.quoted.fill(0);
@@ -362,7 +359,7 @@ impl Pipeline {
         lexer.at += usize::from(self.negated);
         let mut stage = Stage::EMPTY;
         if self.negated {
-            stage.source.0 = lexer.at as u16;
+            stage.source.0 = lexer.at;
         }
         let mut present = false;
         let boundary = loop {
@@ -380,7 +377,7 @@ impl Pipeline {
                 if keyword.is_none() {
                     let start = lexer.at;
                     if let Some((name_end, after_header)) = function_header(line, start)? {
-                        stage.function = (start as u16, name_end as u16);
+                        stage.function = (start, name_end);
                         lexer.at = here::layout(lexer.expansion.here, line, after_header)?;
                         if lexer.at == line.len() {
                             return Err(Error::Incomplete);
@@ -400,7 +397,7 @@ impl Pipeline {
                     }
                     let start = lexer.at;
                     lexer.at = conditional::end(line, keyword, after_word, depth + 1, lexer.expansion.command_depth, lexer.expansion.here)?;
-                    stage.compound = (start as u16, lexer.at as u16);
+                    stage.compound = (start, lexer.at);
                     present = true;
                     continue;
                 }
@@ -411,7 +408,7 @@ impl Pipeline {
                 let start = lexer.at;
                 lexer.at = checked_assignment(&line[start..], lexer.grammar_depth, lexer.expansion.here)? + start;
                 *self.assignments.get_mut(stage.end_assignment).ok_or(Error::Limit)? =
-                    (start as u16, lexer.at as u16);
+                    (start, lexer.at);
                 stage.end_assignment += 1;
                 present = true;
                 continue;
@@ -466,7 +463,7 @@ impl Pipeline {
                 }
                 token @ (Token::Pipe(end) | Token::Boundary(_, end)) => {
                     if present {
-                        stage.source.1 = end as u16;
+                        stage.source.1 = end;
                         stage.capture_status = lexer.expansion.capture_status.take();
                         *self.stages.get_mut(self.len).ok_or(Error::Limit)? = stage;
                         self.len += 1;
@@ -491,7 +488,7 @@ impl Pipeline {
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
                                 compound: (0, 0),
                                 function: (0, 0),
-                                source: (lexer.at as u16, 0),
+                                source: (lexer.at, 0),
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
                                 capture_status: None,
@@ -558,13 +555,13 @@ impl Pipeline {
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn stage_source<'a>(&self, index: usize, line: &'a [u8]) -> &'a [u8] {
         let (start, end) = self.stages[index].source;
-        &line[usize::from(start)..usize::from(end)]
+        &line[start..end]
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn compound<'a>(&self, index: usize, source: &'a [u8]) -> Option<&'a [u8]> {
         let (start, end) = self.stages[index].compound;
-        (end != 0).then(|| &source[usize::from(start)..usize::from(end)])
+        (end != 0).then(|| &source[start..end])
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -572,8 +569,8 @@ impl Pipeline {
         let stage = self.stages[index];
         let (name, name_end) = stage.function;
         (name_end != 0).then(|| (
-            &source[usize::from(name)..usize::from(name_end)],
-            &source[usize::from(stage.compound.0)..usize::from(stage.source.1)],
+            &source[name..name_end],
+            &source[stage.compound.0..stage.source.1],
         ))
     }
 
@@ -583,7 +580,7 @@ impl Pipeline {
     ) -> impl ExactSizeIterator<Item = &'a [u8]> + 'a {
         let stage = self.stages[index];
         self.assignments[stage.first_assignment..stage.end_assignment].iter().map(move |&(start, end)| {
-            &source[usize::from(start)..usize::from(end)]
+            &source[start..end]
         })
     }
 
@@ -609,7 +606,7 @@ impl Pipeline {
         self.redirects(index).map(|(redirect, _)| redirect)
     }
 
-    pub(super) fn redirects(&self, index: usize) -> impl Iterator<Item = (Redirection<'_>, Option<u16>)> {
+    pub(super) fn redirects(&self, index: usize) -> impl Iterator<Item = (Redirection<'_>, Option<usize>)> {
         let stage = self.stages[index];
         self.redirects[stage.first_redirect..stage.end_redirect].iter().map(|redirect| (
             Redirection { fd: redirect.fd, kind: redirect.kind, operand: redirect.operand.get(&self.text) },
@@ -1470,7 +1467,6 @@ mod tests {
         let here = Some(documents.root());
         CommandList::new(source, here).validate().unwrap();
         let mut list = CommandList::new(source, here);
-        let mut buffer = [0; MAX_LINE];
         let mut pipeline = Pipeline::empty();
         for (value, literal, fd) in [(b"first\n".as_slice(), false, 0), (b"$literal\n", true, 3)] {
             let command = list.next().unwrap().unwrap().text(source);
@@ -1479,8 +1475,7 @@ mod tests {
             assert_eq!(redirect.fd, fd);
             let body = here.unwrap().body(key.unwrap()).unwrap();
             assert_eq!(body.literal, literal);
-            let len = body.normalize(&mut buffer).unwrap();
-            assert_eq!(&buffer[..len], value);
+            assert_eq!(body.normalize().unwrap(), value);
         }
         assert_eq!(list.next().unwrap().unwrap().text(source), b"cat");
         assert!(list.next().unwrap().is_none());
