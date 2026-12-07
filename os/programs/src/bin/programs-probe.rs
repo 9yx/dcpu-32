@@ -197,6 +197,17 @@ fn check_symlink_copy() -> i32 {
     0
 }
 
+fn check_move_descriptor_limit() -> i32 {
+    use dcpu32_user::dup2;
+
+    // Reserve the only free slot for the destination parent.
+    for fd in 3..31 {
+        dup2(0, fd).unwrap();
+    }
+    let _ = execve(b"/bin/mv", &[b"mv", b"-f", b"/readonly", b"/tmp/limited-move"], &[]);
+    126
+}
+
 fn check_deep_copy() -> i32 {
     use dcpu32_user::{
         close, dup2, mkdirat, openat, seteuid, AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
@@ -593,6 +604,9 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if option == Some(b"--copy-symlink") {
         return check_symlink_copy();
+    }
+    if option == Some(b"--move-descriptor-limit") {
+        return check_move_descriptor_limit();
     }
     if option == Some(b"--copy-device") {
         return check_device_copy();

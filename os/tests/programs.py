@@ -2702,9 +2702,12 @@ cat /readonly /tmp/other
 mv -f /too-big dest
 printf 'copy failure status %s\n' "$?"
 test -f /too-big && test ! -e .mv-* && cat dest
+check-cwd --move-descriptor-limit
+printf 'descriptor limit status %s\n' "$?"
+test -f /readonly && test ! -e /tmp/limited-move && test ! -e .mv-* && pwd
 """
             mv_volume = temp / "mv.ustar"
-            mv_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test")}
+            mv_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")}
             for name in ("mv", "mkdir", "ln", "printf"):
                 mv_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
             disk(mv_volume, mv_programs, {
@@ -2717,9 +2720,10 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"mv: /readonly: cannot remove entry\nread-only removal status 1\n"
                         b"from archive\nfrom archive\n"
                         b"mv: /too-big: destination file exceeds file size limit\ncopy failure status 1\nnew\n"
+                        b"mv: /readonly: cannot move entry\ndescriptor limit status 1\n/tmp\n"
                         b"$ exit\n")
             for image in shell_images:
-                expect(run(image, mv_volume, 100_000_000, "--events", events), expected)
+                expect(run(image, mv_volume, 250_000_000, "--events", events), expected)
             print("POSIX mv passed with hard-link identity, symbolic links, option order and failed cross-mount copy")
             commands = (b"sh /heredocs\nsh /missing-here\n"
                         b"check-cwd --arguments \"$?\" live\nexit\n")

@@ -8,8 +8,8 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    close, faccessat, fstat, fstatat, isatty, openat, renameat, stat, umask,
-    AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST, EINVAL,
+    close, faccessat, fstat, fstatat, isatty, openat, renameat, stat, umask, unlinkat,
+    AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST, EINVAL,
     ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV, O_CLOEXEC,
     O_NOFOLLOW, O_SEARCH, W_OK,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
@@ -141,10 +141,23 @@ fn move_between_mounts(
 fn stage_move(source: &[u8], src: Stat, parent: i32, target: &[u8], dst: Option<Stat>) -> Result<bool, u32> {
     let root = identity(stat(b"/")?);
     let temporary = temporary_directory(parent, b"mv")?;
-    let stage = openat(parent, &temporary, SEARCH | O_NOFOLLOW, 0)?;
-    let pinned = fstat(stage).map(identity);
+    let stage_id = identity(fstatat(parent, &temporary, AT_SYMLINK_NOFOLLOW)?);
+    let stage = match openat(parent, &temporary, SEARCH | O_NOFOLLOW, 0) {
+        Ok(stage) => stage,
+        Err(error) => {
+            // Opening can fail at the descriptor limit. The directory is still empty.
+            if fstatat(parent, &temporary, AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|entry| identity(entry) == stage_id)
+            {
+                let _ = unlinkat(parent, &temporary, AT_REMOVEDIR);
+            }
+            return Err(error);
+        }
+    };
     let result = (|| {
-        let _ = pinned?;
+        if identity(fstat(stage)?) != stage_id {
+            return Err(EAGAIN);
+        }
         let copied = copy_for_move(Pair::new(AT_FDCWD, source, stage, b"entry"), src);
         if !copied {
             return Ok(false);
@@ -159,7 +172,7 @@ fn stage_move(source: &[u8], src: Stat, parent: i32, target: &[u8], dst: Option<
         Ok(remove(b"mv", AT_FDCWD, source, root, CLEANUP, None, Some(identity(src))))
     })();
     let closed = close(stage);
-    let cleaned = pinned.is_ok_and(|id| remove(b"mv", parent, &temporary, root, CLEANUP, None, Some(id)));
+    let cleaned = remove(b"mv", parent, &temporary, root, CLEANUP, None, Some(stage_id));
     result.and_then(|success| closed.map(|()| success && cleaned))
 }
 
