@@ -52,6 +52,7 @@ cases = [
     (b"find /tree/a.TXT ! -newer /tree/sub/b.txt", b"/tree/a.TXT\n", 0),
     (b"find /tree/a.TXT -exec printf '%s\\n' '{}' ';'", b"/tree/a.TXT\n", 0),
     (b"find /tree -iname '*.txt' -exec printf '<%s>\\n' '{}' +", b"</tree/a.TXT>\n</tree/sub/b.txt>\n", 0),
+    (b"""find /tree -type f -exec sh -c 'printf "%s\\n" "$#"; exit 126' sh '{}' +""", b"3\n", 1),
     (b"find /tree/a.TXT -exec test x = '{}' '+'", b"", 1),
     (b"find /tree/a.TXT -exec test x = '{}' ';' -o -print", b"/tree/a.TXT\n", 0),
     (b"printf 'yes\\n' | find /tree/a.TXT -ok printf '%s\\n' '{}' ';'", b"printf /tree/a.TXT ? /tree/a.TXT\n", 0),
@@ -74,6 +75,9 @@ cases = [
 batch_names = [f"batch/{i:02d}-" + "a" * 89 for i in range(56)]
 cases.append((b"find /batch -type f -exec printf '%s\\n' '{}' +",
               b"".join(f"/{name}\n".encode() for name in batch_names), 0))
+script_parent = "scripts-" + "x" * 72
+script_bin = script_parent + "/" + "y" * 80
+cases.append((b"sh /find-batch-script", b"".join(f"/{name}\n".encode() for name in batch_names), 0))
 component = b"x" * 220
 setup = [b"component=" + component, b"mkdir /tmp/deep", b"cd /tmp/deep"]
 deep = b"/tmp/deep"
@@ -97,6 +101,11 @@ with TemporaryDirectory() as directory:
         add(archive, "bin")
         for name in ("find", "ln", "localedef", "mkdir", "printf", "programs-probe", "sh", "test"):
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
+        add(archive, script_parent)
+        add(archive, script_bin)
+        add(archive, f"{script_bin}/runner", data=b"/bin/printf '%s\\n' \"$@\"\n")
+        add(archive, "find-batch-script", mode=0o644,
+            data=f"PATH=/{script_bin}:/bin /bin/find /batch -type f -exec runner '{{}}' +\n".encode())
         add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
         add(archive, "find-links", data=b"\n".join((*setup, b'ln -s "$component" via', b"")), mode=0o644)
         add(archive, "find-confirmations", mode=0o644, data=r"""
@@ -148,8 +157,9 @@ printf 'inaccessible:%s\n' "$?"
             line = command + b"; printf 'status:%s\\n' \"$?\""
             data = line + b"\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in data))
+            steps = "400000000" if command == b"sh /find-batch-script" else "120000000"
             run = subprocess.run(
-                [emulator, "run", image, "120000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                [emulator, "run", image, steps, "--ram-mib", "16", "--rtc-us", "1700000000000000",
                  "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
             )
             expected = b"$ " + line + b"\n" + output + f"status:{status}\n".encode() + b"$ exit\nconsole: stopped\n"

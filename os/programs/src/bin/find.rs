@@ -8,11 +8,12 @@ mod expression;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
-    accounts, io::{LocalizedConfirmation, diagnostic, select_pattern_locale, write_all}, startup::Startup,
+    accounts, io::{LocalizedConfirmation, diagnostic, read_byte, select_pattern_locale, write_all}, startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator, config::{sysconf, SC_ARG_MAX},
-    execvp_iter, exit, fork, current_umask, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
+    close, current_umask, execvp_iter, exit, fork, pipe2, waitpid,
+    E2BIG, EINTR, EINVAL, EMFILE, ENFILE, ENOENT, O_CLOEXEC,
     ffi::FnmatchLocale,
     pattern::FNM_CASEFOLD,
     stat::{Stat, Timespec, S_IFMT},
@@ -149,6 +150,11 @@ fn error(object: &[u8], reason: &[u8]) -> i32 {
     1
 }
 
+enum Invocation {
+    Finished(bool),
+    Split,
+}
+
 struct Context<'a> {
     matcher: FnmatchLocale,
     confirmation: Option<LocalizedConfirmation>,
@@ -244,48 +250,99 @@ impl Context<'_> {
             }
         }
         let args: Vec<_> = action.args.iter().map(|&arg| if arg == b"{}" { path } else { arg }).collect();
-        self.invoke(&args)
+        self.invoke(&args, false).map(|result| matches!(result, Invocation::Finished(true)))
     }
 
     fn flush(&mut self, prefix: &[&[u8]], batch: &mut Batch) {
         if batch.paths.is_empty() {
             return;
         }
-        let args: Vec<_> = prefix.iter().copied().chain(batch.paths.iter().map(Vec::as_slice)).collect();
-        match self.invoke(&args) {
-            Ok(true) => (),
-            Ok(false) => self.failed = true,
+        self.flush_paths(prefix, &batch.paths);
+        batch.paths.clear();
+        batch.bytes = 0;
+    }
+
+    fn flush_paths(&mut self, prefix: &[&[u8]], paths: &[Vec<u8>]) {
+        let result = {
+            let args: Vec<_> = prefix.iter().copied().chain(paths.iter().map(Vec::as_slice)).collect();
+            self.invoke(&args, paths.len() > 1)
+        };
+        match result {
+            Ok(Invocation::Finished(true)) => (),
+            Ok(Invocation::Finished(false)) => self.failed = true,
+            Ok(Invocation::Split) => {
+                let (first, rest) = paths.split_at(paths.len() / 2);
+                self.flush_paths(prefix, first);
+                self.flush_paths(prefix, rest);
+            }
             Err(_) => {
                 diagnostic(NAME, prefix[0], b"cannot run command");
                 self.failed = true;
             }
         }
-        batch.paths.clear();
-        batch.bytes = 0;
     }
 
-    fn invoke(&self, args: &[&[u8]]) -> Result<bool, u32> {
+    fn invoke(&self, args: &[&[u8]], may_split: bool) -> Result<Invocation, u32> {
         let command = *args.first().ok_or(EINVAL)?;
-        let child = fork()?;
+        // execvp may need extra argv space to invoke the shell for a script.
+        // CLOEXEC distinguishes an oversized argv from an executed command's exit status.
+        let pipe = if may_split {
+            match pipe2(O_CLOEXEC) {
+                Ok(ends) => Some(ends),
+                Err(EMFILE | ENFILE) => return Ok(Invocation::Split),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let child = match fork() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some((reader, writer)) = pipe {
+                    let _ = close(reader);
+                    let _ = close(writer);
+                }
+                return Err(error);
+            }
+        };
         if child == 0 {
+            if let Some((reader, _)) = pipe {
+                let _ = close(reader);
+            }
             let error = match execvp_iter(command, self.path, args.iter().copied(), self.environment.iter().copied()) {
                 Ok(never) => match never {},
                 Err(error) => error,
             };
             if error == E2BIG {
-                diagnostic(NAME, command, b"command argument list too long");
+                if !pipe.is_some_and(|(_, writer)| write_all(writer, &[1]).is_ok()) {
+                    diagnostic(NAME, command, b"command argument list too long");
+                }
             } else {
                 diagnostic(NAME, command, b"cannot execute");
             }
             exit(if error == ENOENT { 127 } else { 126 });
         }
-        loop {
+        let reported = if let Some((reader, writer)) = pipe {
+            let _ = close(writer);
+            let reported = loop {
+                match read_byte(reader) {
+                    Err(EINTR) => continue,
+                    result => break result,
+                }
+            };
+            let _ = close(reader);
+            reported
+        } else {
+            Ok(None)
+        };
+        let status = loop {
             match waitpid(child, 0) {
-                Ok((_, status)) => return Ok(status == 0),
+                Ok((_, status)) => break status,
                 Err(EINTR) => (),
                 Err(error) => return Err(error),
             }
-        }
+        };
+        Ok(if reported? == Some(1) { Invocation::Split } else { Invocation::Finished(status == 0) })
     }
 }
 
