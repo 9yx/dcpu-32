@@ -179,14 +179,19 @@ static void check_window_erasure(void) {
     check(delwin(window) == OK);
 }
 
-static void check_cell(WINDOW *window, int row, int col, wchar_t expected, attr_t rendition) {
+static void check_current_cell(WINDOW *window, wchar_t expected, attr_t rendition) {
     cchar_t cell;
     wchar_t text[2];
     attr_t attributes;
     short pair;
-    check(mvwin_wch(window, row, col, &cell) == OK);
+    check(win_wch(window, &cell) == OK);
     check(getcchar(&cell, text, &attributes, &pair, NULL) == OK);
     check(text[0] == expected && text[1] == L'\0' && attributes == rendition && pair == 0);
+}
+
+static void check_cell(WINDOW *window, int row, int col, wchar_t expected, attr_t rendition) {
+    check(wmove(window, row, col) == OK);
+    check_current_cell(window, expected, rendition);
 }
 
 static void check_background(void) {
@@ -233,7 +238,35 @@ static void check_background(void) {
     check(delwin(window) == OK);
 }
 
+static void check_physical_screen(void) {
+    WINDOW *window = newwin(1, 8, 22, 5);
+    check(window != NULL && curscr != NULL && curscr != stdscr);
+    WINDOW *physical = curscr;
+    check(delwin(physical) == ERR);
+    check(initscr() == stdscr && curscr == physical);
+
+    check(waddstr(window, "PREV") == OK);
+    check(wmove(window, 0, 0) == OK && wrefresh(window) == OK);
+    check_current_cell(physical, L'P', WA_NORMAL);
+    check(waddstr(window, "NEXT") == OK);
+    check(wmove(window, 0, 1) == OK && wnoutrefresh(window) == OK);
+    check_current_cell(physical, L'P', WA_NORMAL);
+
+    check(write(1, "PHYSICAL-BEGIN", 14) == 14);
+    check(clearok(physical, false) == OK && wrefresh(physical) == OK);
+    check_current_cell(physical, L'E', WA_NORMAL);
+    check(write(1, "PHYSICAL-FLAG", 13) == 13);
+    check(clearok(physical, true) == OK && wrefresh(window) == OK);
+    check(write(1, "PHYSICAL-ONCE", 13) == 13);
+    check(wrefresh(window) == OK && doupdate() == OK);
+    check(clearok(physical, true) == OK && clearok(physical, false) == OK);
+    check(wrefresh(window) == OK);
+    check(write(1, "PHYSICAL-END", 12) == 12);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
+    check(curscr == NULL);
     check_terminfo();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
@@ -269,6 +302,7 @@ void _start(void) {
     check_wide_characters();
     check_window_erasure();
     check_background();
+    check_physical_screen();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

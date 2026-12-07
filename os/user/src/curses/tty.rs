@@ -105,7 +105,7 @@ struct Screen {
     key_map: Option<KeyMap>,
     grid: Grid,
     pending: *mut u32,
-    visible: *mut u32,
+    visible: *mut Window,
     cursor: (usize, usize),
     shell: Termios,
     program: Termios,
@@ -122,6 +122,8 @@ static mut SCREEN: Option<Screen> = None;
 
 #[no_mangle]
 pub static mut stdscr: *mut Window = ptr::null_mut();
+#[no_mangle]
+pub static mut curscr: *mut Window = ptr::null_mut();
 #[no_mangle]
 pub static mut LINES: c_int = 0;
 #[no_mangle]
@@ -178,14 +180,16 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
         return ptr::null_mut();
     }
     let pending = allocate_cells(grid);
-    let visible = allocate_cells(grid);
+    let visible = Window::allocate(grid, (0, 0));
     let mut screen = Screen {
         key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: (0, 0), shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
         unsafe {
-            free(visible.cast());
+            if !visible.is_null() {
+                Window::release(visible);
+            }
             free(pending.cast());
             Window::release(window);
         }
@@ -194,6 +198,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     unsafe {
         SCREEN = Some(screen);
         stdscr = window;
+        curscr = visible;
         LINES = c_int::from(size.ws_row);
         COLS = c_int::from(size.ws_col);
     }
@@ -229,10 +234,11 @@ impl Screen {
     fn paint(&mut self) -> fmt::Result {
         self.resume().map_err(|_| fmt::Error)?;
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
-        let visible = unsafe { cells_mut(self.visible, self.grid) };
+        let current = unsafe { &mut *self.visible };
+        let visible = unsafe { cells_mut(current.cells, current.grid) };
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
-        if self.clear {
+        if self.clear || current.clear_on_refresh {
             output.optional(&self.terminal, b"sgr0", 1)?;
             let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
             output.capability(clear, self.grid.rows as u32)?;
@@ -273,6 +279,8 @@ impl Screen {
         }
         output.cursor(&mut self.terminal, self.cursor, &mut sequence)?;
         output.flush()?;
+        current.grid.move_to(self.cursor.0, self.cursor.1);
+        current.clear_on_refresh = false;
         self.clear = false;
         Ok(())
     }
@@ -384,7 +392,9 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
 
 #[no_mangle]
 pub unsafe extern "C" fn delwin(window: *mut Window) -> c_int {
-    if window.is_null() || window == unsafe { stdscr } {
+    if window.is_null() || window == unsafe { stdscr }
+        || unsafe { screen() }.is_some_and(|screen| window == screen.visible)
+    {
         return ERR;
     }
     unsafe { Window::release(window) };
@@ -541,7 +551,15 @@ pub unsafe extern "C" fn scroll(window: *mut Window) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
-    let (Some(window), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    if window == screen.visible {
+        // Keep the staged frame and force its repaint.
+        screen.clear = true;
+        return OK;
+    }
+    let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };

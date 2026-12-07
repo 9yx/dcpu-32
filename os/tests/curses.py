@@ -102,11 +102,18 @@ for image in images:
             assert b"\x1b[18;10H\x1b[00mx \x1b[19;9Hy  \x1b[20;8H    " in before_erase, output
             deferred, painted = erase.split(b"ERASE-UPDATE", 1)
             repainted, final = painted.split(b"ERASE-END", 1)
+            final, physical = final.split(b"PHYSICAL-BEGIN", 1)
             assert b"ERASE-QUEUED" in deferred and b"\x1b[02J" not in deferred, output
             assert repainted.count(b"\x1b[02J") == 1 and b"DCPU-32" in repainted, output
             assert b"\x1b[18;8Hz" in repainted and b"ABx" not in repainted, output
             assert b"\x1b[02J" not in final, output
             assert b"\x1b[21;3H\x1b[00m\x1b[04m--------\x1b[22;3HA-------" in final, output
+            forced, physical = physical.split(b"PHYSICAL-FLAG", 1)
+            requested, physical = physical.split(b"PHYSICAL-ONCE", 1)
+            once, rest = physical.split(b"PHYSICAL-END", 1)
+            assert forced.count(b"\x1b[02J") == 1 and b"NEXT" in forced and b"PREV" not in forced, output
+            assert requested.count(b"\x1b[02J") == 1 and b"NEXT" in requested, output
+            assert b"\x1b[02J" not in once + rest and b"NEXT" not in once, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

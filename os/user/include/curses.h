@@ -47,6 +47,7 @@ typedef struct {
 #define KEY_END 0x168
 
 extern WINDOW *stdscr;
+extern WINDOW *curscr;
 extern int LINES;
 extern int COLS;
 
