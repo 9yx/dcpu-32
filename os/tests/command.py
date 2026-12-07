@@ -275,6 +275,8 @@ valid=0
 long-line
 long-function
 8193
+14339
+/
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -387,7 +389,12 @@ PATH=/missing
                                       b" " * 65_536 + b"echo long-line\n"
                                       + b"long_fn() { " + b" " * 2048 + b"echo long-function; }\nlong_fn\n"
                                       + b" " * 65_536 + b"cat <<'END' | wc -c\n"
-                                      + b"x" * 8192 + b"\nEND\n", 0o644),
+                                      + b"x" * 8192 + b"\nEND\n"
+                                      + b"IFS= read -r LONG </here-value\ncat <<END >/tmp/here-expanded\n"
+                                      + b"x" * 8192
+                                      + b'${LONG#"x"}$(cd /; pwd >>/tmp/here-once; exec /bin/printf "%2048s" x)'
+                                        b'$((9-2))`cd /; pwd`\nEND\nwc -c </tmp/here-expanded\ncat /tmp/here-once\n', 0o644),
+                                     ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
 printf 'file=<%s> arg=<%s> input=<%s>\n' "$0" "$1" "$line"
@@ -435,8 +442,8 @@ exit 0
             archive.addfile(entry, BytesIO(contents))
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
-        result = run([emulator, "run", image, "1100000000", "--ram-mib", "16",
-                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
+        result = run([emulator, "run", image, "1250000000", "--ram-mib", "16",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=60)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
         events.write_text("".join(f"0 rx {byte}\n" for byte in b". /dot-error\n"))

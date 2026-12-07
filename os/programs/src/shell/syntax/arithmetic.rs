@@ -1,11 +1,11 @@
 //! Delimit and expand the tokens inside an arithmetic substitution.
-use super::{substring::MAX_NESTING, Error, Fields, Lexer};
+use super::{substring::MAX_NESTING, Error, Output, Fields, Lexer};
 use crate::shell::{arithmetic, variables::Bindings};
 
 impl Lexer<'_, '_, '_> {
     #[inline(never)]
     pub(super) fn arithmetic(
-        &mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool, depth: u8,
+        &mut self, data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if self.expansion.checking {
             self.arithmetic_body(None, depth + 1)?;
@@ -20,7 +20,7 @@ impl Lexer<'_, '_, '_> {
         let start = self.used;
         self.arithmetic_body(Some(data), depth + 1)?;
         let unset = self.expansion.unset_policy();
-        let value = arithmetic::evaluate(&data[start..self.used], &mut self.expansion.variables, unset)?;
+        let value = arithmetic::evaluate(&data.bytes()[start..self.used], &mut self.expansion.variables, unset)?;
         self.used = start;
         let split = !quoted && fields.arguments.is_some();
         Self::value(data, &mut self.used, fields,
@@ -28,7 +28,7 @@ impl Lexer<'_, '_, '_> {
         Ok(false)
     }
 
-    pub(super) fn arithmetic_body(&mut self, mut data: Option<&mut [u8]>, depth: u8) -> Result<(), Error> {
+    pub(super) fn arithmetic_body(&mut self, mut data: Option<&mut Output<'_>>, depth: u8) -> Result<(), Error> {
         if depth > MAX_NESTING {
             return Err(Error::Limit);
         }
@@ -61,7 +61,7 @@ impl Lexer<'_, '_, '_> {
                     }
                 }
                 b'$' => {
-                    if let Some(buffer) = data.as_deref_mut() {
+                    if let Some(buffer) = data.as_mut() {
                         self.parameter(buffer, None, &mut fields, true, depth)?;
                     } else {
                         match self.peek() {
@@ -79,7 +79,7 @@ impl Lexer<'_, '_, '_> {
                     continue;
                 }
                 b'`' => {
-                    if let Some(buffer) = data.as_deref_mut() {
+                    if let Some(buffer) = data.as_mut() {
                         self.backquote(buffer, &mut fields, true)?;
                     } else {
                         self.backquote_source(None, true)?;
@@ -88,7 +88,7 @@ impl Lexer<'_, '_, '_> {
                 }
                 _ => (),
             }
-            if let Some(buffer) = data.as_deref_mut() {
+            if let Some(buffer) = data.as_mut() {
                 Self::push(buffer, &mut self.used, byte)?;
             }
         }

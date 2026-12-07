@@ -2,7 +2,7 @@
 use core::cell::RefCell;
 #[cfg(target_arch = "dcpu32")]
 use super::Fields;
-use super::{comment_end, skip_layout, word_break, Error, Lexer, Word, MAX_LINE, MAX_REDIRECTIONS};
+use super::{comment_end, skip_layout, word_break, Error, Output, Lexer, Word, MAX_LINE, MAX_REDIRECTIONS};
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::Vec;
 
@@ -277,7 +277,7 @@ fn find_delimiter(
 }
 
 impl Lexer<'_, '_, '_> {
-    pub(super) fn here_delimiter(&mut self, data: &mut [u8]) -> Result<(Word, bool), Error> {
+    pub(super) fn here_delimiter(&mut self, data: &mut Output<'_>) -> Result<(Word, bool), Error> {
         if self.peek() == Some(b'#') {
             return Err(Error::Syntax);
         }
@@ -346,7 +346,7 @@ impl Lexer<'_, '_, '_> {
     }
 
     #[cfg(target_arch = "dcpu32")]
-    pub(super) fn here_body(&mut self, data: &mut [u8]) -> Result<usize, Error> {
+    pub(super) fn here_body(&mut self, data: &mut Output<'_>) -> Result<usize, Error> {
         let mut fields = Fields { arguments: None, count: 0, start: 0, keep_empty: false, whitespace: false };
         while let Some(mut byte) = self.peek() {
             self.at += 1;

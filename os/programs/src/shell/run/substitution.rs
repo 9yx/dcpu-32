@@ -2,12 +2,12 @@
 use core::sync::atomic::Ordering;
 use dcpu32_user::{close, dup2, exit, fork, pipe, read, waitpid, EINTR};
 use dcpu32_user::signal::{sigaction, SigAction, SIGINT};
-use super::{traps, Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
+use super::{syntax::Output, traps, Error, Jobs, Positionals, Shell, INTERRUPTED, MAX_NESTED_EXECUTION_DEPTH};
 use crate::{io::diagnostic, shell::{jobs, parameters::{CaptureContext, CommandCapture}}};
 
 impl CommandCapture for Jobs {
     #[inline(never)]
-    fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
+    fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut Output<'_>) -> Result<(usize, u8), Error> {
         if source.is_empty() {
             return Ok((0, 0));
         }
@@ -105,7 +105,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
 // Even after overflow, drain the pipe so the child can finish and be reaped.
 #[inline(never)]
 fn drain(
-    output: &mut [u8], mut read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
+    output: &mut Output<'_>, mut read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
 ) -> Result<usize, Error> {
     let mut block = [0; 512];
     let mut used = 0usize;
@@ -118,18 +118,22 @@ fn drain(
             Err(EINTR) => continue,
             Err(_) => return Err(Error::Capture),
         };
+        if overflow {
+            continue;
+        }
         for &byte in &block[..count] {
             match byte {
                 0 => (),
                 b'\n' => newlines = newlines.saturating_add(1),
                 _ => {
-                    let end = used.saturating_add(newlines).saturating_add(1);
-                    if let Some(slot) = output.get_mut(used..end) {
+                    let len = newlines.saturating_add(1);
+                    if let Ok(slot) = output.slot(used, len) {
                         slot[..newlines].fill(b'\n');
                         slot[newlines] = byte;
-                        used = end;
+                        used += len;
                     } else {
                         overflow = true;
+                        break;
                     }
                     newlines = 0;
                 }

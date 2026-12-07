@@ -521,7 +521,7 @@ impl Shell<'_> {
             return;
         };
         let mut output = [0; MAX_LINE];
-        let text = match syntax::expand_here(template, &mut expansion, &mut output) {
+        let text = match syntax::expand_here(template, &mut expansion, &mut syntax::Output::Fixed(&mut output)) {
             Ok(len) => &output[..len],
             Err(_) => template,
         };
@@ -933,10 +933,10 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn install_expanded_document(&mut self, fd: i32, source: &[u8]) -> Result<Option<u8>, Failure> {
-        let mut output = [0; MAX_LINE];
+        let mut output = Vec::new();
         let documents = Documents::new(source);
         let mut expansion = self.expansion(true, None, Some(documents.root()));
-        let len = syntax::expand_here(source, &mut expansion, &mut output).map_err(Failure::Expansion)?;
+        let len = syntax::expand_here(source, &mut expansion, &mut syntax::Output::Growing(&mut output)).map_err(Failure::Expansion)?;
         redirection::document(fd, &output[..len])?;
         Ok(expansion.capture_status)
     }

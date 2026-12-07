@@ -1,14 +1,14 @@
 //! Lazy words for default values, assignments, alternatives and parameter errors.
 use super::{
     substring::{parameter_len, MAX_NESTING},
-    valid_name, Error, Fields, Lexer, WordMode,
+    valid_name, Error, Output, Fields, Lexer, WordMode,
 };
 
 use crate::shell::variables::Bindings;
 
 impl Lexer<'_, '_, '_> {
     pub(super) fn default_parameter(
-        &mut self, key: &[u8], data: &mut [u8], quoted_bits: Option<&mut [u8]>,
+        &mut self, key: &[u8], data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if depth == MAX_NESTING {
@@ -54,7 +54,7 @@ impl Lexer<'_, '_, '_> {
             let start = self.used;
             self.word_until(data, None, None, mode)?;
             self.finish_replacement()?;
-            self.expansion.variables.assign(key, &data[start..self.used], false)?;
+            self.expansion.variables.assign(key, &data.bytes()[start..self.used], false)?;
             // Substitute the assigned value under the enclosing word's quoting.
             self.used = start;
             return self.parameter_value(key, data, fields, quoted);
@@ -69,7 +69,7 @@ impl Lexer<'_, '_, '_> {
             self.word_until(data, None, None, mode)?;
             self.finish_replacement()?;
             let message: &[u8] = if !omitted {
-                &data[start..self.used]
+                &data.bytes()[start..self.used]
             } else if test_empty {
                 b"parameter is unset or null"
             } else {

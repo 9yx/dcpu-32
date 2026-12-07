@@ -60,7 +60,7 @@ fn checked_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Re
     let mut output = [0; MAX_LINE];
     let mut expansion = Expansion::syntax_at(depth, here);
     let mut lexer = Lexer::new(line, at, &mut expansion, 0);
-    lexer.word(&mut output, None, None)?;
+    lexer.word(&mut super::Output::Fixed(&mut output), None, None)?;
     Ok(lexer.at)
 }
 
@@ -112,7 +112,7 @@ impl ForItems {
                 }
                 let start = lexer.at;
                 let bits = lookup.map(|_| quoted.as_mut_slice());
-                lexer.word(&mut self.text, bits, Some(&mut self.fields))?;
+                lexer.word(&mut super::Output::Fixed(&mut self.text), bits, Some(&mut self.fields))?;
                 if lexer.at == start {
                     return Err(Error::Syntax);
                 }

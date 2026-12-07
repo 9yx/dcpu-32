@@ -1,4 +1,5 @@
 //! Positional parameter storage and the environment for word expansion.
+use super::syntax::Output;
 use super::{syntax::{Error, Here}, variables::{Bindings, View}};
 #[cfg(any(target_arch = "dcpu32", test))]
 extern crate alloc;
@@ -67,7 +68,7 @@ pub(super) struct CaptureContext<'a, 'env> {
 }
 
 pub(super) trait CommandCapture {
-    fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error>;
+    fn run(&mut self, context: CaptureContext<'_, '_>, source: &[u8], output: &mut Output<'_>) -> Result<(usize, u8), Error>;
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +162,7 @@ impl<'a> Expansion<'a> {
         Self { values: Values::Initial(&[b"1"]), checking: true, command_depth, here, ..Self::new(0, Some(1)) }
     }
 
-    pub(super) fn capture(&mut self, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
+    pub(super) fn capture(&mut self, source: &[u8], output: &mut Output<'_>) -> Result<(usize, u8), Error> {
         let capture = self.capture.as_deref_mut().ok_or(Error::Parameter)?;
         let context = CaptureContext {
             status: self.status, last_background: self.last_background,

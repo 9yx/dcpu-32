@@ -1,5 +1,5 @@
 //! Command substitution syntax and insertion of captured word bytes.
-use super::{conditional, Error, Fields, Lexer, MAX_LINE};
+use super::{conditional, Error, Output, Fields, Lexer, MAX_LINE, Vec};
 
 pub(super) const MAX_GRAMMAR_DEPTH: u8 = 6;
 
@@ -18,7 +18,7 @@ impl<'line> Lexer<'line, '_, '_> {
     }
 
     #[inline(never)]
-    pub(super) fn command(&mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool) -> Result<bool, Error> {
+    pub(super) fn command(&mut self, data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool) -> Result<bool, Error> {
         if !self.expansion.checking && self.expansion.capture.is_none() {
             return Err(Error::Parameter);
         }
@@ -28,7 +28,7 @@ impl<'line> Lexer<'line, '_, '_> {
     }
 
     #[inline(never)]
-    pub(super) fn backquote(&mut self, data: &mut [u8], fields: &mut Fields<'_>, quoted: bool) -> Result<(), Error> {
+    pub(super) fn backquote(&mut self, data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool) -> Result<(), Error> {
         if self.expansion.checking {
             self.backquote_source(None, quoted)?;
             return Self::push(data, &mut self.used, b'1');
@@ -36,14 +36,19 @@ impl<'line> Lexer<'line, '_, '_> {
         if self.expansion.capture.is_none() {
             return Err(Error::Parameter);
         }
+        if matches!(data, Output::Growing(_)) {
+            let mut source = Vec::new();
+            let len = self.backquote_source(Some(&mut Output::Growing(&mut source)), quoted)?;
+            return self.capture_word(&source[..len], data, fields, quoted);
+        }
         let mut source = [0; MAX_LINE];
-        let len = self.backquote_source(Some(&mut source), quoted)?;
+        let len = self.backquote_source(Some(&mut Output::Fixed(&mut source)), quoted)?;
         self.capture_word(&source[..len], data, fields, quoted)
     }
 
     // The opening backquote has been consumed. Decode only the backslashes
     // that belong to this layer before the child parses the resulting script.
-    pub(super) fn backquote_source(&mut self, mut output: Option<&mut [u8]>, quoted: bool) -> Result<usize, Error> {
+    pub(super) fn backquote_source(&mut self, mut output: Option<&mut Output<'_>>, quoted: bool) -> Result<usize, Error> {
         if self.expansion.wordexp.is_some_and(|mode| mode.no_command) {
             return Err(Error::CommandSubstitution);
         }
@@ -69,7 +74,7 @@ impl<'line> Lexer<'line, '_, '_> {
                 }
                 _ => (),
             }
-            if let Some(buffer) = output.as_deref_mut() {
+            if let Some(buffer) = output.as_mut() {
                 Self::push(buffer, &mut used, byte)?;
             }
         }
@@ -77,14 +82,22 @@ impl<'line> Lexer<'line, '_, '_> {
     }
 
     #[inline(never)]
-    fn capture_word(&mut self, source: &[u8], data: &mut [u8], fields: &mut Fields<'_>, quoted: bool) -> Result<(), Error> {
+    fn capture_word(&mut self, source: &[u8], data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool) -> Result<(), Error> {
         if self.expansion.checking {
             return Self::push(data, &mut self.used, b'1');
         }
-        let mut output = [0; MAX_LINE];
+        let mut fixed;
+        let mut growing;
+        let mut output = if matches!(data, Output::Growing(_)) {
+            growing = Vec::new();
+            Output::Growing(&mut growing)
+        } else {
+            fixed = [0; MAX_LINE];
+            Output::Fixed(&mut fixed)
+        };
         let (len, status) = self.expansion.capture(source, &mut output)?;
         self.expansion.capture_status = Some(status);
         let split = !quoted && fields.arguments.is_some();
-        Self::value(data, &mut self.used, fields, &output[..len], self.expansion.ifs(split))
+        Self::value(data, &mut self.used, fields, &output.bytes()[..len], self.expansion.ifs(split))
     }
 }

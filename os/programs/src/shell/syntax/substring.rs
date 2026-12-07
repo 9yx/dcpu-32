@@ -1,6 +1,6 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern, Error, Fields, Lexer, WordMode,
+    name_byte, pattern, Error, Output, Fields, Lexer, WordMode,
 };
 use crate::shell::parameters::decimal;
 
@@ -19,7 +19,7 @@ pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
 
 impl Lexer<'_, '_, '_> {
     pub(super) fn braced_parameter(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         self.at += 1; // The opening brace.
@@ -59,6 +59,18 @@ impl Lexer<'_, '_, '_> {
                 self.at += 1;
                 let longest = self.peek() == Some(operator);
                 self.at += usize::from(longest);
+                let output_start = self.used;
+                // The quote bitmap is indexed within a bounded word buffer.
+                let mut scratch;
+                let mut pattern_data = match data {
+                    Output::Fixed(bytes) => Output::Fixed(bytes),
+                    Output::Growing(_) => {
+                        scratch = super::Vec::new();
+                        Output::Growing(&mut scratch).slot(0, super::MAX_LINE)?;
+                        self.used = 0;
+                        Output::Fixed(&mut scratch)
+                    }
+                };
                 let start = self.used;
                 let mut pattern_bits = [0; dcpu32_user::wordexp::MAX_BYTES.div_ceil(8)];
 
@@ -66,12 +78,12 @@ impl Lexer<'_, '_, '_> {
                     self.expansion.required_scalar(key, &mut value_buffer)?;
                 }
                 // Expand at the end of the output area, then reclaim that space.
-                self.word_until(data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
+                self.word_until(&mut pattern_data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
                 if self.peek() != Some(b'}') {
                     return Err(Error::Incomplete);
                 }
                 self.at += 1;
-                let pattern = pattern::Pattern::new(&data[..self.used], &pattern_bits).slice(start, self.used);
+                let pattern = pattern::Pattern::new(&pattern_data.bytes()[..self.used], &pattern_bits).slice(start, self.used);
                 let value = self.expansion.required_scalar(key, &mut value_buffer)?.unwrap_or_default();
                 let locale = if pattern.might_expand() {
                     self.expansion.pattern_locale()
@@ -79,7 +91,7 @@ impl Lexer<'_, '_, '_> {
                     pattern::PatternLocale::PORTABLE
                 };
                 let value = pattern::remove(pattern, value, operator == b'#', longest, &locale)?;
-                self.used = start;
+                self.used = output_start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)
             }

@@ -418,7 +418,7 @@ impl Pipeline {
             );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
             let token = if let Some(name_len) = assignment {
-                lexer.declaration_assignment(&mut self.text, &mut self.quoted, name_len)?
+                lexer.declaration_assignment(&mut Output::Fixed(&mut self.text), &mut self.quoted, name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
                 || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
@@ -428,7 +428,7 @@ impl Pipeline {
             } else {
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob)
                     .then_some(self.quoted.as_mut_slice());
-                lexer.next_token(&mut self.text, Some(&mut self.words), quoted, stage.function.1 != 0)?
+                lexer.next_token(&mut Output::Fixed(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
             match token {
                 Token::Words | Token::Absent if compound => return Err(Error::Syntax),
@@ -447,11 +447,11 @@ impl Pipeline {
                     let (operand, document) = if matches!(kind, RedirectKind::HereDocument | RedirectKind::HereDocumentTabs) {
                         let here = lexer.expansion.here.ok_or(Error::Unsupported)?;
                         let at = lexer.at;
-                        let (delimiter, literal) = lexer.here_delimiter(&mut self.text)?;
+                        let (delimiter, literal) = lexer.here_delimiter(&mut Output::Fixed(&mut self.text))?;
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
-                        let Token::Word(operand) = lexer.next_token(&mut self.text, None, None, stage.function.1 != 0)? else {
+                        let Token::Word(operand) = lexer.next_token(&mut Output::Fixed(&mut self.text), None, None, stage.function.1 != 0)? else {
                             return Err(Error::Syntax);
                         };
                         (operand, None)
@@ -733,10 +733,44 @@ fn function_header(line: &[u8], start: usize) -> Result<Option<(usize, usize)>, 
     }
 }
 
+/// Expansion can rewind its write position after evaluating a temporary operand.
+pub(super) enum Output<'a> {
+    Fixed(&'a mut [u8]),
+    Growing(&'a mut Vec<u8>),
+}
+
+impl Output<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Fixed(bytes) => bytes,
+            Self::Growing(bytes) => bytes,
+        }
+    }
+
+    pub(super) fn slot(&mut self, start: usize, len: usize) -> Result<&mut [u8], Error> {
+        let end = start.checked_add(len).ok_or(Error::Limit)?;
+        match self {
+            Self::Fixed(bytes) => bytes.get_mut(start..end).ok_or(Error::Limit),
+            Self::Growing(bytes) => {
+                if end > bytes.len() {
+                    bytes.try_reserve(end - bytes.len()).map_err(|_| Error::Limit)?;
+                    bytes.resize(end, 0);
+                }
+                Ok(&mut bytes[start..end])
+            }
+        }
+    }
+
+    pub(super) fn write(&mut self, start: usize, value: &[u8]) -> Result<(), Error> {
+        self.slot(start, value.len())?.copy_from_slice(value);
+        Ok(())
+    }
+}
+
 #[inline(never)]
 #[cfg(target_arch = "dcpu32")]
 pub(super) fn expand_here(
-    body: &[u8], expansion: &mut Expansion<'_>, output: &mut [u8],
+    body: &[u8], expansion: &mut Expansion<'_>, output: &mut Output<'_>,
 ) -> Result<usize, Error> {
     Lexer::new(body, 0, expansion, 0).here_body(output)
 }
@@ -752,7 +786,7 @@ pub(super) fn assignment<'a, 'b>(
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     let mut lexer = Lexer::new(source, end + 1, expansion, 0);
-    lexer.word_until(output, None, None, WordMode::ASSIGNMENT)?;
+    lexer.word_until(&mut Output::Fixed(output), None, None, WordMode::ASSIGNMENT)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
 
@@ -792,7 +826,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next_token(
-        &mut self, data: &mut [u8], arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>, defer: bool,
+        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>, defer: bool,
     ) -> Result<Token, Error> {
         if !defer {
             return self.next(data, arguments, quoted);
@@ -805,7 +839,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next(
-        &mut self, data: &mut [u8], arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>,
     ) -> Result<Token, Error> {
         let mut fd = None;
         if arguments.is_some() {
@@ -857,18 +891,18 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn word(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
     ) -> Result<Token, Error> {
         self.word_until(data, quoted_bits, arguments, WordMode::TOKEN)
     }
 
     fn declaration_assignment(
-        &mut self, data: &mut [u8], quoted: &mut [u8], name_len: usize,
+        &mut self, data: &mut Output<'_>, quoted: &mut [u8], name_len: usize,
     ) -> Result<Token, Error> {
         let start = self.used;
         let end = self.at + name_len + 1;
         let prefix = &self.line[self.at..end];
-        data.get_mut(start..start + prefix.len()).ok_or(Error::Limit)?.copy_from_slice(prefix);
+        data.write(start, prefix)?;
         self.used += prefix.len();
         self.at = end;
         self.word_until(data, None, None, WordMode::ASSIGNMENT)?;
@@ -877,7 +911,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn word_until(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
         mode: WordMode,
     ) -> Result<Token, Error> {
         let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
@@ -887,7 +921,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
 
     #[inline(never)]
     fn append_word(
-        &mut self, data: &mut [u8], mut quoted_bits: Option<&mut [u8]>, fields: &mut Fields<'_>,
+        &mut self, data: &mut Output<'_>, mut quoted_bits: Option<&mut [u8]>, fields: &mut Fields<'_>,
         mode: WordMode,
     ) -> Result<bool, Error> {
         let mut quote = 0;
@@ -957,7 +991,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                         let unit = self.expansion.ifs(split).unit(&self.line[self.at..]);
                         self.at += unit.len();
                         let end = self.used + unit.len();
-                        data.get_mut(self.used..end).ok_or(Error::Limit)?.copy_from_slice(unit);
+                        data.write(self.used, unit)?;
                         self.used = end;
                     } else {
                         Self::push(data, &mut self.used, byte)?;
@@ -1037,15 +1071,15 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         self.line.get(self.at).copied()
     }
 
-    fn push(data: &mut [u8], used: &mut usize, byte: u8) -> Result<(), Error> {
-        *data.get_mut(*used).ok_or(Error::Limit)? = byte;
+    fn push(data: &mut Output<'_>, used: &mut usize, byte: u8) -> Result<(), Error> {
+        data.write(*used, &[byte])?;
         *used += 1;
         Ok(())
     }
 
     // Returns true when a double-quoted @ expands to no fields.
     fn parameter(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if self.line[self.at..] == *b"\\" {
@@ -1073,7 +1107,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn parameter_value(
-        &mut self, parameter: &[u8], data: &mut [u8], fields: &mut Fields<'_>, quoted: bool,
+        &mut self, parameter: &[u8], data: &mut Output<'_>, fields: &mut Fields<'_>, quoted: bool,
     ) -> Result<bool, Error> {
         let expansion = &*self.expansion;
         let split = !quoted && fields.arguments.is_some();
@@ -1111,14 +1145,14 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn value(
-        data: &mut [u8], used: &mut usize, fields: &mut Fields<'_>, mut value: &[u8], ifs: Ifs<'_>,
+        data: &mut Output<'_>, used: &mut usize, fields: &mut Fields<'_>, mut value: &[u8], ifs: Ifs<'_>,
     ) -> Result<(), Error> {
         if ifs.is_empty() {
             if !value.is_empty() && fields.whitespace {
                 fields.flush(*used)?;
             }
             let end = *used + value.len();
-            data.get_mut(*used..end).ok_or(Error::Limit)?.copy_from_slice(value);
+            data.write(*used, value)?;
             *used = end;
             return Ok(());
         }
@@ -1136,7 +1170,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                     fields.flush(*used)?;
                 }
                 let end = *used + unit.len();
-                data.get_mut(*used..end).ok_or(Error::Limit)?.copy_from_slice(unit);
+                data.write(*used, unit)?;
                 *used = end;
             }
             value = &value[unit.len()..];
@@ -1497,14 +1531,14 @@ mod tests {
         use crate::shell::parameters::{CaptureContext, CommandCapture};
         struct Stub;
         impl CommandCapture for Stub {
-            fn run(&mut self, _: CaptureContext<'_, '_>, source: &[u8], output: &mut [u8]) -> Result<(usize, u8), Error> {
+            fn run(&mut self, _: CaptureContext<'_, '_>, source: &[u8], output: &mut Output<'_>) -> Result<(usize, u8), Error> {
                 match source.trim_ascii() {
                     b"case x in x) :;; esac" => {
-                        output[..3].copy_from_slice(b"a b");
+                        output.write(0, b"a b")?;
                         Ok((3, 7))
                     }
                     b"test $value" => {
-                        output[0] = b'q';
+                        output.write(0, b"q")?;
                         Ok((1, 9))
                     }
                     _ => panic!("unexpected source: {source:?}"),

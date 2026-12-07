@@ -1,9 +1,9 @@
 //! Tilde-prefix recognition and insertion of a quoted home pathname.
-use super::{word_break, Error, Lexer, WordMode, MAX_LINE};
+use super::{word_break, Error, Output, Lexer, WordMode, MAX_LINE};
 
 impl Lexer<'_, '_, '_> {
     #[inline(never)]
-    pub(super) fn expand_tilde(&mut self, data: &mut [u8], mode: WordMode) -> Result<bool, Error> {
+    pub(super) fn expand_tilde(&mut self, data: &mut Output<'_>, mode: WordMode) -> Result<bool, Error> {
         if self.expansion.checking {
             return Ok(false);
         }
@@ -34,7 +34,7 @@ impl Lexer<'_, '_, '_> {
         let Some(home) = home else { return Ok(false); };
         let home = if next == Some(b'/') { home.strip_suffix(b"/").unwrap_or(home) } else { home };
         let end = self.used + home.len();
-        data.get_mut(self.used..end).ok_or(Error::Limit)?.copy_from_slice(home);
+        data.write(self.used, home)?;
         self.used = end;
         self.at += len;
         Ok(true)

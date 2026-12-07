@@ -1,9 +1,9 @@
 //! Decode POSIX dollar-single-quotes in the byte-oriented C locale.
-use super::{Error, Lexer};
+use super::{Error, Output, Lexer};
 
 impl Lexer<'_, '_, '_> {
     // The dollar has already been consumed. With no destination, scan only.
-    pub(super) fn dollar_quote(&mut self, mut output: Option<&mut [u8]>) -> Result<(), Error> {
+    pub(super) fn dollar_quote(&mut self, mut output: Option<&mut Output<'_>>) -> Result<(), Error> {
         self.at += 1;
         while let Some(byte) = self.peek() {
             self.at += 1;
@@ -18,7 +18,7 @@ impl Lexer<'_, '_, '_> {
             if byte == 0 {
                 output = None;
             }
-            if let Some(data) = output.as_deref_mut() {
+            if let Some(data) = output.as_mut() {
                 Self::push(data, &mut self.used, byte)?;
             }
         }

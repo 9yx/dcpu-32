@@ -129,6 +129,6 @@ fn decode(
         return Err(Error::Syntax);
     }
     let mut lexer = Lexer::new(line, at, expansion, 0);
-    lexer.word(output, quoted, None)?;
+    lexer.word(&mut super::Output::Fixed(output), quoted, None)?;
     Ok((lexer.at, lexer.used))
 }

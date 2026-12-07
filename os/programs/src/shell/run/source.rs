@@ -103,7 +103,7 @@ impl Shell<'_> {
         };
         template.copy_from_slice(value);
         let mut path = [0; PATH_MAX - 1];
-        let len = match syntax::expand_here(template, &mut self.expansion(true, None, None), &mut path) {
+        let len = match syntax::expand_here(template, &mut self.expansion(true, None, None), &mut syntax::Output::Fixed(&mut path)) {
             Ok(len) => len,
             Err(_) => {
                 diagnostic(NAME, b"ENV", b"cannot expand startup pathname");
