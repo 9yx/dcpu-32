@@ -15,7 +15,8 @@ pub(super) const CLEAR: u32 = 1 << 5;
 pub(super) const LEAVE_CURSOR: u32 = 1 << 6;
 pub(super) const SYNC: u32 = 1 << 7;
 pub(super) const PHYSICAL: u32 = 1 << 8;
-const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL;
+pub(super) const IMMEDIATE: u32 = 1 << 9;
+const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL | IMMEDIATE;
 
 pub(super) struct Snapshot {
     pub grid: Grid,

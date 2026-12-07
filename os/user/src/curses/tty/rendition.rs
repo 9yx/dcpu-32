@@ -111,6 +111,7 @@ pub unsafe extern "C" fn wstandend(window: *mut Window) -> c_int {
 pub unsafe extern "C" fn wchgat(
     window: *mut Window, count: c_int, attributes: u32, pair: c_short, options: *const c_void,
 ) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
@@ -124,6 +125,7 @@ pub unsafe extern "C" fn wchgat(
             *cell = (*cell & 0xff) | (attributes & ATTRIBUTES) | pair_bits(pair);
         }
         window.changed(window.grid.row..window.grid.row + 1);
+        return unsafe { super::finish_edit(address, OK) };
     }
     OK
 }

@@ -100,7 +100,7 @@ fn draw_border(window: &mut Window, input: [u32; 8]) -> c_int {
 pub unsafe extern "C" fn wborder(
     window: *mut Window, left: u32, right: u32, top: u32, bottom: u32, tl: u32, tr: u32, bl: u32, br: u32,
 ) -> c_int {
-    unsafe { window.as_mut() }.map_or(ERR, |win| draw_border(win, [left, right, top, bottom, tl, tr, bl, br]))
+    unsafe { super::edit_window(window, |win| draw_border(win, [left, right, top, bottom, tl, tr, bl, br])) }
 }
 
 #[no_mangle]
@@ -108,17 +108,18 @@ pub unsafe extern "C" fn wborder_set(
     window: *mut Window, left: *const CChar, right: *const CChar, top: *const CChar,
     bottom: *const CChar, tl: *const CChar, tr: *const CChar, bl: *const CChar, br: *const CChar,
 ) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    let mut cells = [0; 8];
-    for (cell, input) in cells.iter_mut().zip([left, right, top, bottom, tl, tr, bl, br]) {
-        let Ok(value) = (unsafe { decode(input) }) else {
-            return ERR;
-        };
-        *cell = value;
+    unsafe {
+        super::edit_window(window, |win| {
+            let mut cells = [0; 8];
+            for (cell, input) in cells.iter_mut().zip([left, right, top, bottom, tl, tr, bl, br]) {
+                let Ok(value) = decode(input) else {
+                    return ERR;
+                };
+                *cell = value;
+            }
+            draw_border(win, cells)
+        })
     }
-    draw_border(window, cells)
 }
 
 #[no_mangle]
@@ -140,6 +141,7 @@ unsafe fn decode(cell: *const CChar) -> Result<u32, ()> {
 }
 
 unsafe fn line(window: *mut Window, cell: u32, count: c_int, vertical: bool) -> c_int {
+    let address = window;
     let (Some(window), Ok(count)) = (unsafe { window.as_mut() }, usize::try_from(count)) else {
         return ERR;
     };
@@ -160,7 +162,7 @@ unsafe fn line(window: *mut Window, cell: u32, count: c_int, vertical: bool) -> 
         grid.row..grid.row + 1
     };
     window.changed(rows);
-    OK
+    unsafe { super::finish_edit(address, OK) }
 }
 
 macro_rules! lines {

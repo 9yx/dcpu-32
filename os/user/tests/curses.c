@@ -274,6 +274,54 @@ static size_t read_terminal_output(int master, char *bytes, size_t capacity) {
     return length;
 }
 
+static void check_immediate_refresh(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 9, 35);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL);
+    WINDOW *window = newwin(2, 9, 1, 2);
+    check(window != NULL && wrefresh(window) == OK);
+    char output[512];
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(waddstr(window, "hidden") == OK);
+    check(read_terminal_output(master, output, sizeof(output)) == 0);
+
+    immedok(window, true);
+    check(wmove(window, 0, 0) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) == 0);
+    check(waddstr(window, "BATCH") == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "BATCH") != NULL);
+    check(wclrtoeol(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check((mvwinch(curscr, 1, 7) & A_CHARTEXT) == ' ');
+    check(wmove(window, 1, 7) == OK && waddwstr(window, L"R!") == ERR);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "R!") != NULL);
+
+    WINDOW *clone = dupwin(window);
+    check(clone != NULL && wmove(clone, 0, 0) == OK && winsstr(clone, "INS") == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "INS") != NULL);
+    FILE *saved = tmpfile();
+    check(saved != NULL && putwin(clone, saved) == OK && fseek(saved, 0, SEEK_SET) == 0);
+    WINDOW *restored = getwin(saved);
+    check(restored != NULL && wmove(restored, 0, 0) == OK && waddstr(restored, "RESTORE") == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "TORE") != NULL);
+    check((mvwinch(curscr, 1, 2) & A_CHARTEXT) == 'R');
+    check(fclose(saved) == 0 && delwin(restored) == OK && delwin(clone) == OK);
+
+    check(wclear(window) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[02J") != NULL);
+    immedok(window, false);
+    check(waddch(window, 'L') == OK);
+    check(read_terminal_output(master, output, sizeof(output)) == 0);
+    check(wechochar(window, 'E' | A_BOLD) == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[01mE") != NULL);
+    check((mvwinch(curscr, 1, 2) & A_CHARTEXT) == 'L');
+    check((mvwinch(curscr, 1, 3) & (A_CHARTEXT | A_BOLD)) == ('E' | A_BOLD));
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_redraw(void) {
     int master, gate[2];
     FILE *terminal = open_terminal(&master, 9, 35);
@@ -1776,6 +1824,7 @@ void _start(void) {
     check_filter();
     check_typeahead();
     check_redraw();
+    check_immediate_refresh();
     check_terminal_alerts();
     check_relative_cursor();
     struct termios before, during, after;

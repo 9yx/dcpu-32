@@ -3,11 +3,12 @@ use core::ffi::{c_char, c_int};
 
 use crate::ffi::{__dcpu_mb_cur_max, mbrtowc, wctob, MbState, Wchar, Wint};
 
-use super::{cells_mut, status, wmove, CChar, Window, RENDITION_MASK, ERR, OK};
+use super::{cells_mut, finish_edit, status, wmove, CChar, Window, RENDITION_MASK, ERR, OK};
 
 unsafe fn write_cells<T>(
     window: *mut Window, input: *const T, count: c_int, decode: impl Fn(T) -> Result<Option<u32>, ()>,
 ) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
@@ -33,7 +34,7 @@ unsafe fn write_cells<T>(
     if changed {
         window.changed(window.grid.row..window.grid.row + 1);
     }
-    status(ok)
+    unsafe { finish_edit(address, status(ok)) }
 }
 
 #[no_mangle]
@@ -68,13 +69,14 @@ pub unsafe extern "C" fn mvwadd_wchnstr(
 
 #[no_mangle]
 pub unsafe extern "C" fn wdelch(window: *mut Window) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     window.grid.delete_cell(cells);
     window.changed(window.grid.row..window.grid.row + 1);
-    OK
+    unsafe { finish_edit(address, OK) }
 }
 
 #[no_mangle]
@@ -87,6 +89,7 @@ pub unsafe extern "C" fn mvwdelch(window: *mut Window, row: c_int, col: c_int) -
 
 #[no_mangle]
 pub unsafe extern "C" fn winsch(window: *mut Window, cell: u32) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
@@ -95,7 +98,7 @@ pub unsafe extern "C" fn winsch(window: *mut Window, cell: u32) -> c_int {
     let cell = window.styled(cell);
     let ok = window.grid.insert_cell(cells, cell, &mut dirty);
     window.changed(dirty);
-    status(ok)
+    unsafe { finish_edit(address, status(ok)) }
 }
 
 #[no_mangle]
@@ -109,6 +112,7 @@ pub unsafe extern "C" fn mvwinsch(window: *mut Window, row: c_int, col: c_int, c
 unsafe fn insert_string(
     window: *mut Window, mut next: impl FnMut() -> Result<Option<Wchar>, ()>,
 ) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
@@ -121,7 +125,7 @@ unsafe fn insert_string(
         Ok(Some(attributes | u32::from(byte)))
     });
     window.changed(dirty);
-    status(ok)
+    unsafe { finish_edit(address, status(ok)) }
 }
 
 #[no_mangle]
@@ -185,13 +189,14 @@ move_and_insert!(mvwins_nwstr, wins_nwstr, Wchar);
 
 #[no_mangle]
 pub unsafe extern "C" fn winsdelln(window: *mut Window, lines: c_int) -> c_int {
+    let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     let dirty = window.grid.edit_lines(cells, lines);
     window.changed(dirty);
-    OK
+    unsafe { finish_edit(address, OK) }
 }
 
 #[no_mangle]

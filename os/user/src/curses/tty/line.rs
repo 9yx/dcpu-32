@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     super::input::{KEY_BACKSPACE, KEY_ENTER, KEY_LEFT},
-    cells_mut, read_key, screen, waddch, wmove, wrefresh, Placement, Window, ERR, OK,
+    cells_mut, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
 };
 
 pub(super) enum InputValue {
@@ -247,7 +247,7 @@ unsafe fn read_line(
     }
     if echo.is_some() {
         if result == OK {
-            unsafe { waddch(window, u32::from(b'\n')) };
+            unsafe { (*window).put(u32::from(b'\n')) };
         }
         if !matches!(unsafe { (*window).placement }, Placement::Pad(_)) {
             unsafe { wrefresh(window) };

@@ -1,7 +1,7 @@
 //! Off-screen windows projected onto the virtual screen.
 use core::{ffi::c_int, ptr, slice};
 
-use super::{cells_mut, doupdate, screen, wadd_wch, waddch, wrefresh, CChar, Grid, Placement, Screen, Viewport, Window, ERR, OK, SCREEN};
+use super::{cells_mut, doupdate, screen, wide::put_complex, wrefresh, CChar, Grid, Placement, Screen, Viewport, Window, ERR, OK, SCREEN};
 
 #[no_mangle]
 pub unsafe extern "C" fn newpad(rows: c_int, cols: c_int) -> *mut Window {
@@ -91,10 +91,10 @@ unsafe fn echo(window: *mut Window, put: impl FnOnce() -> c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn pechochar(window: *mut Window, cell: u32) -> c_int {
-    unsafe { echo(window, || waddch(window, cell)) }
+    unsafe { echo(window, || (*window).put(cell)) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pecho_wchar(window: *mut Window, cell: *const CChar) -> c_int {
-    unsafe { echo(window, || wadd_wch(window, cell)) }
+    unsafe { echo(window, || put_complex(&mut *window, cell)) }
 }

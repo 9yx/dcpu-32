@@ -6,8 +6,8 @@ use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
 use super::{
     color::{pair_bits, pair_number, window_pair}, echo_key, line::{read_value, InputValue},
-    screen, status, wbkgd, wbkgdset,
-    winsch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK,
+    edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
+    winsch, wmove, Window, ATTRIBUTES, ERR, OK,
 };
 
 const KEY_CODE_YES: c_int = 0x100;
@@ -136,13 +136,14 @@ fn put(window: &mut Window, character: Wchar, attributes: u32) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn wadd_wch(window: *mut Window, input: *const CChar) -> c_int {
+    unsafe { edit_window(window, |win| put_complex(win, input)) }
+}
+
+pub(super) unsafe fn put_complex(window: &mut Window, input: *const CChar) -> c_int {
     if input.is_null() {
         return ERR;
     }
     let value = unsafe { input.read() };
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
     if !window_pair(value.pair) {
         return ERR;
     }
@@ -184,22 +185,23 @@ pub unsafe extern "C" fn mvwins_wch(
 pub unsafe extern "C" fn waddnwstr(
     window: *mut Window, characters: *const Wchar, count: c_int,
 ) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
     if characters.is_null() {
         return ERR;
     }
-    for index in 0..usize::try_from(count).unwrap_or(usize::MAX) {
-        let character = unsafe { characters.add(index).read() };
-        if character == 0 {
-            break;
-        }
-        if put(window, character, 0) == ERR {
-            return ERR;
-        }
+    unsafe {
+        edit_window(window, |win| {
+            for index in 0..usize::try_from(count).unwrap_or(usize::MAX) {
+                let character = characters.add(index).read();
+                if character == 0 {
+                    break;
+                }
+                if put(win, character, 0) == ERR {
+                    return ERR;
+                }
+            }
+            OK
+        })
     }
-    OK
 }
 
 #[no_mangle]
@@ -274,5 +276,5 @@ pub unsafe extern "C" fn mvwget_wch(
 
 #[no_mangle]
 pub unsafe extern "C" fn wecho_wchar(window: *mut Window, input: *const CChar) -> c_int {
-    if unsafe { wadd_wch(window, input) } == ERR { ERR } else { unsafe { wrefresh(window) } }
+    unsafe { echo_edit(window, |win| put_complex(win, input)) }
 }

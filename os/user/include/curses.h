@@ -265,6 +265,7 @@ int wclear(WINDOW *window);
 int wclrtoeol(WINDOW *window);
 int wclrtobot(WINDOW *window);
 int clearok(WINDOW *window, bool enabled);
+void immedok(WINDOW *window, bool enabled);
 int leaveok(WINDOW *window, bool enabled);
 int def_prog_mode(void);
 int def_shell_mode(void);
@@ -365,6 +366,7 @@ int mvwaddnwstr(WINDOW *window, int row, int col, const wchar_t *text, int count
 int mvwin_wch(WINDOW *window, int row, int col, cchar_t *cell);
 int mvwget_wch(WINDOW *window, int row, int col, wint_t *key);
 int wecho_wchar(WINDOW *window, const cchar_t *cell);
+int wechochar(WINDOW *window, chtype cell);
 
 #define __dcpu32_curses_coords(win, row, col, getrow, getcol) do { \
     const WINDOW *const __dcpu32_window = (win); \
@@ -502,6 +504,7 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define mvgetn_wstr(row, col, output, count) mvwgetn_wstr(stdscr, (row), (col), (output), (count))
 #define mvget_wstr(row, col, output) mvwget_wstr(stdscr, (row), (col), (output))
 #define echo_wchar(cell) wecho_wchar(stdscr, (cell))
+#define echochar(cell) wechochar(stdscr, (cell))
 
 #ifdef __cplusplus
 }

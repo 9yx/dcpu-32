@@ -1,7 +1,7 @@
 //! Copy rectangular sets of cells without changing window modes or cursor positions.
 use core::ffi::c_int;
 
-use super::{Window, ERR, OK};
+use super::{finish_edit, Window, ERR, OK};
 
 #[no_mangle]
 pub unsafe extern "C" fn copywin(
@@ -61,6 +61,7 @@ pub unsafe extern "C" fn copywin(
     }
     if changed {
         target_window.sync_change();
+        return unsafe { finish_edit(destination, OK) };
     }
     OK
 }

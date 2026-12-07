@@ -83,6 +83,7 @@ pub struct Window {
     clear_on_refresh: bool,
     leave_cursor: bool,
     sync_on_change: bool,
+    immediate: bool,
     dirty: *mut bool,
 }
 
@@ -123,7 +124,7 @@ impl Window {
                 grid, placement, cells, owner, physical: false, parent, parent_origin, first_child: ptr::null_mut(),
                 next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
-                leave_cursor: false, sync_on_change: false, dirty,
+                leave_cursor: false, sync_on_change: false, immediate: false, dirty,
             });
         }
         window
@@ -661,29 +662,67 @@ pub unsafe extern "C" fn wmove(window: *mut Window, row: c_int, col: c_int) -> c
 
 #[no_mangle]
 pub unsafe extern "C" fn waddch(window: *mut Window, cell: u32) -> c_int {
-    unsafe { window.as_mut() }.map_or(ERR, |window| window.put(cell))
+    unsafe { edit_window(window, |win| win.put(cell)) }
+}
+
+unsafe fn finish_edit(window: *mut Window, result: c_int) -> c_int {
+    let win = unsafe { &*window };
+    if win.immediate && win.owner == unsafe { SCREEN } && matches!(win.placement, Placement::Window(..))
+        && win.dirty_lines().contains(&true)
+    {
+        let refreshed = unsafe { wrefresh(window) };
+        if result == OK {
+            return refreshed;
+        }
+    }
+    result
+}
+
+unsafe fn edit_window(window: *mut Window, edit: impl FnOnce(&mut Window) -> c_int) -> c_int {
+    let Some(win) = (unsafe { window.as_mut() }) else { return ERR };
+    let result = edit(win);
+    unsafe { finish_edit(window, result) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn immedok(window: *mut Window, enabled: bool) {
+    if let Some(window) = unsafe { window.as_mut() } {
+        window.immediate = enabled;
+    }
+}
+
+unsafe fn echo_edit(window: *mut Window, edit: impl FnOnce(&mut Window) -> c_int) -> c_int {
+    let Some(win) = (unsafe { window.as_mut() }) else { return ERR };
+    if edit(win) == ERR {
+        return unsafe { finish_edit(window, ERR) };
+    }
+    unsafe { wrefresh(window) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wechochar(window: *mut Window, cell: u32) -> c_int {
+    unsafe { echo_edit(window, |win| win.put(cell)) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn waddnstr(window: *mut Window, text: *const c_char, count: c_int) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
     if text.is_null() {
         return ERR;
     }
-    let mut length = 0;
-    while count < 0 || length < count as usize {
-        let byte = unsafe { text.add(length).read() } as u8;
-        if byte == 0 {
-            break;
-        }
-        if window.put(u32::from(byte)) == ERR {
-            return ERR;
-        }
-        length += 1;
+    unsafe {
+        edit_window(window, |win| {
+            for index in 0..usize::try_from(count).unwrap_or(usize::MAX) {
+                let byte = text.add(index).read() as u8;
+                if byte == 0 {
+                    break;
+                }
+                if win.put(u32::from(byte)) == ERR {
+                    return ERR;
+                }
+            }
+            OK
+        })
     }
-    OK
 }
 
 #[no_mangle]
@@ -695,11 +734,7 @@ pub unsafe extern "C" fn wbkgdset(window: *mut Window, background: u32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn wbkgd(window: *mut Window, background: u32) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    window.set_background(background, true);
-    OK
+    unsafe { edit_window(window, |win| { win.set_background(background, true); OK }) }
 }
 
 #[no_mangle]
@@ -709,25 +744,20 @@ pub unsafe extern "C" fn getbkgd(window: *mut Window) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    window.grid.move_to(0, 0);
-    clear_from_cursor(Some(window), true)
+    unsafe { edit_window(window, erase) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wclear(window: *mut Window) -> c_int {
-    if unsafe { werase(window) } == ERR {
-        return ERR;
-    }
-    unsafe { clearok(window, true) }
+    unsafe { edit_window(window, |win| { win.clear_on_refresh = true; erase(win) }) }
 }
 
-fn clear_from_cursor(window: Option<&mut Window>, to_bottom: bool) -> c_int {
-    let Some(window) = window else {
-        return ERR;
-    };
+fn erase(window: &mut Window) -> c_int {
+    window.grid.move_to(0, 0);
+    clear_from_cursor(window, true)
+}
+
+fn clear_from_cursor(window: &mut Window, to_bottom: bool) -> c_int {
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     let mut changed = 0..0;
     window.grid.clear_from_cursor(cells, to_bottom, &mut changed);
@@ -737,12 +767,12 @@ fn clear_from_cursor(window: Option<&mut Window>, to_bottom: bool) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn wclrtoeol(window: *mut Window) -> c_int {
-    clear_from_cursor(unsafe { window.as_mut() }, false)
+    unsafe { edit_window(window, |win| clear_from_cursor(win, false)) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wclrtobot(window: *mut Window) -> c_int {
-    clear_from_cursor(unsafe { window.as_mut() }, true)
+    unsafe { edit_window(window, |win| clear_from_cursor(win, true)) }
 }
 
 #[no_mangle]
@@ -793,14 +823,15 @@ pub unsafe extern "C" fn wsetscrreg(window: *mut Window, top: c_int, bottom: c_i
 
 #[no_mangle]
 pub unsafe extern "C" fn wscrl(window: *mut Window, lines: c_int) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    let cells = unsafe { cells_mut(window.cells, window.grid) };
-    let mut changed = 0..0;
-    let ok = window.grid.scroll(cells, lines, &mut changed);
-    window.changed(changed);
-    status(ok)
+    unsafe {
+        edit_window(window, |win| {
+            let cells = cells_mut(win.cells, win.grid);
+            let mut changed = 0..0;
+            let ok = win.grid.scroll(cells, lines, &mut changed);
+            win.changed(changed);
+            status(ok)
+        })
+    }
 }
 
 #[no_mangle]
@@ -995,7 +1026,7 @@ unsafe fn read_key(window: *mut Window) -> c_int {
 unsafe fn echo_key(window: *mut Window, key: c_int) {
     if (0..=255).contains(&key) && unsafe { screen() }.is_some_and(|screen| screen.echo) {
         unsafe {
-            waddch(window, key as u32);
+            (*window).put(key as u32);
             if !matches!((*window).placement, Placement::Pad(_)) {
                 wrefresh(window);
             }
