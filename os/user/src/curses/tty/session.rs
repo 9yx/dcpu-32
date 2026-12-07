@@ -117,7 +117,7 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
         address.write(Screen {
             key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
             terminal, input_fd, input_tty, typeahead_fd: input_fd, colors: None, labels,
-            grid, area, top, pending: allocate_cells(grid), redraw,
+            grid, area, top, pending: allocate_cells(grid), redraw, line_edits: false,
             visible: ptr::null_mut(), standard: ptr::null_mut(), windows: ptr::null_mut(),
             cursor: Some((0, 0)), cursor_visibility: None, shell, program, saved: None, applied: shell,
             active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),

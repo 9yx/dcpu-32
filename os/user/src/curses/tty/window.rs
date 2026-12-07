@@ -164,6 +164,7 @@ pub unsafe extern "C" fn dupwin(window: *mut Window) -> *mut Window {
     target.leave_cursor = source.leave_cursor;
     target.sync_on_change = source.sync_on_change;
     target.immediate = source.immediate;
+    target.line_edits = source.line_edits;
     target.dirty_lines_mut().copy_from_slice(source.dirty_lines());
     result
 }

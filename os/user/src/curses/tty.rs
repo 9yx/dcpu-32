@@ -84,6 +84,7 @@ pub struct Window {
     leave_cursor: bool,
     sync_on_change: bool,
     immediate: bool,
+    line_edits: bool,
     dirty: *mut bool,
 }
 
@@ -124,7 +125,7 @@ impl Window {
                 grid, placement, cells, owner, physical: false, parent, parent_origin, first_child: ptr::null_mut(),
                 next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
-                leave_cursor: false, sync_on_change: false, immediate: false, dirty,
+                leave_cursor: false, sync_on_change: false, immediate: false, line_edits: false, dirty,
             });
         }
         window
@@ -227,6 +228,7 @@ pub struct Screen {
     top: usize,
     pending: *mut u32,
     redraw: *mut bool,
+    line_edits: bool,
     visible: *mut Window,
     standard: *mut Window,
     windows: *mut Window,
@@ -394,6 +396,12 @@ impl Screen {
                 redraw.fill(false);
             }
             physical_cursor = (0, 0);
+        } else if confirmed && self.line_edits && !filtered && !redraw.contains(&true) {
+            if let Some(row) = shift_terminal_lines(
+                &mut self.terminal, &mut output, self.grid, pending, visible,
+            )? {
+                physical_cursor = (row, 0);
+            }
         }
         let mut attributes = None;
         let mut colored = false;
@@ -525,6 +533,74 @@ impl Screen {
         self.clear = false;
         Ok(())
     }
+}
+
+fn shift_terminal_lines(
+    terminal: &mut Terminal, output: &mut Output, grid: Grid, pending: &[u32], visible: &mut [u32],
+) -> Result<Option<usize>, fmt::Error> {
+    let cols = grid.cols;
+    let split = visible.len() - cols;
+    let equal = |wanted: &[u32], shown: &[u32]| wanted.iter().copied().map(display_cell).eq(shown.iter().copied());
+    let changed_rows = pending.chunks_exact(cols).zip(visible.chunks_exact(cols))
+        .filter(|(wanted, shown)| !equal(wanted, shown)).take(2).count();
+    if grid.rows < 3 || changed_rows < 2 {
+        return Ok(None);
+    }
+    let up = equal(&pending[..split], &visible[cols..]);
+    if !up && !equal(&pending[cols..], &visible[..split]) {
+        return Ok(None);
+    }
+    if !crate::tcgetwinsize(terminal.output_fd()).is_ok_and(|size| {
+        usize::from(size.ws_row) == grid.rows && usize::from(size.ws_col) == grid.cols
+    }) {
+        return Ok(None);
+    }
+
+    let bottom = grid.rows - 1;
+    let mut region = [0; 256];
+    let Some(region_len) = terminal.expand_capability(b"csr", [0, bottom as i32, 0, 0, 0, 0, 0, 0, 0], &mut region)
+        .filter(|&length| length != 0) else { return Ok(None) };
+    let (multiple, single, index): (&[u8], &[u8], &[u8]) =
+        if up { (b"dl", b"dl1", b"ind") } else { (b"il", b"il1", b"ri") };
+    let mut command = [0; 256];
+    let direct = terminal.expand_capability(multiple, [1, 0, 0, 0, 0, 0, 0, 0, 0], &mut command)
+        .filter(|&length| length != 0);
+    let has_single = terminal.capability(single).is_some_and(|bytes| !bytes.is_empty());
+    let row = if up && direct.is_none() && !has_single { bottom } else { 0 };
+    let mut cursor = [0; 256];
+    let Some(cursor_len) = terminal.cursor(row as i32, 0, &mut cursor).filter(|&length| length != 0) else {
+        return Ok(None);
+    };
+    let exposed_row = if up { bottom } else { 0 };
+    let mut exposed_cursor = [0; 256];
+    let Some(exposed_len) = terminal.cursor(exposed_row as i32, 0, &mut exposed_cursor).filter(|&length| length != 0) else {
+        return Ok(None);
+    };
+    let Some(erase) = terminal.capability(b"el").filter(|bytes| !bytes.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(command) = direct.map(|length| &command[..length])
+        .or_else(|| terminal.capability(single).filter(|bytes| !bytes.is_empty()))
+        .or_else(|| terminal.capability(index).filter(|bytes| !bytes.is_empty())) else {
+        return Ok(None);
+    };
+    output.capability(&region[..region_len], grid.rows as u32)?;
+    output.capability(&cursor[..cursor_len], 1)?;
+    output.capability(command, grid.rows as u32)?;
+    output.capability(&exposed_cursor[..exposed_len], 1)?;
+    output.optional(terminal, b"sgr0", 1)?;
+    output.optional(terminal, b"op", 1)?;
+    // Erase retained display memory and ensure the new row has default rendition.
+    output.capability(erase, 1)?;
+    let exposed = if up {
+        visible.copy_within(cols.., 0);
+        split..visible.len()
+    } else {
+        visible.copy_within(..split, cols);
+        0..cols
+    };
+    visible[exposed].fill(BLANK);
+    Ok(Some(exposed_row))
 }
 
 fn display_cell(cell: u32) -> u32 {
@@ -809,6 +885,18 @@ pub unsafe extern "C" fn clearok(window: *mut Window, enabled: bool) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn idlok(window: *mut Window, enabled: bool) -> c_int {
+    let Some(win) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    win.line_edits = enabled;
+    if !enabled {
+        unsafe { (*win.owner).line_edits = false };
+    }
+    OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn leaveok(window: *mut Window, enabled: bool) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
@@ -893,6 +981,8 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         return ERR;
     };
     let row = row + if window.physical { 0 } else { screen.top };
+    screen.line_edits = window.line_edits && (row, col) == (0, 0)
+        && window.grid.rows == screen.grid.rows && window.grid.cols == screen.grid.cols;
     window.sync_down();
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
     let grid = window.grid;

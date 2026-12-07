@@ -6,7 +6,7 @@ use crate::client::TerminalOutputState;
 use crate::ffi::{fclose, flockfile, fopen, fread, funlockfile, fwrite, File};
 
 use super::{allocate_cells, cells_mut, display_cell, free, screen, status, Grid, Placement, Screen, Window, ERR, OK, RENDITION_MASK, SCREEN};
-use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, IMMEDIATE, KEYPAD, LEAVE_CURSOR, NO_ESCAPE_TIMEOUT, PHYSICAL, SYNC};
+use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, IMMEDIATE, KEYPAD, LEAVE_CURSOR, LINE_EDITS, NO_ESCAPE_TIMEOUT, PHYSICAL, SYNC};
 
 const CELL_MASK: u32 = RENDITION_MASK | 0xff;
 const BLOCK_CELLS: usize = 64;
@@ -33,6 +33,7 @@ unsafe fn write_window(window: &Window, stream: *mut File) -> bool {
         (window.keypad, KEYPAD), (window.no_escape_timeout, NO_ESCAPE_TIMEOUT),
         (window.clear_on_refresh, CLEAR), (window.leave_cursor, LEAVE_CURSOR),
         (window.sync_on_change, SYNC), (window.physical, PHYSICAL), (window.immediate, IMMEDIATE),
+        (window.line_edits, LINE_EDITS),
     ].into_iter().filter(|(enabled, _)| *enabled).fold(0, |flags, (_, bit)| flags | bit);
     let snapshot = Snapshot {
         grid: window.grid, placement: window.placement, attributes: window.attributes, timeout: window.timeout, options,
@@ -103,6 +104,7 @@ unsafe fn read_window(screen: Grid, area: Grid, stream: *mut File, owner: *mut S
     window.leave_cursor = snapshot.options & LEAVE_CURSOR != 0;
     window.sync_on_change = snapshot.options & SYNC != 0;
     window.immediate = snapshot.options & IMMEDIATE != 0;
+    window.line_edits = snapshot.options & LINE_EDITS != 0;
     window.physical = snapshot.options & PHYSICAL != 0;
     Some(result)
 }

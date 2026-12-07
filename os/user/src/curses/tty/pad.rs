@@ -28,6 +28,7 @@ pub unsafe extern "C" fn subpad(
 
 impl Screen {
     fn stage_pad(&mut self, pad: &mut Window, view: Viewport) {
+        self.line_edits = false;
         pad.sync_down();
         let pending = unsafe { cells_mut(self.pending, self.grid) };
         let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.storage_len()) };

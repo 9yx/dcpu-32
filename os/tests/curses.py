@@ -49,6 +49,7 @@ def create_archive(path):
         101: b"\x1b[?1034l",                # rmm
         102: b"\x1b[?1034h",                # smm
         105: b"\x1b[%p1%dP",                 # dch
+        110: b"\x1b[%p1%02dL",               # il
         115: b"%p2%s",                      # pfkey, shared with numeric hpa below
         117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
         127: b"%p1%s",                      # malformed numeric vpa

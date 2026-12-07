@@ -379,6 +379,50 @@ static void check_immediate_refresh(void) {
     check(fclose(terminal) == 0 && close(master) == 0);
 }
 
+static void check_terminal_line_editing(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 6, 20);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL && LINES == 6 && COLS == 20 && scrollok(stdscr, true) == OK);
+    for (int row = 0; row < 6; ++row) {
+        char text[12];
+        memset(text, 'A' + row, sizeof(text) - 1);
+        text[sizeof(text) - 1] = '\0';
+        check(mvaddstr(row, 0, text) == OK);
+    }
+    char output[512];
+    check(refresh() == OK && read_terminal_output(master, output, sizeof(output)) > 0);
+
+    check(wscrl(stdscr, 1) == OK && refresh() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033D") == NULL);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == 'B');
+
+    check(idlok(stdscr, true) == OK && wscrl(stdscr, 1) == OK && refresh() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\033[1;6r") != NULL && strstr(output, "\033[06;1H\033D") != NULL);
+    check(strstr(output, "CCCC") == NULL && strstr(output, "\033[K") != NULL);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == 'C' && (mvwinch(curscr, 5, 0) & A_CHARTEXT) == ' ');
+
+    check(wscrl(stdscr, -1) == OK && refresh() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\033[01;1H\033[01L") != NULL && strstr(output, "CCCC") == NULL);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == ' ' && (mvwinch(curscr, 1, 0) & A_CHARTEXT) == 'C');
+
+    check(wscrl(stdscr, -1) == OK && wnoutrefresh(stdscr) == OK);
+    check(idlok(stdscr, false) == OK && doupdate() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "\033[01L") == NULL);
+    check((mvwinch(curscr, 2, 0) & A_CHARTEXT) == 'C');
+    check(idlok(NULL, true) == ERR);
+
+    check(idlok(stdscr, true) == OK && write(fileno(terminal), "external", 8) == 8);
+    check(wscrl(stdscr, 1) == OK && refresh() == OK);
+    check(read_terminal_output(master, output, sizeof(output)) > 0 && strstr(output, "external") != NULL);
+    check(strstr(output, "\033D") == NULL && (mvwinch(curscr, 1, 0) & A_CHARTEXT) == 'C');
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_redraw(void) {
     int master, gate[2];
     FILE *terminal = open_terminal(&master, 9, 35);
@@ -1959,6 +2003,7 @@ void _start(void) {
     check_positioned_byte_io();
     check_erase_echo();
     check_redraw();
+    check_terminal_line_editing();
     check_immediate_refresh();
     check_terminal_alerts();
     check_relative_cursor();
