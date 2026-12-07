@@ -19,7 +19,7 @@ impl Shell<'_> {
             return self.eval_limit(!fatal);
         }
 
-        let input = |echo_input| CommandInput::Bytes { bytes: source.iter(), echo_input };
+        let input = |echo_input| CommandInput::Bytes { bytes: source.iter(), echo_input, aliases_expanded: false };
         match self.read_input(input(false), false, interactive, InputPass::Validate) {
             Flow::Continue | Flow::Empty => (),
             Flow::Exit if !fatal => return Flow::Continue,

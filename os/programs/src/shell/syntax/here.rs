@@ -37,18 +37,25 @@ struct Registry {
 pub(in crate::shell) struct Documents<'a> {
     source: &'a [u8],
     registry: RefCell<Registry>,
+    #[cfg(target_arch = "dcpu32")]
+    alias_probe: Option<&'a super::alias::Probe<'a>>,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl<'a> Documents<'a> {
     pub(in crate::shell) fn new(source: &'a [u8]) -> Self {
-        Self { source, registry: RefCell::new(Registry {
+        Self { source, #[cfg(target_arch = "dcpu32")] alias_probe: None, registry: RefCell::new(Registry {
             entries: Vec::new(), delimiters: Vec::new(),
         }) }
     }
 
     pub(in crate::shell) fn root(&self) -> Here<'_> {
         Here { documents: self, scope: 0 }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn with_alias_probe(source: &'a [u8], probe: &'a super::alias::Probe<'a>) -> Self {
+        Self { alias_probe: Some(probe), ..Self::new(source) }
     }
 }
 
@@ -65,6 +72,13 @@ impl<'a> Here<'a> {
 
     pub(super) fn nested(self, line: &[u8], start: usize) -> Self {
         Self { scope: self.offset(line) + start, ..self }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn alias(self, line: &[u8], start: usize, end: usize, command: bool) -> Result<(), Error> {
+        let Some(probe) = self.documents.alias_probe else { return Ok(()) };
+        let base = self.offset(line);
+        probe.token(self.documents.source, base + start..base + end, command)
     }
 
     pub(super) fn register(

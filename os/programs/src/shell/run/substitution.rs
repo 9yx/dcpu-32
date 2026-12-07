@@ -67,6 +67,8 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         core::mem::replace(history, super::history::History::new())
     });
     history.detach();
+    let aliases = context.aliases.map(core::mem::take).unwrap_or_default();
+    let aliases_expanded = context.aliases_expanded;
     let mut shell = Shell {
         variables: context.variables.child().unwrap_or_else(|| {
             diagnostic(b"sh", b"", b"command exceeds shell limits");
@@ -104,8 +106,10 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         running_trap: false,
         history,
         skip_history: false,
+        aliases,
+        aliases_expanded: false,
     };
-    shell.script(source, false, false);
+    shell.script(source, false, false, aliases_expanded);
     shell.run_exit_trap();
     exit(i32::from(shell.status))
 }

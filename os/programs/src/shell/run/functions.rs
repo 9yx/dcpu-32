@@ -131,7 +131,7 @@ impl Shell<'_> {
         self.parameters.swap_buffer(parameters);
         let original_terminal = core::mem::replace(&mut self.terminal, terminal);
         self.function_depth += 1;
-        let result = self.line(&source, interactive);
+        let result = self.line(&source, interactive, true);
         self.function_depth -= 1;
         self.terminal = original_terminal;
         self.parameters.swap_buffer(parameters);

@@ -198,6 +198,35 @@ printf 'signal:explicit=%s\n' "$?"
 sh -ic 'exec /missing; status=$?; kill -TERM "$$"; printf "signal:exec-failed=%s\n" "$status"' 2>/dev/null
 sh -ic 'kill -INT "$$" && printf "interrupt:interactive\n"; trap "echo interrupt:trapped" INT; kill -INT "$$"; trap - INT; kill -INT "$$" && printf "interrupt:reset\n"' 2>/dev/null
 sh -ic 'sh -c '\''kill -INT "$$"; exit 91'\''; printf "interrupt:child=%s\n" "$?"' 2>/dev/null
+alias greet='printf "alias=<%s>\n" ' recipient=guest
+greet recipient
+greet 'recipient'
+alias pipeline='printf "alias-pipe\n" | cat'
+pipeline
+alias fileout='printf "alias-redirection\n" >| /tmp/options'
+fileout
+cat /tmp/options
+alias begin='if true; then'
+begin printf 'alias-compound\n'; fi
+alias report_alias='printf alias-capture'
+printf 'capture=<%s>\n' "$(report_alias)"
+snapshot_alias() { report_alias; }
+alias report_alias='printf updated'
+printf 'definition=<%s>\n' "$(snapshot_alias)"
+printf 'backquote=<%s>\n' "`report_alias`"
+alias_cycle() { printf 'alias-recursion\n'; }
+alias alias_cycle=alias_next alias_next=alias_cycle
+alias_cycle
+command -v recipient
+alias recipient
+(unalias recipient; alias recipient >/dev/null 2>&1)
+printf 'subshell-alias=%s\n' "$?"
+sh -c 'alias recipient' >/dev/null 2>&1
+printf 'new-shell-alias=%s\n' "$?"
+greet recipient
+unalias -a
+alias recipient >/dev/null 2>&1
+printf 'removed-alias=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -386,6 +415,21 @@ interrupt:interactive
 interrupt:trapped
 interrupt:reset
 interrupt:child=130
+alias=<guest>
+alias=<recipient>
+alias-pipe
+alias-redirection
+alias-compound
+capture=<alias-capture>
+definition=<alias-capture>
+backquote=<updated>
+alias-recursion
+alias recipient='guest'
+recipient='guest'
+subshell-alias=1
+new-shell-alias=1
+alias=<guest>
+removed-alias=1
 $ exit 0
 console: stopped
 """

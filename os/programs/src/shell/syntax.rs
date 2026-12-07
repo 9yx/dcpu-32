@@ -3,6 +3,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 mod arithmetic;
+#[cfg(target_arch = "dcpu32")]
+pub(super) mod alias;
 mod case;
 use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
@@ -55,6 +57,8 @@ pub enum Error {
     Unsupported,
     Incomplete,
     EscapedNewline,
+    #[cfg(target_arch = "dcpu32")]
+    Alias,
 }
 
 impl From<WriteError> for Error {
@@ -368,6 +372,10 @@ impl Pipeline {
                 if keyword.is_none() {
                     let start = lexer.at;
                     if let Some((name_end, after_header)) = function_header(line, start)? {
+                        #[cfg(target_arch = "dcpu32")]
+                        if let Some(here) = lexer.expansion.here {
+                            here.alias(line, start, name_end, true)?;
+                        }
                         stage.function = (start, name_end);
                         lexer.at = here::layout(lexer.expansion.here, line, after_header)?;
                         if lexer.at == line.len() {
@@ -408,6 +416,8 @@ impl Pipeline {
                 self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text)),
             );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
+            #[cfg(target_arch = "dcpu32")]
+            let token_start = lexer.at;
             let token = if let Some(name_len) = assignment {
                 lexer.declaration_assignment(&mut Output(&mut self.text), &mut Output(&mut self.quoted), name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
@@ -421,6 +431,12 @@ impl Pipeline {
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob).then_some(&mut bits);
                 lexer.next_token(&mut Output(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
+            #[cfg(target_arch = "dcpu32")]
+            if !compound && matches!(token, Token::Word(_) | Token::Words | Token::Absent) {
+                if let Some(here) = lexer.expansion.here {
+                    here.alias(line, token_start, lexer.at, stage.first == stage.end)?;
+                }
+            }
             match token {
                 Token::Words | Token::Absent if compound => return Err(Error::Syntax),
                 Token::Word(word) => {
@@ -442,9 +458,15 @@ impl Pipeline {
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
+                        #[cfg(target_arch = "dcpu32")]
+                        let operand_start = lexer.at;
                         let Token::Word(operand) = lexer.next_token(&mut Output(&mut self.text), None, None, stage.function.1 != 0)? else {
                             return Err(Error::Syntax);
                         };
+                        #[cfg(target_arch = "dcpu32")]
+                        if let Some(here) = lexer.expansion.here {
+                            here.alias(line, operand_start, lexer.at, false)?;
+                        }
                         (operand, None)
                     };
                     self.redirects.try_reserve(1).map_err(|_| Error::Limit)?;

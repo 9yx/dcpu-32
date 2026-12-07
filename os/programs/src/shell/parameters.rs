@@ -69,6 +69,10 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub evaluating: bool,
     #[cfg(target_arch = "dcpu32")]
     pub history: Option<&'a mut super::run::history::History>,
+    #[cfg(target_arch = "dcpu32")]
+    pub aliases: Option<&'a mut super::syntax::alias::Aliases>,
+    #[cfg(target_arch = "dcpu32")]
+    pub aliases_expanded: bool,
     pub execution_depth: u8,
 }
 
@@ -142,6 +146,10 @@ pub(super) struct Expansion<'a> {
     pub capture_status: Option<u8>,
     #[cfg(target_arch = "dcpu32")]
     pub history: Option<&'a mut super::run::history::History>,
+    #[cfg(target_arch = "dcpu32")]
+    pub aliases: Option<&'a mut super::syntax::alias::Aliases>,
+    #[cfg(target_arch = "dcpu32")]
+    pub aliases_expanded: bool,
     pub here: Option<Here<'a>>,
     pub command_depth: u8,
     pub source_depth: u8,
@@ -161,6 +169,10 @@ impl<'a> Expansion<'a> {
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             #[cfg(target_arch = "dcpu32")]
             history: None,
+            #[cfg(target_arch = "dcpu32")]
+            aliases: None,
+            #[cfg(target_arch = "dcpu32")]
+            aliases_expanded: false,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
         }
     }
@@ -189,6 +201,10 @@ impl<'a> Expansion<'a> {
             evaluating: self.evaluating,
             #[cfg(target_arch = "dcpu32")]
             history: self.history.as_deref_mut(),
+            #[cfg(target_arch = "dcpu32")]
+            aliases: self.aliases.as_deref_mut(),
+            #[cfg(target_arch = "dcpu32")]
+            aliases_expanded: self.aliases_expanded,
             execution_depth: self.execution_depth,
         };
         capture.run(context, source, output)

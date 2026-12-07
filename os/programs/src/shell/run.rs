@@ -11,6 +11,7 @@ pub(super) mod traps;
 mod wordexp;
 mod trace;
 pub(super) mod history;
+mod aliases;
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -22,6 +23,7 @@ use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
+use super::syntax::alias::Aliases;
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -110,7 +112,7 @@ impl Flow {
 }
 
 enum CommandInput<'a> {
-    Bytes { bytes: core::slice::Iter<'a, u8>, echo_input: bool },
+    Bytes { bytes: core::slice::Iter<'a, u8>, echo_input: bool, aliases_expanded: bool },
     Descriptor(i32),
     File(source::FileInput),
     Dot { file: source::FileInput, fatal: bool },
@@ -404,6 +406,8 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         running_trap: false,
         history: history::History::new(),
         skip_history: false,
+        aliases: Aliases::default(),
+        aliases_expanded: false,
     };
     if traps::initialize(shell.interactive, prompt).is_err() {
         diagnostic(NAME, b"", b"cannot read signal dispositions");
@@ -416,7 +420,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         shell.status
     } else {
         match invocation {
-            Invocation::Script(script) => shell.script(script, true, interactive),
+            Invocation::Script(script) => shell.script(script, true, interactive, false),
             Invocation::File(file) => shell.file(file),
             Invocation::Stdin(prompt) => {
                 shell.read_commands(CommandInput::Descriptor(0), prompt, interactive);
@@ -476,6 +480,8 @@ struct Shell<'a> {
     running_trap: bool,
     history: history::History,
     skip_history: bool,
+    aliases: Aliases,
+    aliases_expanded: bool,
 }
 
 fn lookup_pattern_locale(
@@ -544,6 +550,8 @@ impl Shell<'_> {
             }),
             capture: if evaluate { Some(self.jobs) } else { None }, capture_status: None,
             history: Some(&mut self.history),
+            aliases: Some(&mut self.aliases),
+            aliases_expanded: self.aliases_expanded,
             command_depth: self.command_depth, here,
             source_depth: self.source_depth,
             function_depth: self.function_depth,
@@ -564,8 +572,8 @@ impl Shell<'_> {
         self.status
     }
 
-    fn script(&mut self, script: &[u8], echo_input: bool, interactive: bool) -> u8 {
-        self.read_commands(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, interactive);
+    fn script(&mut self, script: &[u8], echo_input: bool, interactive: bool, aliases_expanded: bool) -> u8 {
+        self.read_commands(CommandInput::Bytes { bytes: script.iter(), echo_input, aliases_expanded }, false, interactive);
         self.status
     }
 
@@ -591,6 +599,7 @@ impl Shell<'_> {
         &mut self, name: &[u8], default: &[u8], temporary: Option<&Edits>, emit: impl FnOnce(&[u8]),
     ) {
         let mut expansion = self.expansion(false, None, None);
+        expansion.aliases_expanded = false;
         let Bindings::Read(view) = expansion.variables else { unreachable!() };
         let view = temporary.map_or(view, |edits| view.with(edits));
         expansion.variables = Bindings::Read(view);
@@ -679,6 +688,7 @@ impl Shell<'_> {
                     continue 'command;
                 }
                 let validate = pass == InputPass::Validate || self.noexec;
+                let aliases_expanded = matches!(&input, CommandInput::Bytes { aliases_expanded: true, .. });
                 if prompt {
                     self.skip_history = false;
                     if !validate && !overflow && !command_line.trim_ascii().is_empty() {
@@ -688,9 +698,15 @@ impl Shell<'_> {
                 let result = if overflow {
                     Err(Error::Limit)
                 } else if validate {
-                    syntax::validate_input(&command_line).map(|()| Flow::Continue)
+                    if aliases_expanded {
+                        syntax::validate_input(&command_line)
+                    } else {
+                        self.aliases.expand(&command_line).and_then(|line| {
+                            syntax::validate_input(line.as_deref().unwrap_or(&command_line))
+                        })
+                    }.map(|()| Flow::Continue)
                 } else {
-                    self.line(&command_line, interactive)
+                    self.line(&command_line, interactive, aliases_expanded)
                 };
                 if prompt && !validate && !self.skip_history && matches!(&result, Ok(flow) if *flow != Flow::Empty) {
                     self.history.record(&command_line);
@@ -736,7 +752,15 @@ impl Shell<'_> {
         }
     }
 
-    fn line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
+    fn line(&mut self, line: &[u8], interactive: bool, aliases_expanded: bool) -> Result<Flow, Error> {
+        let expanded = if aliases_expanded { None } else { self.aliases.expand(line)? };
+        let previous = core::mem::replace(&mut self.aliases_expanded, true);
+        let result = self.parsed_line(expanded.as_deref().unwrap_or(line), interactive);
+        self.aliases_expanded = previous;
+        result
+    }
+
+    fn parsed_line(&mut self, line: &[u8], interactive: bool) -> Result<Flow, Error> {
         if !interactive || self.source_depth != 0 || self.function_depth != 0 || self.evaluating {
             foreground::refresh(&mut self.jobs);
         }
@@ -1020,6 +1044,7 @@ impl Shell<'_> {
     fn install_expanded_document(&mut self, fd: i32, source: &[u8]) -> Result<Option<u8>, Failure> {
         let documents = Documents::new(source);
         let mut expansion = self.expansion(true, None, Some(documents.root()));
+        expansion.aliases_expanded = false;
         let output = syntax::expand_here(source, &mut expansion).map_err(Failure::Expansion)?;
         redirection::document(fd, &output)?;
         Ok(expansion.capture_status)
@@ -1043,6 +1068,7 @@ impl Shell<'_> {
             Error::Incomplete | Error::EscapedNewline => b"syntax error: unexpected end of input",
             Error::Limit => b"command exceeds shell limits",
             Error::Unsupported => b"unsupported shell syntax",
+            Error::Alias => b"cannot substitute alias",
         };
         diagnostic(NAME, b"", message);
         !interactive
@@ -1246,6 +1272,8 @@ impl Shell<'_> {
                 super::wait::run(&mut self.jobs, args, notify)
             }
             b"fc" => return self.with_script_assignments(b"fc", temporary, |shell| shell.fc_builtin(args, interactive)),
+            b"alias" => aliases::define(&mut self.aliases, args),
+            b"unalias" => aliases::remove(&mut self.aliases, args),
             b"kill" => {
                 foreground::refresh(&mut self.jobs);
                 crate::kill_command::run(args, |operand| {
@@ -1864,7 +1892,7 @@ fn close_pipes(pipes: &[Pipe], keep_input: bool, keep_output: bool) {
 }
 
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"fc" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type" | b"hash")
+    matches!(name, b"true" | b"false" | b"cd" | b"pwd" | b"jobs" | b"fg" | b"bg" | b"wait" | b"fc" | b"alias" | b"unalias" | b"kill" | b"read" | b"getopts" | b"umask" | b"ulimit" | b"test" | b"[" | b"command" | b"type" | b"hash")
         || is_special_builtin(name)
 }
 

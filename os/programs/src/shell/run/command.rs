@@ -104,6 +104,12 @@ impl Shell<'_> {
         let mut args = args.peekable();
         let mut failed = args.peek().is_none();
         for name in args {
+            if !reserved(name) {
+                if let Some(value) = self.aliases.value(name) {
+                    failed |= super::write_declaration(b"alias ", name, Some(value)).is_err();
+                    continue;
+                }
+            }
             let remembered = (!standard_path).then(|| self.remembered_command(name, temporary)).flatten();
             failed |= describe(utility, name, path, remembered.as_deref(), query).is_err();
         }

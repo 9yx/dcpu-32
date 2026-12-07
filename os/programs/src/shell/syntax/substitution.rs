@@ -38,7 +38,14 @@ impl<'line> Lexer<'line, '_, '_> {
         }
         let mut source = Vec::new();
         let len = self.backquote_source(Some(&mut Output(&mut source)), quoted)?;
-        self.capture_word(&source[..len], data, fields, quoted)
+        #[cfg(target_arch = "dcpu32")]
+        let previous = core::mem::replace(&mut self.expansion.aliases_expanded, false);
+        let result = self.capture_word(&source[..len], data, fields, quoted);
+        #[cfg(target_arch = "dcpu32")]
+        {
+            self.expansion.aliases_expanded = previous;
+        }
+        result
     }
 
     // The opening backquote has been consumed. Decode only the backslashes
