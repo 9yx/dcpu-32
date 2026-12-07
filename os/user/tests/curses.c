@@ -1592,6 +1592,12 @@ static void check_string_insertion(void) {
     check(winnwstr(window, wide, 3) == 2 && wcscmp(wide, L"\u754c\u0302") == 0);
     check(mvwinsstr(window, 1, 0, "e\xcc\x81Q") == OK && getcurx(window) == 0);
     check(winnwstr(window, wide, 3) == 3 && wcscmp(wide, L"e\u0301Q") == 0);
+    check(werase(window) == OK && mvwinsch(window, 1, 10, 'T') == OK);
+    check(mvwins_wstr(window, 1, 10, L"X\u754c\u0302Z") == OK);
+    check(getcury(window) == 1 && getcurx(window) == 10);
+    check(winnwstr(window, wide, 2) == 2 && wcscmp(wide, L"XT") == 0);
+    check(mvwinsstr(window, 1, 11, "\xe7\x95\x8cZ") == OK);
+    check(getcury(window) == 1 && getcurx(window) == 11 && winch(window) == 'T');
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }

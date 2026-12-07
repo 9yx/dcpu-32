@@ -424,6 +424,7 @@ impl Grid {
                 break true;
             }
             match next() {
+                Ok(Some(cell)) if cell.columns() > self.cols - self.col => break true,
                 Ok(Some(cell)) => {
                     if !self.insert_and_advance(cells, cell, dirty) {
                         break false;
