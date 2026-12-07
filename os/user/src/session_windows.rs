@@ -1014,6 +1014,7 @@ impl SessionWindows {
             2 | 3 if self.pm_exists(hwnd) => (hwnd, None, relation == 3),
             4 => return Some(self.pm_window(hwnd)?.owner).filter(|&owner| owner != 0),
             5 => return Some(self.pm_window(hwnd)?.parent),
+            6 | 7 => return self.query_pm_main_window(hwnd, relation == 7),
             8 => {
                 let window = self.pm_window(hwnd)?;
                 let mut owner = window.owner;
@@ -1034,6 +1035,48 @@ impl SessionWindows {
                 .min_by_key(|window| window.pm_z_order())
         }?;
         Some(window.id | PM_HWND)
+    }
+
+    fn query_pm_main_window(&self, hwnd: u32, previous: bool) -> Option<u32> {
+        let root = matches!(hwnd, 1 | 2);
+        let parent = if root { hwnd } else { self.pm_window(hwnd)?.parent };
+        if root && previous { return None; }
+
+        let mut siblings = [(0, 0); MAX_WINDOWS];
+        let mut len = 0;
+        for (window, _) in self.pm_ordered_children(parent) {
+            siblings[len] = (window, self.query_pm_window(window, 8).unwrap_or(0));
+            len += 1;
+        }
+        let siblings = &siblings[..len];
+        let mut stack = [(0, 0); MAX_WINDOWS + 1];
+        let mut depth = 0;
+        let mut found = root;
+        let (mut first, mut last) = (None, None);
+        while let Some((owner, next)) = stack.get_mut(depth) {
+            let Some(index) = (*next..len).find(|&index| siblings[index].1 == *owner) else {
+                if depth == 0 { break; }
+                depth -= 1;
+                continue;
+            };
+            *next = index + 1;
+            let window = siblings[index].0;
+            if window == hwnd {
+                found = true;
+                if previous && last.is_some() { return last; }
+            } else if self.pm_class_name(window) == Some(b"#1") &&
+                self.pm_visible(window) && self.pm_enabled(window)
+            {
+                if found && !previous { return Some(window); }
+                first.get_or_insert(window);
+                last = Some(window);
+            }
+            // Each window has one normalized owner. Traversal from owner zero visits
+            // each reachable window once, leaving disconnected ownership cycles out.
+            depth += 1;
+            stack[depth] = (window, 0);
+        }
+        found.then_some(if previous { last } else { first }).flatten()
     }
 
     pub(crate) fn pm_lock_count(&self, hwnd: u32) -> u32 {
@@ -3595,6 +3638,37 @@ mod tests {
         assert_eq!(windows.query_pm_window(owned, 4), None);
         windows.release_pm(owned);
         assert_eq!(windows.pm_class_name(owned), None);
+    }
+
+    #[test]
+    fn pm_main_window_order_walks_normalized_owners_and_wraps() {
+        let mut windows = SessionWindows::new();
+        let mut frame = |owner| {
+            let hwnd = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+                parent: 1, owner, class: b"#1", ..PmWindowSpec::default()
+            }).unwrap();
+            windows.position_pm(hwnd, [0, 0, 40, 30], true, true, 3).unwrap();
+            hwnd
+        };
+        let first = frame(0);
+        let second = frame(0);
+        let child = frame(second);
+        let third = frame(0);
+        assert_eq!(windows.query_pm_window(1, 6), Some(third));
+        assert_eq!(windows.query_pm_window(1, 7), None);
+        assert_eq!(windows.query_pm_window(third, 6), Some(second));
+        assert_eq!(windows.query_pm_window(second, 6), Some(child));
+        assert_eq!(windows.query_pm_window(child, 6), Some(first));
+        assert_eq!(windows.query_pm_window(first, 6), Some(third));
+        assert_eq!(windows.query_pm_window(third, 7), Some(first));
+        assert_eq!(windows.query_pm_window(child, 7), Some(second));
+        windows.position_pm(second, [0, 0, 40, 30], false, false, 0).unwrap();
+        assert_eq!(windows.query_pm_window(third, 6), Some(child));
+        windows.set_pm_enabled(child, false).unwrap();
+        assert_eq!(windows.query_pm_window(third, 6), Some(first));
+        windows.set_pm_owner(10, child, child).unwrap();
+        assert_eq!(windows.query_pm_window(child, 6), None);
+        assert_eq!(windows.query_pm_window(third, 6), Some(first));
     }
 
     #[test]

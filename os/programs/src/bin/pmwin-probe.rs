@@ -3990,6 +3990,7 @@ fn check_standard_window(
     check_frame_state_changes(entry, thread, hab, frame)?;
     check_standard_frame_resources(entry, thread)?;
     check_default_window_messages(entry, thread, frame)?;
+    check_main_window_order(entry, thread)?;
     check_saved_frame_positions(entry, thread, hab)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
     check_titlebar(entry, api, thread, hab, frame, title)?;
@@ -5742,6 +5743,54 @@ fn check_standard_frame_resources(
     let closed = close(fd).map_err(|_| line!());
     let removed = unlink(path).map_err(|_| line!());
     result.and(closed).and(removed)
+}
+
+#[inline(never)]
+fn check_main_window_order(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{CreateStdWindow, QW_NEXTTOP, QW_PREVTOP, SWP_SHOW};
+
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let set_pos: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let spec = CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 0, client: core::ptr::null_mut(),
+    };
+    let mut frames = [0; 3];
+    for frame in &mut frames {
+        *frame = unsafe { create(thread, &spec) };
+        let pos = WindowPos {
+            flags: SWP_SHOW | SWP_ZORDER | SWP_MOVE | SWP_SIZE, x: 10, y: 10,
+            width: 80, height: 50, behind: HWND_TOP, window: *frame, ..WindowPos::default()
+        };
+        if *frame == 0 || set_pos(thread, &pos) != 1 { return Err(line!()); }
+    }
+    let [first, second, third] = frames;
+    if query(thread, HWND_DESKTOP, QW_NEXTTOP, 0) != third { return Err(line!()); }
+    if query(thread, third, QW_NEXTTOP, 1) != second || count(thread, second) != 1 { return Err(line!()); }
+    if lock(thread, second, 0) != second || count(thread, second) != 0 { return Err(line!()); }
+    if query(thread, second, QW_NEXTTOP, 0) != first
+        || query(thread, first, QW_PREVTOP, 0) != second
+        || query(thread, second, QW_PREVTOP, 0) != third
+    { return Err(line!()); }
+    if show(thread, second, 0) != 1 || query(thread, third, QW_NEXTTOP, 0) != first { return Err(line!()); }
+    if show(thread, second, 1) != 1 || enable(thread, second, 0) != 1
+        || query(thread, third, QW_NEXTTOP, 0) != first
+    { return Err(line!()); }
+    for frame in frames {
+        if destroy(thread, frame) != 1 { return Err(line!()); }
+    }
+    Ok(())
 }
 
 #[inline(never)]

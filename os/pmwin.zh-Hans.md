@@ -70,7 +70,7 @@ WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包
 
 WinLockWindow 为 HWND 维护每进程的锁计数。WinQueryWindowLockCount 返回总计数。同一进程的另一个线程可以释放锁，进程终止会释放其锁。WinDestroyWindow 发送 WM_DESTROY，然后通过 POSIX poll 等待，直到图形服务能够删除该子树。在等待期间，对该子树的新锁会被拒绝。
 
-WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一队列的属主。WinSetOwner 更改或清除此关联。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。用于 ALT+ESC 的主窗口遍历仍未确定。
+WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一队列的属主。WinSetOwner 更改或清除此关联。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。QW_NEXTTOP 和 QW_PREVTOP 按 ALT+ESC 的枚举顺序循环查找可见且已启用的框架窗口。遍历按 Z 序访问同级窗口，并在归一化的属主之后立即访问其拥有的框架。从 HWND_DESKTOP 开始时，QW_NEXTTOP 返回第一个框架，QW_PREVTOP 返回 NULL。
 
 WinSetParent 将窗口移到新父窗口的子窗口 Z 序顶部，并保留其局部坐标和属主。将父窗口设为当前父窗口时，Z 序保持不变。图形服务维护跨队列的窗口层级。应用程序销毁子树时，服务会将 WM_DESTROY 发送给各后代窗口的窗口过程。
 
