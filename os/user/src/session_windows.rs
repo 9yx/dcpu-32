@@ -187,6 +187,13 @@ pub enum PmFramePlacement {
     Restore,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmResizeCopy {
+    pub source: [i32; 2],
+    pub target: [i32; 2],
+    pub size: [i32; 2],
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PmPlacementAccess {
     Queue,
@@ -202,6 +209,7 @@ pub(crate) struct PmPlacement {
     pub redraw: bool,
     pub behind: u32,
     pub frame: PmFramePlacement,
+    pub copy: Option<PmResizeCopy>,
 }
 
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
@@ -1701,6 +1709,14 @@ impl SessionWindows {
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
         screen: [i32; 2], icon: [i32; 2], access: PmPlacementAccess,
     ) -> Result<(), u32> {
+        self.position_pm_batch_preserving_pixels(queue, batch, screen, icon, access, |_, _, _, _, _| None)
+    }
+
+    pub(crate) fn position_pm_batch_preserving_pixels(
+        &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
+        screen: [i32; 2], icon: [i32; 2], access: PmPlacementAccess,
+        mut copy_pixels: impl FnMut(u32, i32, [i32; 2], PmResizeCopy, &[[i32; 4]]) -> Option<PmDamage>,
+    ) -> Result<(), u32> {
         let first = batch.clone().next().ok_or(EINVAL)??;
         let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
         let mut seen = [None; MAX_WINDOWS];
@@ -1751,10 +1767,18 @@ impl SessionWindows {
             }
         }
         for placement in batch {
-            let PmPlacement { window, bounds, visible, redraw, behind, frame } = placement?;
+            let PmPlacement { window, bounds, visible, redraw, behind, frame, copy } = placement?;
             let slot = self.pm_slot(window).ok_or(ENOENT)?;
             let bounds = planned_icons[slot].unwrap_or(bounds);
+            let old = self.pm_window(window).ok_or(ENOENT)?;
+            let [_, _, width, height] = bounds;
+            let preserve = old.visible && visible && redraw && !self.pm_output_locked(window)
+                && matches!(frame, PmFramePlacement::Unchanged) && old.bounds[2..] != bounds[2..];
+            let damage = copy.filter(|_| preserve).and_then(|copy| {
+                copy_pixels(window, old.bounds[3], [width, height], copy, self.pm_damage[slot].rectangles())
+            });
             self.position_pm(window, bounds, visible, redraw, behind)?;
+            if let Some(damage) = damage { self.pm_damage[slot] = damage; }
             self.apply_pm_frame_placement(window, frame)?;
             if let Some(position) = planned_icons[slot] { self.store_pm_icon_position(slot, position)?; }
             if visible && redraw && !matches!(frame, PmFramePlacement::Unchanged) && bounds[2] > 0 && bounds[3] > 0 {

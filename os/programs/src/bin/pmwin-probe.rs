@@ -8916,6 +8916,98 @@ fn check_raster_paint(
     resize.width = 20;
     resize.height = 20;
     if set_pos(thread, &resize) != 1 { return Err(line!()); }
+    check_resize_valid_pixels(entry, thread)
+}
+
+#[inline(never)]
+fn check_resize_valid_pixels(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Point, Rect, Rgb};
+    use dcpu32_win_user::pmwin::{WM_CALCVALIDRECTS, WVR_ALIGNLEFT, WVR_ALIGNTOP, WVR_REDRAW};
+    static RESIZE_MODE: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn resize_probe(_: &mut Thread<'_>, _: u32, id: u32, first: usize, second: usize) -> usize {
+        if id != WM_CALCVALIDRECTS { return 0; }
+        match RESIZE_MODE.load(Relaxed) {
+            0 => (WVR_ALIGNLEFT | WVR_ALIGNTOP) as usize,
+            1 => {
+                let source = unsafe { &mut *(first as *mut RectL) };
+                let target = unsafe { &mut *(second as *mut RectL) };
+                *source = RectL::new(source.left + 2, source.bottom + 6, source.left + 3, source.bottom + 7);
+                *target = RectL::new(target.left + 12, target.bottom + 9, target.left + 13, target.bottom + 10);
+                0
+            }
+            _ => WVR_REDRAW as usize,
+        }
+    }
+
+    let register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(3, b"WINREGISTERCLASS")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let class = c"ResizePixelProbe".as_ptr().cast();
+    if unsafe { register(thread, thread.anchor(), class, Some(resize_probe), 0, 0) } != 1 { return Err(line!()); }
+    let spec = CreateWindow {
+        parent: HWND_DESKTOP, class, text: core::ptr::null(), style: 0x8000_0000, x: 250, y: 20,
+        width: 10, height: 10, owner: 0, behind: dcpu32_win_user::pmwin::HWND_TOP, id: 0,
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    };
+    let hwnd = unsafe { create(thread, &spec) };
+    if hwnd == 0 { return Err(line!()); }
+    let mut slot = cached_ps_storage();
+    {
+        let mut paint = Paint::cached(&mut slot);
+        if begin(thread, hwnd, &mut paint, None) != 1 { return Err(line!()); }
+        let ps = paint.presentation_space();
+        ps.fill_device_rectangle(Rect::new(0, 0, 10, 10), -1).map_err(|_| line!())?;
+        ps.fill_device_rectangle(Rect::new(2, 2, 3, 3), -2).map_err(|_| line!())?;
+        if end(thread, &mut paint) != 1 { return Err(line!()); }
+    }
+    let resize = WindowPos { flags: SWP_SIZE, window: hwnd, width: 17, height: 14, ..WindowPos::default() };
+    RESIZE_MODE.store(0, Relaxed);
+    if invalidate(thread, hwnd, Some(&RectL::new(4, 4, 5, 5)), 0) != 1 || set(thread, &resize) != 1 {
+        return Err(line!());
+    }
+    let hps = get(hwnd, 0, 0, Some(&mut slot));
+    if hps.is_null() || slot.presentation().ok_or(line!())?.pel_at(Point::new(2, 6)) != Ok(Rgb::WHITE)
+        || release(hps, Some(&mut slot)) != 1
+    { return Err(line!()); }
+    {
+        let mut paint = Paint::cached(&mut slot);
+        if begin(thread, hwnd, &mut paint, None) != 1
+            || paint.presentation_space().point_visible(Point::new(2, 6)) != Ok(false)
+            || paint.presentation_space().point_visible(Point::new(4, 8)) != Ok(true)
+            || paint.presentation_space().point_visible(Point::new(16, 8)) != Ok(true)
+            || end(thread, &mut paint) != 1
+        { return Err(line!()); }
+    }
+    RESIZE_MODE.store(1, Relaxed);
+    if set(thread, &WindowPos { width: 20, height: 17, ..resize }) != 1 { return Err(line!()); }
+    let hps = get(hwnd, 0, 0, Some(&mut slot));
+    if hps.is_null() || slot.presentation().ok_or(line!())?.pel_at(Point::new(12, 9)) != Ok(Rgb::WHITE)
+        || release(hps, Some(&mut slot)) != 1
+    { return Err(line!()); }
+    RESIZE_MODE.store(2, Relaxed);
+    let mut bounds = RectL::default();
+    if set(thread, &WindowPos { width: 22, height: 18, ..resize }) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != RectL::new(0, 0, 22, 18)
+        || destroy(thread, hwnd) != 1
+    { return Err(line!()); }
     Ok(())
 }
 

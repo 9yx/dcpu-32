@@ -411,6 +411,12 @@ impl<'a> SessionCalls<'a> {
         self.pm_payload(queue, token, message)
     }
 
+    pub(crate) fn pm_payload_argument(&self, queue: u32, token: u32, message: u32) -> Result<u32, u32> {
+        let slot = self.pm_delivered_slot(queue, token, message)?;
+        let call = self.senders[slot].as_ref().unwrap().invocation.unwrap();
+        Ok(call.message.header.wparam)
+    }
+
     pub(crate) fn pm_payload<const N: usize>(&self, queue: u32, token: u32, message: u32) -> Result<[u8; N], u32> {
         let slot = self.pm_delivered_slot(queue, token, message)?;
         let call = self.senders[slot].as_ref().unwrap().invocation.unwrap();

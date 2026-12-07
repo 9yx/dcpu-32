@@ -94,9 +94,11 @@ pub const POSITION_WINDOW_BATCH: u32 = 77;
 pub const BEGIN_POSITION_BATCH: u32 = 78;
 pub const POSITION_BATCH_CHUNK: [u8; 8] = select(0, 0, 79);
 pub const CANCEL_POSITION_BATCH: [u8; 8] = select(0, 0, 80);
-pub use crate::session_windows::PmFramePlacement;
+pub use crate::session_windows::{PmFramePlacement, PmResizeCopy};
 pub const LEGACY_POSITION_FIELDS_BYTES: usize = 28;
 pub const POSITION_FIELDS_BYTES: usize = 36;
+pub const RESIZE_POSITION_FIELDS_BYTES: usize = POSITION_FIELDS_BYTES + 24;
+pub const RESIZE_POSITION_BATCH: u16 = 0x8000;
 pub const POSITION_RECORDS_PER_WRITE: usize = (dcpu32_os_abi::IO_BUFFER_MAX - 24 - 8) / POSITION_FIELDS_BYTES;
 pub const POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, POSITION_WINDOW_BATCH);
 pub const SET_WINDOW_PARENT: u32 = 81;
@@ -164,6 +166,7 @@ pub const APPLY_WINDOW_POSITION: u32 = 137;
 pub const QUERY_FRAME_ACTIVATION_BEHIND: u32 = 138;
 pub const PREPARE_WINDOW_POSITION: u32 = 139;
 pub const COLLECT_WINDOW_POSITIONS: u32 = 140;
+pub const REPLY_WINDOW_POSITION_PAIR: u32 = 141;
 pub const ACTIVATION_NO_RAISE: u16 = 0x0040;
 pub const ACTIVATION_REPLACE: u16 = 1;
 pub const POINT_HIT_HEADER: usize = 20;
@@ -187,6 +190,7 @@ pub const WINDOW_POS_BYTES: usize = 9 * 4;
 pub const WINDOW_POS_PAIR_BYTES: usize = 2 * WINDOW_POS_BYTES;
 pub const WINDOW_POS_REQUEST_BYTES: usize = 20 + WINDOW_POS_PAIR_BYTES;
 pub const WINDOW_POS_REPLY_BYTES: usize = 12 + WINDOW_POS_BYTES;
+pub const WINDOW_POS_PAIR_REPLY_BYTES: usize = 12 + WINDOW_POS_PAIR_BYTES;
 pub const OWNED_POSITION_BATCH_VERSION: u16 = 2;
 pub const PROCESS_POSITION_BATCH_VERSION: u16 = 3;
 pub const CREATE_CURSOR_BYTES: usize = 48;
@@ -396,6 +400,23 @@ pub fn start_timer(window: u32, id: u16, milliseconds: u32) -> [u8; 16] {
     out[..12].copy_from_slice(&window_request(id, 0, START_TIMER, window));
     out[12..].copy_from_slice(&milliseconds.to_le_bytes());
     out
+}
+
+impl PmResizeCopy {
+    pub fn fields(self) -> [u8; 24] {
+        let [sx, sy] = self.source;
+        let [tx, ty] = self.target;
+        let [width, height] = self.size;
+        [sx, sy, tx, ty, width, height].map(i32::to_le_bytes).as_flattened().try_into().unwrap()
+    }
+
+    pub fn decode(bytes: &[u8; 24]) -> Result<Option<Self>, u32> {
+        let [sx, sy, tx, ty, width, height] = bytes.as_chunks::<4>().0 else { unreachable!() };
+        let [sx, sy, tx, ty, width, height] = [*sx, *sy, *tx, *ty, *width, *height].map(i32::from_le_bytes);
+        if width == 0 && height == 0 { return Ok(None); }
+        if width <= 0 || height <= 0 { return Err(EINVAL); }
+        Ok(Some(Self { source: [sx, sy], target: [tx, ty], size: [width, height] }))
+    }
 }
 
 pub fn position_fields(
@@ -720,19 +741,23 @@ pub(super) struct RegionUpload {
 
 pub(super) struct PositionUpload {
     pub version: u16,
-    pub records: RecordUpload<POSITION_FIELDS_BYTES>,
+    pub records: RecordUpload<RESIZE_POSITION_FIELDS_BYTES>,
 }
 
 impl PositionUpload {
+    pub fn scope(&self) -> u16 {
+        self.version & !RESIZE_POSITION_BATCH
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<bool, u32> {
-        if self.version != 0 { return self.records.append(bytes); }
-        let (records, tail) = bytes.as_chunks::<LEGACY_POSITION_FIELDS_BYTES>();
-        if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
+        if self.version & RESIZE_POSITION_BATCH != 0 { return self.records.append(bytes); }
+        let length = if self.version == 0 { LEGACY_POSITION_FIELDS_BYTES } else { POSITION_FIELDS_BYTES };
+        if bytes.is_empty() || bytes.len() % length != 0 { return Err(EINVAL); }
         let mut complete = false;
-        for record in records {
-            if u32::from_le_bytes(record[..4].try_into().unwrap()) > 3 { return Err(EINVAL); }
-            let mut extended = [0; POSITION_FIELDS_BYTES];
-            extended[..LEGACY_POSITION_FIELDS_BYTES].copy_from_slice(record);
+        for record in bytes.chunks_exact(length) {
+            if self.version == 0 && u32::from_le_bytes(record[..4].try_into().unwrap()) > 3 { return Err(EINVAL); }
+            let mut extended = [0; RESIZE_POSITION_FIELDS_BYTES];
+            extended[..length].copy_from_slice(record);
             complete = self.records.append(&extended)?;
         }
         Ok(complete)
@@ -976,7 +1001,7 @@ impl Queues {
         if count == 0 { return Err(EINVAL); }
         let index = self.index(handle)?;
         self.position_uploads[index] = None;
-        let storage = allocate(usize::from(count) * POSITION_FIELDS_BYTES)?;
+        let storage = allocate(usize::from(count) * RESIZE_POSITION_FIELDS_BYTES)?;
         self.position_uploads[index] = Some(PositionUpload { version, records: RecordUpload { storage, received: 0 } });
         Ok(())
     }

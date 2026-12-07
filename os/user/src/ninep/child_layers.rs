@@ -492,6 +492,71 @@ impl ChildLayers {
         removed
     }
 
+    /// Preserve clean pixels when the window changes size or backing stride.
+    pub(super) fn resize_pm_surface(
+        &mut self, window: u32, old_height: i32, [width, height]: [i32; 2],
+        plan: super::pm_queue::PmResizeCopy, dirty: &[[i32; 4]],
+    ) -> Option<crate::session_windows::PmDamage> {
+        use crate::session_windows::PmDamage;
+        use dcpu32_gdi::{Rect, Region};
+
+        if !(1..=HGC_WIDTH as i32).contains(&width) || !(1..=HGC_HEIGHT as i32).contains(&height) { return None; }
+        let slot = self.surfaces[..self.surface_end].iter().position(|entry| {
+            entry.is_some_and(|surface| surface.window == window && surface.pm)
+        })?;
+        let old = self.surfaces[slot]?;
+        let [left, top, right, bottom] = old.bounds;
+        let old_bottom = old_height.saturating_sub(bottom);
+        let old_top = old_height.saturating_sub(top);
+        let [sx, sy] = plan.source.map(i64::from);
+        let [tx, ty] = plan.target.map(i64::from);
+        let [copy_width, copy_height] = plan.size.map(i64::from);
+        let dx = tx - sx;
+        let dy = ty - sy;
+        let client = Rect::new(0, 0, width, height);
+        let bound = |value: i64, maximum: i32| value.clamp(0, i64::from(maximum)) as i32;
+        let destination = Rect::new(
+            bound(tx.max(i64::from(left) + dx), width),
+            bound(ty.max(i64::from(old_bottom) + dy), height),
+            bound((tx + copy_width).min(i64::from(right) + dx), width),
+            bound((ty + copy_height).min(i64::from(old_top) + dy), height),
+        );
+        if destination.is_empty() { return None; }
+        let mut copied = Region::rectangle(destination);
+        for &[left, bottom, right, top] in dirty {
+            let translated = Rect::new(
+                bound(i64::from(left) + dx, width), bound(i64::from(bottom) + dy, height),
+                bound(i64::from(right) + dx, width), bound(i64::from(top) + dy, height),
+            );
+            copied.exclude_rect(translated).ok()?;
+        }
+        let mut exposed = Region::rectangle(client);
+        for &rect in copied.rectangles() { exposed.exclude_rect(rect).ok()?; }
+        let damage = PmDamage::from_rectangles(exposed.rectangles().iter().map(|rect| {
+            [rect.left, rect.top, rect.right, rect.bottom]
+        })).ok()?;
+        let canvas = Surface { bounds: [0, 0, width, height], ..old };
+        let fresh = &mut self.pm_scratch[..canvas.len()];
+        fresh.fill(0);
+        let pixels = &mut self.pixels[slot];
+        for rect in copied.rectangles() {
+            for y in rect.top..rect.bottom {
+                let old_row = (i64::from(old_height) - 1 - (i64::from(y) - dy) - i64::from(top)) as usize;
+                let new_row = (height - 1 - y) as usize;
+                let source = &pixels[old_row * old.stride()..];
+                let target = &mut fresh[new_row * canvas.stride()..];
+                for x in rect.left..rect.right {
+                    let source_x = (i64::from(x) - dx - i64::from(left)) as usize;
+                    write_bit(target, x as usize, bit_is_set(source, source_x));
+                }
+            }
+        }
+        Self::resize_pixels(pixels, canvas.len()).ok()?;
+        pixels.copy_from_slice(fresh);
+        self.install_surface(slot, canvas);
+        Some(damage)
+    }
+
     pub(super) fn pm_scroll_backing(&self, window: u32, height: i32) -> dcpu32_gdi::Rect {
         let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
         let Some(surface) = self.surfaces[..self.surface_end].iter().flatten().find(|surface| surface.window == window && surface.pm)

@@ -19,6 +19,7 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
 mod position_call;
+mod resize;
 
 pub(super) use frame::owner::transport::receive as receive_window_positions;
 pub(super) mod pointer;
@@ -1645,6 +1646,7 @@ struct PreparedPosition {
     redraw: bool,
     frame: wire::PmFramePlacement,
     scope: PositionScope,
+    copy: Option<wire::PmResizeCopy>,
 }
 
 impl PreparedPosition {
@@ -1755,21 +1757,35 @@ fn prepare_position(
         position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
         changed |= visibility;
     }
-    if changed & SWP_SIZE != 0 && style & CS_SIZEREDRAW == 0 {
+    let copy = if changed & SWP_SIZE != 0 && style & CS_SIZEREDRAW == 0 {
         let rect = |pos: WindowPos| RectL::new(pos.x, pos.y,
             pos.x.saturating_add(pos.width), pos.y.saturating_add(pos.height));
-        let mut old = rect(previous);
-        let mut new = rect(position);
-        if proc.is_some() {
+        let [before, after] = [previous, position].map(rect);
+        let mut old = before;
+        let mut new = after;
+        let flags = if proc.is_some() {
             call_local_window(thread, hwnd, WM_CALCVALIDRECTS,
-                &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
+                core::ptr::from_mut(&mut old) as usize, core::ptr::from_mut(&mut new) as usize) as u32
         } else {
-            let mut rects = [old, new].map(frame::owner::transport::from_rect);
-            frame::owner::transport::call(thread, scope.root(), hwnd, WM_CALCVALIDRECTS, &mut rects)?;
+            use frame::owner::transport;
+            let mut rects = [old, new].map(transport::from_rect);
+            let flags = transport::call(thread, scope.root(), hwnd, WM_CALCVALIDRECTS, &mut rects)?;
+            [old, new] = rects.map(transport::to_rect);
+            flags
+        };
+        if previous.flags & position.flags & SWP_SHOW != 0 && change.flags & SWP_NOREDRAW == 0
+            && matches!(frame, wire::PmFramePlacement::Unchanged)
+        {
+            resize::valid_pixels(before, after, [old, new], flags)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     Some(PreparedPosition {
-        position, previous, changed: changed | activation, style, redraw: change.flags & SWP_NOREDRAW == 0, frame, scope,
+        position, previous, changed: changed | activation, style, redraw: change.flags & SWP_NOREDRAW == 0,
+        frame, scope, copy,
     })
 }
 
@@ -1793,7 +1809,8 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
     }
     if current_window_position(thread, request.window) != Some(previous) { return 0; }
     let committed = match change.frame {
-        wire::PmFramePlacement::Unchanged => commit_position(thread, change.position, change.redraw, change.behind()),
+        wire::PmFramePlacement::Unchanged if change.copy.is_none() =>
+            commit_position(thread, change.position, change.redraw, change.behind()),
         _ => write_final_positions(thread, queue, core::slice::from_ref(&change)) && change.sync_committed(thread),
     };
     if !committed { return 0; }
@@ -1965,7 +1982,9 @@ pub(super) unsafe extern "C" fn save_window_pos(
 }
 
 fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[PreparedPosition]) -> bool {
-    let version = changes.iter().map(|change| change.scope.version()).max().unwrap_or(1);
+    let mut version = changes.iter().map(|change| change.scope.version()).max().unwrap_or(1);
+    let copies = changes.iter().any(|change| change.copy.is_some());
+    if copies { version |= wire::RESIZE_POSITION_BATCH; }
     let streaming = version > 1 || changes.len() > wire::POSITION_RECORDS_PER_WRITE;
     if streaming && write_record(queue.1, &wire::window_request(
         changes.len() as u16, version, wire::BEGIN_POSITION_BATCH, 0,
@@ -1974,8 +1993,10 @@ fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[Prep
     }
     let header = if streaming { wire::POSITION_BATCH_CHUNK } else { wire::FRAME_POSITION_BATCH_HEADER };
     let mut request = [0; wire::POSITION_BATCH_HEADER.len() + wire::POSITION_RECORDS_PER_WRITE * wire::POSITION_FIELDS_BYTES];
+    let record_size = if copies { wire::RESIZE_POSITION_FIELDS_BYTES } else { wire::POSITION_FIELDS_BYTES };
+    let chunk_size = (request.len() - header.len()) / record_size;
     request[..header.len()].copy_from_slice(&header);
-    for chunk in changes.chunks(wire::POSITION_RECORDS_PER_WRITE) {
+    for chunk in changes.chunks(chunk_size) {
         let mut length = header.len();
         for change in chunk {
             let position = change.position;
@@ -1985,6 +2006,11 @@ fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[Prep
             );
             request[length..length + fields.len()].copy_from_slice(&fields);
             length += fields.len();
+            if copies {
+                let copy = change.copy.unwrap_or_default().fields();
+                request[length..length + copy.len()].copy_from_slice(&copy);
+                length += copy.len();
+            }
         }
         if write_visibility_change(thread, queue, &request[..length]).is_err() {
             if streaming { let _ = write_record(queue.1, &wire::CANCEL_POSITION_BATCH); }
@@ -2193,10 +2219,10 @@ pub(super) extern "C" fn def_window_proc(
     thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize,
 ) -> usize {
     use dcpu32_win_user::pmwin::{WindowParams, WM_CLOSE, WM_QUERYWINDOWPARAMS, WM_QUIT,
-        WM_SYSCOMMAND, WM_TRANSLATEACCEL, WVR_ALIGNBOTTOM, WVR_ALIGNLEFT};
+        WM_SYSCOMMAND, WM_TRANSLATEACCEL, WVR_ALIGNTOP, WVR_ALIGNLEFT};
     match id {
         WM_CALCVALIDRECTS if thread.window_proc(hwnd).is_some() || is_window(thread, 0, hwnd) != 0 => {
-            return (WVR_ALIGNLEFT | WVR_ALIGNBOTTOM) as usize;
+            return (WVR_ALIGNLEFT | WVR_ALIGNTOP) as usize;
         }
         WM_QUERYWINDOWPARAMS if first != 0 && (thread.window_proc(hwnd).is_some() || is_window(thread, 0, hwnd) != 0) => {
             let parameters = unsafe { &mut *(first as *mut WindowParams) };
