@@ -764,6 +764,16 @@ impl SessionWindows {
         Some(self.pm_window(hwnd)?.queue)
     }
 
+    pub(crate) fn rebind_pm_window(&mut self, process: u32, hwnd: u32, queue: u32) -> Result<(), u32> {
+        let (window, _) = self.pm_entry(hwnd).ok_or(ENOENT)?;
+        if window.process != process { return Err(EPERM); }
+        self.pm_window_mut(hwnd).unwrap().queue = queue;
+        if let Some(Capture::Pm { queue: current, window, .. }) = &mut self.capture {
+            if *window == hwnd { *current = queue; }
+        }
+        Ok(())
+    }
+
     pub(crate) fn pm_exists(&self, hwnd: u32) -> bool {
         matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
     }

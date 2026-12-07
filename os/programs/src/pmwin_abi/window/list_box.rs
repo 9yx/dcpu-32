@@ -186,8 +186,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(thread: &Thread<'_>, hwnd: u32, list: &State) -> Self {
-        let (width, height) = thread.window_position(hwnd).map_or((0, 0), |pos| (pos.width, pos.height));
+    fn new((width, height): (i32, i32), list: &State) -> Self {
         let client_width = (width - 2).max(0);
         let client_height = (height - 2).max(0);
         let cell = crate::gpi_window_dc::system_font_cell();
@@ -209,6 +208,10 @@ impl Layout {
     }
 
     fn horizontal_max(&self) -> usize { self.longest.saturating_sub(self.columns) }
+}
+
+fn dimensions(thread: &Thread<'_>, hwnd: u32) -> (i32, i32) {
+    thread.window_position(hwnd).map_or((0, 0), |pos| (pos.width, pos.height))
 }
 
 // Each bar is a regular PM child whose messages use the queue's scalar scroll protocol.
@@ -244,8 +247,9 @@ fn sync_bar(
 }
 
 fn refresh(thread: &mut Thread<'_>, hwnd: u32) {
+    let size = dimensions(thread, hwnd);
     let Some((layout, top, left, count, vertical, horizontal)) = with_list(hwnd, |list| {
-        let layout = Layout::new(thread, hwnd, list);
+        let layout = Layout::new(size, list);
         list.left = list.left.min(layout.horizontal_max());
         (layout, list.top, list.left, list.items.len(), list.vertical, list.horizontal)
     }) else { return; };
@@ -266,8 +270,9 @@ fn refresh(thread: &mut Thread<'_>, hwnd: u32) {
 fn scroll(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let vertical = message == WM_VSCROLL;
     if first as u16 != if vertical { VERTICAL } else { HORIZONTAL } { return 0; }
+    let size = dimensions(thread, hwnd);
     let changed = with_list(hwnd, |list| {
-        let layout = Layout::new(thread, hwnd, list);
+        let layout = Layout::new(size, list);
         let (offset, page, max) = if vertical {
             let last = list.items.len().saturating_sub(layout.rows.max(1)).max(list.top);
             (&mut list.top, layout.rows, last)
@@ -292,9 +297,10 @@ fn scroll(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second
 }
 
 fn choose(thread: &mut Thread<'_>, hwnd: u32, pointer: Option<usize>, key: u16, character: Option<u8>) {
+    let size = dimensions(thread, hwnd);
     let selected = with_list(hwnd, |list| {
         let last = list.items.len().checked_sub(1)?;
-        let layout = Layout::new(thread, hwnd, list);
+        let layout = Layout::new(size, list);
         let index = if let Some(point) = pointer {
             let x = i32::from(point as i16);
             let y = i32::from((point >> 16) as i16);
@@ -355,6 +361,7 @@ fn items_message(
     } else {
         0
     };
+    let size = if matches!(message, LM_SELECTITEM | LM_SETTOPINDEX) { dimensions(thread, hwnd) } else { (0, 0) };
     let mut selection_changed = false;
     let (answer, redraw) = with_list(hwnd, |list| {
         let count = list.items.len();
@@ -421,13 +428,13 @@ fn items_message(
                 selection_changed = list.select(index, selected);
                 if selected {
                     list.cursor = index;
-                    list.visible_cursor(Layout::new(thread, hwnd, list).rows);
+                    list.visible_cursor(Layout::new(size, list).rows);
                 }
                 (1, true)
             }
             LM_QUERYTOPINDEX => (if count == 0 { result(LIT_NONE) } else { list.top }, false),
             LM_SETTOPINDEX if index <= count => {
-                let rows = Layout::new(thread, hwnd, list).rows.max(1);
+                let rows = Layout::new(size, list).rows.max(1);
                 list.top = index.min(count.saturating_sub(rows).max(list.top));
                 (1, true)
             }
@@ -445,8 +452,9 @@ fn items_message(
 
 #[inline(never)]
 fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
+    let size = dimensions(thread, hwnd);
     let Some((layout, height, left, top, owner_draw, count)) = with_list(hwnd, |list| {
-        (Layout::new(thread, hwnd, list), list.item_height, list.left, list.top,
+        (Layout::new(size, list), list.item_height, list.left, list.top,
             list.style & LS_OWNERDRAW != 0, list.items.len())
     }) else { return 0; };
     let owner = if owner_draw { query_window(thread, hwnd, QW_OWNER, 0) } else { 0 };

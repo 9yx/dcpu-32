@@ -1016,6 +1016,7 @@ type CreateHwnd = unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32;
 type PostWindow = extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32;
 type GetMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32;
 type PeekMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16, u32) -> u32;
+type DispatchPmMessage = extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize;
 type SendHookEntry = extern "C" fn(
     &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::SendMessageHook>, u32,
 ) -> u32;
@@ -1127,6 +1128,147 @@ impl SendTest {
             text: c"Send test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent: HWND_OBJECT,
         }) }
     }
+}
+
+static TRANSFER_DESTROYED_BY: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn transferred_window(
+    _: &mut Thread<'_>, _: u32, id: u32, first: usize, _: usize,
+) -> usize {
+    let tid = dcpu32_user::pthread::thread_self();
+    match id {
+        WM_DESTROY => { TRANSFER_DESTROYED_BY.store(tid, Relaxed); 0 }
+        0x1700 | 0x1701 => tid as usize + first,
+        _ => 0,
+    }
+}
+
+struct QueueTransferProbe {
+    test: SendTest,
+    commands: i32,
+    reports: i32,
+    dispatch: DispatchPmMessage,
+    set_pos: SetWindowPos,
+    destroy_window: DestroyWindow,
+    destroy: DestroyQueue,
+}
+
+unsafe extern "C" fn queue_transfer_receiver(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let probe = unsafe { Box::from_raw(argument.cast::<QueueTransferProbe>()) };
+    let result = (|| {
+        let mut storage = [];
+        let mut thread = Thread::new(&mut storage);
+        let hab = (probe.test.initialize)(&mut thread, 0);
+        let queue = (probe.test.create_queue)(&mut thread, hab, 3);
+        write_all(probe.reports, &queue.to_le_bytes()).map_err(|_| line!())?;
+        if queue == 0 { return Err(line!()); }
+        let mut request = [0; 8];
+        if dcpu32_user::read(probe.commands, &mut request) != Ok(8) { return Err(line!()); }
+        let [hwnd, explicit] = request.as_chunks::<4>().0 else { unreachable!() };
+        let (hwnd, explicit) = (u32::from_le_bytes(*hwnd), u32::from_le_bytes(*explicit));
+        let mut message = Message::default();
+        let peek = probe.test.peek;
+        if peek(&mut thread, hab, Some(&mut message), hwnd, 0x1700, 0x1700, PM_REMOVE) != 0
+            || peek(&mut thread, hab, Some(&mut message), hwnd, WM_TIMER as u16, WM_TIMER as u16, PM_REMOVE) != 0
+        { return Err(line!()); }
+        let tid = dcpu32_user::pthread::thread_self();
+        if peek(&mut thread, hab, Some(&mut message), hwnd, 0x1701, 0x1701, PM_REMOVE) != 1
+            || message.window != hwnd || (probe.dispatch)(&mut thread, hab, Some(&message)) != tid as usize + 20
+        { return Err(line!()); }
+        if (probe.set_pos)(&mut thread, &WindowPos {
+            window: hwnd, x: 17, y: 29, flags: SWP_MOVE, ..WindowPos::default()
+        }) != 1 { return Err(line!()); }
+        if (probe.destroy_window)(&mut thread, explicit) != 1 || TRANSFER_DESTROYED_BY.load(Relaxed) != tid {
+            return Err(line!());
+        }
+        TRANSFER_DESTROYED_BY.store(0, Relaxed);
+        if (probe.destroy)(&mut thread, queue) != 1 || TRANSFER_DESTROYED_BY.load(Relaxed) != 0 { return Err(line!()); }
+        Ok(())
+    })();
+    core::ptr::without_provenance_mut(result.err().unwrap_or(0) as usize)
+}
+
+fn check_window_queue_rebind(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, test: SendTest,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, ffi::pthread_create, pipe, pthread::{thread_join, thread_self}, read};
+    use dcpu32_win_user::pmwin::QWL_HMQ;
+
+    let set: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(30, b"WINSETWINDOWULONG")?) };
+    let bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let dispatch: DispatchPmMessage = unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let set_pos: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let destroy_window: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
+    let exists: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let start: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(84, b"WINSTARTTIMER")?) };
+    let stop: extern "C" fn(&Thread<'_>, u32, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(85, b"WINSTOPTIMER")?) };
+    let (commands, command) = pipe().map_err(|_| line!())?;
+    let (report, reports) = pipe().map_err(|_| line!())?;
+    let mut storage = [];
+    let mut origin = Thread::new(&mut storage);
+    let (hab, source, hwnd) = test.create_object(&mut origin);
+    let explicit = test.new_object(&mut origin);
+    if source == 0 || hwnd == 0 || explicit == 0
+        || subclass(hwnd, Some(transferred_window)).is_none() || subclass(explicit, Some(transferred_window)).is_none()
+    {
+        return Err(line!());
+    }
+    let context = Box::into_raw(Box::new(QueueTransferProbe { test, commands, reports, dispatch, set_pos, destroy_window, destroy }));
+    let mut worker = 0;
+    if unsafe { pthread_create(&mut worker, core::ptr::null(), queue_transfer_receiver, context.cast()) } != 0 {
+        drop(unsafe { Box::from_raw(context) });
+        return Err(line!());
+    }
+    let mut handle = [0; 4];
+    if read(report, &mut handle) != Ok(4) { return Err(line!()); }
+    let target = u32::from_le_bytes(handle);
+    if target == 0 || target == source || query(&origin, hwnd, QWL_HMQ) != source {
+        return Err(line!());
+    }
+    let mask = source ^ target;
+    if set(&origin, hwnd, QWL_HMQ, u32::MAX) != 0 || query(&origin, hwnd, QWL_HMQ) != source
+        || bits(&origin, hwnd, QWL_HMQ, target, mask) != 1 || query(&origin, hwnd, QWL_HMQ) != target
+        || bits(&origin, hwnd, QWL_HMQ, source, mask) != 1 || query(&origin, hwnd, QWL_HMQ) != source
+    { return Err(line!()); }
+    let timer = 0x41;
+    if (test.post)(&mut origin, hwnd, 0x1700, 10, 0) != 1 || start(&origin, hab, hwnd, timer, 100) != u32::from(timer)
+        || set(&origin, hwnd, QWL_HMQ, target) != 1 || query(&origin, hwnd, QWL_HMQ) != target
+        || set(&origin, explicit, QWL_HMQ, target) != 1
+        || (test.post)(&mut origin, hwnd, 0x1701, 20, 0) != 1
+    { return Err(line!()); }
+    let mut message = Message::default();
+    if (test.peek)(&mut origin, hab, Some(&mut message), hwnd, 0x1701, 0x1701, PM_REMOVE) != 0
+        || (test.peek)(&mut origin, hab, Some(&mut message), hwnd, 0x1700, 0x1700, PM_REMOVE) != 1
+        || message.window != hwnd || dispatch(&mut origin, hab, Some(&message)) != thread_self() as usize + 10
+    { return Err(line!()); }
+    if (test.get)(&mut origin, hab, Some(&mut message), hwnd, WM_TIMER as u16, WM_TIMER as u16) != 1
+        || message.window != hwnd || message.param1 != u32::from(timer) || stop(&origin, hab, hwnd, timer) != 1
+    { return Err(line!()); }
+    TRANSFER_DESTROYED_BY.store(0, Relaxed);
+    if destroy(&mut origin, source) != 1 || exists(&origin, hab, hwnd) != 1 || exists(&origin, hab, explicit) != 1 {
+        return Err(line!());
+    }
+    let mut windows = [0; 8];
+    windows[..4].copy_from_slice(&hwnd.to_le_bytes());
+    windows[4..].copy_from_slice(&explicit.to_le_bytes());
+    write_all(command, &windows).map_err(|_| line!())?;
+    match thread_join(worker) {
+        Ok(0) => (),
+        Ok(check) => return Err(check),
+        Err(_) => return Err(line!()),
+    }
+    for fd in [commands, command, report, reports] { close(fd).map_err(|_| line!())?; }
+    if exists(&origin, hab, hwnd) != 0 || exists(&origin, hab, explicit) != 0 { return Err(line!()); }
+    Ok(())
 }
 
 unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
@@ -1260,6 +1402,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     IN_SEND_ENTRY.store(in_send as usize, Relaxed);
     SEND_ENTRY.store(send as usize, Relaxed);
     DESTROY_QUEUE_ENTRY.store(destroy as usize, Relaxed);
+    check_window_queue_rebind(&entry, test)?;
     let mut buffer = [];
     let mut thread = Thread::new(&mut buffer);
     let (hab, hmq, local) = test.create_object(&mut thread);

@@ -6,7 +6,7 @@ use dcpu32_user::{
     EAGAIN, EINTR, O_CLOEXEC, O_RDWR,
 };
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
+    ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, WindowState, DESKTOP_WINDOW,
     FC_NOLOSEFOCUS, FC_NOLOSESELECTION, FC_NOSETFOCUS, FC_NOSETSELECTION,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_MAXIMIZE, SWP_MINIMIZE, SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
@@ -80,8 +80,9 @@ struct Class {
 
 struct WindowProcedure {
     hwnd: u32,
-    queue_fd: i32,
-    proc: WindowProc,
+    queue: u32,
+    state: WindowState,
+    transferred: bool,
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
     resource_accelerator: u32,
@@ -208,7 +209,22 @@ unsafe fn class_name<'a>(name: *const u8) -> Option<&'a [u8]> {
 
 pub(super) fn registered_window_proc(hwnd: u32) -> Option<WindowProc> {
     WINDOWS.with_table(|table| {
-        table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd).map(|entry| entry.proc)
+        table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd).map(|entry| entry.state.proc)
+    }).flatten()
+}
+
+pub(super) fn registered_window_state(queue: u32, hwnd: u32, position: Option<WindowPos>) -> Option<WindowState> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd && entry.queue == queue)?;
+        if let Some(position) = position { entry.state.position = position; }
+        Some(entry.state)
+    }).flatten()
+}
+
+fn transferred_window_proc(hwnd: u32) -> Option<WindowProc> {
+    WINDOWS.with_table(|table| {
+        table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd && entry.transferred)
+            .map(|entry| entry.state.proc)
     }).flatten()
 }
 
@@ -216,11 +232,11 @@ pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
     registered_window_proc(hwnd)
 }
 
-fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
+fn remember_window_proc(hwnd: u32, queue: u32, state: WindowState) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
         *slot = Some(WindowProcedure {
-            hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
+            hwnd, queue, state, transferred: false, title: None, accelerator: 0, dialog: None,
             resource_accelerator: 0, resource_icon: 0,
             button: None,
             button_image: None,
@@ -231,7 +247,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             scrollbar: None,
             title_highlighted: None,
             size_border: None,
-            menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
+            menu: core::ptr::fn_addr_eq(state.proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
         });
@@ -285,10 +301,10 @@ fn forget_window_proc(hwnd: u32, owned_windows: &mut [u32]) {
     });
 }
 
-pub(super) fn close_queue(fd: i32) -> Result<(), u32> {
+pub(super) fn close_queue(queue: u32, fd: i32) -> Result<(), u32> {
     WINDOWS.with_table(|table| {
         for index in 0..table.procedures.len() {
-            if table.procedures[index].as_ref().is_some_and(|entry| entry.queue_fd == fd) {
+            if table.procedures[index].as_ref().is_some_and(|entry| entry.queue == queue) {
                 let entry = table.procedures[index].take().unwrap();
                 table.release_frame_resources(entry.resource_icon, entry.resource_accelerator);
             }
@@ -301,7 +317,7 @@ pub(super) extern "C" fn subclass_window(hwnd: u32, proc: Option<WindowProc>) ->
     let proc = proc?;
     WINDOWS.with_table(|table| {
         let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
-        Some(core::mem::replace(&mut entry.proc, proc))
+        Some(core::mem::replace(&mut entry.state.proc, proc))
     }).flatten()
 }
 
@@ -834,6 +850,7 @@ fn query_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16) -> 
 fn set_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16, value: u32) -> u32 {
     let request = wire::window_request_with_value(index as u16, bytes, wire::SET_WINDOW_DATA, session_window(hwnd), value);
     if index == -2 && bytes == 4 { return visibility_change_reply(thread, &request); }
+    if index == -4 && bytes == 4 { return rebind_window_queue(thread, hwnd, value, u32::MAX, &request); }
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
@@ -860,7 +877,22 @@ pub(super) extern "C" fn set_window_bits(thread: &Thread<'_>, hwnd: u32, index: 
     ));
     request[16..].copy_from_slice(&mask.to_le_bytes());
     if index == -2 { return visibility_change_reply(thread, &request); }
+    if index == -4 { return rebind_window_queue(thread, hwnd, value, mask, &request); }
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+fn rebind_window_queue(thread: &Thread<'_>, hwnd: u32, value: u32, mask: u32, request: &[u8]) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    WINDOWS.with_table(|table| {
+        let Some(entry) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd) else {
+            return 0;
+        };
+        if queue_reply(fd, request) != Some(1) { return 0; }
+        let target = (entry.queue & !mask) | (value & mask);
+        entry.transferred |= entry.queue != target;
+        entry.queue = target;
+        1
+    }).unwrap_or(0)
 }
 
 fn current_window_position(thread: &Thread<'_>, hwnd: u32) -> Option<WindowPos> {
@@ -1428,7 +1460,8 @@ fn create_named_window(
         flags: PLACEMENT_FLAGS | SWP_HIDE | SWP_RESTORE, height: create.height, width: create.width,
         y: create.y, x: create.x, behind: create.behind, window: hwnd, reserved: [0; 2],
     };
-    if !remember_window_proc(hwnd, queue, proc)
+    let queue_id = queue_descriptor(thread).map_or(0, |(queue, _)| queue);
+    if !remember_window_proc(hwnd, queue_id, WindowState { parent, proc, position, class_style: class.style })
         || !thread.remember_window(hwnd, parent, proc, position, class.style)
     {
         forget_window_proc(hwnd, &mut []);
@@ -2508,7 +2541,9 @@ pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, 
     if session_window(message.window) == HWND_DESKTOP {
         return desktop::procedure(thread, message.window, message.id, message.param1 as usize, message.param2 as usize);
     }
-    let Some(proc) = thread.window_proc(message.window) else { return 0; };
+    let Some(proc) = thread.window_proc(message.window).or_else(|| transferred_window_proc(message.window)) else {
+        return 0;
+    };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }
 

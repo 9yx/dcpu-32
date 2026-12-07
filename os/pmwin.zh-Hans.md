@@ -74,7 +74,7 @@ WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当�
 
 WinSetParent 将窗口移到新父窗口的子窗口 Z 序顶部，并保留其局部坐标和属主。将父窗口设为当前父窗口时，Z 序保持不变。图形服务维护跨队列的窗口层级。应用程序销毁子树时，服务会将 WM_DESTROY 发送给各后代窗口的窗口过程。
 
-WinQueryClassName 将类名复制到缓冲区并附加终止 NUL。对于零长度，调用者提供足以容纳完整名称的空间。WinQueryWindowProcess 从窗口的队列获取创建者的 PID 和 TID。对于桌面和对象窗口，返回图形服务的 PID 及其主线程的 TID。
+WinQueryClassName 将类名复制到缓冲区并附加终止 NUL。对于零长度，调用者提供足以容纳完整名称的空间。WinQueryWindowProcess 获取拥有窗口当前队列的线程的 PID 和 TID。对于桌面和对象窗口，返回图形服务的 PID 及其主线程的 TID。
 
 WinIsWindowEnabled 读取窗口自身的 WS_DISABLED 位。WinEnableWindow 更改此位，并同步向被更改的应用程序窗口发送 WM_ENABLE，包括同一会话中的另一个进程。桌面和对象窗口也允许更改状态。图形服务为进程中的子窗口保留其自身的位。使用相同值重复调用不会改变状态和消息队列。
 
@@ -148,7 +148,7 @@ WinFrameWndProc 提供 WC_FRAME 使用的同一个窗口过程。增删边框控
 
 WinCreateFrameControls 使用原生 FrameCreateData（FRAMECDATA），为当前线程中的窗口创建标准子窗口。子窗口的初始大小为零，重复调用会创建更多子窗口。创建 WC_FRAME 时，WinCreateWindow 接受相同的结构，控制数据指针为空时会创建标题栏、系统菜单、最小化与最大化按钮区以及可调整大小的边框。FCF_MENU 加载菜单资源。FCF_ICON 和 FCF_ACCELTABLE 使用同一 POSIX 描述符和资源标识符加载图标与快捷键表。框架窗口拥有它加载的图标和快捷键表。缺少这些可选资源时，框架仍可使用。
 
-WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读。通过 QWL_HMQ 重新分配队列仍未确定。
+WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读取和更改窗口的消息队列。WinSetWindowULong 和 WinSetWindowBits 接受同一 POSIX 进程中有效的目标 HMQ。新消息由新队列接收，窗口也随新队列销毁。已经投递的消息和尚在运行的计时器仍留在原队列，原队列可以分派这些消息并取消自己的计时器。未完成的同步调用或涉及该窗口的销毁操作可能使队列变更暂时返回忙碌。
 
 移动、缩小、隐藏或销毁子窗口会使父窗口的暴露部分无效。在不调整大小的情况下移动时，子窗口先前被裁剪的部分如果落在可见区域内，也会变为无效。SWP_NOREDRAW 抑制由位置和可见性变化引起的无效化。
 

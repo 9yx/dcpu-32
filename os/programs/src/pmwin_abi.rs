@@ -864,7 +864,7 @@ extern "C" fn create(thread: &mut Thread<'_>, anchor: u32, count: i32) -> u32 {
     }
     lease.handle = u32::from_le_bytes(handle);
     let queue = thread.bind_queue(lease);
-    if queue != 0 { thread.resolve_window_procedures(window::registered_window_proc); }
+    if queue != 0 { thread.bind_window_state(window::registered_window_state); }
     queue
 }
 

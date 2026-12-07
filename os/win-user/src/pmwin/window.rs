@@ -151,6 +151,22 @@ struct Window {
     destroying: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct WindowState {
+    pub parent: u32,
+    pub proc: WindowProc,
+    pub position: WindowPos,
+    pub class_style: u32,
+}
+
+pub type WindowStatePort = fn(u32, u32, Option<WindowPos>) -> Option<WindowState>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Resolver {
+    Procedure(fn(u32) -> Option<WindowProc>),
+    State(WindowStatePort),
+}
+
 // Matches the shared session registry's limit per graphical session.
 pub const WINDOW_CAPACITY: usize = 128;
 
@@ -183,39 +199,64 @@ impl Windows {
 impl Thread<'_> {
     pub fn window_child_allowed(&self, parent: u32) -> bool {
         matches!(parent, HWND_OBJECT | OBJECT_WINDOW | HWND_DESKTOP | DESKTOP_WINDOW)
-            || self.windows.find(parent).is_some_and(|window| window.destroying == 0)
+            || self.window_proc(parent).is_some()
+                && self.windows.find(parent).is_none_or(|window| window.destroying == 0)
     }
 
     pub fn remember_window(&mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos, class_style: u32) -> bool {
         if handle <= parent || self.windows.find(handle).is_some() || !self.window_child_allowed(parent) {
             return false;
         }
-        let Some(slot) = self.windows.0.iter_mut().find(|slot| slot.is_none()) else { return false; };
-        *slot = Some(Window { handle, parent, proc, position, class_style, destroying: 0 });
+        self.add_window(handle, WindowState { parent, proc, position, class_style })
+    }
+
+    fn add_window(&mut self, handle: u32, state: WindowState) -> bool {
+        let slot = self.windows.0.iter().position(Option::is_none).or_else(|| {
+            let Some(Resolver::State(resolve)) = self.window_resolver else { return None; };
+            self.windows.0.iter().position(|entry| {
+                entry.is_some_and(|entry| entry.destroying == 0 && resolve(self.queue, entry.handle, None).is_none())
+            })
+        });
+        let Some(slot) = slot else { return false; };
+        let WindowState { parent, proc, position, class_style } = state;
+        self.windows.0[slot] = Some(Window { handle, parent, proc, position, class_style, destroying: 0 });
         true
     }
 
+    pub fn bind_window_state(&mut self, resolve: WindowStatePort) {
+        self.window_resolver = Some(Resolver::State(resolve));
+    }
+
     pub fn resolve_window_procedures(&mut self, resolve: fn(u32) -> Option<WindowProc>) {
-        self.resolve_window_proc = Some(resolve);
+        self.window_resolver = Some(Resolver::Procedure(resolve));
+    }
+
+    fn window_state(&self, hwnd: u32) -> Option<WindowState> {
+        if let Some(Resolver::State(resolve)) = self.window_resolver { return resolve(self.queue, hwnd, None); }
+        let window = self.windows.find(hwnd)?;
+        Some(WindowState { parent: window.parent, proc: window.proc, position: window.position, class_style: window.class_style })
     }
 
     pub fn window_proc(&self, hwnd: u32) -> Option<WindowProc> {
-        let window = self.windows.find(hwnd)?;
-        match self.resolve_window_proc {
-            Some(resolve) => resolve(hwnd),
-            None => Some(window.proc),
+        let state = self.window_state(hwnd)?;
+        match self.window_resolver {
+            Some(Resolver::Procedure(resolve)) => resolve(hwnd),
+            _ => Some(state.proc),
         }
     }
 
     pub fn window_position(&self, hwnd: u32) -> Option<WindowPos> {
-        Some(self.windows.find(hwnd)?.position)
+        Some(self.window_state(hwnd)?.position)
     }
 
     pub fn window_class_style(&self, hwnd: u32) -> Option<u32> {
-        Some(self.windows.find(hwnd)?.class_style)
+        Some(self.window_state(hwnd)?.class_style)
     }
 
     pub fn set_window_position(&mut self, hwnd: u32, position: WindowPos) -> bool {
+        if let Some(Resolver::State(resolve)) = self.window_resolver {
+            return resolve(self.queue, hwnd, Some(position)).is_some();
+        }
         let Some(window) = self.windows.find_mut(hwnd) else { return false; };
         window.position = position;
         true
@@ -243,6 +284,15 @@ impl Thread<'_> {
     }
 
     pub fn mark_window_destruction(&mut self, root: u32, scope: &[u32]) -> bool {
+        if let Some(Resolver::State(resolve)) = self.window_resolver {
+            for &hwnd in scope {
+                if self.windows.find(hwnd).is_none() {
+                    if let Some(state) = resolve(self.queue, hwnd, None) {
+                        if !self.add_window(hwnd, state) { return false; }
+                    }
+                }
+            }
+        }
         if self.windows.find(root).is_none() {
             return false;
         }
@@ -259,8 +309,8 @@ impl Thread<'_> {
     pub fn next_destroying_window(&self, root: u32, after: u32) -> Option<(u32, WindowProc)> {
         self.windows.0.iter().flatten()
             .filter(|window| window.destroying == root && window.handle > after)
-            .min_by_key(|window| window.handle)
-            .and_then(|window| Some((window.handle, self.window_proc(window.handle)?)))
+            .filter_map(|window| Some((window.handle, self.window_proc(window.handle)?)))
+            .min_by_key(|&(handle, _)| handle)
     }
 
     pub fn end_window_destruction(&mut self, root: u32, removed: bool) {

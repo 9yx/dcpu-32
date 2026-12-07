@@ -1415,6 +1415,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         })
     }
 
+    fn rebind_pm_window_queue(&mut self, queue: u32, window: u32, target: u32) -> Result<(), u32> {
+        let process = self.pm_queues.owner_for_window_request(queue)?;
+        if self.pm_queues.bound_process(target)? != process { return Err(EPERM); }
+        let previous = self.windows.pm_queue(window).ok_or(ENOENT)?;
+        if target != previous && (self.pm_destruction_overlaps(window, None)
+            || self.pm_queues.pending_destroys().any(|(queue, scope)| {
+                queue == target && scope == pm_queue::WHOLE_QUEUE_SCOPE
+            })
+            || self.calls.pm_window_call_pending(window))
+        {
+            return Err(EBUSY);
+        }
+        self.windows.rebind_pm_window(process, window, target)
+    }
+
     fn discard_pm_queue_windows(&mut self, queue: u32) {
         self.pm_cursor.remove_queue(queue);
         for hwnd in self.windows.reset_pm_queue(queue).into_iter().take_while(|&hwnd| hwnd != 0) {
@@ -1816,7 +1831,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 if index == -2 && (current ^ value) & (1 << 31) != 0 {
                     self.windows.pm_visibility_change(queue)?;
                 }
-                self.windows.set_pm_data(process, hwnd, index, 4, value)?;
+                if index == -4 {
+                    self.rebind_pm_window_queue(queue, hwnd, value)?;
+                } else {
+                    self.windows.set_pm_data(process, hwnd, index, 4, value)?;
+                }
                 if index == -2 { self.redraw_child_layers(false); }
                 self.pm_queues.set_reply(queue, 1);
                 return Ok(record.len());
@@ -1960,7 +1979,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     {
                         self.windows.pm_visibility_change(queue)?;
                     }
-                    self.windows.set_pm_data(process, window, first as i16, usize::from(last), value)?;
+                    if (first as i16, last) == (-4, 4) {
+                        self.rebind_pm_window_queue(queue, window, value)?;
+                    } else {
+                        self.windows.set_pm_data(process, window, first as i16, usize::from(last), value)?;
+                    }
                     if (first as i16, last) == (-2, 4) { self.redraw_child_layers(false); }
                     self.pm_queues.set_reply(queue, 1);
                 }
@@ -2494,11 +2517,12 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::STOP_TIMER => {
-                        if window != 0 && self.windows.pm_queue(window) != Some(queue) {
+                        let id = u16::try_from(u32::from_le_bytes(range)).map_err(|_| EINVAL)?;
+                        let stopped = self.pm_queues.stop_timer(queue, window, id);
+                        if stopped.is_err() && window != 0 && self.windows.pm_queue(window) != Some(queue) {
                             return Err(EPERM);
                         }
-                        let id = u16::try_from(u32::from_le_bytes(range)).map_err(|_| EINVAL)?;
-                        self.pm_queues.stop_timer(queue, window, id)?;
+                        stopped?;
                         return Ok(record.len());
                     }
                     pm_queue::TIMER_WAIT if range == [0; 4] && window == 0 => {
@@ -2567,8 +2591,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT | pm_queue::PEEK_WITH_SOURCE | pm_queue::GET_WITH_SOURCE => {
-                        if window != 0 && self.windows.pm_queue(window) != Some(queue) {
-                            return Err(ENOENT);
+                        if window != 0 {
+                            let owner = self.windows.pm_queue(window).ok_or(ENOENT)?;
+                            if self.pm_queues.bound_process(owner)? != self.pm_queues.owner_for_window_request(queue)? {
+                                return Err(ENOENT);
+                            }
                         }
                     }
                     _ => return Err(EINVAL),
@@ -8938,6 +8965,63 @@ mod tests {
         assert_eq!(export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::DESTROY)), Ok(8));
         assert_eq!(export.stat_open(node, receiver).err(), Some(EBADF));
         assert_eq!(export.write(sender, 0, &payload), Err(ENOENT));
+    }
+
+    #[test]
+    fn pmqueue_rebinds_windows_within_the_process_and_preserves_enqueued_messages() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let mut bound_queue = |process, thread| {
+            let fid = export.open_io(node, O_RDWR, process).unwrap();
+            assert_eq!(export.write(fid, 0, &pm_queue::bind(thread, 4)), Ok(8));
+            let mut handle = [0; 4];
+            assert_eq!(export.read(fid, 0, &mut handle), Ok(4));
+            (fid, u32::from_le_bytes(handle))
+        };
+        let (source, original) = bound_queue(10, 5);
+        let (target, destination) = bound_queue(10, 6);
+        let (foreign, outsider) = bound_queue(20, 7);
+        let post = export.open_io(node, O_WRONLY, 10).unwrap();
+        let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, pm_queue::HWND_OBJECT);
+        assert_eq!(export.write(source, 0, &create), Ok(create.len()));
+        let mut reply = [0; 4];
+        assert_eq!(export.read(source, 0, &mut reply), Ok(4));
+        let window = u32::from_le_bytes(reply);
+        let enqueue = |export: &mut GraphicsExport<'_, _>, id| {
+            assert_eq!(export.write(post, 0, &pm_queue::post_window(window, id, 11, 0)), Ok(20));
+        };
+        let set = |hmq| pm_queue::window_request_with_value((-4i16) as u16, 4, pm_queue::SET_WINDOW_DATA, window, hmq);
+        enqueue(&mut export, 0x1700);
+        assert_eq!(export.windows.set_pm_capture(10, original, window), Ok(false));
+        assert_eq!(export.write(foreign, 0, &set(outsider)), Err(EPERM));
+        assert_eq!(export.write(source, 0, &set(outsider)), Err(EPERM));
+        assert_eq!(export.windows.pm_queue(window), Some(original));
+        assert_eq!(export.write(source, 0, &set(destination)), Ok(16));
+        assert_eq!(export.read(source, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 1);
+        assert_eq!(export.windows.pm_capture(), Some((destination, window)));
+        enqueue(&mut export, 0x1701);
+        for (fid, id) in [(source, 0x1700), (target, 0x1701)] {
+            let get = pm_queue::window_request(0x1700, 0x1701, pm_queue::GET, window);
+            assert_eq!(export.write(fid, 0, &get), Ok(get.len()));
+            let mut message = [0; pm_queue::MESSAGE_BYTES];
+            assert_eq!(export.read(fid, 0, &mut message), Ok(message.len()));
+            let message = pm_queue::Message::from_bytes(message);
+            assert_eq!((message.window, message.id), (window, id));
+        }
+        let destroy = pm_queue::select(0, 0, pm_queue::DESTROY);
+        assert_eq!(export.write(source, 0, &destroy), Ok(8));
+        assert_eq!(export.windows.pm_queue(window), Some(destination));
+        assert_eq!(export.windows.pm_capture(), Some((destination, window)));
+        assert_eq!(export.write(target, 0, &destroy), Ok(8));
+        assert!(!export.windows.pm_exists(window));
     }
 
     #[test]

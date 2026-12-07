@@ -53,7 +53,7 @@ pub(super) extern "C" fn open_clipboard(thread: &mut Thread<'_>, _anchor: u32) -
     let Some(owner) = owner() else { return 0; };
     if thread.clipboard_descriptor(owner).is_some() { return 1; }
     let Ok(descriptor) = open(wire::CLIPBOARD_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
-    let mut lease = QueueLease { handle: 0, descriptor, owner, close };
+    let mut lease = QueueLease { handle: 0, descriptor, owner, close: |_, fd| close(fd) };
     if write_record(descriptor, &request(ClipboardCommand::OpenPm, owner.1)).is_err() {
         return 0;
     }

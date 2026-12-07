@@ -690,6 +690,13 @@ impl<'a> SessionCalls<'a> {
         }
     }
 
+    pub(crate) fn pm_window_call_pending(&self, window: u32) -> bool {
+        self.senders.iter().flatten().filter_map(|sender| sender.invocation).any(|call| {
+            call.pm.is_some() && call.message.header.window == window
+                && matches!(call.state, State::Pending | State::Delivered)
+        })
+    }
+
     pub(crate) fn reset_process(&mut self, process: u32) {
         for sender in self.senders.iter_mut().flatten() {
             if sender.process == process {

@@ -99,6 +99,7 @@ pub const BMSG_FRAMEONLY: u16 = 8;
 pub const WM_CLOSE: u32 = 0x0029;
 pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
+pub const QWL_HMQ: i16 = -4;
 pub const WM_PAINT: u32 = 0x0023;
 pub const WM_COMMAND: u32 = 0x0020;
 pub const WM_SYSCOMMAND: u32 = 0x0021;
@@ -218,12 +219,12 @@ pub struct QueueLease {
     pub handle: u32,
     pub descriptor: i32,
     pub owner: (u32, u32),
-    pub close: fn(i32) -> Result<(), u32>,
+    pub close: fn(u32, i32) -> Result<(), u32>,
 }
 
 impl Drop for QueueLease {
     fn drop(&mut self) {
-        let _ = (self.close)(self.descriptor);
+        let _ = (self.close)(self.handle, self.descriptor);
     }
 }
 
@@ -259,7 +260,7 @@ pub struct Thread<'a> {
     clipboard_render: Option<(u32, u16)>,
     windows: window::Windows,
     frame_position_save: Option<frame_position::FramePositionSave>,
-    resolve_window_proc: Option<fn(u32) -> Option<WindowProc>>,
+    window_resolver: Option<window::Resolver>,
 }
 
 impl<'a> Thread<'a> {
@@ -276,7 +277,7 @@ impl<'a> Thread<'a> {
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
-            windows: window::Windows::new(), frame_position_save: None, resolve_window_proc: None,
+            windows: window::Windows::new(), frame_position_save: None, window_resolver: None,
         }
     }
 
