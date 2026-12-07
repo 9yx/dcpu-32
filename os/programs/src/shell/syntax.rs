@@ -380,7 +380,7 @@ impl Pipeline {
                 if bang_at(line, lexer.at) {
                     return Err(Error::Syntax);
                 }
-                let mut keyword = Keyword::at(line, lexer.at);
+                let mut keyword = Keyword::at(line, lexer.at)?;
                 if keyword.is_none() {
                     let start = lexer.at;
                     if let Some((name_end, after_header)) = function_header(line, start)? {
@@ -393,7 +393,7 @@ impl Pipeline {
                         if lexer.at == line.len() {
                             return Err(Error::Incomplete);
                         }
-                        keyword = Keyword::at(line, lexer.at);
+                        keyword = Keyword::at(line, lexer.at)?;
                         if keyword.is_none() {
                             return Err(Error::Syntax);
                         }
@@ -433,7 +433,7 @@ impl Pipeline {
             let token = if let Some(name_len) = assignment {
                 lexer.declaration_assignment(&mut Output(&mut self.text), &mut Output(&mut self.quoted), name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
-                || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
+                || (compound && Keyword::at(line, lexer.at)?.is_some_and(|(word, _)| !word.opens_compound())))
             {
                 // A closing parenthesis delimits an ordinary command, too.
                 // The enclosing list validates and consumes the delimiter.
@@ -746,15 +746,26 @@ fn declaration_command<'a>(words: impl Iterator<Item = &'a [u8]>) -> bool {
 }
 
 fn assignment_name(source: &[u8]) -> Option<usize> {
-    let len = source.iter().enumerate().take_while(|&(at, &byte)| name_byte(byte, at == 0)).count();
-    (len != 0 && source.get(len) == Some(&b'=')).then_some(len)
+    let len = name_end(source)?;
+    (source.get(len) == Some(&b'=')).then_some(len)
+}
+
+fn name_end(source: &[u8]) -> Option<usize> {
+    let (&first, tail) = source.split_first()?;
+    name_byte(first, true).then(|| 1 + continued_prefix(tail, |byte| name_byte(byte, false)))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(super) fn assignment_key(source: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+    let end = assignment_name(source).ok_or(Error::Syntax)?;
+    joined_name(&source[..end])
 }
 
 fn function_header(line: &[u8], start: usize) -> Result<Option<(usize, usize)>, Error> {
-    let len = line[start..].iter().enumerate().take_while(|&(at, &byte)| name_byte(byte, at == 0)).count();
+    let Some(len) = name_end(&line[start..]) else { return Ok(None); };
     let end = start + len;
     let open = skip_layout(line, end, false);
-    if len == 0 || line.get(open) != Some(&b'(') {
+    if line.get(open) != Some(&b'(') {
         return Ok(None);
     }
     let close = skip_layout(line, open + 1, false);
@@ -818,12 +829,12 @@ fn checked_assignment(source: &[u8], depth: u8, here: Option<Here<'_>>) -> Resul
 
 pub(super) fn assignment<'a, 'b>(
     source: &'a [u8], expansion: &mut Expansion<'_>, output: &'b mut Vec<u8>,
-) -> Result<(&'a [u8], &'b [u8], usize), Error> {
+) -> Result<(Cow<'a, [u8]>, &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     output.clear();
     let mut lexer = Lexer::new(source, end + 1, expansion, 0);
     lexer.word_until(&mut Output(output), None, None, WordMode::ASSIGNMENT)?;
-    Ok((&source[..end], &output[..lexer.used], lexer.at))
+    Ok((joined_name(&source[..end])?, &output[..lexer.used], lexer.at))
 }
 
 fn mark_quoted(bits: &mut Output<'_>, positions: core::ops::Range<usize>) -> Result<(), Error> {
@@ -855,7 +866,7 @@ fn continued_prefix(bytes: &[u8], accepts: impl Fn(u8) -> bool) -> usize {
     at
 }
 
-fn joined_name(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+pub(super) fn joined_name(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
     if !raw.contains(&b'\\') {
         return Ok(Cow::Borrowed(raw));
     }
@@ -867,7 +878,10 @@ fn joined_name(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
 }
 
 fn bang_at(line: &[u8], at: usize) -> bool {
-    line.get(at) == Some(&b'!') && line.get(at + 1).is_none_or(|&byte| word_break(byte))
+    line.get(at) == Some(&b'!') && {
+        let tail = &line[at + 1..];
+        tail.get(continued_prefix(tail, |_| false)).is_none_or(|&byte| word_break(byte))
+    }
 }
 
 fn skip_layout(line: &[u8], mut at: usize, linebreak: bool) -> usize {
@@ -969,8 +983,8 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     ) -> Result<Token, Error> {
         let start = self.used;
         let end = self.at + name_len + 1;
-        let prefix = &self.line[self.at..end];
-        data.write(start, prefix)?;
+        let prefix = joined_name(&self.line[self.at..end])?;
+        data.write(start, &prefix)?;
         self.used += prefix.len();
         self.at = end;
         self.word_until(data, None, None, WordMode::ASSIGNMENT)?;
@@ -1312,6 +1326,14 @@ mod tests {
         assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));
         assert!(Pipeline::parse(b"\t # comment", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keyword_continuations_preserve_quoting_and_word_boundaries() {
+        for (line, word) in [(b"i\\f".as_slice(), b"if".as_slice()), (b"'if'", b"if"), (b"i\\\nfx", b"ifx")] {
+            let pipeline = Pipeline::parse(line, 0).unwrap();
+            assert!(pipeline.args(0).eq([word]));
+        }
     }
 
     #[test]

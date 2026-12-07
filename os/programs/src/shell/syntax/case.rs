@@ -26,7 +26,7 @@ impl<'a> CaseArms<'a> {
         let end = scan_word(lists.line, begin, lists.grammar_depth(), lists.here)?;
         let at = here::layout(lists.here, lists.line, end)?;
         let subject = &lists.line[begin..end];
-        lists.at = match Keyword::at(lists.line, at) {
+        lists.at = match Keyword::at(lists.line, at)? {
             Some((Keyword::In, next)) => next,
             _ if at == lists.line.len() => return Err(Error::Incomplete),
             _ => return Err(Error::Syntax),
@@ -44,7 +44,7 @@ impl<'a> CaseArms<'a> {
         }
         let line = self.lists.line;
         let mut at = here::layout(self.lists.here, line, self.lists.at)?;
-        if let Some((Keyword::Esac, end)) = Keyword::at(line, at) {
+        if let Some((Keyword::Esac, end)) = Keyword::at(line, at)? {
             self.lists.at = end;
             self.finished = true;
             return Ok(None);

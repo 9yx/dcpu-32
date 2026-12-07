@@ -117,6 +117,21 @@ void _start(void)
     CHECK(strcmp(result.we_wordv[3], "one") == 0);
     wordfree(&result);
 
+    CHECK(wordexp("\"$(i\\\nf :; th\\\nen echo keyword; el\\\nse echo bad; f\\\ni)\" "
+                  "\"$(FO\\\nO='a b'; echo \"$FOO\"; export BA\\\nR=~/tail; echo \"$BAR\")\" "
+                  "\"$(fu\\\nn() i\\\nf :; then echo function; fi; fu\\\nn; "
+                  "fo\\\nr v\\\nar i\\\nn item; d\\\no echo \"$var\"; do\\\nne)\" "
+                  "\"$(ca\\\nse x i\\\nn x) echo case;; es\\\nac)\" "
+                  "\"$(readonly FIX; FI\\\nX=wrong echo unexpected; echo bad)\"",
+                  &result, 0) == 0);
+    CHECK(result.we_wordc == 5);
+    CHECK(strcmp(result.we_wordv[0], "keyword") == 0);
+    CHECK(strcmp(result.we_wordv[1], "a b\n/home/guest/tail") == 0);
+    CHECK(strcmp(result.we_wordv[2], "function\nitem") == 0);
+    CHECK(strcmp(result.we_wordv[3], "case") == 0);
+    CHECK(strcmp(result.we_wordv[4], "") == 0);
+    wordfree(&result);
+
     error("$WE_UNSET", WRDE_UNDEF, WRDE_BADVAL);
     error("${#WE_UNSET}", WRDE_UNDEF, WRDE_BADVAL);
     error("${WE_UNSET:?bad}", WRDE_UNDEF, WRDE_BADVAL);

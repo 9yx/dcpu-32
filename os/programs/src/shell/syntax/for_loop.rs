@@ -2,7 +2,7 @@
 use super::{
     comment_end,
     conditional::{Keyword, Lists},
-    here, skip_layout, valid_name, word_break, Error, Expansion, Here, Lexer, Output, Vec,
+    here, name_end, skip_layout, word_break, Error, Expansion, Here, Lexer, Output, Vec,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::{path_arguments, PathLookup, Word};
@@ -18,28 +18,28 @@ impl<'a> ForLoop<'a> {
     pub(super) fn parse(lists: &mut Lists<'a>) -> Result<Self, Error> {
         let line = lists.line;
         let start = skip_layout(line, lists.at, false);
-        let name_end = checked_word(line, start, lists.grammar_depth(), lists.here)?;
-        let name = &line[start..name_end];
-        if !valid_name(name) {
+        let word_end = checked_word(line, start, lists.grammar_depth(), lists.here)?;
+        let name = &line[start..word_end];
+        if name_end(name) != Some(name.len()) {
             return Err(Error::Syntax);
         }
 
-        let mut at = here::layout(lists.here, line, name_end)?;
-        let words = if let Some((Keyword::In, after)) = Keyword::at(line, at) {
+        let mut at = here::layout(lists.here, line, word_end)?;
+        let words = if let Some((Keyword::In, after)) = Keyword::at(line, at)? {
             let (end, next) = checked_list(line, after, lists.grammar_depth(), lists.here)?;
             at = here::layout(lists.here, line, next)?;
             Some(&line[after..end])
         } else {
             if line.get(at) == Some(&b';') {
                 // A semicolon may follow the name, but not a preceding line break.
-                if at != skip_layout(line, name_end, false) {
+                if at != skip_layout(line, word_end, false) {
                     return Err(Error::Syntax);
                 }
                 at = here::layout(lists.here, line, at + 1)?;
             }
             None
         };
-        lists.at = match Keyword::at(line, at) {
+        lists.at = match Keyword::at(line, at)? {
             Some((Keyword::Do, next)) => next,
             _ if at == line.len() => return Err(Error::Incomplete),
             _ => return Err(Error::Syntax),

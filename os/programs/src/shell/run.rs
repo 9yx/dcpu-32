@@ -1044,18 +1044,19 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
+        let name = syntax::joined_name(spec.name)?;
         let mut items = ForItems::new();
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
         items.load(spec.words, &mut self.expansion(true, None, here), lookup)?;
         if self.xtrace {
-            self.trace_words(Some(2), [b"for".as_slice(), spec.name, b"in"].into_iter().chain(items.values()));
+            self.trace_words(Some(2), [b"for".as_slice(), name.as_ref(), b"in"].into_iter().chain(items.values()));
         }
         let mut result = (0, false);
         for value in items.values() {
             if interactive && self.interrupted() {
                 return Ok(Flow::NextLine);
             }
-            self.variables.assign(spec.name, value, false)?;
+            self.variables.assign(&name, value, false)?;
             let flow = self.run_list(spec.body, interactive, here)?;
             result = (self.status, self.status_tested);
             match flow.next_iteration() {
@@ -1319,8 +1320,13 @@ impl Shell<'_> {
                 }
                 return flow;
             }
-            if assignments.filter_map(split_assignment).any(|(name, _)| self.variables.view().is_readonly(name)) {
-                return if self.parse_error(Error::Readonly, interactive) { Flow::Exit } else { Flow::NextLine };
+            for assignment in assignments {
+                let error = match syntax::assignment_key(assignment) {
+                    Ok(name) if self.variables.view().is_readonly(&name) => Error::Readonly,
+                    Ok(_) => continue,
+                    Err(error) => error,
+                };
+                return if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine };
             }
         }
         self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive, here)
@@ -1466,8 +1472,8 @@ impl Shell<'_> {
             let mut expansion = self.expansion(true, None, here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
             capture_status = expansion.capture_status.or(capture_status);
-            self.trace_assignment(trace_fd, name, value);
-            self.variables.assign(name, value, export)?;
+            self.trace_assignment(trace_fd, &name, value);
+            self.variables.assign(&name, value, export)?;
         }
         Ok(capture_status)
     }
@@ -1483,8 +1489,8 @@ impl Shell<'_> {
         for word in assignments {
             let mut expansion = self.expansion(true, Some(&mut edits), here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;
-            expansion.variables.assign(name, value, true)?;
-            self.trace_assignment(trace_fd, name, value);
+            expansion.variables.assign(&name, value, true)?;
+            self.trace_assignment(trace_fd, &name, value);
         }
         self.trace_words(trace_fd, core::iter::once(name).chain(args.clone()));
         Ok(self.builtin(name, args, terminal, Some(&edits), self.interactive))

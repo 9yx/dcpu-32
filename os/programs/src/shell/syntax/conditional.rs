@@ -30,25 +30,31 @@ impl Keyword {
     }
 
     // The caller has already positioned the lexer at the start of a word.
-    pub(super) fn at(line: &[u8], at: usize) -> Option<(Self, usize)> {
+    pub(super) fn at(line: &[u8], at: usize) -> Result<Option<(Self, usize)>, Error> {
         let tail = &line[at..];
-        let len = match tail.first()? {
-            b'(' => return Some((Self::OpenParen, at + 1)),
-            b')' => return Some((Self::CloseParen, at + 1)),
-            b'{' | b'}' => 1,
-            b'i' => 2,
-            b'f' if tail.get(1) == Some(&b'i') => 2,
-            b'f' => 3,
-            b't' | b'e' | b'c' => 4,
-            b'w' | b'u' => 5,
-            b'd' if tail.starts_with(b"done") => 4,
-            b'd' => 2,
-            _ => return None,
-        };
-        if tail.get(len).is_some_and(|&byte| !word_break(byte)) {
-            return None;
+        match tail.first() {
+            Some(b'(') => return Ok(Some((Self::OpenParen, at + 1))),
+            Some(b')') => return Ok(Some((Self::CloseParen, at + 1))),
+            Some(b'{' | b'}' | b'i' | b'f' | b't' | b'e' | b'c' | b'w' | b'u' | b'd') => (),
+            _ => return Ok(None),
         }
-        let keyword = match tail.get(..len)? {
+        let mut name = [0; 5];
+        let mut len = 0;
+        let mut end = 0;
+        loop {
+            end += continued_prefix(&tail[end..], |_| false);
+            let Some(&byte) = tail.get(end).filter(|&&byte| !word_break(byte)) else { break; };
+            if byte == b'\\' && end + 1 == tail.len() {
+                return Err(Error::EscapedNewline);
+            }
+            if len == name.len() || !matches!(byte, b'a'..=b'z' | b'{' | b'}') {
+                return Ok(None);
+            }
+            name[len] = byte;
+            len += 1;
+            end += 1;
+        }
+        let keyword = match &name[..len] {
             b"if" => Self::If,
             b"then" => Self::Then,
             b"elif" => Self::Elif,
@@ -64,9 +70,9 @@ impl Keyword {
             b"for" => Self::For,
             b"{" => Self::OpenBrace,
             b"}" => Self::CloseBrace,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some((keyword, at + len))
+        Ok(Some((keyword, at + end)))
     }
 }
 
@@ -96,11 +102,11 @@ pub(in crate::shell) enum Compound<'a> {
 impl<'a> Compound<'a> {
     #[cfg(target_arch = "dcpu32")]
     pub(in crate::shell) fn requires_subshell(source: &[u8]) -> bool {
-        matches!(Keyword::at(source, 0), Some((Keyword::OpenParen, _)))
+        matches!(Keyword::at(source, 0), Ok(Some((Keyword::OpenParen, _))))
     }
 
     pub(in crate::shell) fn parse(source: &'a [u8], here: Option<Here<'a>>) -> Result<Self, Error> {
-        let (word, at) = Keyword::at(source, 0).ok_or(Error::Syntax)?;
+        let (word, at) = Keyword::at(source, 0)?.ok_or(Error::Syntax)?;
         let mut lists = Lists { line: source, at, depth: 1, command_depth: 0, here };
         match word {
             Keyword::If => Ok(Self::If(IfBranches::new(lists))),
@@ -260,7 +266,7 @@ impl<'a> Lists<'a> {
                     return Ok((list, end));
                 }
             }
-            if let Some((word, end)) = Keyword::at(self.line, self.at) {
+            if let Some((word, end)) = Keyword::at(self.line, self.at)? {
                 if !word.opens_compound() {
                     if (!has_command && !case_arm) || needs_command || !stops.contains(&word) {
                         return Err(Error::Syntax);

@@ -92,6 +92,11 @@ pub(super) fn defined(name: &[u8]) -> bool {
 impl Shell<'_> {
     #[inline(never)]
     pub(super) fn define_function(&mut self, name: &[u8], body: &[u8], here: Option<Here<'_>>, interactive: bool) -> Flow {
+        let name = match super::syntax::joined_name(name) {
+            Ok(name) => name,
+            Err(error) => return if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine },
+        };
+        let name = name.as_ref();
         if is_special_builtin(name) || name == b"trap" {
             diagnostic(b"sh", name, b"special built-in cannot be redefined");
             self.status = 2;
