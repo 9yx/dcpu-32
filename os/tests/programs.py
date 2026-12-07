@@ -1534,6 +1534,8 @@ case yes in yes) (pwd);; esac
 { IFS=, read -r whole; check-cwd --arguments "$whole"; } </read-delimiter-only
 IFS=" "
 { IFS= read -r first second; check-cwd --arguments "$first" "$second"; } </read-default
+{ IFS= read first second; check-cwd --arguments "$?" "$first" "$second"; } </read-unsplit-escapes
+{ IFS= read first second; check-cwd --arguments "$?" "$first" "$second"; } </read-unsplit-eof
 test "$IFS" = " " && pwd
 unset IFS
 { read -rd: -- first; check-cwd --arguments "$first"; read -r -d '' second; check-cwd --arguments "$second"; cat; } </read-binary
@@ -1549,6 +1551,8 @@ check-cwd --arguments "$first"
 """
             read_data = {
                 "read-default": b"  left\\ part  middle  tail \t\\ \t\nfollowing record\n",
+                "read-unsplit-escapes": b"left\\ part\\\\tail\\\nnext\n",
+                "read-unsplit-eof": b"trailing\\",
                 "read-delimited": b" \t, \ta\\,b , , c , \t\n",
                 "read-single": b",one,\n",
                 "read-trailing": b"one,\n",
@@ -2518,7 +2522,8 @@ test -f /too-big && test ! -e .mv-* && cat dest
             expected = (b"$ sh /read-cases\n[left part]\n[middle  tail \t ]\nfollowing record\n"
                         b"[]\n[a,b]\n[, c ,]\n[,one,]\n"
                         b"[one,]\n[head]\n[tail ,]\n[,]\n"
-                        b"[  left\\ part  middle  tail \t\\ \t]\n[]\n/\n"
+                        b"[  left\\ part  middle  tail \t\\ \t]\n[]\n"
+                        b"[0]\n[left\\ part\\\\tailnext]\n[]\n[1]\n[trailing\\]\n[]\n/\n"
                         b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n[a line of data]\n"
                         b"[0]\n[2048]\n[end]\n[,one,]\n[parent]\n"
                         b"read: bad-name: invalid variable name or too many operands\n,one,\n"

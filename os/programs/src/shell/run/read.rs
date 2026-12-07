@@ -61,31 +61,16 @@ enum InputError {
 fn line(
     options: Options,
     interactive: bool,
+    preserve_escapes: bool,
     mut next_byte: impl FnMut() -> Result<Option<u8>, u32>,
     mut prompt: impl FnMut(),
     bytes: &mut [u8; RECORD_BYTES],
     escaped: &mut [u8],
 ) -> Result<(usize, bool), InputError> {
     let mut len = 0;
-    let mut quoted = false;
     let mut invalid = None;
     let mut terminated = false;
-    while let Some(byte) = next_byte().map_err(InputError::Descriptor)? {
-        if !quoted && byte == options.delimiter {
-            terminated = true;
-            break;
-        }
-        if quoted && (byte == b'\n' || byte == options.delimiter) {
-            quoted = false;
-            if byte == b'\n' && interactive && isatty(0).unwrap_or(false) {
-                prompt();
-            }
-            continue;
-        }
-        if !quoted && !options.raw && byte == b'\\' {
-            quoted = true;
-            continue;
-        }
+    let mut push = |byte: u8, quoted: bool| {
         // Drain an invalid record so later commands start at the next record.
         if byte == 0 {
             invalid = Some(InputError::NullByte);
@@ -98,7 +83,28 @@ fn line(
             }
             len += 1;
         }
-        quoted = false;
+    };
+    while let Some(mut byte) = next_byte().map_err(InputError::Descriptor)? {
+        if byte == options.delimiter {
+            terminated = true;
+            break;
+        }
+        let quoted = !options.raw && byte == b'\\';
+        if quoted {
+            let following = next_byte().map_err(InputError::Descriptor)?;
+            if following.is_some_and(|byte| byte == b'\n' || byte == options.delimiter) {
+                if following == Some(b'\n') && interactive && isatty(0).unwrap_or(false) {
+                    prompt();
+                }
+                continue;
+            }
+            if preserve_escapes {
+                push(b'\\', false);
+            }
+            let Some(following) = following else { break };
+            byte = following;
+        }
+        push(byte, quoted);
     }
     invalid.map_or(Ok((len, terminated)), Err)
 }
@@ -132,8 +138,14 @@ pub(super) fn run<'a>(
     let mut bytes = [0; RECORD_BYTES];
     let mut escaped = [0; RECORD_BYTES.div_ceil(8)];
     let interruptible = shell.signal_prompt;
-    let (len, terminated) = match line(options, shell.interactive, || super::input_byte(0, interruptible),
-        || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped) {
+    let view = shell.variables.view();
+    let view = temporary.map_or(view, |edits| view.with(edits));
+    let preserve_escapes = view.ifs().is_empty();
+    // Empty IFS skips field splitting and its removal of escape backslashes.
+    let (len, terminated) = match line(
+        options, shell.interactive, preserve_escapes, || super::input_byte(0, interruptible),
+        || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped,
+    ) {
         Ok(input) => input,
         Err(InputError::Descriptor(EINTR)) => return 128 + SIGINT as u8,
         Err(error) => {
