@@ -87,17 +87,25 @@ for image in images:
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
-            assert output.count(b"\x1b[02J") == 1 and output.count(b"DCPU-32") == 1, output
+            before_erase, erase = output.split(b"ERASE-BEGIN", 1)
+            assert before_erase.count(b"\x1b[02J") == 1 and before_erase.count(b"DCPU-32") == 1, output
             assert b"\x1b[03;4H\x1b[00m\x1b[07mPress r" in output, output
             assert b"\x1b[03;10H\x1b[00m\x1b[07mq\x1b[00m" in output, output
-            assert output.count(b"\x1b[03;4H") == 1, output
-            assert output.count(b"\x1b[09;4H\x1b[00mTOP") == 1, output
-            assert output.count(b"\x1b[12;4HBOT") == 1, output
-            assert output.count(b"\x1b[10;4H\x1b[00mbbb\x1b[10;11H!") == 2, output
+            assert before_erase.count(b"\x1b[03;4H") == 1, output
+            assert before_erase.count(b"\x1b[09;4H\x1b[00mTOP") == 1, output
+            assert before_erase.count(b"\x1b[12;4HBOT") == 1, output
+            assert before_erase.count(b"\x1b[10;4H\x1b[00mbbb\x1b[10;11H!") == 2, output
             assert b"\x1b[10;4H\x1b[00m   \x1b[10;11H \x1b[11;4Hbbb\x1b[11;11H!" in output, output
-            assert output.count(b"\x1b[00m\x1b[10;6H") == 2, output
+            assert before_erase.count(b"\x1b[00m\x1b[10;6H") == 2, output
             assert b"\x1b[15;3H\x1b[00m\x1b[01mW\x1b[00mIDE" in output, output
             assert b"\x1b[16;3H^A" in output, output
+            assert b"\x1b[18;10H\x1b[00mx \x1b[19;9Hy  \x1b[20;8H    " in before_erase, output
+            deferred, painted = erase.split(b"ERASE-UPDATE", 1)
+            repainted, final = painted.split(b"ERASE-END", 1)
+            assert b"ERASE-QUEUED" in deferred and b"\x1b[02J" not in deferred, output
+            assert repainted.count(b"\x1b[02J") == 1 and b"DCPU-32" in repainted, output
+            assert b"\x1b[18;8Hz" in repainted and b"ABx" not in repainted, output
+            assert b"\x1b[02J" not in final, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

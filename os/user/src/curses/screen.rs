@@ -75,14 +75,19 @@ impl Grid {
         true
     }
 
+    pub fn clear_from_cursor(&self, cells: &mut [u32], to_bottom: bool, dirty: &mut Range<usize>) {
+        let end = if to_bottom { self.rows } else { self.row + 1 };
+        cells[self.row * self.cols + self.col..end * self.cols].fill(BLANK);
+        mark_dirty(dirty, self.row..end);
+    }
+
     pub fn put(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
         let start = self.row * self.cols;
         match cell as u8 {
             b'\r' => self.col = 0,
             8 => self.col = self.col.saturating_sub(1),
             b'\n' => {
-                cells[start + self.col..start + self.cols].fill(BLANK);
-                mark_dirty(dirty, self.row..self.row + 1);
+                self.clear_from_cursor(cells, false, dirty);
                 return self.advance_line(cells, dirty);
             }
             b'\t' => {

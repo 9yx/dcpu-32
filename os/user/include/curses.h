@@ -60,6 +60,10 @@ int waddch(WINDOW *window, chtype cell);
 int waddnstr(WINDOW *window, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
 int werase(WINDOW *window);
+int wclear(WINDOW *window);
+int wclrtoeol(WINDOW *window);
+int wclrtobot(WINDOW *window);
+int clearok(WINDOW *window, bool enabled);
 int scrollok(WINDOW *window, bool enabled);
 int wsetscrreg(WINDOW *window, int top, int bottom);
 int setscrreg(int top, int bottom);
@@ -101,6 +105,9 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define addnstr(text, count) waddnstr(stdscr, (text), (count))
 #define attrset(attributes) wattrset(stdscr, (attributes))
 #define erase() werase(stdscr)
+#define clear() wclear(stdscr)
+#define clrtoeol() wclrtoeol(stdscr)
+#define clrtobot() wclrtobot(stdscr)
 #define refresh() wrefresh(stdscr)
 #define timeout(delay) wtimeout(stdscr, (delay))
 #define getch() wgetch(stdscr)

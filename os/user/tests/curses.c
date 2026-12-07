@@ -153,6 +153,32 @@ static void check_wide_characters(void) {
     check(delwin(window) == OK);
 }
 
+static void check_window_erasure(void) {
+    WINDOW *window = newwin(3, 5, 17, 7);
+    check(window != NULL);
+    check(wclrtoeol(NULL) == ERR && wclrtobot(NULL) == ERR);
+    check(wclear(NULL) == ERR && clearok(NULL, true) == ERR);
+
+    check(waddstr(window, "ABCD\nEFGH\nIJKL") == OK);
+    check(wrefresh(window) == OK);
+    check(wmove(window, 0, 2) == OK && wclrtoeol(window) == OK);
+    check(waddch(window, 'x') == OK);
+    check(wmove(window, 1, 1) == OK && wclrtobot(window) == OK);
+    check(waddch(window, 'y') == OK);
+    check(wrefresh(window) == OK);
+
+    check(write(1, "ERASE-BEGIN", 11) == 11);
+    check(clearok(window, true) == OK && clearok(window, false) == OK);
+    check(wrefresh(window) == OK);
+    check(write(1, "ERASE-QUEUED", 12) == 12);
+    check(wclear(window) == OK && waddch(window, 'z') == OK);
+    check(wnoutrefresh(window) == OK);
+    check(write(1, "ERASE-UPDATE", 12) == 12);
+    check(doupdate() == OK && wrefresh(window) == OK);
+    check(write(1, "ERASE-END", 9) == 9);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
     check_terminfo();
     struct termios before, during, after;
@@ -187,6 +213,7 @@ void _start(void) {
     check(delwin(window) == OK);
     check_scrolling();
     check_wide_characters();
+    check_window_erasure();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

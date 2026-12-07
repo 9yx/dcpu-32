@@ -32,6 +32,7 @@ pub struct Window {
     timeout: c_int,
     keypad: bool,
     no_escape_timeout: bool,
+    clear_on_refresh: bool,
     dirty: core::ops::Range<usize>,
 }
 
@@ -49,7 +50,7 @@ impl Window {
         unsafe {
             window.write(Self {
                 grid, origin, cells, attributes: 0, timeout: -1, keypad: false,
-                no_escape_timeout: false, dirty: 0..grid.rows,
+                no_escape_timeout: false, clear_on_refresh: false, dirty: 0..grid.rows,
             });
         }
         window
@@ -428,6 +429,42 @@ pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wclear(window: *mut Window) -> c_int {
+    if unsafe { werase(window) } == ERR {
+        return ERR;
+    }
+    unsafe { clearok(window, true) }
+}
+
+fn clear_from_cursor(window: Option<&mut Window>, to_bottom: bool) -> c_int {
+    let Some(window) = window else {
+        return ERR;
+    };
+    let cells = unsafe { cells_mut(window.cells, window.grid) };
+    window.grid.clear_from_cursor(cells, to_bottom, &mut window.dirty);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wclrtoeol(window: *mut Window) -> c_int {
+    clear_from_cursor(unsafe { window.as_mut() }, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wclrtobot(window: *mut Window) -> c_int {
+    clear_from_cursor(unsafe { window.as_mut() }, true)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clearok(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.clear_on_refresh = enabled;
+    OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn scrollok(window: *mut Window, enabled: bool) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
@@ -481,6 +518,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         pending[start..start + line.len()].copy_from_slice(line);
     }
     screen.cursor = (row + window.grid.row, col + window.grid.col);
+    screen.clear |= core::mem::take(&mut window.clear_on_refresh);
     OK
 }
 
