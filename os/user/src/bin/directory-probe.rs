@@ -4,7 +4,7 @@
 #[path = "directory-probe/walk.rs"]
 mod walk;
 
-use core::{ffi::{c_int, CStr}, ptr, slice};
+use core::{ffi::{c_int, c_void, CStr}, ptr, slice, sync::atomic::{AtomicU32, Ordering}};
 use dcpu32_user::{
     dirent::{DirEntry, DT_REG},
     exit, fcntl,
@@ -12,6 +12,7 @@ use dcpu32_user::{
           readdir, readdir_r, rewinddir, scandir, seekdir, telldir},
     chdir, close, fstat, futimens, getcwd, mkdir, open, open_mode, read_dir, realpath, seteuid, stat, symlink,
     stat::{Timespec, UTIME_OMIT},
+    pthread::Barrier,
     write, EACCES, EBADF, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ERANGE, FD_CLOEXEC, F_GETFD,
     PATH_MAX,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY,
@@ -20,11 +21,60 @@ use dcpu32_user::{
 #[no_mangle]
 extern "C" fn _start() -> ! {
     unsafe { streams() };
+    unsafe { shared_stream() };
     unsafe { scan() };
     canonical_paths();
     walk::check();
     let message = b"directory ok\n";
     exit(i32::from(write(1, message) != Ok(message.len())));
+}
+
+struct SharedRead {
+    dir: *mut ffi::Directory,
+    start: Barrier,
+    visited: AtomicU32,
+}
+
+extern "C" fn read_shared(argument: *mut c_void) -> *mut c_void {
+    let shared = unsafe { &*argument.cast::<SharedRead>() };
+    shared.start.wait().unwrap();
+    loop {
+        let mut entry = DirEntry::EMPTY;
+        let mut result = ptr::null_mut();
+        assert_eq!(unsafe { readdir_r(shared.dir, &mut entry, &mut result) }, 0);
+        if result.is_null() {
+            return ptr::null_mut();
+        }
+        assert_eq!(result, ptr::addr_of_mut!(entry));
+        let index = match entry.name() {
+            b"." => 24,
+            b".." => 25,
+            [b'i', b't', b'e', b'm', b'-', tens @ b'0'..=b'2', units @ b'0'..=b'9'] =>
+                (tens - b'0') * 10 + units - b'0',
+            other => panic!("unexpected directory entry {:?}", other),
+        };
+        assert!(index < 26);
+        let bit = 1 << index;
+        assert_eq!(shared.visited.fetch_or(bit, Ordering::Relaxed) & bit, 0,
+            "duplicate directory entry {:?}", entry.name());
+        dcpu32_user::process::sched_yield().unwrap();
+    }
+}
+
+unsafe fn shared_stream() {
+    let dir = opendir(c"/catalog".as_ptr());
+    assert!(!dir.is_null());
+    for _ in 0..4 {
+        rewinddir(dir);
+        let shared = SharedRead { dir, start: Barrier::new(2).unwrap(), visited: AtomicU32::new(0) };
+        let argument = ptr::from_ref(&shared).cast_mut().cast();
+        let mut thread = 0;
+        assert_eq!(ffi::pthread_create(&mut thread, ptr::null(), read_shared, argument), 0);
+        read_shared(argument);
+        assert_eq!(ffi::pthread_join(thread, ptr::null_mut()), 0);
+        assert_eq!(shared.visited.load(Ordering::Relaxed), (1 << 26) - 1);
+    }
+    assert_eq!(closedir(dir), 0);
 }
 
 #[panic_handler]

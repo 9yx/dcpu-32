@@ -3,6 +3,7 @@ mod scan;
 pub use scan::{alphasort, scandir};
 
 use core::{
+    cell::UnsafeCell,
     ffi::{c_char, c_int, c_long},
     mem::{offset_of, size_of, MaybeUninit},
     ptr,
@@ -12,6 +13,7 @@ use crate::{
     allocator::{allocate, release, ALIGN},
     client::directory_position,
     dirent::{DirEntry, DIRENT_BYTES},
+    pthread::Mutex,
     stat::{S_IFDIR, S_IFMT},
     EBADF, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTDIR, EOVERFLOW, F_GETFL,
     O_ACCMODE, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_RDWR,
@@ -29,6 +31,11 @@ struct Position {
 
 /// Opaque C DIR. The position of its next entry may be inside the last batch.
 pub struct Directory {
+    lock: Mutex,
+    state: UnsafeCell<DirectoryState>,
+}
+
+struct DirectoryState {
     fd: c_int,
     entries: [MaybeUninit<DirEntry>; ENTRIES],
     count: usize,
@@ -49,15 +56,18 @@ impl Directory {
         // SAFETY: the heap reserved aligned storage for one Directory.
         unsafe {
             dir.write(Self {
-                fd,
-                entries: [MaybeUninit::uninit(); ENTRIES],
-                count: 0,
-                next: 0,
-                batch_offset: None,
-                bookmarks: ptr::null_mut(),
-                saved: 0,
-                bookmark_bytes: 0,
-                current_bookmark: None,
+                lock: Mutex::new(),
+                state: UnsafeCell::new(DirectoryState {
+                    fd,
+                    entries: [MaybeUninit::uninit(); ENTRIES],
+                    count: 0,
+                    next: 0,
+                    batch_offset: None,
+                    bookmarks: ptr::null_mut(),
+                    saved: 0,
+                    bookmark_bytes: 0,
+                    current_bookmark: None,
+                }),
             });
         }
         Ok(dir)
@@ -72,15 +82,29 @@ impl Directory {
     }
 
     unsafe fn close(dir: *mut Self) -> Result<(), u32> {
-        let dir_ref = unsafe { dir.as_mut() }.ok_or(EBADF)?;
-        let result = crate::close(dir_ref.fd);
+        let state = unsafe { dir.as_mut() }.ok_or(EBADF)?.state.get_mut();
+        let result = crate::close(state.fd);
         unsafe {
-            release(dir_ref.bookmarks.cast());
+            release(state.bookmarks.cast());
             release(dir.cast());
         }
         result
     }
 
+    fn with_state<T>(&self, action: impl FnOnce(&mut DirectoryState) -> Result<T, u32>) -> Result<T, u32> {
+        self.lock.lock()?;
+        // The mutex serializes both access to the batch and movement of its offset.
+        let result = action(unsafe { &mut *self.state.get() });
+        let unlocked = self.lock.unlock();
+        result.and_then(|value| unlocked.map(|()| value))
+    }
+
+    fn read(&self) -> Result<Option<*mut DirEntry>, u32> {
+        self.with_state(DirectoryState::read)
+    }
+}
+
+impl DirectoryState {
     fn fill(&mut self, limit: usize) -> Result<usize, u32> {
         // getdents validates the reply size and initializes exactly the returned records.
         let bytes = unsafe {
@@ -189,12 +213,15 @@ pub extern "C" fn fdopendir(fd: c_int) -> *mut Directory {
 
 #[no_mangle]
 pub unsafe extern "C" fn dirfd(dir: *mut Directory) -> c_int {
-    unsafe { dir.as_ref() }.map_or_else(|| failure(EBADF as c_int) as c_int, |dir| dir.fd)
+    unsafe { dir.as_ref() }
+        .ok_or(EBADF)
+        .and_then(|dir| dir.with_state(|state| Ok(state.fd)))
+        .unwrap_or_else(|error| failure(error as c_int) as c_int)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn readdir(dir: *mut Directory) -> *mut DirEntry {
-    match unsafe { dir.as_mut() }.ok_or(EBADF).and_then(Directory::read) {
+    match unsafe { dir.as_ref() }.ok_or(EBADF).and_then(Directory::read) {
         Ok(entry) => entry.unwrap_or(ptr::null_mut()),
         Err(error) => {
             failure(error as c_int);
@@ -211,42 +238,42 @@ pub unsafe extern "C" fn readdir_r(
         return EINVAL as c_int;
     }
     unsafe { result.write(ptr::null_mut()) };
-    match unsafe { dir.as_mut() }.ok_or(EBADF).and_then(Directory::read) {
-        Ok(Some(from)) => {
+    let result_status = unsafe { dir.as_ref() }.ok_or(EBADF).and_then(|dir| dir.with_state(|state| {
+        if let Some(from) = state.read()? {
             // The caller's storage need only hold the entry and its actual name.
             let bytes = offset_of!(DirEntry, d_name) + unsafe { (*from).name().len() } + 1;
             unsafe {
                 ptr::copy_nonoverlapping(from.cast::<u8>(), entry.cast(), bytes);
                 result.write(entry);
             }
-            0
         }
-        Ok(None) => 0,
-        Err(error) => error as c_int,
-    }
+        Ok(())
+    }));
+    result_status.map_or_else(|error| error as c_int, |()| 0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rewinddir(dir: *mut Directory) {
-    let result = unsafe { dir.as_mut() }.ok_or(EBADF).and_then(|dir| {
-        dir.reset(0)?;
-        dir.saved = 0;
+    let result = unsafe { dir.as_ref() }.ok_or(EBADF).and_then(|dir| dir.with_state(|state| {
+        state.reset(0)?;
+        state.saved = 0;
         Ok(())
-    });
+    }));
     super::status_result(result);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn telldir(dir: *mut Directory) -> c_long {
-    unsafe { dir.as_mut() }
+    unsafe { dir.as_ref() }
         .ok_or(EBADF)
-        .and_then(Directory::tell)
+        .and_then(|dir| dir.with_state(DirectoryState::tell))
         .unwrap_or_else(|error| failure(error as c_int) as c_long)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn seekdir(dir: *mut Directory, location: c_long) {
-    super::status_result(unsafe { dir.as_mut() }.ok_or(EBADF).and_then(|dir| dir.seek(location)));
+    super::status_result(unsafe { dir.as_ref() }.ok_or(EBADF)
+        .and_then(|dir| dir.with_state(|state| state.seek(location))));
 }
 
 #[no_mangle]
