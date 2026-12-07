@@ -9,6 +9,7 @@ use core::{
     ptr, slice,
 };
 use dcpu32_collation::UnicodeCollator;
+use dcpu32_user::dirent::DirEntry;
 use dcpu32_user::ffi::{
     collation_profile, glob_with_compare, strcmp, wcscmp, wcslen, CollationProfile, GlobErrorCallback, GlobResult,
     Locale, Wchar,
@@ -48,6 +49,11 @@ unsafe extern "C" fn glob(
 #[no_mangle]
 unsafe extern "C" fn strcoll(left: *const c_char, right: *const c_char) -> c_int {
     unsafe { strcoll_l(left, right, ptr::null_mut()) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn alphasort(left: *mut *const DirEntry, right: *mut *const DirEntry) -> c_int {
+    unsafe { strcoll(ptr::addr_of!((**left).d_name).cast(), ptr::addr_of!((**right).d_name).cast()) }
 }
 
 #[no_mangle]

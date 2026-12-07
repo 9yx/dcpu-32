@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -17,6 +18,23 @@
     } \
 } while (0)
 
+static int select_collation_name(const struct dirent *entry) {
+    return strncmp(entry->d_name, "collation-", sizeof "collation-" - 1) == 0;
+}
+
+static void check_directory_order(const char *first, const char *second) {
+    struct dirent **entries;
+    CHECK(scandir("/tmp", &entries, select_collation_name, alphasort) == 2);
+    CHECK(strcmp(entries[0]->d_name, first) == 0);
+    CHECK(strcmp(entries[1]->d_name, second) == 0);
+    const struct dirent *left = entries[0], *right = entries[1];
+    errno = ERANGE;
+    CHECK(alphasort(&left, &right) < 0 && errno == ERANGE);
+    free(entries[0]);
+    free(entries[1]);
+    free(entries);
+}
+
 static void check_glob(locale_t unicode) {
     const char *const z = "/tmp/collation-z";
     const char *const umlaut = "/tmp/collation-ä";
@@ -30,8 +48,10 @@ static void check_glob(locale_t unicode) {
     CHECK(glob(pattern, 0, NULL, &sorted) == 0);
     CHECK(sorted.gl_pathc == 2 && strcmp(sorted.gl_pathv[0], z) == 0);
     CHECK(glob(pattern, GLOB_NOSORT, NULL, &original) == 0 && original.gl_pathc == 2);
+    check_directory_order("collation-z", "collation-ä");
 
     CHECK(uselocale(unicode) == LC_GLOBAL_LOCALE);
+    check_directory_order("collation-ä", "collation-z");
     CHECK(glob(pattern, GLOB_APPEND, NULL, &sorted) == 0);
     CHECK(sorted.gl_pathc == 4 && sorted.gl_pathv[4] == NULL);
     CHECK(strcmp(sorted.gl_pathv[0], z) == 0 && strcmp(sorted.gl_pathv[1], umlaut) == 0);

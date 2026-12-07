@@ -1465,7 +1465,7 @@ exFAT 文件服务器在持久卷上支持可读写的`MAP_SHARED`。第一个�
 
 调用`opendir("/tmp")`，通过`readdir`读取记录，最后调用`closedir`结束。在读取之前，设置`errno = 0`以区分目录结束和错误。`fdopendir`接受从其当前位置打开的打开描述符，成功时将所有权转移给流。`dirfd`允许获取此描述符，例如用于相对`openat`。
 
-该流通过 POSIX 服务分批读取记录，在 9P 配置文件中该服务发送 `Treaddir`。在 tmpfs 中，实际的目录读取会更新 `atime`，包括在未返回记录的情况下到达末尾时。从缓冲区返回记录 `DIR` 会保留标记。该服务将目录位置作为不透明的 64 位值传递给库。XSI 调用 `telldir` 和 `seekdir` 在同一流内保留位置，直到第一次 `rewinddir`，后者会重置缓冲区。`scandir` 可以过滤记录，并在 C 语言环境中通过 `alphasort` 对它们排序。在 `scandir` 之后，通过 `free` 释放每条记录，然后释放向量本身。[Header](include/dirent.h) · [Streams](src/ffi/directory.rs) · [Guest test](src/bin/directory-probe.rs)
+该流通过 POSIX 服务分批读取记录，在 9P 配置文件中该服务发送 `Treaddir`。在 tmpfs 中，实际的目录读取会更新 `atime`，包括在未返回记录的情况下到达末尾时。从缓冲区返回记录 `DIR` 会保留标记。该服务将目录位置作为不透明的 64 位值传递给库。XSI 调用 `telldir` 和 `seekdir` 在同一流内保留位置，直到第一次 `rewinddir`，后者会重置缓冲区。C 程序可以用 `scandir` 筛选记录，并用 `alphasort` 按当前的 `LC_COLLATE` 区域设置排序。在 `scandir` 之后，通过 `free` 释放每条记录，然后释放向量本身。[Header](include/dirent.h) · [Streams](src/ffi/directory.rs) · [Guest test](src/bin/directory-probe.rs)
 
 <a id="канонический-путь"></a>
 

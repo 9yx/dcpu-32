@@ -59,9 +59,9 @@ impl Drop for Entries {
     }
 }
 
-#[no_mangle]
+/// Bytewise comparator for SDK callers. The C archive exports the locale-aware
+/// comparator alongside `strcoll`.
 pub unsafe extern "C" fn alphasort(left: *mut *const DirEntry, right: *mut *const DirEntry) -> c_int {
-    // The guest currently provides the C locale, whose collation is bytewise.
     unsafe { (**left).name().cmp((**right).name()) as c_int }
 }
 
