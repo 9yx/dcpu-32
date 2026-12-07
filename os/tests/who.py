@@ -146,30 +146,32 @@ with TemporaryDirectory() as temp:
     configured = temp / "configured.ustar"
     kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
     kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
+    zone_directories = ("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia")
+    zone_file = ("usr/share/zoneinfo/Asia/Kathmandu", kathmandu)
     archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat", "localedef"),
                   (("records", records), ("checks", checks), ("invalid", bytes(181)),
                    ("russian-time.src", b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n'),
                    ("long-time.src", long_time_source),
-                   ("usr/share/zoneinfo/Asia/Kathmandu", kathmandu)),
-                  directories=("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia"))
+                   zone_file), directories=zone_directories)
     utf8_prefix = b"a" * 255 + "🙂 Л\u2003".encode()
     legacy_message = "Привет\n".encode("cp1251")
     restart_script = b"who -q\nTZ=UTC0 who -b\nTZ=UTC0 LC_TIME=ru_RU.UTF-8 who -t\nTZ=UTC0 who am i\n"
     archive_files(configured, ("sh", "who", "date", "write", "echo"),
                   (("etc/console-login", b"root\n"), ("message", b"hello\x1b\x07\n"),
                    ("utf8-message", utf8_prefix + b"\x1b\x9b\xff\t\n\xe2\x82"),
-                   ("legacy-message", legacy_message), ("restart", restart_script)))
+                   ("legacy-message", legacy_message), ("restart", restart_script), zone_file),
+                  directories=zone_directories)
     events = temp / "events"
     first_step = b"date -u 111423002023 >/dev/null"
     second_step = b"date -u 111423452023 >/dev/null"
     restart = b"exec /bin/sh /restart"
-    message = b"TZ=UTC0 write root /dev/tty </message"
+    message = b"TZ=Asia/Kathmandu write root /dev/tty </message"
     missing = b"write root pts/99 </message 2>/dev/null; echo $?"
     commands = b"\n".join((b"TZ=UTC0 who am i", message, missing, b"who -t",
                             first_step, second_step, restart, b""))
     configured_output = (
         b"$ TZ=UTC0 who am i\nroot tty Nov 14 22:13\n"
-        b"$ " + message + b"\n\nMessage from root (tty) [Nov 14 22:13]...\n"
+        b"$ " + message + b"\n\nMessage from root (tty) [Nov 15 03:58]...\n"
         b"\x07\x07hello\\033\x07\nEOT\n"
         b"$ " + missing + b"\n1\n"
         b"$ who -t\n"

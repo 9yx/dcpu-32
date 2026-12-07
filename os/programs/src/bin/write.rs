@@ -1,15 +1,18 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 #[path = "common/display.rs"]
 mod display;
 
+use alloc::vec::Vec;
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicI32, Ordering::Relaxed},
 };
 use dcpu32_programs::{
-    calendar::LocalTime,
+    calendar::{LocalTime, resolve_timezone},
     calendar_format,
     io::{diagnostic, write_all},
     startup::Startup,
@@ -172,7 +175,10 @@ fn announce(fd: i32, user: &[u8], line: &[u8], zone: &[u8]) -> Result<(), u32> {
     out.escaped(line)?;
     out.put(b") [")?;
     let now = clock_gettime(CLOCK_REALTIME)?.tv_sec;
-    let date = LocalTime::new(now, zone).or_else(|| LocalTime::new(now, b"")).ok_or(EIO)?;
+    let mut storage = Vec::new();
+    let date = resolve_timezone(zone, &mut storage)
+        .and_then(|zone| LocalTime::from_zone(now, &zone))
+        .or_else(|| LocalTime::new(now, b"")).ok_or(EIO)?;
     calendar_format::format(&mut out, "%b %e %H:%M", &date).map_err(|_| EIO)?;
     out.put(b"]...\n")?;
     out.flush()

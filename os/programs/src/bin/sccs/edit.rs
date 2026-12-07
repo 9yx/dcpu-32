@@ -1,6 +1,6 @@
 //! POSIX adapter for SCCS checkout identity and auxiliary files.
 use alloc::vec::Vec;
-use dcpu32_programs::{calendar::LocalTime, io::number, startup::Startup};
+use dcpu32_programs::{calendar::{LocalTime, resolve_timezone}, io::number, startup::Startup};
 use dcpu32_user::{
     accounts::getpwuid, calendar::format::{self, CalendarField, CalendarFields},
     PATH_MAX, getcwd, getpid, getuid, realpath, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
@@ -17,18 +17,23 @@ pub(super) fn identity() -> Result<Vec<u8>, Error> {
         .unwrap_or_else(|| number(u64::from(uid), &mut uid_bytes)).to_vec())
 }
 
-fn local_time<'a>(start: &Startup<'a>, seconds: Option<i64>) -> Result<LocalTime<'a>, Error> {
+fn local_time<'a>(
+    start: &Startup<'a>, seconds: Option<i64>, storage: &'a mut Vec<u8>,
+) -> Result<LocalTime<'a>, Error> {
     let seconds = match seconds {
         Some(seconds) => seconds,
         None => clock_gettime(CLOCK_REALTIME).map_err(|_| b"cannot read guest clock".as_slice())?.tv_sec,
     };
     let timezone = start.environment_value(c"TZ").map_or(b"".as_slice(), |value| value.to_bytes());
-    LocalTime::new(seconds, timezone).ok_or(b"invalid SCCS timestamp".as_slice())
+    resolve_timezone(timezone, storage)
+        .and_then(|zone| LocalTime::from_zone(seconds, &zone))
+        .ok_or(b"invalid SCCS timestamp".as_slice())
 }
 
 pub(super) fn keyword_time(start: &Startup<'_>, seconds: Option<i64>) -> Result<history::report::Date, Error> {
     use CalendarField::{Day, Hour, Minute, Month, Second, Year};
-    let local = local_time(start, seconds)?;
+    let mut storage = Vec::new();
+    let local = local_time(start, seconds, &mut storage)?;
     let fields = [Year, Month, Day, Hour, Minute, Second].map(|field| local.get(field).rem_euclid(100) as u32);
     Ok(history::report::Date::from_clock_fields(fields))
 }
@@ -45,7 +50,8 @@ pub(super) fn keyword_path(path: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 pub(super) fn timestamp(start: &Startup<'_>) -> Result<Vec<u8>, Error> {
-    let local = local_time(start, None)?;
+    let mut storage = Vec::new();
+    let local = local_time(start, None, &mut storage)?;
     let pattern = if (1969..=2068).contains(&local.get(CalendarField::Year)) {
         b"%y/%m/%d %H:%M:%S".as_slice()
     } else {

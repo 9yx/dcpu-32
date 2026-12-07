@@ -1,6 +1,7 @@
 """Check make recipes, dependencies, and timestamps through both guest boot profiles."""
 from io import BytesIO
 from pathlib import Path
+from struct import pack
 from subprocess import run
 import sys
 import tarfile
@@ -1425,6 +1426,27 @@ $ exit 0
 console: stopped
 """
 
+sccs_timezone_script = b"""set -e
+cd /tmp
+TZ=Asia/Kathmandu
+export TZ
+/bin/printf '%s\\n' '%D% %T%' > zone-initial
+/bin/sccs admin -izone-initial s.zone
+case "$(/bin/sccs prs -d ':I: :D: :T:' s.zone)" in '1.1 10/01/01 05:45:'*) ;; *) exit 68 ;; esac
+case "$(/bin/sccs get -sp s.zone)" in '10/01/01 05:45:'*) ;; *) exit 69 ;; esac
+/bin/sccs get -es s.zone
+case "$(/bin/cat p.zone)" in '1.1 1.2 '*' 10/01/01 05:45:'*) ;; *) exit 70 ;; esac
+echo changed >> zone
+/bin/sccs delta -syupdated s.zone
+case "$(/bin/sccs prs -d ':I: :D: :T:' s.zone)" in '1.2 10/01/01 05:45:'*) ;; *) exit 71 ;; esac
+echo sccs-timezone-ok
+"""
+sccs_timezone_expected = b"""$ /bin/sh /sccs-timezone-checks
+sccs-timezone-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_unget_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
@@ -2492,8 +2514,11 @@ with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
     events = directory / "uart.events"
+    kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
+    kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for directory_name in ("bin", "rules", "etc"):
+        for directory_name in ("bin", "rules", "etc", "usr", "usr/share", "usr/share/zoneinfo",
+                               "usr/share/zoneinfo/Asia"):
             entry = tarfile.TarInfo(directory_name)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -2529,6 +2554,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-null-deltas-checks", sccs_null_deltas_script),
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
+            ("sccs-timezone-checks", sccs_timezone_script),
+            ("usr/share/zoneinfo/Asia/Kathmandu", kathmandu),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
             ("sccs-checkpoint-checks", sccs_checkpoint_script),
@@ -2622,6 +2649,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-null-deltas-checks\nexit 0\n", sccs_null_deltas_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
+        (b"/bin/sh /sccs-timezone-checks\nexit 0\n", sccs_timezone_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
         (b"/bin/sh /sccs-checkpoint-checks\nexit 0\n", sccs_checkpoint_expected),
