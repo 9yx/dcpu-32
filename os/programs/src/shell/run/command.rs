@@ -1,5 +1,5 @@
 //! Resolve a command name without invoking a shell function.
-use super::{Edits, Flow, MAX_ARGS, Shell, Terminal, Work, diagnostic, functions,
+use super::{Edits, Flow, Shell, Terminal, Vec, Work, diagnostic, functions,
             is_builtin, is_special_builtin, write_all};
 use dcpu32_user::{AT_EACCESS, AT_FDCWD, PATH_MAX, X_OK, faccessat, getcwd, stat,
                    stat::{S_IFMT, S_IFREG}};
@@ -59,17 +59,15 @@ impl Shell<'_> {
             super::exec::report_failure(utility, status);
             return self.builtin_result(status, false);
         }
-        let mut operands = [b"".as_slice(); MAX_ARGS];
-        let mut count = 0;
+        let mut operands = Vec::new();
         for arg in args {
-            let Some(slot) = operands.get_mut(count) else {
-                diagnostic(b"command", utility, b"too many arguments");
-                return self.builtin_result(127, false);
-            };
-            *slot = arg;
-            count += 1;
+            if operands.try_reserve(1).is_err() {
+                diagnostic(b"command", utility, b"cannot allocate argument list");
+                return self.builtin_result(126, false);
+            }
+            operands.push(arg);
         }
-        let work = Work::Utility { name: utility, args: &operands[..count], standard_path, temporary };
+        let work = Work::Utility { name: utility, args: &operands, standard_path, temporary };
         self.launch_pipeline(work, utility, false, interactive, None)
     }
 

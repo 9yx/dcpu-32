@@ -5,11 +5,8 @@ use super::{
     here, skip_layout, valid_name, word_break, Error, Expansion, Here, Lexer, MAX_LINE,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
-use super::{path_arguments, PathLookup, Token, Word};
+use super::{path_arguments, PathLookup, Vec, Word};
 
-// The process-entry ABI admits 128 arguments and 4096 bytes of argv/envp.
-#[cfg(any(target_arch = "dcpu32", test))]
-const ITEM_COUNT: usize = dcpu32_user::wordexp::MAX_WORDS;
 #[cfg(any(target_arch = "dcpu32", test))]
 const ITEM_BYTES: usize = dcpu32_user::wordexp::MAX_BYTES;
 
@@ -89,14 +86,13 @@ fn checked_list(line: &[u8], mut at: usize, depth: u8, here: Option<Here<'_>>) -
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(in crate::shell) struct ForItems {
     text: [u8; ITEM_BYTES],
-    fields: [Word; ITEM_COUNT],
-    len: usize,
+    fields: Vec<Word>,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl ForItems {
     pub(in crate::shell) const fn new() -> Self {
-        Self { text: [0; ITEM_BYTES], fields: [Word::EMPTY; ITEM_COUNT], len: 0 }
+        Self { text: [0; ITEM_BYTES], fields: Vec::new() }
     }
 
     // Expand before the first iteration so the body can freely replace its
@@ -105,7 +101,7 @@ impl ForItems {
     pub(in crate::shell) fn load(
         &mut self, words: Option<&[u8]>, expansion: &mut Expansion<'_>, lookup: Option<PathLookup>,
     ) -> Result<(), Error> {
-        self.len = 0;
+        self.fields.clear();
         if let Some(line) = words {
             let mut quoted = [0; ITEM_BYTES.div_ceil(8)];
             let mut lexer = Lexer::new(line, 0, expansion, 0);
@@ -115,31 +111,27 @@ impl ForItems {
                     break;
                 }
                 let start = lexer.at;
-                let fields = &mut self.fields[self.len..];
                 let bits = lookup.map(|_| quoted.as_mut_slice());
-                if let Token::Words(count) = lexer.word(&mut self.text, bits, Some(fields))? {
-                    self.len += count;
-                }
+                lexer.word(&mut self.text, bits, Some(&mut self.fields))?;
                 if lexer.at == start {
                     return Err(Error::Syntax);
                 }
             }
             if let Some(lookup) = lookup {
-                if path_arguments::has_patterns(&self.text, &quoted, &self.fields[..self.len]) {
+                if path_arguments::has_patterns(&self.text, &quoted, &self.fields) {
                     self.expand_paths(&quoted, lookup, expansion.pattern_locale())?;
                 }
             }
         } else {
+            self.fields.try_reserve(expansion.values.len()).map_err(|_| Error::Limit)?;
             let mut used = 0;
             for index in 0..expansion.values.len() {
                 let value = expansion.values.get(index).unwrap();
                 let end = used + value.len();
                 let slot = self.text.get_mut(used..end).ok_or(Error::Limit)?;
-                let field = self.fields.get_mut(index).ok_or(Error::Limit)?;
                 slot.copy_from_slice(value);
-                *field = Word { start: used as u16, end: end as u16 };
+                self.fields.push(Word { start: used as u16, end: end as u16 });
                 used = end;
-                self.len += 1;
             }
         }
         Ok(())
@@ -150,16 +142,15 @@ impl ForItems {
         &mut self, quotes: &[u8], lookup: PathLookup, locale: super::PatternLocale<'static>,
     ) -> Result<(), Error> {
         let mut text = [0; ITEM_BYTES];
-        let mut fields = [Word::EMPTY; ITEM_COUNT];
+        let mut fields = Vec::new();
         let mut output = path_arguments::Output::new(&mut text, &mut fields);
-        output.extend(&self.text, quotes, &self.fields[..self.len], lookup, locale)?;
-        self.len = output.len();
+        output.extend(&self.text, quotes, &self.fields, lookup, locale)?;
         self.text = text;
         self.fields = fields;
         Ok(())
     }
 
     pub(in crate::shell) fn values(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.fields[..self.len].iter().map(|field| field.get(&self.text))
+        self.fields.iter().map(|field| field.get(&self.text))
     }
 }

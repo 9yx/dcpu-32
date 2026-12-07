@@ -1,4 +1,7 @@
 //! The shell parser is independent of process and file descriptor operations.
+extern crate alloc;
+use alloc::vec::Vec;
+
 mod arithmetic;
 mod case;
 use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
@@ -270,7 +273,7 @@ fn validate_input_documents(source: &[u8]) -> Result<(), Error> {
 pub struct Pipeline {
     text: [u8; MAX_LINE],
     quoted: [u8; QUOTE_BYTES],
-    words: [Word; MAX_ARGS],
+    words: Vec<Word>,
     redirects: [RedirectWord; MAX_REDIRECTIONS],
     assignments: [(u16, u16); MAX_ARGS],
     stages: [Stage; MAX_STAGES],
@@ -284,7 +287,7 @@ impl Pipeline {
         Self {
             text: [0; MAX_LINE],
             quoted: [0; QUOTE_BYTES],
-            words: [Word::EMPTY; MAX_ARGS],
+            words: Vec::new(),
             redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
             assignments: [(0, 0); MAX_ARGS],
             stages: [Stage::EMPTY; MAX_STAGES],
@@ -350,13 +353,13 @@ impl Pipeline {
             return Err(Error::Limit);
         }
         self.len = 0;
+        self.words.clear();
         self.quoted.fill(0);
         expansion.capture_status = None;
         let mut lexer = Lexer::new(line, 0, expansion, depth);
         lexer.at = here::layout(lexer.expansion.here, line, 0)?;
         self.negated = bang_at(line, lexer.at);
         lexer.at += usize::from(self.negated);
-        let mut args = 0;
         let mut stage = Stage::EMPTY;
         if self.negated {
             stage.source.0 = lexer.at as u16;
@@ -428,18 +431,17 @@ impl Pipeline {
             } else {
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob)
                     .then_some(self.quoted.as_mut_slice());
-                lexer.next_token(&mut self.text, Some(&mut self.words[args..]), quoted, stage.function.1 != 0)?
+                lexer.next_token(&mut self.text, Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
             match token {
-                Token::Words(_) | Token::Absent if compound => return Err(Error::Syntax),
+                Token::Words | Token::Absent if compound => return Err(Error::Syntax),
                 Token::Word(word) => {
-                    *self.words.get_mut(args).ok_or(Error::Limit)? = word;
-                    args += 1;
-                    stage.end = args;
+                    self.words.try_reserve(1).map_err(|_| Error::Limit)?;
+                    self.words.push(word);
+                    stage.end = self.words.len();
                 }
-                Token::Words(count) => {
-                    args += count;
-                    stage.end = args;
+                Token::Words => {
+                    stage.end = self.words.len();
                     present = true;
                 }
                 Token::Absent => present = true,
@@ -485,7 +487,7 @@ impl Pipeline {
                         }
                         _ => {
                             stage = Stage {
-                                first: args, end: args,
+                                first: self.words.len(), end: self.words.len(),
                                 first_redirect: stage.end_redirect, end_redirect: stage.end_redirect,
                                 compound: (0, 0),
                                 function: (0, 0),
@@ -525,7 +527,7 @@ impl Pipeline {
         &mut self, lookup: PathLookup, locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
         let mut text = [0; MAX_LINE];
-        let mut words = [Word::EMPTY; MAX_ARGS];
+        let mut words = Vec::new();
         let mut output = path_arguments::Output::new(&mut text, &mut words);
         for stage in &mut self.stages[..self.len] {
             let previous = stage.first..stage.end;
@@ -631,7 +633,7 @@ pub(super) fn descriptor_number(word: &[u8]) -> Option<i32> {
 
 enum Token {
     Word(Word),
-    Words(usize),
+    Words,
     Absent,
     Pipe(usize),
     Boundary(Link, usize),
@@ -661,7 +663,7 @@ impl WordMode {
 }
 
 struct Fields<'a> {
-    arguments: Option<&'a mut [Word]>,
+    arguments: Option<&'a mut Vec<Word>>,
     count: usize,
     start: usize,
     keep_empty: bool,
@@ -672,7 +674,8 @@ impl Fields<'_> {
     fn flush(&mut self, end: usize) -> Result<(), Error> {
         if self.keep_empty || end != self.start {
             let args = self.arguments.as_deref_mut().unwrap();
-            *args.get_mut(self.count).ok_or(Error::Limit)? = Word { start: self.start as u16, end: end as u16 };
+            args.try_reserve(1).map_err(|_| Error::Limit)?;
+            args.push(Word { start: self.start as u16, end: end as u16 });
             self.count += 1;
         }
         self.start = end;
@@ -684,7 +687,7 @@ impl Fields<'_> {
     fn finish(mut self, end: usize) -> Result<Token, Error> {
         if self.arguments.is_some() {
             self.flush(end)?;
-            Ok(if self.count == 0 { Token::Absent } else { Token::Words(self.count) })
+            Ok(if self.count == 0 { Token::Absent } else { Token::Words })
         } else if end != self.start || self.keep_empty {
             Ok(Token::Word(Word { start: self.start as u16, end: end as u16 }))
         } else {
@@ -792,7 +795,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next_token(
-        &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>, defer: bool,
+        &mut self, data: &mut [u8], arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>, defer: bool,
     ) -> Result<Token, Error> {
         if !defer {
             return self.next(data, arguments, quoted);
@@ -805,7 +808,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next(
-        &mut self, data: &mut [u8], arguments: Option<&mut [Word]>, quoted: Option<&mut [u8]>,
+        &mut self, data: &mut [u8], arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>,
     ) -> Result<Token, Error> {
         let mut fd = None;
         if arguments.is_some() {
@@ -857,7 +860,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn word(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
+        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
     ) -> Result<Token, Error> {
         self.word_until(data, quoted_bits, arguments, WordMode::TOKEN)
     }
@@ -877,7 +880,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn word_until(
-        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut [Word]>,
+        &mut self, data: &mut [u8], quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
         mode: WordMode,
     ) -> Result<Token, Error> {
         let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };

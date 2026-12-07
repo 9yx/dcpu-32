@@ -2,7 +2,7 @@
 use dcpu32_user::{execvp_iter, ENOENT, ENOTDIR};
 use dcpu32_user::config::{CS_PATH, confstr};
 use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
-use super::{diagnostic, traps, Edits, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
+use super::{diagnostic, traps, Edits, Flow, Shell, Vec, DEFAULT_PATH, NAME};
 
 const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
 const SAVED_SIGNALS: usize = traps::INTERACTIVE_IGNORES.len() + TERMINAL_SIGNALS.len();
@@ -18,13 +18,12 @@ impl Shell<'_> {
         &self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>,
         standard_path: bool, temporary: Option<&Edits>,
     ) -> u8 {
-        let mut argv = [&b""[..]; MAX_ARGS];
-        let mut len = 1;
-        argv[0] = utility;
-        for argument in args {
-            let Some(slot) = argv.get_mut(len) else { return 126; };
-            *slot = argument;
-            len += 1;
+        let mut argv = Vec::new();
+        for argument in core::iter::once(utility).chain(args) {
+            if argv.try_reserve(1).is_err() {
+                return 126;
+            }
+            argv.push(argument);
         }
         let view = self.variables.view();
         let view = if let Some(edits) = temporary { view.with(edits) } else { view };
@@ -32,10 +31,10 @@ impl Shell<'_> {
         if !standard_path {
             if let Some(remembered) = self.remembered_command(utility, temporary) {
                 // A failed remembered location must fall back to a fresh PATH search.
-                let _ = execvp_iter(&remembered, Some(path), argv[..len].iter().copied(), view.environment());
+                let _ = execvp_iter(&remembered, Some(path), argv.iter().copied(), view.environment());
             }
         }
-        match execvp_iter(utility, Some(path), argv[..len].iter().copied(), view.environment()) {
+        match execvp_iter(utility, Some(path), argv, view.environment()) {
             Err(ENOENT | ENOTDIR) => 127,
             Err(_) => 126,
             Ok(never) => match never {},

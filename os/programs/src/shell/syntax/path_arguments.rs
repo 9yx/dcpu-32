@@ -1,7 +1,7 @@
 //! Replace expanded fields with sorted paths. The caller supplies the lookup.
 use core::cmp::Ordering;
 
-use super::{pattern::{Pattern, PatternLocale}, Error, Word};
+use super::{pattern::{Pattern, PatternLocale}, Error, Vec, Word};
 
 pub(in crate::shell) type PathLookup =
     fn(Pattern<'_>, PatternLocale<'static>, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error>;
@@ -16,18 +16,17 @@ pub(super) fn has_patterns(text: &[u8], quotes: &[u8], words: &[Word]) -> bool {
 
 pub(super) struct Output<'a> {
     text: &'a mut [u8],
-    words: &'a mut [Word],
+    words: &'a mut Vec<Word>,
     used: usize,
-    len: usize,
 }
 
 impl<'a> Output<'a> {
-    pub(super) fn new(text: &'a mut [u8], words: &'a mut [Word]) -> Self {
-        Self { text, words, used: 0, len: 0 }
+    pub(super) fn new(text: &'a mut [u8], words: &'a mut Vec<Word>) -> Self {
+        Self { text, words, used: 0 }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.words.len()
     }
 
     pub(super) fn store(&mut self, value: &[u8]) -> Result<Word, Error> {
@@ -40,8 +39,8 @@ impl<'a> Output<'a> {
 
     fn push(&mut self, value: &[u8]) -> Result<(), Error> {
         let word = self.store(value)?;
-        *self.words.get_mut(self.len).ok_or(Error::Limit)? = word;
-        self.len += 1;
+        self.words.try_reserve(1).map_err(|_| Error::Limit)?;
+        self.words.push(word);
         Ok(())
     }
 
@@ -50,15 +49,15 @@ impl<'a> Output<'a> {
         locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
         for &word in words {
-            let start = self.len;
+            let start = self.len();
             let pattern = pattern(text, quotes, word);
             if pattern.might_expand() {
                 lookup(pattern, locale, &mut |path| self.push(path))?;
             }
-            if self.len == start {
+            if self.len() == start {
                 self.push(pattern.bytes())?;
-            } else if self.len > start + 1 {
-                let paths = &mut self.words[start..self.len];
+            } else if self.len() > start + 1 {
+                let paths = &mut self.words[start..];
                 if let Some((sort, codeset, order)) = locale.path_sort {
                     sort(self.text, paths, codeset, order)?;
                 } else {
@@ -74,17 +73,8 @@ impl<'a> Output<'a> {
     }
 }
 
-// Each group fits the shell's fixed argument table.
 fn sort_paths(
     text: &[u8], paths: &mut [Word], mut compare: impl FnMut(&[u8], &[u8]) -> Ordering,
 ) {
-    for index in 1..paths.len() {
-        let path = paths[index];
-        let mut slot = index;
-        while slot > 0 && compare(paths[slot - 1].get(text), path.get(text)).is_gt() {
-            paths[slot] = paths[slot - 1];
-            slot -= 1;
-        }
-        paths[slot] = path;
-    }
+    paths.sort_unstable_by(|left, right| compare(left.get(text), right.get(text)));
 }

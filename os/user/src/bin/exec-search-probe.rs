@@ -44,6 +44,14 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
                 assert_eq!(bytes, dcpu32_os_abi::ARG_MAX);
                 os::exit(76);
             }
+            Some(b"forwarded") => {
+                assert_eq!(args.len(), LIMIT_ARGC - 3);
+                for i in 2..args.len() - 1 {
+                    assert_eq!(args.get(i), Some(b"".as_slice()));
+                }
+                assert_eq!(args.get(args.len() - 1), Some(b"last".as_slice()));
+                os::exit(0);
+            }
             Some(b"large") => {
                 const DATA: usize = 0x800000;
                 let size = unsafe { ((DATA + 4) as *const u32).read_volatile() } as usize;
@@ -120,6 +128,21 @@ fn parent() {
                 shift 135 && test "$#" -eq 1 && test "$1" = last && exit 77
                 exit 13"#,
             b"entry", b"first",
+        ]);
+        args[LIMIT_ARGC - 1] = b"last";
+        let _ = execve(b"/bin/sh", &args, ENV);
+    });
+    replace(0, || {
+        let mut args = [b"".as_slice(); LIMIT_ARGC];
+        args[..5].copy_from_slice(&[
+            b"sh", b"-c",
+            br#"n=0
+                for item in "$@"; do n=$((n+1)); done
+                test "$n" -eq 136 || exit 16
+                /bin/exec-search-probe "$@" || exit 14
+                command /bin/exec-search-probe "$@" || exit 15
+                exec /bin/exec-search-probe "$@""#,
+            b"entry", b"forwarded",
         ]);
         args[LIMIT_ARGC - 1] = b"last";
         let _ = execve(b"/bin/sh", &args, ENV);
