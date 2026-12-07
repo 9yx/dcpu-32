@@ -38,7 +38,6 @@ struct ShellStorage {
     command_hash: RefCell<hash::CommandHash>,
     functions: RefCell<functions::Functions>,
     function_frames: [RefCell<functions::FunctionFrame>; functions::MAX_FUNCTION_DEPTH],
-    for_items: [RefCell<ForItems>; MAX_COMPOUND_DEPTH as usize],
 }
 
 // A shell has one execution thread and its signal handlers do not use this
@@ -61,7 +60,6 @@ static STORAGE: ShellLocal<ShellStorage> = ShellLocal(ShellStorage {
     command_hash: RefCell::new(hash::CommandHash::new()),
     functions: RefCell::new(functions::Functions::new()),
     function_frames: [const { RefCell::new(functions::FunctionFrame::new()) }; functions::MAX_FUNCTION_DEPTH],
-    for_items: [const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize],
 });
 type Pipe = (i32, i32);
 
@@ -774,9 +772,8 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_case(&mut self, mut case: CaseArms<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        let mut subject = [0; MAX_LINE];
-        let length = case.expand_subject(&mut self.expansion(true, None, here), &mut subject)?;
-        let subject = &subject[..length];
+        let subject = case.expand_subject(&mut self.expansion(true, None, here))?;
+        let subject = subject.as_slice();
         if self.xtrace {
             self.trace_words(Some(2), [b"case".as_slice(), subject, b"in"].into_iter());
         }
@@ -840,8 +837,7 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_for(&mut self, spec: ForLoop<'_>, interactive: bool, here: Option<Here<'_>>) -> Result<Flow, Error> {
-        let mut items = STORAGE.for_items.iter().find_map(|slot| slot.try_borrow_mut().ok())
-            .ok_or(Error::Limit)?;
+        let mut items = ForItems::new();
         let lookup = (!self.noglob).then_some(pathname::lookup as super::syntax::PathLookup);
         items.load(spec.words, &mut self.expansion(true, None, here), lookup)?;
         if self.xtrace {

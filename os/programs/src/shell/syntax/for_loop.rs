@@ -2,13 +2,10 @@
 use super::{
     comment_end,
     conditional::{Keyword, Lists},
-    here, skip_layout, valid_name, word_break, Error, Expansion, Here, Lexer, MAX_LINE,
+    here, skip_layout, valid_name, word_break, Error, Expansion, Here, Lexer, Output, Vec,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
-use super::{path_arguments, PathLookup, Vec, Word};
-
-#[cfg(any(target_arch = "dcpu32", test))]
-const ITEM_BYTES: usize = dcpu32_user::wordexp::MAX_BYTES;
+use super::{path_arguments, PathLookup, Word};
 
 #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
 pub(in crate::shell) struct ForLoop<'a> {
@@ -57,10 +54,10 @@ fn checked_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Re
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
-    let mut output = [0; MAX_LINE];
+    let mut output = Vec::new();
     let mut expansion = Expansion::syntax_at(depth, here);
     let mut lexer = Lexer::new(line, at, &mut expansion, 0);
-    lexer.word(&mut super::Output::Fixed(&mut output), None, None)?;
+    lexer.word(&mut Output::Growing(&mut output), None, None)?;
     Ok(lexer.at)
 }
 
@@ -85,14 +82,14 @@ fn checked_list(line: &[u8], mut at: usize, depth: u8, here: Option<Here<'_>>) -
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(in crate::shell) struct ForItems {
-    text: [u8; ITEM_BYTES],
+    text: Vec<u8>,
     fields: Vec<Word>,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl ForItems {
     pub(in crate::shell) const fn new() -> Self {
-        Self { text: [0; ITEM_BYTES], fields: Vec::new() }
+        Self { text: Vec::new(), fields: Vec::new() }
     }
 
     // Expand before the first iteration so the body can freely replace its
@@ -102,8 +99,9 @@ impl ForItems {
         &mut self, words: Option<&[u8]>, expansion: &mut Expansion<'_>, lookup: Option<PathLookup>,
     ) -> Result<(), Error> {
         self.fields.clear();
+        self.text.clear();
         if let Some(line) = words {
-            let mut quoted = [0; ITEM_BYTES.div_ceil(8)];
+            let mut quoted = Vec::new();
             let mut lexer = Lexer::new(line, 0, expansion, 0);
             loop {
                 lexer.at = skip_layout(line, lexer.at, false);
@@ -111,9 +109,9 @@ impl ForItems {
                     break;
                 }
                 let start = lexer.at;
-                let mut quote_output = super::Output::Fixed(&mut quoted);
+                let mut quote_output = Output::Growing(&mut quoted);
                 let bits = lookup.map(|_| &mut quote_output);
-                lexer.word(&mut super::Output::Fixed(&mut self.text), bits, Some(&mut self.fields))?;
+                lexer.word(&mut Output::Growing(&mut self.text), bits, Some(&mut self.fields))?;
                 if lexer.at == start {
                     return Err(Error::Syntax);
                 }
@@ -125,14 +123,12 @@ impl ForItems {
             }
         } else {
             self.fields.try_reserve(expansion.values.len()).map_err(|_| Error::Limit)?;
-            let mut used = 0;
             for index in 0..expansion.values.len() {
                 let value = expansion.values.get(index).unwrap();
-                let end = used + value.len();
-                let slot = self.text.get_mut(used..end).ok_or(Error::Limit)?;
-                slot.copy_from_slice(value);
-                self.fields.push(Word { start: used, end });
-                used = end;
+                let start = self.text.len();
+                self.text.try_reserve(value.len()).map_err(|_| Error::Limit)?;
+                self.text.extend_from_slice(value);
+                self.fields.push(Word { start, end: self.text.len() });
             }
         }
         Ok(())
@@ -142,9 +138,9 @@ impl ForItems {
     fn expand_paths(
         &mut self, quotes: &[u8], lookup: PathLookup, locale: super::PatternLocale<'static>,
     ) -> Result<(), Error> {
-        let mut text = [0; ITEM_BYTES];
+        let mut text = Vec::new();
         let mut fields = Vec::new();
-        let mut output = path_arguments::Output::new(super::Output::Fixed(&mut text), &mut fields);
+        let mut output = path_arguments::Output::new(Output::Growing(&mut text), &mut fields);
         output.extend(&self.text, quotes, &self.fields, lookup, locale)?;
         self.text = text;
         self.fields = fields;

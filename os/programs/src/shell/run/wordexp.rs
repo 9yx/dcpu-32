@@ -1,6 +1,6 @@
 //! Adapter for the expansion-only invocation used by libc.
 
-use super::{lookup_pattern_locale, pathname, Edits, Error, Expansion, Variables, JOBS, STORAGE};
+use super::{lookup_pattern_locale, pathname, Edits, Error, Expansion, ForItems, Variables, JOBS};
 use crate::{io::write_all, shell::parameters::WordExpansion};
 use dcpu32_user::wordexp as protocol;
 
@@ -18,7 +18,7 @@ pub(super) fn run<'a>(
         no_command: flags & protocol::NO_COMMAND != 0,
         require_defined: flags & protocol::REQUIRE_DEFINED != 0,
     });
-    let mut items = STORAGE.for_items[0].borrow_mut();
+    let mut items = ForItems::new();
     let result = (|| {
         // Validate the entire input before any substitution can run.
         let mut checking = Expansion { wordexp: mode, ..Expansion::syntax() };
@@ -40,6 +40,9 @@ pub(super) fn run<'a>(
             ..Expansion::new(0, None)
         };
         items.load(Some(source), &mut expansion, Some(pathname::lookup))?;
+        if items.values().map(<[u8]>::len).sum::<usize>() > protocol::MAX_BYTES {
+            return Err(Error::Limit);
+        }
         for word in items.values() {
             write_all(1, word).map_err(|_| Error::Capture)?;
             write_all(1, b"\0").map_err(|_| Error::Capture)?;

@@ -50,6 +50,7 @@ cases = (
     (br"""sh --wordexp 2 '"$U_MISSING"'""", b"", 2),
     (br"""sh --wordexp 2 '"$((U_MISSING + 1))"'""", b"", 2),
     (br"""sh --wordexp 2 '"${U_MISSING:-fallback}"'""", b"fallback\0", 0),
+    (br"""sh --wordexp 0 '"$(exec /bin/printf "%4097s" x)"'""", b"", 4),
 )
 
 interactive = (
@@ -87,7 +88,7 @@ def main():
         events.write_text("".join(f"0 rx {byte}\n" for byte in inputs))
         for image in direct, ninep:
             result = subprocess.run(
-                [emulator, "run", image, "350000000", "--ram-mib", "16",
+                [emulator, "run", image, "600000000", "--ram-mib", "16",
                  "--disk-ro", volume, "--events", events],
                 capture_output=True, timeout=30,
             )

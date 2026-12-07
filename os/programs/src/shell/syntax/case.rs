@@ -1,7 +1,7 @@
 //! Syntax and lazy arm selection for the case compound command.
 use super::{
     conditional::{Keyword, ListEnd, Lists},
-    here, skip_layout, word_break, Error, Expansion, Here, Lexer, MAX_LINE,
+    here, skip_layout, word_break, Error, Expansion, Here, Lexer, Output, Vec,
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 use super::pattern;
@@ -78,9 +78,11 @@ impl<'a> CaseArms<'a> {
 
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(in crate::shell) fn expand_subject(
-        &self, expansion: &mut Expansion<'_>, subject: &mut [u8],
-    ) -> Result<usize, Error> {
-        decode(self.subject, 0, expansion, subject, None).map(|(_, length)| length)
+        &self, expansion: &mut Expansion<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut subject = Vec::new();
+        decode(self.subject, 0, expansion, &mut subject, None)?;
+        Ok(subject)
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -88,14 +90,14 @@ impl<'a> CaseArms<'a> {
     pub(in crate::shell) fn select(
         &mut self, subject: &[u8], expansion: &mut Expansion<'_>,
     ) -> Result<Option<CaseArm<'a>>, Error> {
-        let mut bytes = [0; MAX_LINE];
-        let mut quoted = [0; MAX_LINE.div_ceil(8)];
+        let mut bytes = Vec::new();
+        let mut quoted = Vec::new();
         while let Some(arm) = self.next()? {
             let mut at = 0;
             while at < arm.patterns.len() {
-                quoted.fill(0);
-                let (end, used) = decode(arm.patterns, at, expansion, &mut bytes, Some(&mut quoted))?;
-                let pattern = pattern::Pattern::new(&bytes[..used], &quoted);
+                quoted.clear();
+                let end = decode(arm.patterns, at, expansion, &mut bytes, Some(&mut quoted))?;
+                let pattern = pattern::Pattern::new(&bytes, &quoted);
                 let locale = if pattern.might_expand() {
                     expansion.pattern_locale()
                 } else {
@@ -117,19 +119,20 @@ impl<'a> CaseArms<'a> {
 
 #[inline(never)]
 fn scan_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Result<usize, Error> {
-    let mut bytes = [0; MAX_LINE];
-    decode(line, at, &mut Expansion::syntax_at(depth, here), &mut bytes, None).map(|(end, _)| end)
+    let mut bytes = Vec::new();
+    decode(line, at, &mut Expansion::syntax_at(depth, here), &mut bytes, None)
 }
 
 fn decode(
     line: &[u8], at: usize, expansion: &mut Expansion<'_>,
-    output: &mut [u8], quoted: Option<&mut [u8]>,
-) -> Result<(usize, usize), Error> {
+    output: &mut Vec<u8>, quoted: Option<&mut Vec<u8>>,
+) -> Result<usize, Error> {
     if line.get(at).is_none_or(|&byte| word_break(byte) || byte == b'#') {
         return Err(Error::Syntax);
     }
     let mut lexer = Lexer::new(line, at, expansion, 0);
-    let mut quotes = quoted.map(super::Output::Fixed);
-    lexer.word(&mut super::Output::Fixed(output), quotes.as_mut(), None)?;
-    Ok((lexer.at, lexer.used))
+    let mut quotes = quoted.map(Output::Growing);
+    lexer.word(&mut Output::Growing(output), quotes.as_mut(), None)?;
+    output.truncate(lexer.used);
+    Ok(lexer.at)
 }

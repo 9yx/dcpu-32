@@ -279,6 +279,13 @@ long-function
 /
 long-words=66000:/here-value:/here-valu?
 2048
+for-literal=2048
+for-expanded=4097
+for-expanded=/here-value
+for-expanded=/here-valu?
+for-expanded=4097
+case-lazy=0
+for-positional=4097
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -401,7 +408,20 @@ PATH=/missing
                                         b'test "$1" = "$BIG" && /bin/printf "long-words=%s:%s:%s\\n" "${#1}" "$2" "$3"\n'
                                         b'SMALL=$(exec /bin/printf "%2048s" x)\n'
                                         b'/bin/printf "%s" "$SMALL" >/tmp/long-argument\n'
-                                        b'wc -c </tmp/long-argument\n', 0o644),
+                                        b'wc -c </tmp/long-argument\n'
+                                      + b"for ITEM in '" + b"x" * 2048 + b"'; do "
+                                        b'printf "for-literal=%s\\n" "${#ITEM}"; done\n'
+                                        b'PATTERN=$LONG\n'
+                                        b'for ITEM in "$LONG" /here-valu? "/here-valu?" "$LONG"; do\n'
+                                        b'  LONG=changed\n'
+                                        b'  case "$ITEM" in\n'
+                                        b'    "$PATTERN") printf "for-expanded=%s\\n" "${#ITEM}";;\n'
+                                        b'    /here*) printf "for-expanded=%s\\n" "$ITEM";;\n'
+                                        b'    $(pwd >>/tmp/unmatched-case; pwd)) exit 1;;\n'
+                                        b'  esac\ndone\n'
+                                        b'test ! -e /tmp/unmatched-case; printf "case-lazy=%s\\n" "$?"\n'
+                                        b'set -- "$PATTERN" tail\n'
+                                        b'for ITEM; do printf "for-positional=%s\\n" "${#ITEM}"; break; done\n', 0o644),
                                      ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
@@ -450,7 +470,7 @@ exit 0
             archive.addfile(entry, BytesIO(contents))
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
-        result = run([emulator, "run", image, "1250000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "1400000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=60)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

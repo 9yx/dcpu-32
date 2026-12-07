@@ -1383,9 +1383,8 @@ mod tests {
         let Compound::Case(mut case) = Compound::parse(pipeline.compound(0, source).unwrap(), None).unwrap()
             else { panic!("expected case stage"); };
         let mut expansion = Expansion::new(0, None);
-        let mut subject = [0; MAX_LINE];
-        let length = case.expand_subject(&mut expansion, &mut subject).unwrap();
-        let arm = case.select(&subject[..length], &mut expansion).unwrap().unwrap();
+        let subject = case.expand_subject(&mut expansion).unwrap();
+        let arm = case.select(&subject, &mut expansion).unwrap().unwrap();
         assert_eq!(arm.body.trim_ascii(), b"pwd");
         assert!(arm.fall_through);
         let arm = case.next().unwrap().unwrap();
