@@ -911,6 +911,32 @@ static void check_wide_characters(void) {
     check(nodelay(window, true) == OK);
     key = WEOF;
     check(wget_wch(window, &key) == ERR && key == WEOF);
+
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    const wchar_t cluster[] = L"\u754c\u0300\u0301\u0302\u0303\u0304";
+    wchar_t result[8] = { [7] = L'!' };
+    attributes = WA_BOLD;
+    pair = -1;
+    check(setcchar(&cell, cluster, WA_UNDERLINE, 7, NULL) == OK);
+    check(getcchar(&cell, NULL, &attributes, &pair, NULL) == 7);
+    check(attributes == WA_BOLD && pair == -1);
+    check(getcchar(&cell, result, &attributes, &pair, NULL) == OK);
+    check(wcscmp(result, cluster) == 0 && result[7] == L'!');
+    check(attributes == WA_UNDERLINE && pair == 7);
+    check(wcscmp(wunctrl(&cell), cluster) == 0);
+    check(setcchar(&cell, L"\u754c\u0300\u0301\u0302\u0303\u0304\u0305", WA_NORMAL, 0, NULL) == OK);
+    check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, cluster) == 0);
+    check(setcchar(&cell, L"\1\u0301", WA_NORMAL, 0, NULL) == ERR);
+    check(setcchar(&cell, L"X\u0301Y", WA_NORMAL, 0, NULL) == ERR);
+    check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, cluster) == 0);
+    check(setcchar(&cell, L"X\u0301", WA_NORMAL, 0, NULL) == OK);
+    check(wmove(window, 0, 0) == OK);
+    check(wadd_wch(window, &cell) == ERR && wins_wch(window, &cell) == ERR);
+    check(getcurx(window) == 0 && winch(window) == ('W' | A_BOLD));
+    check(wbkgrnd(window, &cell) == ERR && getbkgd(window) == ' ');
+    check(setcchar(&cell, L"\u0301", WA_NORMAL, 0, NULL) == OK);
+    check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0301") == 0);
+    check(setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }
 

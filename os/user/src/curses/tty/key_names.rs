@@ -4,7 +4,7 @@ use core::{ffi::{c_char, c_int}, ptr};
 
 use crate::ffi::{btowc, iswcntrl, iswprint, wcrtomb, MbState, Wchar, Wint};
 
-use super::{screen, wide::CChar};
+use super::{screen, wide::{CChar, COMPLEX_CHARACTERS}};
 use super::super::input::{key_label, KEY_F0};
 
 const fn ascii_names() -> [[u8; 3]; 128] {
@@ -27,7 +27,7 @@ const UNKNOWN: &core::ffi::CStr = c"UNKNOWN KEY";
 // Curses calls on a screen, including functions returning scratch strings,
 // are serialized by the caller.
 static mut KEY_TEXT: [u8; 10] = [0; 10];
-static mut WIDE_TEXT: [Wchar; 6] = [0; 6];
+static mut WIDE_TEXT: [Wchar; COMPLEX_CHARACTERS + 1] = [0; COMPLEX_CHARACTERS + 1];
 
 fn ascii(byte: u8) -> &'static [u8] {
     let bytes = &ASCII[usize::from(byte)];
@@ -131,17 +131,19 @@ pub unsafe extern "C" fn wunctrl(input: *const CChar) -> *mut Wchar {
     let characters = input.characters();
     let mut controls = [0; 3];
     let result = ptr::addr_of_mut!(WIDE_TEXT).cast::<Wchar>();
-    if let Some(bytes) = wide_control(characters[0], &mut controls) {
+    if let Some(bytes) = wide_control(characters.first().copied().unwrap_or(0), &mut controls) {
         for (index, &byte) in bytes.iter().enumerate() {
             unsafe { result.add(index).write(Wchar::from(byte)) };
         }
         unsafe { result.add(bytes.len()).write(0) };
     } else {
-        let Some(length) = characters.iter().position(|&value| value == 0) else { return ptr::null_mut() };
-        if !characters[..length].iter().all(|&value| iswprint(value as Wint) != 0) {
+        if !characters.iter().all(|&value| iswprint(value as Wint) != 0) {
             return ptr::null_mut();
         }
-        unsafe { ptr::copy_nonoverlapping(characters.as_ptr(), result, length + 1) };
+        unsafe {
+            ptr::copy_nonoverlapping(characters.as_ptr(), result, characters.len());
+            result.add(characters.len()).write(0);
+        }
     }
     result
 }

@@ -1,6 +1,6 @@
 //! Wide Curses ABI and adaptation to the byte-cell screen.
 
-use core::ffi::{c_int, c_short, c_void};
+use core::{ffi::{c_int, c_short, c_void}, ptr};
 
 use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
@@ -11,18 +11,20 @@ use super::{
 };
 
 const KEY_CODE_YES: c_int = 0x100;
+pub(super) const COMPLEX_CHARACTERS: usize = 6;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CChar {
-    characters: [Wchar; 6],
+    characters: [Wchar; COMPLEX_CHARACTERS],
     attributes: u32,
     pair: c_short,
 }
 
 impl CChar {
-    pub(super) fn characters(&self) -> &[Wchar; 6] {
-        &self.characters
+    pub(super) fn characters(&self) -> &[Wchar] {
+        let length = self.characters.iter().position(|&wc| wc == 0).unwrap_or(self.characters.len());
+        &self.characters[..length]
     }
 
     pub(super) const fn new(character: Wchar, attributes: u32, pair: c_short) -> Self {
@@ -46,7 +48,7 @@ impl CChar {
 
     fn background(self) -> Option<u32> {
         let byte = wctob(self.characters[0] as Wint);
-        (window_pair(self.pair) && matches!(byte, 0 | 32..=126))
+        (window_pair(self.pair) && self.characters[1] == 0 && matches!(byte, 0 | 32..=126))
             .then_some(byte as u32 | (self.attributes & ATTRIBUTES) | pair_bits(self.pair))
     }
 }
@@ -84,13 +86,27 @@ pub unsafe extern "C" fn setcchar(
     if output.is_null() || characters.is_null() || pair < 0 || !options.is_null() {
         return ERR;
     }
-    let character = unsafe { characters.read() };
-    if character != 0 && (unsafe { characters.add(1).read() } != 0
-        || (wcwidth(character) != 1 && iswcntrl(character as Wint) == 0))
-    {
+    let first = unsafe { characters.read() };
+    let control = first != 0 && iswcntrl(first as Wint) != 0;
+    if first != 0 && !control && wcwidth(first) < 0 {
         return ERR;
     }
-    unsafe { output.write(CChar::new(character, attributes, pair)) };
+    let mut value = CChar::new(first, attributes, pair);
+    if first != 0 {
+        for index in 1.. {
+            let character = unsafe { characters.add(index).read() };
+            if character == 0 {
+                break;
+            }
+            if control || wcwidth(character) != 0 {
+                return ERR;
+            }
+            if let Some(slot) = value.characters.get_mut(index) {
+                *slot = character;
+            }
+        }
+    }
+    unsafe { output.write(value) };
     OK
 }
 
@@ -103,17 +119,16 @@ pub unsafe extern "C" fn getcchar(
         return ERR;
     }
     let value = unsafe { input.read() };
+    let text = value.characters();
     if characters.is_null() {
-        return if value.characters[0] == 0 { 1 } else { 2 };
+        return (text.len() + 1) as c_int;
     }
     if attributes.is_null() || pair.is_null() {
         return ERR;
     }
     unsafe {
-        characters.write(value.characters[0]);
-        if value.characters[0] != 0 {
-            characters.add(1).write(0);
-        }
+        ptr::copy_nonoverlapping(text.as_ptr(), characters, text.len());
+        characters.add(text.len()).write(0);
         attributes.write(value.attributes);
         pair.write(value.pair);
     }
@@ -144,7 +159,7 @@ pub(super) unsafe fn put_complex(window: &mut Window, input: *const CChar) -> c_
         return ERR;
     }
     let value = unsafe { input.read() };
-    if !window_pair(value.pair) {
+    if !window_pair(value.pair) || value.characters[1] != 0 {
         return ERR;
     }
     if value.characters[0] == 0 {
@@ -158,7 +173,7 @@ pub unsafe extern "C" fn wins_wch(window: *mut Window, input: *const CChar) -> c
     let Some(value) = (unsafe { input.as_ref() }) else {
         return ERR;
     };
-    if window.is_null() || !window_pair(value.pair) {
+    if window.is_null() || !window_pair(value.pair) || value.characters[1] != 0 {
         return ERR;
     }
     if value.characters[0] == 0 {
