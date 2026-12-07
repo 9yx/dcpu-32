@@ -37,6 +37,18 @@ impl History {
         Self { entries: Vec::new(), file: None, limit: None, serial: 0 }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn command(&self, index: usize) -> Option<&[u8]> {
+        self.entries.get(index).map(|entry| entry.command.as_slice())
+    }
+
+    pub(super) fn command_index(&self, serial: usize) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.serial == serial as u64)
+    }
+
     pub(super) fn initialize(&mut self, size: Option<&[u8]>, path: Option<&[u8]>) {
         if self.limit.is_some() {
             return;

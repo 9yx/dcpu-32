@@ -12,6 +12,7 @@ mod wordexp;
 mod trace;
 pub(super) mod history;
 mod aliases;
+mod vi;
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -196,6 +197,7 @@ struct ShortOptions {
     ignore_eof: bool,
     nolog: bool,
     hash_all: bool,
+    vi_mode: bool,
     noclobber: bool,
     errexit: bool,
     noglob: bool,
@@ -249,6 +251,10 @@ impl ShortOptions {
             }
             b"nolog" => {
                 self.nolog = enabled;
+                return true;
+            }
+            b"vi" => {
+                self.vi_mode = enabled;
                 return true;
             }
             b"allexport" => b'a',
@@ -391,6 +397,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         ignore_eof: short.ignore_eof,
         nolog: short.nolog,
         hash_all: short.hash_all,
+        vi_mode: short.vi_mode,
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -415,6 +422,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         signal_prompt: false,
         running_trap: false,
         history: history::History::new(),
+        vi_saved: Vec::new(),
         skip_history: false,
         aliases: Aliases::default(),
         aliases_expanded: false,
@@ -466,6 +474,7 @@ struct Shell<'a> {
     ignore_eof: bool,
     nolog: bool,
     hash_all: bool,
+    vi_mode: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -491,6 +500,7 @@ struct Shell<'a> {
     signal_prompt: bool,
     running_trap: bool,
     history: history::History,
+    vi_saved: Vec<u8>,
     skip_history: bool,
     aliases: Aliases,
     aliases_expanded: bool,
@@ -553,6 +563,7 @@ impl Shell<'_> {
             ignore_eof: self.ignore_eof,
             nolog: self.nolog,
             hash_all: self.hash_all,
+            vi_mode: self.vi_mode,
             notify: self.notify,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
@@ -643,14 +654,42 @@ impl Shell<'_> {
             if prompt {
                 INTERRUPTED.store(false, Ordering::Relaxed);
                 foreground::notify(&mut self.jobs);
-                self.prompt(b"PS1", b"$ ", None);
             }
             command_line.clear();
+            let mut continuing = false;
             loop {
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
+                let mut edited = None;
+                if prompt {
+                    let (name, default) = if continuing { (b"PS2", b"> ") } else { (b"PS1", b"$ ") };
+                    if self.vi_mode {
+                        if let CommandInput::Descriptor(fd) = input {
+                            edited = self.vi_line(fd, name, default);
+                        }
+                    }
+                    if edited.is_none() {
+                        self.prompt(name, default, None);
+                    }
+                }
+                let used_editor = edited.is_some();
                 let eof = loop {
-                    let byte = input.byte(self);
+                    let byte = match edited.take() {
+                        Some(Ok(Some(line))) => {
+                            if let Some(trace) = &mut input_trace {
+                                for &byte in &line { trace.push(byte); }
+                            }
+                            if command_line.try_reserve(line.len()).is_ok() {
+                                command_line.extend_from_slice(&line);
+                            } else {
+                                overflow = true;
+                            }
+                            Ok(Some(b'\n'))
+                        }
+                        Some(Ok(None)) => Ok(None),
+                        Some(Err(error)) => Err(error),
+                        None => input.byte(self),
+                    };
                     if let (Some(trace), Ok(Some(byte))) = (&mut input_trace, &byte) {
                         trace.push(*byte);
                     }
@@ -669,6 +708,9 @@ impl Shell<'_> {
                             let flow = self.run_pending_traps(interactive);
                             if flow != Flow::Continue {
                                 return flow;
+                            }
+                            if used_editor {
+                                continue 'command;
                             }
                         }
                         Err(EINTR) if prompt => {
@@ -725,7 +767,9 @@ impl Shell<'_> {
                 } else {
                     self.line(&command_line, interactive, aliases_expanded)
                 };
-                if prompt && !validate && !self.skip_history && matches!(&result, Ok(flow) if *flow != Flow::Empty) {
+                if prompt && !validate && !self.skip_history
+                    && matches!(&result, Ok(flow) if *flow != Flow::Empty || (used_editor && !command_line.is_empty()))
+                {
                     self.history.record(&command_line);
                 }
                 match result {
@@ -735,16 +779,12 @@ impl Shell<'_> {
                     Ok(flow) => return flow,
                     Err(Error::EscapedNewline) if !eof => {
                         command_line.pop();
-                        if prompt {
-                            self.prompt(b"PS2", b"> ", None);
-                        }
+                        continuing = true;
                         continue;
                     }
                     Err(Error::Incomplete) if !eof && command_line.try_reserve(1).is_ok() => {
                         command_line.push(b'\n');
-                        if prompt {
-                            self.prompt(b"PS2", b"> ", None);
-                        }
+                        continuing = true;
                         continue;
                     }
                     Err(error) => {
@@ -1466,6 +1506,7 @@ impl Shell<'_> {
             ignore_eof: self.ignore_eof,
             nolog: self.nolog,
             hash_all: self.hash_all,
+            vi_mode: self.vi_mode,
             notify: self.notify,
         };
         let mut pipefail = self.pipefail;
@@ -1511,6 +1552,7 @@ impl Shell<'_> {
         self.ignore_eof = short.ignore_eof;
         self.nolog = short.nolog;
         self.hash_all = short.hash_all;
+        self.vi_mode = short.vi_mode;
         self.notify = short.notify;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
@@ -1524,6 +1566,7 @@ impl Shell<'_> {
                 (b"monitor\n", self.monitor), (b"ignoreeof\n", self.ignore_eof),
                 (b"nolog\n", self.nolog),
                 (b"hashall\n", self.hash_all),
+                (b"vi\n", self.vi_mode),
                 (b"notify\n", self.notify),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {

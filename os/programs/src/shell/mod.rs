@@ -4,6 +4,8 @@ mod parameters;
 #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
 mod variables;
 mod syntax;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod vi;
 pub use syntax::{Error, Pipeline, RedirectKind, Redirection, MAX_LINE};
 
 #[cfg(target_arch = "dcpu32")]

@@ -345,6 +345,7 @@ set +o monitor
 set +o ignoreeof
 set +o nolog
 set +o hashall
+set +o vi
 set +o notify
 set +o allexport
 set +o verbose

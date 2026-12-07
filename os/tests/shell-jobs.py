@@ -158,6 +158,41 @@ def history_nolog(master):
     command_at_prompt(master, b"set +o nolog")
 
 
+def vi_editing(master):
+    enabled = command_at_prompt(master, b"set -o vi; set +o")
+    assert b"\r\nset -o vi\r\n" in enabled, enabled
+
+    os.write(master, b"printf '%s\\n' vi-editedX\x1bx\n")
+    receive(master, lambda data: b"\r\nvi-edited\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"\x1bk\n")
+    receive(master, lambda data: b"\r\nvi-edited\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"LC_ALL=C.UTF-8\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, "printf '%s\\n' vi-é中X\x1bhx\n".encode())
+    wide = receive(master, lambda data: b"\r\nvi-\xc3\xa9X\r\n" in data and data.endswith(b"$ "))
+    assert b"\x1b[3D" in wide, wide
+    os.write(master, b"unset LC_ALL\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+    os.write(master, b"printf '%s\\n' vi-cancelled\x1b")
+    receive(master, lambda data: b"vi-cancelled" in data)
+    os.write(master, b"\x03")
+    interrupted = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    assert b"\r\nvi-cancelled\r\n" not in interrupted, interrupted
+    os.write(master, b"job-probe $?\n")
+    receive(master, lambda data: b"\r\nstatus=130\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"job-probe stop\n")
+    receive(master, lambda data: b"stopping with tty modes changed\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"fg\n")
+    receive(master, lambda data: b"resumed with saved tty modes\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"set +o vi\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    command_at_prompt(master, b":")
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -607,8 +642,10 @@ def time_foreground_job(master):
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
     # Keep enough RAM for eight concurrent stages and for the process-limit probe.
+    # The 9P profile also runs the task-limit probe before the editing scenarios.
+    steps = "1000000000" if check_fork_failure else "750000000"
     command = [
-        emulator, "run", image, "750000000", "--ram-mib", "32",
+        emulator, "run", image, steps, "--ram-mib", "32",
         "--console", "--disk-ro", str(archive),
     ]
     try:
@@ -662,6 +699,7 @@ def run(image, archive, check_fork_failure):
                 asynchronous_notification(master)
                 command_history(master)
                 history_nolog(master)
+                vi_editing(master)
                 ignore_eof(master, explicit_exit=check_fork_failure)
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             except AssertionError as error:
