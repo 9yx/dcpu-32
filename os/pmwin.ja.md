@@ -60,7 +60,7 @@ AbnormalProcessExit は元の 16 ビットプロセスの終了経路に属し�
 
 WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector、_WinSetErrorInfo は 16 ビット環境の内部エントリです。x86 の実行状態、セグメントセレクター、またはセグメント化されたスタックを扱います。これらのエントリはネイティブ DCPU-32 ABI の対象外です。
 
-グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
+グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は別のキューも含め、ウィンドウのスナップショットをグラフィックスサービスから読み取ります。結果には座標と寸法、表示状態、フレームの状態、Z オーダーで直前のウィンドウが含まれます。最上位のウィンドウでは HWND_TOP を返します。WinQueryWindowRect は別のキューのウィンドウとデスクトップのクライアント領域を返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。
 

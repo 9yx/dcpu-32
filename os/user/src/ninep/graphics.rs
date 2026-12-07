@@ -2343,10 +2343,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_reply(queue, value);
                     return Ok(record.len());
                 }
-                if operation == pm_queue::QUERY_APPLIED_PLACEMENT && range == [0; 4] {
+                if operation == pm_queue::QUERY_APPLIED_PLACEMENT && u32::from_le_bytes(range) <= 1 {
                     self.pm_queues.query_process(queue)?;
-                    let ([x, y, width, height], style) = self.windows.pm_placement(window).ok_or(ENOENT)?;
-                    self.pm_queues.set_placement_reply(queue, [style, x as u32, y as u32, width as u32, height as u32]);
+                    let (bounds, style) = if range == [0; 4] && window == 1 {
+                        ([0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32], 1 << 31)
+                    } else {
+                        self.windows.pm_placement(window).ok_or(ENOENT)?
+                    };
+                    let behind = (range[0] == 1).then(|| self.windows.query_pm_window(window, 1).unwrap_or(3));
+                    self.pm_queues.set_placement_reply(queue, style, bounds, behind);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::PREVIEW_ICON_POSITION && range == [0; 4] {
@@ -7191,6 +7196,49 @@ mod tests {
         assert_eq!(export.read(caller, 0, &mut result), Ok(result.len()));
         assert_eq!(result[..pm_queue::SEND_RESULT_BYTES], [0; pm_queue::SEND_RESULT_BYTES]);
         assert_eq!(result[pm_queue::SEND_RESULT_BYTES..], [36; pm_queue::FRAME_RECT_BYTES]);
+    }
+
+    #[test]
+    fn pm_window_placement_returns_one_snapshot_across_process_queues() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(fd, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut queue = [0; 4];
+        export.read(fd, 0, &mut queue).unwrap();
+        let first = export.windows.reserve_pm(50, 100, 1, 0).unwrap();
+        let second = export.windows.reserve_pm(50, 100, 1, 0).unwrap();
+        export.windows.position_pm(first, [-4, 6, 40, 30], true, false, 3).unwrap();
+        export.windows.position_pm(second, [8, 10, 50, 20], false, false, 3).unwrap();
+        for (window, flags, bounds, behind) in [
+            (first, 1 << 31, [-4, 6, 40, 30], second),
+            (second, 0, [8, 10, 50, 20], 3),
+        ] {
+            let request = pm_queue::window_request(1, 0, pm_queue::QUERY_APPLIED_PLACEMENT, window);
+            assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+            let mut answer = [0; pm_queue::WINDOW_PLACEMENT_BYTES];
+            assert_eq!(export.read(fd, 0, &mut answer), Ok(answer.len()));
+            let [x, y, width, height] = bounds.map(|value| value as u32);
+            assert_eq!(answer, [flags, x, y, width, height, behind].map(u32::to_le_bytes).as_flattened());
+        }
+        let request = pm_queue::window_request(0, 0, pm_queue::QUERY_APPLIED_PLACEMENT, first);
+        assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+        let mut answer = [0; pm_queue::APPLIED_PLACEMENT_BYTES];
+        assert_eq!(export.read(fd, 0, &mut answer), Ok(20));
+        assert_eq!(answer, [1 << 31, (-4i32) as u32, 6, 40, 30].map(u32::to_le_bytes).as_flattened());
+        export.windows.release_pm(first);
+        assert_eq!(export.write(fd, 0, &request), Err(ENOENT));
+        let desktop = pm_queue::window_request(0, 0, pm_queue::QUERY_APPLIED_PLACEMENT, 1);
+        assert_eq!(export.write(fd, 0, &desktop), Ok(desktop.len()));
+        assert_eq!(export.read(fd, 0, &mut answer), Ok(answer.len()));
+        let screen = [1 << 31, 0, 0, HGC_WIDTH as u32, HGC_HEIGHT as u32];
+        assert_eq!(answer, screen.map(u32::to_le_bytes).as_flattened());
     }
 
     #[test]

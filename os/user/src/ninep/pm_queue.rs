@@ -134,6 +134,7 @@ pub const RESERVE_ICON_POSITION: u32 = 112;
 pub const FRAME_POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, 113);
 pub const QUERY_APPLIED_PLACEMENT: u32 = 114;
 pub const APPLIED_PLACEMENT_BYTES: usize = 20;
+pub const WINDOW_PLACEMENT_BYTES: usize = APPLIED_PLACEMENT_BYTES + 4;
 pub const PREVIEW_ICON_POSITION: u32 = 115;
 pub const SHOW_POINTER: u32 = 116;
 pub const SET_POINTER: u32 = 117;
@@ -538,7 +539,7 @@ enum Reply {
     Pair([u32; 2]),
     Rect([i32; 4]),
     QueueInfo([u32; 5]),
-    Placement([u32; 5]),
+    Placement { fields: [u32; 6], include_order: bool },
     Destroy(u32),
     Window(WindowReply),
     AtomName,
@@ -566,7 +567,8 @@ impl Reply {
             Self::Word(_) | Self::Destroy(_) => 4,
             Self::Pair(_) => 8,
             Self::QueueInfo(_) => QUEUE_INFO_BYTES,
-            Self::Placement(_) => APPLIED_PLACEMENT_BYTES,
+            Self::Placement { include_order: false, .. } => APPLIED_PLACEMENT_BYTES,
+            Self::Placement { include_order: true, .. } => WINDOW_PLACEMENT_BYTES,
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
@@ -602,9 +604,15 @@ impl Reply {
                 output.copy_from_slice(key_states);
                 return Ok(output.len());
             }
-            Self::QueueInfo(info) | Self::Placement(info) => {
+            Self::QueueInfo(info) => {
                 for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(info) {
                     *field = value.to_le_bytes();
+                }
+                return Ok(output.len());
+            }
+            Self::Placement { fields, .. } => {
+                for (output, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+                    *output = value.to_le_bytes();
                 }
                 return Ok(output.len());
             }
@@ -1251,9 +1259,11 @@ impl Queues {
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Rect(rect));
     }
 
-    pub fn set_placement_reply(&mut self, handle: u32, placement: [u32; 5]) {
+    pub fn set_placement_reply(&mut self, handle: u32, style: u32, bounds: [i32; 4], behind: Option<u32>) {
+        let [x, y, width, height] = bounds.map(|value| value as u32);
+        let fields = [style, x, y, width, height, behind.unwrap_or_default()];
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Placement(placement));
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Placement { fields, include_order: behind.is_some() });
     }
 
     pub fn request(&mut self, handle: u32, bytes: &[u8], window: u32) -> Result<usize, u32> {

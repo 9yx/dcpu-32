@@ -915,18 +915,34 @@ fn read_applied_position(thread: &Thread<'_>, mut position: WindowPos) -> Option
     let request = wire::window_request(0, 0, wire::QUERY_APPLIED_PLACEMENT, position.window);
     let reply = window_query::<{wire::APPLIED_PLACEMENT_BYTES}>(thread, &request)?;
     let [style, x, y, width, height] = reply.as_chunks::<4>().0 else { unreachable!() };
-    let style = u32::from_le_bytes(*style);
+    let flags = placement_flags(u32::from_le_bytes(*style));
+    position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE | FRAME_STATE_FLAGS)) | flags;
+    if flags & SWP_MINIMIZE != 0 {
+        [position.x, position.y, position.width, position.height] = [*x, *y, *width, *height].map(i32::from_le_bytes);
+    }
+    Some(position)
+}
+
+fn placement_flags(style: u32) -> u32 {
     let visibility = if style & WS_VISIBLE != 0 { SWP_SHOW } else { SWP_HIDE };
     let state = match style & (WS_MAXIMIZED | WS_MINIMIZED) {
         WS_MAXIMIZED => SWP_MAXIMIZE,
         WS_MINIMIZED => SWP_MINIMIZE,
         _ => SWP_RESTORE,
     };
-    position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE | FRAME_STATE_FLAGS)) | visibility | state;
-    if state == SWP_MINIMIZE {
-        [position.x, position.y, position.width, position.height] = [*x, *y, *width, *height].map(i32::from_le_bytes);
-    }
-    Some(position)
+    visibility | state
+}
+
+fn query_placement(thread: &Thread<'_>, hwnd: u32) -> Option<WindowPos> {
+    let request = wire::window_request(1, 0, wire::QUERY_APPLIED_PLACEMENT, session_window(hwnd));
+    let reply = window_query::<{wire::WINDOW_PLACEMENT_BYTES}>(thread, &request)?;
+    let [style, x, y, width, height, behind] = reply.as_chunks::<4>().0 else { unreachable!() };
+    Some(WindowPos {
+        flags: PLACEMENT_FLAGS | placement_flags(u32::from_le_bytes(*style)),
+        x: i32::from_le_bytes(*x), y: i32::from_le_bytes(*y),
+        width: i32::from_le_bytes(*width), height: i32::from_le_bytes(*height),
+        behind: u32::from_le_bytes(*behind), window: hwnd, reserved: [0; 2],
+    })
 }
 
 fn enum_request(thread: &Thread<'_>, operation: u32, handle: u32) -> u32 {
@@ -2158,8 +2174,16 @@ pub(super) extern "C" fn enable_window(thread: &mut Thread<'_>, hwnd: u32, enabl
 
 pub(super) extern "C" fn query_window_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     if queue_descriptor(thread).is_none() { return 0; }
-    let (Some(position), Some(output)) = (thread.window_position(hwnd), output) else { return 0; };
-    *output = RectL::new(0, 0, position.width, position.height);
+    let Some(output) = output else { return 0; };
+    let (width, height) = if let Some(position) = thread.window_position(hwnd) {
+        (position.width, position.height)
+    } else {
+        let request = wire::window_request(0, 0, wire::QUERY_APPLIED_PLACEMENT, session_window(hwnd));
+        let Some(reply) = window_query::<{wire::APPLIED_PLACEMENT_BYTES}>(thread, &request) else { return 0; };
+        let [_, _, _, width, height] = reply.as_chunks::<4>().0 else { unreachable!() };
+        (i32::from_le_bytes(*width), i32::from_le_bytes(*height))
+    };
+    *output = RectL::new(0, 0, width, height);
     1
 }
 
@@ -2623,7 +2647,7 @@ pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, 
 pub(super) extern "C" fn query_window_pos(thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>) -> u32 {
     if queue_descriptor(thread).is_none() { return 0; }
     let Some(output) = output else { return 0; };
-    let Some(position) = thread.window_position(hwnd) else {
+    let Some(position) = query_placement(thread, hwnd) else {
         // SEVERITY_ERROR and PMERR_INVALID_HWND.
         thread.record_error(0x0008_1001, &[
             c"WIN00001E The window handle is invalid.",
@@ -2632,7 +2656,6 @@ pub(super) extern "C" fn query_window_pos(thread: &Thread<'_>, hwnd: u32, output
         ]);
         return 0;
     };
-    let Some(position) = read_applied_position(thread, position) else { return 0; };
     *output = position;
     1
 }

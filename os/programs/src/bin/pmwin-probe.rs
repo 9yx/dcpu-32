@@ -6115,6 +6115,19 @@ fn check_owned_frame_placement(
     let target = u32::from_le_bytes(bytes);
     if target == 0 || rebind(thread, second, dcpu32_win_user::pmwin::QWL_HMQ, target) != 1 { return Err(line!()); }
     let moved = set(thread, &WindowPos { flags: SWP_MOVE, x: 42, y: 52, ..change });
+    let relative: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let mut position = WindowPos::default();
+    let previous = relative(thread, second, dcpu32_win_user::pmwin::QW_PREV, 0);
+    let expected = if previous == 0 { dcpu32_win_user::pmwin::HWND_TOP } else { previous };
+    let remote_query_matches = query(thread, second, Some(&mut position)) == 1
+        && (position.x, position.y, position.width, position.height) == (187, 126, 70, 50)
+        && (position.window, position.behind, position.reserved) == (second, expected, [0; 2]);
+    let query_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(26, b"WINQUERYWINDOWRECT")?) };
+    let mut bounds = RectL::default();
+    let rects_match = query_rect(thread, second, Some(&mut bounds)) == 1 && bounds == RectL::new(0, 0, 70, 50)
+        && query_rect(thread, HWND_DESKTOP, Some(&mut bounds)) == 1 && bounds == RectL::new(0, 0, 720, 348);
     if post(thread, second, FRAME_MOVE_COMPLETE, 0, 0) != 1 { return Err(line!()); }
     match dcpu32_user::pthread::thread_join(worker) {
         Ok(0) => (),
@@ -6122,7 +6135,7 @@ fn check_owned_frame_placement(
         Err(_) => return Err(line!()),
     }
     for fd in [report, reports] { dcpu32_user::close(fd).map_err(|_| line!())?; }
-    if moved != 1 || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
+    if moved != 1 || !remote_query_matches || !rects_match || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
         || location(thread, third) != Some((288, 183))
     { return Err(line!()); }
     for frame in frames.into_iter().rev() {

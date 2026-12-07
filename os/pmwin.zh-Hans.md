@@ -60,7 +60,7 @@ AbnormalProcessExit 属于原始 16 位进程的退出路径。来宾进程退�
 
 WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector 和 _WinSetErrorInfo 是 16 位内部入口。它们保存或恢复 x86 执行状态、检查段选择子或记录分段堆栈。这些入口超出原生 DCPU-32 ABI 的范围。
 
-图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
+图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 从图形服务读取窗口的快照，包括其他队列中的窗口。快照包含几何信息、可见性、框架状态和 Z 序中的前一个窗口。最上方的窗口返回 HWND_TOP。WinQueryWindowRect 返回其他队列中的窗口以及桌面的客户区边界。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。
 
