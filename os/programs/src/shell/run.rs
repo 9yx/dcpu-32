@@ -69,6 +69,7 @@ type Pipe = (i32, i32);
 enum Work<'a> {
     Pipeline(&'a Pipeline),
     Unexpanded(&'a Pipeline),
+    AssignmentRedirections { pipeline: &'a Pipeline, stage: usize, fallback: u8 },
     AndOr(&'a [u8]),
     Utility {
         name: &'a [u8],
@@ -1249,7 +1250,14 @@ impl Shell<'_> {
             let builtin = command.filter(|name| function.is_none() && is_builtin(name));
             let assignments = pipeline.assignments(0, line);
             let has_assignments = assignments.len() != 0;
-            if compound.is_some() || function.is_some() || builtin.is_some() || (command.is_none() && has_assignments) {
+            if command.is_none() && compound.is_none() && has_assignments {
+                let flow = self.assignment_only(pipeline, line, 0, interactive, here);
+                if pipeline.is_negated() && flow == Flow::Continue {
+                    self.status = u8::from(self.status == 0);
+                }
+                return flow;
+            }
+            if compound.is_some() || function.is_some() || builtin.is_some() {
                 let keep_redirects = builtin == Some(b"exec");
                 let wrapped_exec = builtin == Some(b"command")
                     && command::keeps_redirects(pipeline.args(0).skip(1));
@@ -1261,7 +1269,7 @@ impl Shell<'_> {
                     |fd| if keep_redirects { Ok(()) } else { saved.save(fd) },
                     |redirect, key| self.install_redirection(redirect, key, here));
                 let mut flow = Flow::Continue;
-                if let Ok(document_status) = redirected {
+                if redirected.is_ok() {
                     let terminal = self.terminal;
                     if let Some(source) = compound {
                         flow = self.run_compound(source, interactive, here).unwrap_or_else(|error| {
@@ -1271,7 +1279,7 @@ impl Shell<'_> {
                         let result = if let Some(name) = builtin.filter(|name| has_assignments && !is_special_builtin(name)) {
                             self.temporary_builtin(name, args, terminal, assignments, here, trace.fd)
                         } else {
-                            self.assign(assignments, keep_redirects, here, trace.fd).map(|capture_status| {
+                            self.assign(assignments, keep_redirects, here, trace.fd).map(|_| {
                                 if command.is_some() {
                                     self.trace_words(trace.fd, pipeline.args(0));
                                 }
@@ -1280,8 +1288,7 @@ impl Shell<'_> {
                                 } else if let Some(name) = builtin {
                                     self.builtin(name, args, terminal, None, interactive)
                                 } else {
-                                    self.status = capture_status.or(document_status).or(pipeline.capture_status(0)).unwrap_or(0);
-                                    Flow::Continue
+                                    unreachable!("inline commands have a function or builtin");
                                 }
                             })
                         };
@@ -1317,6 +1324,21 @@ impl Shell<'_> {
             }
         }
         self.launch_pipeline(Work::Pipeline(pipeline), line, background, interactive, here)
+    }
+
+    fn assignment_only(
+        &mut self, pipeline: &Pipeline, line: &[u8], stage: usize, interactive: bool, here: Option<Here<'_>>,
+    ) -> Flow {
+        let capture = match self.assign(pipeline.assignments(stage, line), false, here, self.xtrace.then_some(2)) {
+            Ok(capture) => capture,
+            Err(error) => return if self.parse_error(error, interactive) { Flow::Exit } else { Flow::NextLine },
+        };
+        let fallback = capture.or(pipeline.capture_status(stage)).unwrap_or(0);
+        if pipeline.redirections(stage).next().is_none() {
+            self.status = fallback;
+            return Flow::Continue;
+        }
+        self.launch_pipeline(Work::AssignmentRedirections { pipeline, stage, fallback }, line, false, interactive, here)
     }
 
     fn launch_pipeline(&mut self, work: Work<'_>, line: &[u8], background: bool, interactive: bool, here: Option<Here<'_>>) -> Flow {
@@ -1668,7 +1690,7 @@ impl Shell<'_> {
                 pipeline.len(),
                 PipelineStatus { pipefail: self.pipefail, negated: pipeline.is_negated() },
             ),
-            Work::AndOr(_) | Work::Utility { .. } => (1, PipelineStatus::default()),
+            Work::AssignmentRedirections { .. } | Work::AndOr(_) | Work::Utility { .. } => (1, PipelineStatus::default()),
         };
         if n > dcpu32_user::process::MAX_TASKS {
             diagnostic(NAME, b"", b"pipeline exceeds the system task limit");
@@ -1756,6 +1778,11 @@ impl Shell<'_> {
                         Work::Pipeline(pipeline) | Work::Unexpanded(pipeline) => self.child(
                             pipeline, line, pipes, stage, background, matches!(work, Work::Unexpanded(_)), here,
                         ),
+                        Work::AssignmentRedirections { pipeline, stage, fallback } => {
+                            self.enter_job_subshell();
+                            let status = self.child_redirections(pipeline, line, stage, here).unwrap_or(fallback);
+                            exit(i32::from(status));
+                        }
                         Work::AndOr(source) => self.and_or_child(source, here),
                         Work::Utility { name, args, standard_path, temporary } => {
                             let status = self.replace_with_path(name, args.iter().copied(), standard_path, temporary);
@@ -1912,19 +1939,17 @@ impl Shell<'_> {
             self.define_function(name, body, here, false);
             exit(i32::from(self.status));
         }
+        if pipeline.args(stage).next().is_none() && pipeline.compound(stage, line).is_none()
+            && pipeline.assignments(stage, line).len() != 0
+        {
+            self.enter_job_subshell();
+            self.assignment_only(pipeline, line, stage, false, here);
+            exit(i32::from(self.status));
+        }
         let trace = trace::Target::new(self.xtrace, || {
             pipeline.redirections(stage).any(|redirect| redirect.fd == 2)
         });
-        let document_status = match redirection::apply(pipeline.redirects(stage, Some(line)),
-            |_| Ok(()), |redirect, key| self.install_redirection(redirect, key, here))
-        {
-            Ok(status) => status,
-            Err(Failure::Io) => exit(1),
-            Err(Failure::Expansion(error)) => {
-                self.parse_error(error, false);
-                exit(i32::from(self.status));
-            }
-        };
+        let redirection_status = self.child_redirections(pipeline, line, stage, here);
         if let Some(source) = pipeline.compound(stage, line) {
             self.enter_job_subshell();
             if let Err(error) = self.run_compound(source, false, here) {
@@ -1949,7 +1974,7 @@ impl Shell<'_> {
             }
         };
         let Some(command) = command else {
-            exit(i32::from(capture_status.or(document_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
+            exit(i32::from(capture_status.or(redirection_status).or(pipeline.capture_status(stage)).unwrap_or(0)));
         };
         self.trace_words(trace.fd, pipeline.args(stage));
         drop(trace);
@@ -1980,6 +2005,21 @@ impl Shell<'_> {
         let status = self.replace_utility(command, args);
         exec::report_failure(command, status);
         exit(i32::from(status))
+    }
+
+    fn child_redirections(
+        &mut self, pipeline: &Pipeline, line: &[u8], stage: usize, here: Option<Here<'_>>,
+    ) -> Option<u8> {
+        match redirection::apply(pipeline.redirects(stage, Some(line)), |_| Ok(()),
+            |redirect, key| self.install_redirection(redirect, key, here))
+        {
+            Ok(status) => status,
+            Err(Failure::Io) => exit(1),
+            Err(Failure::Expansion(error)) => {
+                self.parse_error(error, false);
+                exit(i32::from(self.status));
+            }
+        }
     }
 }
 

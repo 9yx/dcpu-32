@@ -135,6 +135,29 @@ if >"$(echo /tmp/status; exit 7)"; then
 else
     test "$?" -eq 7
 fi
+SAVED=kept >"${REDIRECT_PATH:=/tmp/isolated}" >>"$REDIRECT_PATH"
+test "$SAVED" = kept
+test "${REDIRECT_PATH-unset}" = unset || { echo redirection variable leaked; exit 6; }
+test -f /tmp/isolated
+SAVED=here <<SCOPE
+${HERE_VALUE:=isolated}
+SCOPE
+test "$SAVED" = here
+test "${HERE_VALUE-unset}" = unset
+if SAVED=$(echo status; exit 9) >"$(echo /tmp/assignment-status; exit 7)"; then
+    exit 5
+else
+    test "$?" -eq 7
+fi
+test "$SAVED" = status
+set -o pipefail
+if SAVED=pipeline >"$(echo /tmp/assignment-pipeline; exit 8)" | :; then
+    exit 7
+else
+    test "$?" -eq 8
+fi
+test -f /tmp/assignment-pipeline
+test "$SAVED" = status
 echo redirections-ok
 """
     disk(volume, programs, {"redirection-order": script, "data": b"external data\n"})
