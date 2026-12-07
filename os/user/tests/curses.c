@@ -1233,6 +1233,65 @@ static void check_meta_input(void) {
     check(noraw() == OK && cbreak() == OK);
 }
 
+static void check_window_storage(void) {
+    char path[] = "/tmp/curses-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0);
+    FILE *stream = fdopen(fd, "w+b");
+    check(stream != NULL);
+
+    WINDOW *parent = newwin(4, 8, 7, 5);
+    check(parent != NULL);
+    WINDOW *child = derwin(parent, 3, 4, 1, 2);
+    check(child != NULL);
+    check(wattron(child, A_BOLD) == OK);
+    wbkgdset(child, '.' | A_UNDERLINE);
+    check(wmove(child, 0, 0) == OK && waddstr(child, "abc") == OK);
+    check(wmove(child, 1, 0) == OK && waddstr(child, "xy") == OK);
+    check(wmove(child, 2, 0) == OK && waddstr(child, "uvw") == OK);
+    check(wmove(child, 2, 2) == OK);
+    check(scrollok(child, true) == OK && wsetscrreg(child, 1, 2) == OK);
+    check(putwin(child, stream) == OK);
+    check(delwin(child) == OK && delwin(parent) == OK);
+
+    WINDOW *pad = newpad(5, 8);
+    check(pad != NULL && wmove(pad, 1, 2) == OK && waddstr(pad, "PAD") == OK);
+    check(pnoutrefresh(pad, 1, 2, 22, 45, 22, 49) == OK);
+    check(putwin(pad, stream) == OK && delwin(pad) == OK);
+    check(fclose(stream) == 0);
+
+    stream = fopen(path, "rb");
+    check(stream != NULL);
+    WINDOW *window = getwin(stream);
+    check(window != NULL && getmaxy(window) == 3 && getmaxx(window) == 4);
+    check(getbegy(window) == 8 && getbegx(window) == 7);
+    check(getpary(window) == -1 && getparx(window) == -1);
+    check(getcury(window) == 2 && getcurx(window) == 2);
+    check(getbkgd(window) == ('.' | A_UNDERLINE));
+    check((mvwinch(window, 0, 0) & (A_CHARTEXT | A_BOLD)) == ('a' | A_BOLD));
+    check((mvwinch(window, 1, 1) & A_CHARTEXT) == 'y');
+    check(wscrl(window, 1) == OK);
+    check((mvwinch(window, 0, 2) & A_CHARTEXT) == 'c');
+    check((mvwinch(window, 1, 2) & A_CHARTEXT) == 'w');
+    check(delwin(window) == OK);
+
+    pad = getwin(stream);
+    check(pad != NULL && getmaxy(pad) == 5 && getmaxx(pad) == 8);
+    check(getcury(pad) == 1 && getcurx(pad) == 5);
+    check(pechochar(pad, '!') == OK);
+    check((mvwinch(pad, 1, 2) & A_CHARTEXT) == 'P');
+    check((mvwinch(pad, 1, 5) & A_CHARTEXT) == '!');
+    check(delwin(pad) == OK && getwin(stream) == NULL && feof(stream));
+
+    rewind(stream);
+    unsigned char clipped[80];
+    check(fread(clipped, 1, sizeof(clipped), stream) == sizeof(clipped));
+    check(fclose(stream) == 0 && unlink(path) == 0);
+    stream = fmemopen(clipped, sizeof(clipped), "rb");
+    check(stream != NULL && getwin(stream) == NULL && feof(stream));
+    check(fclose(stream) == 0);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check_key_names();
@@ -1309,6 +1368,7 @@ void _start(void) {
     check_input_flush();
     check_line_input();
     check_formatted_io();
+    check_window_storage();
     check_meta_input();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <wchar.h>
 
@@ -129,6 +130,8 @@ WINDOW *newwin(int rows, int cols, int row, int col);
 WINDOW *subwin(WINDOW *parent, int rows, int cols, int row, int col);
 WINDOW *derwin(WINDOW *parent, int rows, int cols, int row, int col);
 WINDOW *dupwin(WINDOW *window);
+int putwin(WINDOW *window, FILE *stream);
+WINDOW *getwin(FILE *stream);
 int mvwin(WINDOW *window, int row, int col);
 int mvderwin(WINDOW *window, int row, int col);
 int getbegy(const WINDOW *window);

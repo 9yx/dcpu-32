@@ -17,6 +17,21 @@ pub(super) struct Viewport {
     pub cols: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    Window(usize, usize),
+    Pad(Option<Viewport>),
+}
+
+impl Placement {
+    pub fn origin(self) -> (usize, usize) {
+        match self {
+            Self::Window(row, col) => (row, col),
+            Self::Pad(view) => view.map_or((0, 0), |view| view.target),
+        }
+    }
+}
+
 impl Viewport {
     pub fn new(pad: Grid, screen: Grid, [py, px, top, left, bottom, right]: [i32; 6]) -> Option<Self> {
         let source = (py.max(0) as usize, px.max(0) as usize);
@@ -124,6 +139,10 @@ impl Grid {
 
     pub(super) fn scroll_top(&self) -> usize {
         self.scroll_top
+    }
+
+    pub(super) fn scroll_bottom(&self) -> usize {
+        self.scroll_bottom
     }
 
     pub fn scroll(&self, cells: &mut [u32], lines: i32, dirty: &mut Range<usize>) -> bool {

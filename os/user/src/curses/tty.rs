@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap},
-    screen::{with_color_fallback, Grid, Viewport, BLANK, COLOR_MASK},
+    screen::{with_color_fallback, Grid, Placement, Viewport, BLANK, COLOR_MASK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
@@ -27,6 +27,7 @@ mod mode;
 mod pad;
 mod read;
 mod rendition;
+mod storage;
 mod termattrs;
 mod wide;
 mod window;
@@ -43,6 +44,7 @@ pub use mode::*;
 pub use pad::*;
 pub use read::*;
 pub use rendition::*;
+pub use storage::*;
 pub use termattrs::*;
 pub use wide::*;
 pub use window::*;
@@ -76,21 +78,6 @@ pub struct Window {
     leave_cursor: bool,
     sync_on_change: bool,
     dirty: *mut bool,
-}
-
-#[derive(Clone, Copy)]
-enum Placement {
-    Window(usize, usize),
-    Pad(Option<Viewport>),
-}
-
-impl Placement {
-    fn origin(self) -> (usize, usize) {
-        match self {
-            Self::Window(row, col) => (row, col),
-            Self::Pad(view) => view.map_or((0, 0), |view| view.target),
-        }
-    }
 }
 
 impl Window {

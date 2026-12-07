@@ -4,6 +4,8 @@
 #[cfg(target_arch = "dcpu32")]
 mod tty;
 mod screen;
+#[cfg(any(test, target_arch = "dcpu32"))]
+mod snapshot;
 mod input;
 pub mod terminfo;
 
