@@ -95,6 +95,13 @@ pub(super) struct Line<'a> {
     pub(super) modified: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Draft {
+    text: Vec<u8>,
+    undo: Option<(Vec<u8>, usize)>,
+    original: Vec<u8>,
+}
+
 impl<'a> Line<'a> {
     pub(super) fn new(case: CaseMapping, saved: &'a mut Saved) -> Self {
         Self {
@@ -117,6 +124,22 @@ impl<'a> Line<'a> {
         self.undo = None;
         self.modified = false;
         Ok(())
+    }
+
+    pub(super) fn take_draft(&mut self) -> Draft {
+        Draft {
+            text: core::mem::take(&mut self.text),
+            undo: self.undo.take(),
+            original: core::mem::take(&mut self.original),
+        }
+    }
+
+    pub(super) fn restore_draft(&mut self, draft: Draft) {
+        self.text = draft.text;
+        self.undo = draft.undo;
+        self.original = draft.original;
+        self.cursor = 0;
+        self.modified = false;
     }
 
     fn checkpoint(&mut self) -> Result<(), u32> {
@@ -788,5 +811,24 @@ mod tests {
         input(&mut line, &[b"\x1b"]);
         assert_eq!(line.key(b"#", b""), Ok(Action::Accept));
         assert_eq!(line.text, b"#\n#a\n#\n#");
+    }
+
+    #[test]
+    fn returning_to_the_draft_preserves_single_and_full_undo() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
+        input(&mut line, &[b"\x1b"]);
+        line.load(b"abc").unwrap();
+        input(&mut line, &[b"$", b"x", b"r", b"B"]);
+        let draft = line.take_draft();
+        line.load(b"other command").unwrap();
+        assert_eq!(line.key(b"u", b""), Ok(Action::Alert));
+        line.restore_draft(draft);
+        assert_eq!(line.text, b"aB");
+        assert_eq!(line.cursor, 0);
+        input(&mut line, &[b"u"]);
+        assert_eq!(line.text, b"ab");
+        input(&mut line, &[b"U"]);
+        assert_eq!(line.text, b"abc");
     }
 }

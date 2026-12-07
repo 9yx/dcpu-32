@@ -475,6 +475,20 @@ def vi_comment(master):
         assert output not in replayed, replayed
 
 
+def vi_history_draft_undo(master):
+    seed = b"printf 'vi-draft-seed-A\\n'"
+    os.write(master, seed + b"\n")
+    receive(master, lambda data: b"\r\nvi-draft-seed-A\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' vi-draft-undo-A\x1bxkju\n")
+    receive(master, lambda data: b"\r\nvi-draft-undo-A\r\n" in data and data.endswith(b"$ "))
+
+    seed = b"printf '%s\\n' vi-draft-original-A"
+    os.write(master, seed + b"\n")
+    receive(master, lambda data: b"\r\nvi-draft-original-A\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"\x1bk$xkjU\n")
+    receive(master, lambda data: b"\r\nvi-draft-original-A\r\n" in data and data.endswith(b"$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -516,6 +530,7 @@ def vi_editing(master):
     vi_locale_words(master)
     vi_previous_input(master)
     vi_comment(master)
+    vi_history_draft_undo(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

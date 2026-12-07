@@ -3,7 +3,7 @@
 mod completion;
 
 use super::{alloc::vec::IntoIter, lookup_pattern_locale, Shell, Vec};
-use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Completion, Line, Saved}}};
+use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Completion, Draft, Line, Saved}}};
 use dcpu32_user::{
     encoding::{case::CaseMapping, conversion::LocaleCodeset}, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
     termios::{Termios, ECHO, ECHONL, ICANON, IEXTEN, ISIG, IXON, TCSANOW, VEOF, VERASE, VKILL, VLNEXT, VMIN, VTIME, VWERASE, VEOL},
@@ -215,7 +215,7 @@ impl Shell<'_> {
     fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>, previous: &[u8]) -> Result<Option<EditedLine>, u32> {
         let history_end = self.history.len();
         let mut history_at = history_end;
-        let mut draft = Vec::new();
+        let mut draft = Draft::default();
         let mut keys = KeyInput::default();
         let mut quoted = false;
         loop {
@@ -311,16 +311,23 @@ impl Shell<'_> {
                 }
                 continue;
             };
-            if history_at == history_end && selected != history_end {
-                draft.clear();
-                draft.try_reserve_exact(line.text.len()).map_err(|_| ENOMEM)?;
-                draft.extend_from_slice(&line.text);
+            if selected == history_at {
+                continue;
             }
-            if selected != history_at {
-                line.load(self.history.command(selected).unwrap_or(&draft))?;
-                history_at = selected;
-                screen.draw(modes.fd, &line)?;
+            if selected == history_end {
+                line.restore_draft(core::mem::take(&mut draft));
+            } else {
+                let Some(command) = self.history.command(selected) else {
+                    write_all(2, b"\x07")?;
+                    continue;
+                };
+                if history_at == history_end {
+                    draft = line.take_draft();
+                }
+                line.load(command)?;
             }
+            history_at = selected;
+            screen.draw(modes.fd, &line)?;
         }
     }
 
