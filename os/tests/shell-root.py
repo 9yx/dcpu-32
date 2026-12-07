@@ -490,21 +490,33 @@ cdpath_lookup_expected = (
 
 long_directory = b"d=xxxxxxxxxx\nd=" + b"$d" * 11 + b"; d=$d$d\n"
 deep_cd = b'for n in 1 2 3 4; do mkdir "$d" && cd "$d" || exit 9; done\n'
+deep_parent = b"/tmp" + (b"/" + b"x" * 220) * 4
+deep_path = deep_parent + b"/" + b"x" * 220
 cd_error_commands = (
     b"cd /tmp\ncd -Pe .; echo $?\ncd -e .; echo $?\n"
     b"cd -Pe /missing; echo $?\n"
     + long_directory + deep_cd
     + b'mkdir "$d"\ncd -Pe "$d"; echo $?\n'
-      b'cd -P .; echo $?\ncd -P ..\npwd\nexit\n'
+      b'/bin/pwd -P\ncd -P ..\necho "$OLDPWD"\nexit\n'
 )
 cd_error_expected = (
     b"$ cd /tmp\n$ cd -Pe .; echo $?\n0\n$ cd -e .; echo $?\n0\n"
     b"$ cd -Pe /missing; echo $?\ncd: /missing: cannot change directory\n2\n"
     + b"".join(b"$ " + line for line in long_directory.splitlines(keepends=True)) + b"$ " + deep_cd
-    + b'$ mkdir "$d"\n$ cd -Pe "$d"; echo $?\n'
-      b'cd: cannot determine working directory\n1\n'
-      b'$ cd -P .; echo $?\n0\n$ cd -P ..\n$ pwd\n/tmp'
-    + (b"/" + b"x" * 220) * 4 + b"\n$ exit\nconsole: stopped\n"
+    + b'$ mkdir "$d"\n$ cd -Pe "$d"; echo $?\n0\n$ /bin/pwd -P\n'
+    + deep_path + b'\n$ cd -P ..\n$ echo "$OLDPWD"\n'
+    + deep_path + b"\n$ exit\nconsole: stopped\n"
+)
+
+cd_long_logical_commands = (
+    b"cd /tmp\n" + long_directory + deep_cd
+    + b'mkdir "$d"; cd "$d"\nln -s . l; cd l\npwd\npwd -P\ncd ..\npwd\ncd -\npwd\nexit\n'
+)
+cd_long_logical_expected = (
+    b"$ cd /tmp\n" + b"".join(b"$ " + line for line in long_directory.splitlines(keepends=True)) + b"$ " + deep_cd
+    + b'$ mkdir "$d"; cd "$d"\n$ ln -s . l; cd l\n$ pwd\n' + deep_path + b"/l\n"
+    + b"$ pwd -P\n" + deep_path + b"\n$ cd ..\n$ pwd\n" + deep_path
+    + b"\n$ cd -\n" + deep_path + b"/l\n$ pwd\n" + deep_path + b"/l\n$ exit\nconsole: stopped\n"
 )
 
 child_pwd_commands = (b"mkdir -p /tmp/a/b\nln -s /tmp/a/b /tmp/link\ncd /tmp/link\n"
@@ -522,7 +534,7 @@ with tempfile.TemporaryDirectory() as directory:
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
                                (cdpath_lookup_commands, cdpath_lookup_expected),
-                               (cd_error_commands, cd_error_expected),
+                               (cd_error_commands, cd_error_expected), (cd_long_logical_commands, cd_long_logical_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
                                (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),
@@ -557,9 +569,10 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(nl_locale_collation),
                                command_session(split_cases), command_session(split_guard_cases)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
+        steps = "160000000" if script in (cd_error_commands, cd_long_logical_commands) else "60000000"
         for image in (direct, ninep):
             run = subprocess.run(
-                [emulator, "run", image, "60000000", "--ram-mib", "16", "--events", events,
+                [emulator, "run", image, steps, "--ram-mib", "16", "--events", events,
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run

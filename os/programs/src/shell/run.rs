@@ -28,8 +28,7 @@ use super::syntax::alias::Aliases;
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
-    close, dup2, exit, fork, getcwd, getpid, isatty, pipe, waitpid,
-    CWD_MAX, EINTR,
+    close, dup2, exit, fork, getpid, isatty, pipe, waitpid, EINTR,
 };
 
 pub const DEFAULT_PATH: &[u8] = b"PATH=/bin";
@@ -372,9 +371,8 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut variables = Variables::new(environment, &mut edits);
     let _ = variables.mark(b"OLDPWD");
     if !variables.view().value(b"PWD").is_some_and(crate::pwd::valid_logical) {
-        let mut cwd = [0; CWD_MAX];
-        if let Ok(current) = getcwd(&mut cwd) {
-            let _ = variables.assign(b"PWD", current, true);
+        if let Ok(current) = crate::pwd::physical_path() {
+            let _ = variables.assign(b"PWD", &current, true);
         } else {
             let _ = variables.unset(b"PWD");
         }

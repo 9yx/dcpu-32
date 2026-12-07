@@ -1,7 +1,14 @@
 //! Working-directory builtins and the environment exported to commands.
-use crate::{io::{diagnostic, write_all}, path::logical_path, pwd::valid_logical};
+extern crate alloc;
+
+use alloc::vec::Vec;
+use crate::{
+    io::{diagnostic, write_all},
+    path::{directory_stat, enter_directory, logical_path, search_directory},
+    pwd::{physical_path, valid_logical},
+};
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
-use dcpu32_user::{chdir, faccessat, getcwd, stat, AT_EACCESS, AT_FDCWD, X_OK, CWD_MAX, ENAMETOOLONG, ENOENT, ENOTDIR, ERANGE, PATH_MAX};
+use dcpu32_user::{faccessat, AT_EACCESS, AT_FDCWD, CWD_MAX, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, PATH_MAX, X_OK};
 
 use super::variables::{Edits, Variables};
 
@@ -14,10 +21,6 @@ pub(super) fn cd<'a>(
     };
     let physical_checked = require_pwd && !logical;
     let failure = if physical_checked { 2 } else { 1 };
-    if !variables.reserve_directory_space(CWD_MAX) {
-        diagnostic(b"cd", b"", b"no space for directory variables");
-        return failure;
-    }
     let view = variables.view();
     let view = if let Some(edits) = temporary { view.with(edits) } else { view };
     let path = match operand {
@@ -33,52 +36,64 @@ pub(super) fn cd<'a>(
         diagnostic(b"cd", name, b"readonly variable");
         return failure;
     }
-    let mut old = [0; CWD_MAX];
-    let old = match view.value(b"PWD").filter(|p| p.len() < CWD_MAX && valid_logical(p)) {
-        Some(pwd) => {
-            old[..pwd.len()].copy_from_slice(pwd);
-            Ok(&old[..pwd.len()])
-        }
-        None => getcwd(&mut old),
+    let old = match view.value(b"PWD").filter(|p| valid_logical(p)) {
+        Some(pwd) => copy_path(pwd),
+        None => physical_path(),
     };
     let old = match old {
         Ok(path) => path,
-        Err(ENOENT | ENAMETOOLONG | ERANGE) => &[],
+        Err(ENOENT | ENAMETOOLONG) => Vec::new(),
         Err(_) => {
             diagnostic(b"cd", b"", b"cannot read working directory");
             return failure;
         }
     };
     let cdpath = if operand == Some(b"-") { None } else { view.value(b"CDPATH") };
-    let mut current = [0; CWD_MAX];
-    let mut logical_len = None;
-    let print = match change(path, cdpath, |candidate| {
-        if logical && (candidate.starts_with(b"/") || !old.is_empty()) {
-            let has_parent = candidate.split(|&b| b == b'/').any(|part| part == b"..");
-            match logical_path(old, candidate, &mut current, searchable) {
-                Ok(len) => {
-                    chdir(if has_parent { &current[..len] } else { candidate })?;
-                    logical_len = Some(len);
-                    return Ok(());
-                }
-                Err(ENAMETOOLONG) if !has_parent => (),
-                Err(error) => return Err(error),
-            }
-        }
-        chdir(candidate)
-    }) {
-        Ok(print) => print || operand == Some(b"-"),
+    let plan = (|| {
+        let path = copy_path(path)?;
+        let selected = select(&path, cdpath)?;
+        let candidate = selected.as_ref().map_or(path.as_slice(), |(name, _)| name);
+        let current = if logical && (candidate.starts_with(b"/") || !old.is_empty()) {
+            Some(canonical(&old, candidate)?)
+        } else {
+            None
+        };
+        Ok::<_, u32>((path, selected, current))
+    })();
+    let (path, selected, current) = match plan {
+        Ok(plan) => plan,
         Err(_) => {
             diagnostic(b"cd", path, b"cannot change directory");
             return failure;
         }
     };
-    // Capacity for both writes was reserved before changing directories.
-    let current = match logical_len {
-        Some(len) => Some(&current[..len]),
-        None => getcwd(&mut current).ok(),
+    let (candidate, print) = selected.as_ref().map_or((path.as_slice(), false), |(name, print)| (name, *print));
+    let print = print || operand == Some(b"-");
+    let reserved = current.as_ref().map_or(CWD_MAX, Vec::len);
+    if !variables.reserve_directory_space(old.len(), reserved) {
+        diagnostic(b"cd", b"", b"no space for directory variables");
+        return failure;
+    }
+
+    let has_parent = candidate.split(|&byte| byte == b'/').any(|part| part == b"..");
+    let enter = match current.as_deref() {
+        Some(canonical) if has_parent => relative_to(&old, canonical),
+        _ => candidate,
     };
-    variables.update_directories(old, current);
+    if enter_directory(enter).is_err() {
+        diagnostic(b"cd", &path, b"cannot change directory");
+        return failure;
+    }
+    let current = current.or_else(|| physical_path().ok());
+    if let Some(path) = current.as_ref() {
+        if path.len() > reserved && !variables.reserve_directory_space(old.len(), path.len()) {
+            variables.update_directories(&old, None);
+            diagnostic(b"cd", b"", b"no space for directory variables");
+            return if physical_checked { 1 } else { failure };
+        }
+    }
+    let current = current.as_deref();
+    variables.update_directories(&old, current);
     if physical_checked && current.is_none() {
         diagnostic(b"cd", b"", b"cannot determine working directory");
         return 1;
@@ -88,6 +103,38 @@ pub(super) fn cd<'a>(
         return failure;
     }
     0
+}
+
+fn copy_path(path: &[u8]) -> Result<Vec<u8>, u32> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(path.len()).map_err(|_| ENOMEM)?;
+    buffer.extend_from_slice(path);
+    Ok(buffer)
+}
+
+fn canonical(old: &[u8], candidate: &[u8]) -> Result<Vec<u8>, u32> {
+    let size = old.len().checked_add(candidate.len()).and_then(|n| n.checked_add(2)).ok_or(ENAMETOOLONG)?;
+    let mut path = Vec::new();
+    path.try_reserve_exact(size).map_err(|_| ENOMEM)?;
+    path.resize(size, 0);
+    let len = logical_path(old, candidate, &mut path, searchable)?;
+    path.truncate(len);
+    Ok(path)
+}
+
+fn relative_to<'a>(old: &[u8], canonical: &'a [u8]) -> &'a [u8] {
+    if canonical.len() < PATH_MAX || old.is_empty() {
+        return canonical;
+    }
+    let Some(suffix) = canonical.strip_prefix(old) else { return canonical; };
+    if suffix.is_empty() {
+        return b".";
+    }
+    if old.ends_with(b"/") {
+        suffix
+    } else {
+        suffix.strip_prefix(b"/").unwrap_or(canonical)
+    }
 }
 
 fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, bool, Option<&'a [u8]>), ()> {
@@ -115,32 +162,33 @@ fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, bool, 
 }
 
 fn searchable(directory: &[u8]) -> Result<(), u32> {
-    if stat(directory)?.st_mode & S_IFMT != S_IFDIR {
+    if directory.len() >= PATH_MAX {
+        return search_directory(directory);
+    }
+    if directory_stat(directory)?.st_mode & S_IFMT != S_IFDIR {
         return Err(ENOTDIR);
     }
     faccessat(AT_FDCWD, directory, X_OK, AT_EACCESS)
 }
 
-fn change(path: &[u8], cdpath: Option<&[u8]>, mut enter: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<bool, u32> {
+fn select(path: &[u8], cdpath: Option<&[u8]>) -> Result<Option<(Vec<u8>, bool)>, u32> {
     let first = path.split(|&byte| byte == b'/').next().unwrap_or(b"");
     if let Some(search) = cdpath.filter(|_| !matches!(first, b"" | b"." | b"..")) {
-        let mut candidate = [0; PATH_MAX - 1];
+        let mut candidate = Vec::new();
         for component in search.split(|&byte| byte == b':') {
             let print = !component.is_empty();
             let dir = if print { component } else { b"." };
-            let start = dir.len() + usize::from(!dir.ends_with(b"/"));
-            let Some(bytes) = candidate.get_mut(..start + path.len()) else {
-                continue;
-            };
-            bytes[..dir.len()].copy_from_slice(dir);
-            if start != dir.len() {
-                bytes[dir.len()] = b'/';
+            candidate.clear();
+            candidate.try_reserve(dir.len() + 1 + path.len()).map_err(|_| ENOMEM)?;
+            candidate.extend_from_slice(dir);
+            if !dir.ends_with(b"/") {
+                candidate.push(b'/');
             }
-            bytes[start..].copy_from_slice(path);
-            if stat(bytes).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR) {
-                return enter(bytes).map(|()| print);
+            candidate.extend_from_slice(path);
+            if directory_stat(&candidate).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR) {
+                return Ok(Some((candidate, print)));
             }
         }
     }
-    enter(path).map(|()| false)
+    Ok(None)
 }

@@ -488,9 +488,9 @@ impl<'a> Variables<'a> {
     }
 
     #[cfg(target_arch = "dcpu32")]
-    pub(super) fn reserve_directory_space(&mut self, max_path: usize) -> bool {
+    pub(super) fn reserve_directory_space(&mut self, old: usize, current: usize) -> bool {
         let edits = &mut *self.edited;
-        edits.reserve(edits.text.len() + 11 + 2 * max_path, edits.entries.len() + 2).is_ok()
+        edits.reserve(edits.text.len() + 11 + old + current, edits.entries.len() + 2).is_ok()
     }
 
     #[cfg(target_arch = "dcpu32")]

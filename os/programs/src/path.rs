@@ -2,6 +2,65 @@
 
 pub use dcpu32_user::path_component::parent_component;
 
+#[cfg(target_arch = "dcpu32")]
+mod guest {
+    use dcpu32_user::{
+        chdir, close, fchdir, fstatat, open, openat, stat, stat::Stat, EINVAL,
+        O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_SEARCH, PATH_MAX,
+    };
+
+    const FLAGS: u32 = O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_CLOFORK;
+
+    struct Directory(i32);
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = close(self.0);
+        }
+    }
+
+    fn open_directory(path: &[u8]) -> Result<Directory, u32> {
+        if path.contains(&0) {
+            return Err(EINVAL);
+        }
+        let start = if path.starts_with(b"/") { b"/" } else { b"." };
+        let mut directory = Directory(open(start, FLAGS)?);
+        for name in path.split(|&byte| byte == b'/').filter(|name| !name.is_empty()) {
+            directory = Directory(openat(directory.0, name, FLAGS, 0)?);
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn enter_directory(path: &[u8]) -> Result<(), u32> {
+        if path.len() < PATH_MAX {
+            return chdir(path);
+        }
+        let directory = open_directory(path)?;
+        fchdir(directory.0)
+    }
+
+    pub(crate) fn directory_stat(path: &[u8]) -> Result<Stat, u32> {
+        if path.len() < PATH_MAX {
+            return stat(path);
+        }
+        let end = path.iter().rposition(|&byte| byte != b'/').map_or(0, |last| last + 1);
+        let path = &path[..end];
+        if let Some(slash) = path.iter().rposition(|&byte| byte == b'/') {
+            let parent = open_directory(&path[..=slash])?;
+            fstatat(parent.0, &path[slash + 1..], 0)
+        } else {
+            stat(if path.is_empty() { b"/" } else { path })
+        }
+    }
+
+    pub(crate) fn search_directory(path: &[u8]) -> Result<(), u32> {
+        open_directory(path).map(drop)
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) use guest::{directory_stat, enter_directory, search_directory};
+
 /// Build an absolute logical path, checking each directory discarded by `..`.
 /// Reserve the final byte for the pathname terminator.
 pub fn logical_path(

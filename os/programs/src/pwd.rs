@@ -1,6 +1,9 @@
 //! Working directory reporting shared by the shell and the pwd executable.
-use crate::io::{diagnostic, write_all};
-use dcpu32_user::{getcwd, stat, CWD_MAX};
+extern crate alloc;
+
+use alloc::vec::Vec;
+use crate::{io::{diagnostic, write_all}, path::directory_stat};
+use dcpu32_user::{getcwd, stat, CWD_MAX, ENOMEM, ERANGE};
 
 pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>, pwd: Option<&[u8]>) -> u8 {
     let mut logical = true;
@@ -36,7 +39,7 @@ pub(crate) fn valid_logical(path: &[u8]) -> bool {
     if !path.starts_with(b"/") || path.split(|&byte| byte == b'/').any(|p| matches!(p, b"." | b"..")) {
         return false;
     }
-    let (Ok(named), Ok(current)) = (stat(path), stat(b".")) else { return false; };
+    let (Ok(named), Ok(current)) = (directory_stat(path), stat(b".")) else { return false; };
     (named.st_dev, named.st_ino) == (current.st_dev, current.st_ino)
 }
 
@@ -45,12 +48,26 @@ fn usage() -> u8 {
     2
 }
 
+pub(crate) fn physical_path() -> Result<Vec<u8>, u32> {
+    let mut buffer = Vec::new();
+    let mut size = CWD_MAX;
+    loop {
+        buffer.try_reserve_exact(size - buffer.len()).map_err(|_| ENOMEM)?;
+        buffer.resize(size, 0);
+        match getcwd(&mut buffer) {
+            Ok(path) => {
+                let len = path.len();
+                buffer.truncate(len);
+                return Ok(buffer);
+            }
+            Err(ERANGE) => size = size.checked_mul(2).ok_or(ENOMEM)?,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn print_physical(command: &[u8]) -> u8 {
-    let mut buffer = [0; CWD_MAX];
-    let result = getcwd(&mut buffer).map(<[u8]>::len).and_then(|len| {
-        buffer[len] = b'\n';
-        write_all(1, &buffer[..=len])
-    });
+    let result = physical_path().and_then(|path| write_all(1, &path).and_then(|_| write_all(1, b"\n")));
     match result {
         Ok(()) => 0,
         Err(_) => {
