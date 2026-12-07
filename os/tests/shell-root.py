@@ -476,6 +476,25 @@ cdpath_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n"
                    b"$ cd -LP ..\n$ pwd\n/tmp/a\n$ touch f\n"
                    b"$ cd f/..\ncd: f/..: cannot change directory\n$ pwd\n/tmp/a\n$ exit\nconsole: stopped\n")
 
+long_directory = b"d=xxxxxxxxxx\nd=" + b"$d" * 11 + b"; d=$d$d\n"
+deep_cd = b'for n in 1 2 3 4; do mkdir "$d" && cd "$d" || exit 9; done\n'
+cd_error_commands = (
+    b"cd /tmp\ncd -Pe .; echo $?\ncd -e .; echo $?\n"
+    b"cd -Pe /missing; echo $?\n"
+    + long_directory + deep_cd
+    + b'mkdir "$d"\ncd -Pe "$d"; echo $?\n'
+      b'cd -P .; echo $?\ncd -P ..\npwd\nexit\n'
+)
+cd_error_expected = (
+    b"$ cd /tmp\n$ cd -Pe .; echo $?\n0\n$ cd -e .; echo $?\n0\n"
+    b"$ cd -Pe /missing; echo $?\ncd: /missing: cannot change directory\n2\n"
+    + b"".join(b"$ " + line for line in long_directory.splitlines(keepends=True)) + b"$ " + deep_cd
+    + b'$ mkdir "$d"\n$ cd -Pe "$d"; echo $?\n'
+      b'cd: cannot determine working directory\n1\n'
+      b'$ cd -P .; echo $?\n0\n$ cd -P ..\n$ pwd\n/tmp'
+    + (b"/" + b"x" * 220) * 4 + b"\n$ exit\nconsole: stopped\n"
+)
+
 child_pwd_commands = (b"mkdir -p /tmp/a/b\nln -s /tmp/a/b /tmp/link\ncd /tmp/link\n"
                       b"sh -c 'pwd; /bin/pwd; pwd -P; cd ..; pwd'\n"
                       b"PWD=/tmp sh -c 'echo \"$PWD\"'\nexit\n")
@@ -490,6 +509,7 @@ with tempfile.TemporaryDirectory() as directory:
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
+                               (cd_error_commands, cd_error_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
                                (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),

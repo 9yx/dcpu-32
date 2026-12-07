@@ -8,13 +8,15 @@ use super::variables::{Edits, Variables};
 pub(super) fn cd<'a>(
     args: impl Iterator<Item = &'a [u8]>, variables: &mut Variables<'_>, temporary: Option<&Edits>,
 ) -> u8 {
-    let Ok((logical, operand)) = operand(args) else {
-        diagnostic(b"cd", b"", b"usage: cd [-L|-P] [directory]");
+    let Ok((logical, require_pwd, operand)) = operand(args) else {
+        diagnostic(b"cd", b"", b"usage: cd [-e] [-L|-P] [directory]");
         return 2;
     };
+    let physical_checked = require_pwd && !logical;
+    let failure = if physical_checked { 2 } else { 1 };
     if !variables.reserve_directory_space(CWD_MAX) {
         diagnostic(b"cd", b"", b"no space for directory variables");
-        return 1;
+        return failure;
     }
     let view = variables.view();
     let view = if let Some(edits) = temporary { view.with(edits) } else { view };
@@ -25,11 +27,11 @@ pub(super) fn cd<'a>(
     };
     let Some(path) = path.filter(|path| !path.is_empty()) else {
         diagnostic(b"cd", b"", b"directory is unset or empty");
-        return 1;
+        return failure;
     };
     if let Some(name) = [b"PWD".as_slice(), b"OLDPWD"].into_iter().find(|name| view.is_readonly(name)) {
         diagnostic(b"cd", name, b"readonly variable");
-        return 1;
+        return failure;
     }
     let mut old = [0; CWD_MAX];
     let old = match view.value(b"PWD").filter(|p| p.len() < CWD_MAX && valid_logical(p)) {
@@ -44,7 +46,7 @@ pub(super) fn cd<'a>(
         Err(ENOENT | ENAMETOOLONG) => &[],
         Err(_) => {
             diagnostic(b"cd", b"", b"cannot read working directory");
-            return 1;
+            return failure;
         }
     };
     let cdpath = if operand == Some(b"-") { None } else { view.value(b"CDPATH") };
@@ -68,7 +70,7 @@ pub(super) fn cd<'a>(
         Ok(print) => print || operand == Some(b"-"),
         Err(_) => {
             diagnostic(b"cd", path, b"cannot change directory");
-            return 1;
+            return failure;
         }
     };
     // Capacity for both writes was reserved before changing directories.
@@ -77,15 +79,20 @@ pub(super) fn cd<'a>(
         None => getcwd(&mut current).ok(),
     };
     variables.update_directories(old, current);
-    if print && current.is_none_or(|p| write_all(1, p).and_then(|_| write_all(1, b"\n")).is_err()) {
-        diagnostic(b"cd", b"", b"cannot print working directory");
+    if physical_checked && current.is_none() {
+        diagnostic(b"cd", b"", b"cannot determine working directory");
         return 1;
+    }
+    if print && current.is_some_and(|p| write_all(1, p).and_then(|_| write_all(1, b"\n")).is_err()) {
+        diagnostic(b"cd", b"", b"cannot print working directory");
+        return failure;
     }
     0
 }
 
-fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, Option<&'a [u8]>), ()> {
+fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, bool, Option<&'a [u8]>), ()> {
     let mut logical = true;
+    let mut require_pwd = false;
     while let Some(arg) = args.next() {
         let path = if arg == b"--" {
             args.next()
@@ -94,6 +101,7 @@ fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, Option
                 match option {
                     b'L' => logical = true,
                     b'P' => logical = false,
+                    b'e' => require_pwd = true,
                     _ => return Err(()),
                 }
             }
@@ -101,9 +109,9 @@ fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, Option
         } else {
             Some(arg)
         };
-        return if args.next().is_none() { Ok((logical, path)) } else { Err(()) };
+        return if args.next().is_none() { Ok((logical, require_pwd, path)) } else { Err(()) };
     }
-    Ok((logical, None))
+    Ok((logical, require_pwd, None))
 }
 
 fn searchable(directory: &[u8]) -> Result<(), u32> {
