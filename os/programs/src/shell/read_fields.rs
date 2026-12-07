@@ -47,14 +47,13 @@ pub(super) fn split(
     for field in first {
         *field = next();
     }
-    *last = next();
-
-    // Include intervening delimiters only if another field remains.
+    // The last variable gets the unsplit remainder with only IFS whitespace removed.
+    while cursor < bytes.len() && whitespace(cursor) {
+        cursor += 1;
+    }
     let mut end = bytes.len();
     while end > cursor && whitespace(end - 1) {
         end -= 1;
     }
-    if cursor < end {
-        last.1 = end;
-    }
+    *last = (cursor, end);
 }

@@ -1529,6 +1529,9 @@ case yes in yes) (pwd);; esac
 { read first rest; check-cwd --arguments "$first" "$rest"; cat; } </read-default
 { IFS=' 	,' read first second rest; check-cwd --arguments "$first" "$second" "$rest"; } </read-delimited
 { IFS=, read -r whole; check-cwd --arguments "$whole"; } </read-single
+{ IFS=, read -r whole; check-cwd --arguments "$whole"; } </read-trailing
+{ IFS=' ,' read -r first last; check-cwd --arguments "$first" "$last"; } </read-trailing-fields
+{ IFS=, read -r whole; check-cwd --arguments "$whole"; } </read-delimiter-only
 IFS=" "
 { IFS= read -r first second; check-cwd --arguments "$first" "$second"; } </read-default
 test "$IFS" = " " && pwd
@@ -1548,6 +1551,9 @@ check-cwd --arguments "$first"
                 "read-default": b"  left\\ part  middle  tail \t\\ \t\nfollowing record\n",
                 "read-delimited": b" \t, \ta\\,b , , c , \t\n",
                 "read-single": b",one,\n",
+                "read-trailing": b"one,\n",
+                "read-trailing-fields": b"head,  tail ,  \n",
+                "read-delimiter-only": b",\n",
                 "read-binary": b"left\\:a:b\nc\0tail\n",
                 "read-loop": b"  first \\\n\nlast with no newline",
                 "read-continued": b"ab\\\ncd\nx\\:y:",
@@ -2511,6 +2517,7 @@ test -f /too-big && test ! -e .mv-* && cat dest
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /read-cases\n[left part]\n[middle  tail \t ]\nfollowing record\n"
                         b"[]\n[a,b]\n[, c ,]\n[,one,]\n"
+                        b"[one,]\n[head]\n[tail ,]\n[,]\n"
                         b"[  left\\ part  middle  tail \t\\ \t]\n[]\n/\n"
                         b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n[a line of data]\n"
                         b"[0]\n[2048]\n[end]\n[,one,]\n[parent]\n"
