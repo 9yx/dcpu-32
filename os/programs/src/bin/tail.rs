@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 use dcpu32_user::{
-    ENOMEM, SEEK_CUR, SEEK_SET, fstat, lseek, pread, read,
+    EIO, ENOMEM, SEEK_CUR, SEEK_SET, fstat, lseek, pread, read,
     stat::{S_IFIFO, S_IFMT, S_IFREG, Timespec},
     time::nanosleep,
 };
@@ -34,6 +34,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
     let mut position = None;
     let mut follow = false;
+    let mut reverse = false;
     while let Some(arg) = args.peek().copied().filter(|arg| arg.len() > 1 && arg[0] == b'-') {
         args.next();
         if arg == b"--" {
@@ -47,11 +48,15 @@ fn run(start: &Startup<'_>) -> i32 {
                     follow = true;
                     continue;
                 }
+                b'r' => {
+                    reverse = true;
+                    continue;
+                }
                 b'c' => Unit::Bytes,
                 b'n' => Unit::Lines,
                 _ => return usage(),
             };
-            if position.as_ref().is_some_and(|(previous, _)| *previous != unit) {
+            if position.as_ref().is_some_and(|(previous, _, _)| *previous != unit) {
                 return usage();
             }
             let count = if options.is_empty() {
@@ -59,17 +64,22 @@ fn run(start: &Startup<'_>) -> i32 {
             } else {
                 options
             };
+            let signed = matches!(count.first(), Some(b'+' | b'-'));
             let Some(count) = parse_count(count) else { return usage() };
-            position = Some((unit, count));
+            position = Some((unit, count, signed));
             break;
         }
     }
 
     let file = args.next().unwrap_or(b"-");
-    if args.next().is_some() {
+    if args.next().is_some() || (reverse && (follow || position.as_ref()
+        .is_some_and(|(unit, _, signed)| *unit == Unit::Bytes || *signed)))
+    {
         return usage();
     }
-    let (unit, position) = position.unwrap_or((Unit::Lines, Position::End(10)));
+    let (unit, position, _) = position.unwrap_or((
+        Unit::Lines, Position::End(if reverse { u64::MAX } else { 10 }), false,
+    ));
     let mut output_error = false;
     let mut output = |bytes: &[u8]| write_all(1, bytes).inspect_err(|_| output_error = true);
     let result = input(file, |fd| {
@@ -82,6 +92,24 @@ fn run(start: &Startup<'_>) -> i32 {
                 copy_forward(fd, &mut buffer, unit, skip, follow, &mut output)
             }
             Position::End(count) => {
+                if reverse {
+                    return if kind == S_IFREG {
+                        let start = lseek(fd, 0, SEEK_CUR)?;
+                        let end = stat.st_size.max(start);
+                        copy_reverse(fd, &mut buffer, start, end, count, &mut output)?;
+                        lseek(fd, end, SEEK_SET).map(|_| ())
+                    } else {
+                        let mut suffix = read_stream_suffix(fd, &mut buffer, Unit::Lines, count)?;
+                        let mut bytes = &*suffix.make_contiguous();
+                        while !bytes.is_empty() {
+                            let start = bytes[..bytes.len() - 1].iter().rposition(|&b| b == b'\n')
+                                .map_or(0, |index| index + 1);
+                            output(&bytes[start..])?;
+                            bytes = &bytes[..start];
+                        }
+                        Ok(())
+                    };
+                }
                 if kind == S_IFREG {
                     let start = lseek(fd, 0, SEEK_CUR)?;
                     let end = stat.st_size.max(start);
@@ -91,7 +119,10 @@ fn run(start: &Startup<'_>) -> i32 {
                     };
                     lseek(fd, offset, SEEK_SET)?;
                 } else {
-                    copy_stream_suffix(fd, &mut buffer, unit, count, &mut output)?;
+                    let suffix = read_stream_suffix(fd, &mut buffer, unit, count)?;
+                    let (first, second) = suffix.as_slices();
+                    output(first)?;
+                    output(second)?;
                     if !follow {
                         return Ok(());
                     }
@@ -114,7 +145,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: tail [-f] [-c number|-n number] [file]");
+    diagnostic(NAME, b"", b"usage: tail [-f] [-c number|-n number] [file] or tail -r [-n number] [file]");
     2
 }
 
@@ -198,10 +229,60 @@ fn line_offset(
     Ok(start)
 }
 
-fn copy_stream_suffix(
-    fd: i32, buffer: &mut [u8], unit: Unit, count: u64,
+fn copy_reverse(
+    fd: i32, scan: &mut [u8], start: i64, end: i64, mut lines: u64,
     output: &mut impl FnMut(&[u8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
+    if lines == 0 { return Ok(()); }
+    let mut scratch = [0; BUFFER];
+    let mut line_end = end;
+    let mut position = end;
+    while position > start {
+        let block_end = position;
+        let size = (block_end - start).min(scan.len() as i64) as usize;
+        position -= size as i64;
+        read_exact_at(fd, position, &mut scan[..size])?;
+        for (index, &byte) in scan[..size].iter().enumerate().rev() {
+            let offset = position + index as i64;
+            if byte == b'\n' && offset != end - 1 {
+                let buffered_end = (line_end.min(block_end) - position) as usize;
+                output(&scan[index + 1..buffered_end])?;
+                copy_range(fd, &mut scratch, block_end, line_end, output)?;
+                line_end = offset + 1;
+                lines -= 1;
+                if lines == 0 { return Ok(()); }
+            }
+        }
+    }
+    copy_range(fd, &mut scratch, start, line_end, output)
+}
+
+fn copy_range(
+    fd: i32, buffer: &mut [u8], mut start: i64, end: i64,
+    output: &mut impl FnMut(&[u8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    while start < end {
+        let size = (end - start).min(buffer.len() as i64) as usize;
+        read_exact_at(fd, start, &mut buffer[..size])?;
+        output(&buffer[..size])?;
+        start += size as i64;
+    }
+    Ok(())
+}
+
+fn read_exact_at(fd: i32, mut offset: i64, mut bytes: &mut [u8]) -> Result<(), u32> {
+    while !bytes.is_empty() {
+        let count = pread(fd, bytes, offset)?;
+        if count == 0 { return Err(EIO); }
+        offset += count as i64;
+        bytes = &mut bytes[count..];
+    }
+    Ok(())
+}
+
+fn read_stream_suffix(
+    fd: i32, buffer: &mut [u8], unit: Unit, count: u64,
+) -> Result<VecDeque<u8>, u32> {
     let mut suffix = VecDeque::new();
     let mut newlines = 0;
     loop {
@@ -234,9 +315,7 @@ fn copy_stream_suffix(
     if unit == Unit::Lines && newlines == count && suffix.back().is_some_and(|&byte| byte != b'\n') {
         discard_line(&mut suffix);
     }
-    let (first, second) = suffix.as_slices();
-    output(first)?;
-    output(second)
+    Ok(suffix)
 }
 
 fn discard_line(bytes: &mut VecDeque<u8>) {

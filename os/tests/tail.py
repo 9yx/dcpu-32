@@ -16,6 +16,8 @@ lines = b"".join(f"{line}\n".encode() for line in range(1, 13))
 data = b"\x00\xffA\x80\nQ"
 long_line = b"x" * 8300
 long_text = b"start\n" + long_line + b"\nend"
+reverse_text = b"first\n\n" + long_line + b"\nlast\n"
+usage = b"tail: usage: tail [-f] [-c number|-n number] [file] or tail -r [-n number] [file]\n"
 cases = [
     (b"tail /lines", b"".join(lines.splitlines(keepends=True)[-10:]), 0),
     (b"tail -n1 /long", b"end", 0),
@@ -30,7 +32,19 @@ cases = [
     (b"cat /lines | tail -f -n 1", b"12\n", 0),
     (b"(head -c 4; tail -c 100) </bytes", data, 0),
     (b"tail -n 1 /empty", b"", 0),
-    (b"tail -c +0 /bytes", b"tail: usage: tail [-f] [-c number|-n number] [file]\n", 2),
+    (b"tail -r /lines", b"".join(reversed(lines.splitlines(keepends=True))), 0),
+    (b"tail -n2 -r /lines", b"12\n11\n", 0),
+    (b"tail -rn4 /reverse", b"last\n" + long_line + b"\n\nfirst\n", 0),
+    (b"cat /reverse | tail -rn3", b"last\n" + long_line + b"\n\n", 0),
+    (b"cat /lines | tail -r", b"".join(reversed(lines.splitlines(keepends=True))), 0),
+    (b"(head -n 10; tail -r) </lines", b"".join(lines.splitlines(keepends=True)[:10]) + b"12\n11\n", 0),
+    (b"tail -r /empty", b"", 0),
+    (b"tail -rn0 /lines", b"", 0),
+    (b"tail -r -n +2 /lines", usage, 2),
+    (b"tail -n -2 -r /lines", usage, 2),
+    (b"tail -rf /lines", usage, 2),
+    (b"tail -rc1 /lines", usage, 2),
+    (b"tail -c +0 /bytes", usage, 2),
     (b"tail /missing", b"tail: /missing: cannot read input\n", 1),
 ]
 
@@ -103,7 +117,7 @@ with TemporaryDirectory() as temporary:
         add(archive, "bin/tail", Path(utility).read_bytes(), 0o755)
         for name in ("cat", "echo", "head", "job-probe", "mkfifo", "printf"):
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
-        for name, contents in (("lines", lines), ("long", long_text), ("bytes", data),
+        for name, contents in (("lines", lines), ("long", long_text), ("reverse", reverse_text), ("bytes", data),
                                ("empty", b""), ("checks", script)):
             add(archive, name, contents)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
