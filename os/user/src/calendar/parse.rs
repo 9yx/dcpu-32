@@ -1,7 +1,7 @@
 //! Locale-aware byte-oriented calendar parsing.
 
 use core::ffi::CStr;
-use crate::encoding::Charmap;
+use crate::encoding::{conversion::decode_utf8, Charmap};
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
@@ -151,10 +151,11 @@ impl ParseState {
         match specifier {
             b'C' => {
                 let name = locale.eras().map(|era| era.name)
-                    .filter(|&name| self.era_name.is_none_or(|selected| selected == name) && name_prefix(input, name, locale.charmap))
-                    .max_by_key(|name| name.len());
-                if let Some(name) = name {
-                    *input = &input[name.len()..];
+                    .filter(|&name| self.era_name.is_none_or(|selected| selected == name))
+                    .filter_map(|name| Some((name, name_prefix_len(input, name, locale.charmap)?)))
+                    .max_by_key(|&(_, length)| length);
+                if let Some((name, length)) = name {
+                    *input = &input[length..];
                     self.era_name = Some(name);
                 } else if self.era_name.is_some() {
                     return None;
@@ -487,10 +488,9 @@ fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]], charmap: Charmap) ->
     let mut length = 0;
     for names in forms {
         for (index, name) in names.iter().enumerate() {
-            let name = name.to_bytes();
-            if name.len() > length && name_prefix(input, name, charmap) {
+            if let Some(matched) = name_prefix_len(input, name.to_bytes(), charmap).filter(|&matched| matched > length) {
                 best = Some(index);
-                length = name.len();
+                length = matched;
             }
         }
     }
@@ -498,20 +498,30 @@ fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]], charmap: Charmap) ->
     best
 }
 
-fn name_prefix(input: &[u8], name: &[u8], charmap: Charmap) -> bool {
-    let Some(prefix) = input.get(..name.len()) else { return false };
-    if prefix.eq_ignore_ascii_case(name) {
-        return true;
+fn name_prefix_len(input: &[u8], name: &[u8], charmap: Charmap) -> Option<usize> {
+    let prefix = input.get(..name.len());
+    if prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(name)) {
+        return Some(name.len());
     }
     if charmap != Charmap::Utf8 {
-        return prefix.iter().zip(name).all(|(&left, &right)| {
+        return prefix?.iter().zip(name).all(|(&left, &right)| {
             match (charmap.decode_byte(left), charmap.decode_byte(right)) {
                 (Some(left), Some(right)) => left.to_lowercase().eq(right.to_lowercase()),
                 _ => false,
             }
-        });
+        }).then_some(name.len());
     }
-    let Ok(prefix) = core::str::from_utf8(prefix) else { return false };
-    let Ok(name) = core::str::from_utf8(name) else { return false };
-    prefix.chars().flat_map(char::to_lowercase).eq(name.chars().flat_map(char::to_lowercase))
+
+    let mut expected = core::str::from_utf8(name).ok()?.chars().flat_map(char::to_lowercase).peekable();
+    let mut consumed = 0;
+    while expected.peek().is_some() {
+        let (character, width) = decode_utf8(&input[consumed..]).ok()?;
+        for folded in character.to_lowercase() {
+            if expected.next() != Some(folded) {
+                return None;
+            }
+        }
+        consumed += width;
+    }
+    Some(consumed)
 }

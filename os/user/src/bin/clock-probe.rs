@@ -823,6 +823,54 @@ fn check_strptime() {
     }
 }
 
+fn check_localized_name_case() {
+    use core::{ffi::CStr, mem::MaybeUninit};
+    use dcpu32_user::{
+        encoding::conversion::LocaleCodeset,
+        ffi::{setenv, setlocale, strptime, unsetenv, Tm, LC_TIME},
+        locale_data::{posix_time_fields, write_time_record},
+        mkdir, open_mode, rmdir, unlink, O_CREAT, O_EXCL, O_WRONLY,
+    };
+
+    let dir = b"/tmp/calendar-case";
+    let path = b"/tmp/calendar-case/LC_TIME";
+    mkdir(dir, 0o700).unwrap();
+    let mut fields = posix_time_fields();
+    fields[20] = c"Ⱥ";
+    fields[21] = c"ⱥland";
+    fields[69] = c"+:1:2020/01/01:+*:Ⱥ:%EC %Ey";
+    let mut record = [0; 1024];
+    let bytes = write_time_record(&fields, LocaleCodeset::UTF8, &mut record).unwrap();
+    let fd = open_mode(path, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
+    assert_eq!(write(fd, bytes), Ok(bytes.len()));
+    close(fd).unwrap();
+
+    unsafe {
+        assert_eq!(setenv(c"LOCPATH".as_ptr(), c"/tmp".as_ptr(), 1), 0);
+        assert!(!setlocale(LC_TIME, c"calendar-case".as_ptr()).is_null());
+        let mut tm = MaybeUninit::<Tm>::zeroed().assume_init();
+        for (text, month, tail) in [
+            (c"ⱥ!", 0, c"!"),
+            (c"ȺLAND!", 1, c"!"),
+            (c"ⱥland\xff", 1, c"\xff"),
+        ] {
+            let end = strptime(text.as_ptr(), c"%B".as_ptr(), &mut tm);
+            assert!(!end.is_null(), "strptime failed for {text:?}");
+            assert_eq!(CStr::from_ptr(end), tail);
+            assert_eq!(tm.tm_mon, month);
+        }
+        let end = strptime(c"ⱥ 1!".as_ptr(), c"%EC %Ey".as_ptr(), &mut tm);
+        assert!(!end.is_null());
+        assert_eq!(CStr::from_ptr(end), c"!");
+        assert_eq!(tm.tm_year, 120);
+        assert!(!setlocale(LC_TIME, c"C".as_ptr()).is_null());
+        assert_eq!(unsetenv(c"LOCPATH".as_ptr()), 0);
+    }
+
+    unlink(path).unwrap();
+    rmdir(dir).unwrap();
+}
+
 fn check_calendar_text() {
     use core::{ffi::CStr, ptr, slice};
     use dcpu32_user::ffi::{__dcpu_errno_location, asctime, asctime_r, ctime, ctime_r, gmtime, setenv, unsetenv};
@@ -1072,6 +1120,7 @@ fn run() -> i32 {
     check_strftime();
     check_wcsftime();
     check_strptime();
+    check_localized_name_case();
     check_calendar_text();
     check_getdate();
     check_locale();
