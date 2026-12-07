@@ -37,7 +37,7 @@ pub(super) fn apply(shell: &mut Shell<'_>, line: &mut Line<'_>, action: Completi
     if action == Completion::List {
         write_all(2, b"\n")?;
         for value in core::iter::once(first).chain(values) {
-            display(value, line.multibyte)?;
+            display(value, line.case.is_utf8())?;
         }
         return Ok(true);
     }
@@ -51,7 +51,7 @@ pub(super) fn apply(shell: &mut Shell<'_>, line: &mut Line<'_>, action: Completi
             for value in values {
                 length = first[..length].iter().zip(value).take_while(|(left, right)| left == right).count();
             }
-            if line.multibyte {
+            if line.case.is_utf8() {
                 length = complete_characters(first, length);
             }
             if length == 0 {

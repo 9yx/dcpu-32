@@ -5,7 +5,7 @@ mod completion;
 use super::{lookup_pattern_locale, Shell, Vec};
 use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Completion, Line, Saved}}};
 use dcpu32_user::{
-    encoding::conversion::LocaleCodeset, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
+    encoding::{case::CaseMapping, conversion::LocaleCodeset}, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
     termios::{Termios, ECHO, ECHONL, ICANON, IEXTEN, ISIG, IXON, TCSANOW, VEOF, VERASE, VKILL, VLNEXT, VMIN, VTIME, VWERASE, VEOL},
     ENOMEM, EINTR,
 };
@@ -148,14 +148,14 @@ impl Shell<'_> {
         });
         reserve.map_err(|_| ENOMEM)?;
         self.initialize_history();
-        let multibyte = lookup_pattern_locale(self.variables.view(), LocaleUse::Characters).ctype.is_multibyte();
+        let case = lookup_pattern_locale(self.variables.view(), LocaleUse::Characters).ctype.case_mapping();
         let mut modes = ModeGuard::enter(fd, original)?;
         let mut saved = core::mem::take(&mut self.vi_saved);
         let result = (|| {
             write_all(2, &prompt)?;
             let tail = prompt.rsplit(|&byte| byte == b'\n').next().unwrap_or(&[]);
             let mut screen = Screen { prompt: tail, start: 0 };
-            let line = Line::new(multibyte, &mut saved);
+            let line = Line::new(case, &mut saved);
             self.edit_vi_line(&modes, &mut screen, line)
         })();
         self.vi_saved = saved;
@@ -170,7 +170,7 @@ impl Shell<'_> {
         let mut pending = None;
         let mut quoted = false;
         loop {
-            let Some(key) = modes.read_key(self, &mut pending, line.multibyte, quoted)? else {
+            let Some(key) = modes.read_key(self, &mut pending, line.case.is_utf8(), quoted)? else {
                 line.accept()?;
                 return Ok((!line.text.is_empty()).then_some(line.text));
             };
@@ -207,7 +207,7 @@ impl Shell<'_> {
                 Action::History(Some(serial)) => self.history.command_index(serial),
                 Action::History(None) => (history_end != 0).then_some(0),
                 Action::Search(direction) => {
-                    let Some(query) = self.read_vi_query(modes, &mut pending, line.multibyte, direction)? else {
+                    let Some(query) = self.read_vi_query(modes, &mut pending, line.case, direction)? else {
                         screen.draw(modes.fd, &line)?;
                         continue;
                     };
@@ -261,17 +261,17 @@ impl Shell<'_> {
     }
 
     fn read_vi_query(
-        &mut self, modes: &ModeGuard, pending: &mut Option<u8>, multibyte: bool, direction: Direction,
+        &mut self, modes: &ModeGuard, pending: &mut Option<u8>, case: CaseMapping, direction: Direction,
     ) -> Result<Option<Vec<u8>>, u32> {
         let delimiter = [direction.delimiter()];
         let mut screen = Screen { prompt: &delimiter, start: 0 };
         let mut saved = Saved::default();
-        let mut query = Line::new(multibyte, &mut saved);
+        let mut query = Line::new(case, &mut saved);
         let mut quoted = false;
         write_all(2, b"\n")?;
         write_all(2, &delimiter)?;
         let result = loop {
-            let Some(key) = modes.read_key(self, pending, multibyte, quoted)? else { break None };
+            let Some(key) = modes.read_key(self, pending, case.is_utf8(), quoted)? else { break None };
             let key = &key.bytes[..key.len];
             if !quoted && key == b"\x1b" {
                 break None;
@@ -297,16 +297,16 @@ struct Screen<'a> {
 impl Screen<'_> {
     fn draw(&mut self, fd: i32, line: &Line<'_>) -> Result<(), u32> {
         let columns = tcgetwinsize(fd).map_or(80, |size| usize::from(size.ws_col)).max(2);
-        let prompt_width = prompt_columns(self.prompt, line.multibyte);
+        let prompt_width = prompt_columns(self.prompt, line.case.is_utf8());
         let capacity = columns.saturating_sub(prompt_width + 1).max(1);
         if self.start > line.cursor || line.cursor - self.start > capacity.saturating_mul(4) {
             self.start = line.cursor;
         }
         // The text may have been changed by a delete that crosses the old viewport.
-        if self.start != 0 && line.multibyte && line.text.get(self.start).is_some_and(|byte| matches!(byte, 0x80..=0xbf)) {
+        if self.start != 0 && line.case.is_utf8() && line.text.get(self.start).is_some_and(|byte| matches!(byte, 0x80..=0xbf)) {
             self.start = line.cursor;
         }
-        while columns_in(&line.text[self.start..line.cursor], line.multibyte) >= capacity && self.start < line.cursor {
+        while columns_in(&line.text[self.start..line.cursor], line.case.is_utf8()) >= capacity && self.start < line.cursor {
             self.start = line.next(self.start);
         }
         let mut frame = Vec::new();
@@ -318,7 +318,7 @@ impl Screen<'_> {
         let mut at = self.start;
         while at < line.text.len() {
             let end = line.next(at);
-            let glyph = glyph(&line.text[at..end], line.multibyte);
+            let glyph = glyph(&line.text[at..end], line.case.is_utf8());
             if used + glyph.width > capacity {
                 break;
             }

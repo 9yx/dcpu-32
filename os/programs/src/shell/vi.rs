@@ -3,7 +3,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::Range;
-use dcpu32_user::{encoding::conversion::LocaleCodeset, ENOMEM};
+use dcpu32_user::{encoding::{case::CaseMapping, conversion::LocaleCodeset}, ENOMEM};
 
 pub(super) mod search;
 mod repeat;
@@ -81,7 +81,7 @@ pub(super) enum Action {
 pub(super) struct Line<'a> {
     pub(super) text: Vec<u8>,
     pub(super) cursor: usize,
-    pub(super) multibyte: bool,
+    pub(super) case: CaseMapping,
     mode: Mode,
     pending: Option<Pending>,
     count: Option<usize>,
@@ -93,9 +93,9 @@ pub(super) struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    pub(super) fn new(multibyte: bool, saved: &'a mut Saved) -> Self {
+    pub(super) fn new(case: CaseMapping, saved: &'a mut Saved) -> Self {
         Self {
-            text: Vec::new(), cursor: 0, multibyte, mode: Mode::Insert, pending: None,
+            text: Vec::new(), cursor: 0, case, mode: Mode::Insert, pending: None,
             count: None, saved, undo: Some((Vec::new(), 0)), original: Vec::new(),
             insertion: None, modified: false,
         }
@@ -279,7 +279,7 @@ impl<'a> Line<'a> {
             }
             b'd' | b'c' | b'y' => self.pending = Some(Pending::Operator(key, times)),
             b'r' => self.pending = Some(Pending::Argument { command: key, count: times, operator: None }),
-            b'C' | b'D' | b'Y' | b'S' | b'x' | b's' | b'X' | b'i' | b'a' | b'I' | b'A' | b'R' | b'p' | b'P' => {
+            b'C' | b'D' | b'Y' | b'S' | b'x' | b's' | b'X' | b'i' | b'a' | b'I' | b'A' | b'R' | b'p' | b'P' | b'~' => {
                 return self.edit(Edit::Key(key), times);
             }
             b'u' => {
@@ -322,6 +322,38 @@ impl<'a> Line<'a> {
         } else {
             self.find(find, count, None)
         }
+    }
+
+    fn toggle_case(&mut self, count: usize) -> Result<Action, u32> {
+        if self.text.is_empty() {
+            return Ok(Action::Alert);
+        }
+        let start = self.cursor;
+        let mut end = start;
+        let mut result = Vec::new();
+        let mut last = 0;
+        for _ in 0..count {
+            if end == self.text.len() {
+                break;
+            }
+            let next = self.next(end);
+            let original = &self.text[end..next];
+            let mut mapped = [0; 4];
+            let replacement = self.case.toggle(original, &mut mapped)
+                .filter(|bytes| !bytes.contains(&0)).unwrap_or(original);
+            last = result.len();
+            result.try_reserve(replacement.len()).map_err(|_| ENOMEM)?;
+            result.extend_from_slice(replacement);
+            end = next;
+        }
+        let cursor = start + if end == self.text.len() { last } else { result.len() };
+        if self.text[start..end] != result {
+            self.checkpoint()?;
+            replace(&mut self.text, start..end, &result, 1)?;
+            self.modified = true;
+        }
+        self.cursor = cursor;
+        Ok(Action::Redraw)
     }
 
     fn replace_character(&mut self, key: &[u8], count: usize) -> Result<Action, u32> {
@@ -401,7 +433,7 @@ impl<'a> Line<'a> {
             b'0' => return Some(0),
             b'^' => return Some(self.text.iter().position(|byte| !matches!(byte, b' ' | b'\t')).unwrap_or(0)),
             b'$' => return Some(self.last()),
-            b'|' if self.multibyte => return Some(LocaleCodeset::UTF8.byte_offset(&self.text, times - 1)),
+            b'|' if self.case.is_utf8() => return Some(LocaleCodeset::UTF8.byte_offset(&self.text, times - 1)),
             b'|' => return Some((times - 1).min(length)),
             b'h' | b'l' | b' ' | b'w' | b'W' | b'b' | b'B' | b'e' | b'E' => (),
             _ => return None,
@@ -451,7 +483,7 @@ impl<'a> Line<'a> {
 
     fn class(&self, at: usize, big: bool) -> u8 {
         let Some(&byte) = self.text.get(at) else { return 0 };
-        let ch = if self.multibyte {
+        let ch = if self.case.is_utf8() {
             core::str::from_utf8(&self.text[at..self.next(at)]).ok()
                 .and_then(|text| text.chars().next()).unwrap_or(char::from(byte))
         } else {
@@ -468,11 +500,11 @@ impl<'a> Line<'a> {
 
     pub(super) fn next(&self, at: usize) -> usize {
         let rest = &self.text[at..];
-        at + if self.multibyte { LocaleCodeset::UTF8.first_character_width(rest) } else { usize::from(!rest.is_empty()) }
+        at + if self.case.is_utf8() { LocaleCodeset::UTF8.first_character_width(rest) } else { usize::from(!rest.is_empty()) }
     }
 
     pub(super) fn previous(&self, at: usize) -> usize {
-        if self.multibyte {
+        if self.case.is_utf8() {
             for start in at.saturating_sub(4)..at {
                 if LocaleCodeset::UTF8.first_character_width(&self.text[start..at]) == at - start {
                     return start;
@@ -524,7 +556,7 @@ mod tests {
     #[test]
     fn composed_edit_keeps_multibyte_character_boundaries() {
         let mut saved = Saved::default();
-        let mut line = Line::new(true, &mut saved);
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
         input(&mut line, &[b"a", "中".as_bytes(), "é".as_bytes(), b"\x1b", b"h", b"x"]);
         assert_eq!(line.text, "aé".as_bytes());
         assert_eq!(line.cursor, 1);
@@ -535,7 +567,7 @@ mod tests {
     #[test]
     fn operator_counts_and_history_copy_use_the_same_edit_buffer() {
         let mut saved = Saved::default();
-        let mut line = Line::new(false, &mut saved);
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
         input(&mut line, &[b"\x1b", b"k"]);
         line.load(b"one two three").unwrap();
         input(&mut line, &[b"2", b"d", b"w"]);
@@ -550,7 +582,7 @@ mod tests {
     fn find_repeat_uses_the_new_count_and_keeps_its_original_direction() {
         let mut saved = Saved::default();
         {
-            let mut line = Line::new(false, &mut saved);
+            let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
             line.load(b"a,b,c,d,e").unwrap();
             input(&mut line, &[b"\x1b", b"2", b"f", b","]);
             assert_eq!(line.cursor, 3);
@@ -561,7 +593,7 @@ mod tests {
             input(&mut line, &[b"2", b";"]);
             assert_eq!(line.cursor, 7);
         }
-        let mut line = Line::new(false, &mut saved);
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
         line.load(b"a,b").unwrap();
         input(&mut line, &[b"\x1b", b";"]);
         assert_eq!(line.cursor, 1);
@@ -572,7 +604,7 @@ mod tests {
     #[test]
     fn find_motions_share_character_boundaries_with_operators() {
         let mut saved = Saved::default();
-        let mut line = Line::new(true, &mut saved);
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
         line.load("aé中éz".as_bytes()).unwrap();
         input(&mut line, &[b"\x1b", b"d", b"2", b"f", "é".as_bytes()]);
         assert_eq!(line.text, b"z");
@@ -592,7 +624,7 @@ mod tests {
     #[test]
     fn completion_replaces_only_the_shell_word_at_the_cursor() {
         let mut saved = Saved::default();
-        let mut line = Line::new(false, &mut saved);
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
         line.load(b"cat a\\ b 'x y' tail").unwrap();
         line.cursor = 7;
         let span = line.word_at_cursor().unwrap();
@@ -608,7 +640,7 @@ mod tests {
     #[test]
     fn repeat_recalculates_an_operator_motion_and_can_be_undone_as_one_change() {
         let mut saved = Saved::default();
-        let mut line = Line::new(false, &mut saved);
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
         line.load(b"one two three").unwrap();
         input(&mut line, &[b"\x1b", b"c", b"w", b"x", b" ", b"\x1b", b"w", b"."]);
         assert_eq!(line.text, b"x x three");
@@ -619,7 +651,7 @@ mod tests {
     #[test]
     fn counted_insert_records_backspace_and_can_use_a_new_repeat_count() {
         let mut saved = Saved::default();
-        let mut line = Line::new(false, &mut saved);
+        let mut line = Line::new(CaseMapping::PORTABLE, &mut saved);
         line.load(b"base").unwrap();
         input(&mut line, &[b"\x1b", b"2", b"A", b"x", b"y"]);
         assert_eq!(line.erase(), Ok(Action::Redraw));
@@ -633,14 +665,27 @@ mod tests {
     fn repeat_keeps_replace_mode_and_multibyte_input_across_lines() {
         let mut saved = Saved::default();
         {
-            let mut line = Line::new(true, &mut saved);
+            let mut line = Line::new(CaseMapping::UTF8, &mut saved);
             line.load(b"abc").unwrap();
             input(&mut line, &[b"\x1b", b"R", "é".as_bytes(), "中".as_bytes(), b"\n"]);
             assert_eq!(line.text, "é中c".as_bytes());
         }
-        let mut line = Line::new(true, &mut saved);
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
         line.load("xyé".as_bytes()).unwrap();
         input(&mut line, &[b"\x1b", b"."]);
         assert_eq!(line.text, "é中é".as_bytes());
+    }
+
+    #[test]
+    fn case_toggle_counts_characters_and_keeps_the_cursor_on_the_last_character() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
+        input(&mut line, &["ı".as_bytes(), b"!", "Ж".as_bytes(), b"\x1b", b"0", b"9", b"~"]);
+        assert_eq!(line.text, "I!ж".as_bytes());
+        assert_eq!(line.cursor, 2);
+        input(&mut line, &[b"."]);
+        assert_eq!(line.text, "I!Ж".as_bytes());
+        input(&mut line, &[b"u"]);
+        assert_eq!(line.text, "I!ж".as_bytes());
     }
 }

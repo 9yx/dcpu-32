@@ -5,6 +5,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import struct
 import subprocess
 import sys
 import tarfile
@@ -238,6 +239,28 @@ def vi_completion_fixture(disk):
         disk.addfile(entry, BytesIO(content))
 
 
+def vi_locale_fixture(disk):
+    root = "vi-locales"
+    locale = root + "/vi_TEST"
+    for name in (root, locale):
+        entry = tarfile.TarInfo(name)
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o755
+        disk.addfile(entry)
+    # Compiled LC_CTYPE v2. The two tables map Q to p, and m/p to NUL/Q.
+    classes = 0x00a3  # alnum, alpha, graph, print
+    content = b"DCPU32-LOCALE\x02KUTF-8\0" + struct.pack(
+        "<HHIIHIIII",
+        0, 8, ord("Q"), ord("p"), 16, ord("m"), 0, ord("p"), ord("Q"),
+    )
+    for char, case_class in ((0, 0x400), (ord("Q"), 0x400), (ord("m"), 0x40), (ord("p"), 0x40)):
+        content += struct.pack("<IH", char, classes | case_class)
+    entry = tarfile.TarInfo(locale + "/LC_CTYPE")
+    entry.mode = 0o644
+    entry.size = len(content)
+    disk.addfile(entry, BytesIO(content))
+
+
 def vi_path_completion(master):
     os.write(master, b"printf '%s\\n' /vi-files/sam\x1b=")
     listed = receive(master, lambda data: b"\r$ printf '%s\\n' /vi-files/sam\x1b[K" in data
@@ -280,6 +303,25 @@ def vi_repeat_edit(master):
         receive(master, lambda data: b"\r\n" + expected + b"\r\n" in data and data.endswith(b"$ "))
 
 
+def vi_case_toggle(master):
+    os.write(master, b"LOCPATH=/vi-locales\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    examples = (
+        (b"C", b"abCdEf", b"2~.99~", b"ABcDeF"),
+        (b"C", "é".encode(), b"99~", "é".encode()),
+        (b"C.UTF-8", "ıéЖ".encode(), b"9~.", "IÉЖ".encode()),
+        (b"ru_RU.CP1251", "яБ".encode("cp1251"), b"2~", "Яб".encode("cp1251")),
+        (b"vi_TEST", b"pmQ", b"3~", b"Qmp"),
+    )
+    for locale, original, edits, expected in examples:
+        os.write(master, b"LC_ALL=" + locale + b"\n")
+        receive(master, lambda data: data.endswith(b"\r\n$ "))
+        os.write(master, b"printf '%s\\n' vi-case-" + original + b"\x1bF-l" + edits + b"\n")
+        receive(master, lambda data: b"\r\nvi-case-" + expected + b"\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"unset LC_ALL LOCPATH\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -314,6 +356,7 @@ def vi_editing(master):
     vi_character_find(master)
     vi_path_completion(master)
     vi_repeat_edit(master)
+    vi_case_toggle(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))
@@ -959,6 +1002,7 @@ with tempfile.TemporaryDirectory() as tmp:
             entry.mode = 0o755
             disk.addfile(entry, BytesIO(script))
         vi_completion_fixture(disk)
+        vi_locale_fixture(disk)
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)

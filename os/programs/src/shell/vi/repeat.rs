@@ -121,6 +121,7 @@ impl Line<'_> {
             Edit::Key(b'D') => return self.operate(b'd', self.cursor..self.text.len()),
             Edit::Key(b'Y') => return self.operate(b'y', self.cursor..self.text.len()),
             Edit::Key(b'S') => return self.operate(b'c', 0..self.text.len()),
+            Edit::Key(b'~') => return self.toggle_case(times),
             Edit::Key(key @ (b'x' | b's' | b'X')) => {
                 let mut end = self.cursor;
                 for _ in 0..times.min(self.text.len()) {

@@ -1,5 +1,6 @@
 //! Byte-oriented pattern matching for POSIX fnmatch and the shell.
 
+use crate::encoding::case::CaseMapping;
 #[cfg(target_arch = "dcpu32")]
 use crate::{encoding::Charmap, locale_data::classes::{Class, ClassRecord, NamedClass}};
 
@@ -296,6 +297,16 @@ impl PatternCtype {
             CtypeKind::Portable => false,
             #[cfg(target_arch = "dcpu32")]
             CtypeKind::Builtin(map, _) | CtypeKind::Installed(map, _) => map == Charmap::Utf8,
+        }
+    }
+
+    pub fn case_mapping(self) -> CaseMapping {
+        match self.0 {
+            CtypeKind::Portable => CaseMapping::PORTABLE,
+            #[cfg(target_arch = "dcpu32")]
+            CtypeKind::Builtin(map, _) => CaseMapping::new(map, None),
+            #[cfg(target_arch = "dcpu32")]
+            CtypeKind::Installed(map, record) => CaseMapping::new(map, Some(*record)),
         }
     }
 

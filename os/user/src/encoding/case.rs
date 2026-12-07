@@ -1,7 +1,10 @@
 //! Case mappings shared by wide characters and locale-aware matching.
 
 use super::{conversion::decode_utf8, Charmap};
-use crate::locale_data::classes::{Case, ClassRecord};
+use crate::locale_data::classes::{Case, Class, ClassRecord};
+
+pub(crate) const LOWERCASE: u16 = 1 << 1;
+pub(crate) const UPPERCASE: u16 = 1 << 2;
 
 mod unicode17;
 
@@ -19,7 +22,7 @@ impl CaseMapping {
         Self { charmap, classes }
     }
 
-    pub(crate) fn is_utf8(self) -> bool {
+    pub fn is_utf8(self) -> bool {
         self.charmap == Charmap::Utf8
     }
 
@@ -33,6 +36,36 @@ impl CaseMapping {
         } else {
             self.charmap.decode_byte(*bytes.first()?).map(|ch| (ch, 1))
         }
+    }
+
+    /// Convert one lowercase or uppercase character in the locale's encoding.
+    pub fn toggle<'a>(self, input: &[u8], output: &'a mut [u8; 4]) -> Option<&'a [u8]> {
+        let (ch, _) = self.decode(input)?;
+        let value = ch as u32;
+        let (lower, upper) = match self.classes {
+            Some(classes) => (classes.contains(value, Class::Lower), classes.contains(value, Class::Upper)),
+            None if ch.is_ascii() => (ch.is_ascii_lowercase(), ch.is_ascii_uppercase()),
+            None if self.charmap.unicode(value) => {
+                let mask = properties(value);
+                (mask & LOWERCASE != 0, mask & UPPERCASE != 0)
+            }
+            None => return None,
+        };
+        let case = match (lower, upper) {
+            (true, _) => Case::Upper,
+            (false, true) => Case::Lower,
+            _ => return None,
+        };
+        let mapped = self.map(value, case);
+        if mapped == value {
+            return None;
+        }
+        let mapped = char::from_u32(mapped)?;
+        if self.is_utf8() {
+            return Some(mapped.encode_utf8(output).as_bytes());
+        }
+        output[0] = self.charmap.encode_byte(mapped)?;
+        Some(&output[..1])
     }
 
     /// The installed case pairs. An empty table disables the built-in rules.
