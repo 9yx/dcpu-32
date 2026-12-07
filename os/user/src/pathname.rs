@@ -265,7 +265,13 @@ impl Pathname {
         &mut self, base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials,
         final_link: FinalLink, metadata: LookupMetadata,
     ) -> Result<Stat, u32> {
-        let path = self.consume()?;
+        Self::stat(base, fs, credentials, self.consume()?, final_link, metadata)
+    }
+
+    pub(crate) fn stat<D: BlockDevice>(
+        base: &SearchBase, fs: &mut FileSystem<'_, D>, credentials: &Credentials, path: &[u8],
+        final_link: FinalLink, metadata: LookupMetadata,
+    ) -> Result<Stat, u32> {
         let subject = credentials.effective();
         if metadata == LookupMetadata::Full
             && !fs.mounts.translated() && matches!(base.directory.backing, DirectoryBase::Temporary(_) | DirectoryBase::Remote(_))

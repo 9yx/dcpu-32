@@ -3,7 +3,7 @@ use crate::{
     config::{path_value, validate_path_variable, PathObject, PATH_CONF_UNAVAILABLE, PC_SYNC_IO},
     credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
-    dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
+    dirent::{self, DIRENT_BYTES, DT_FORCE_TYPE, DT_UNKNOWN, LEGACY_DIRENT_BYTES},
     exec::{ExecStaging, ExecTransfer},
     filesystem::{FileSystem, Node, RemoteObject, SpecialFile},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
@@ -4196,7 +4196,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Console(_, End::Write) | OpenFile::Pipe(_, End::Write) => return Err(EBADF),
             _ => return Err(ENOTDIR),
         };
-        let description = self.files.file(index);
+        let description = self.files.file_ref(index);
         if !description.node.is_directory() {
             return Err(ENOTDIR);
         }
@@ -4225,10 +4225,37 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         } else {
             self.fs.read_dir(description.node, description.offset, buffer)?
         };
+        if flags & DT_FORCE_TYPE != 0
+            && buffer[..count].chunks_exact(entry_size).any(|entry| entry[10] == DT_UNKNOWN)
+        {
+            if let Ok(base) = Self::directory_at_fd(self.fs, self.descriptors, self.files, fd) {
+                for entry in buffer[..count].chunks_exact_mut(entry_size) {
+                    if entry[10] != DT_UNKNOWN {
+                        continue;
+                    }
+                    let Some(end) = entry[16..].iter().position(|&byte| byte == 0) else { continue };
+                    let name = &entry[16..16 + end];
+                    if name.is_empty() || name.contains(&b'/') {
+                        continue;
+                    }
+                    let Ok(stat) = Pathname::stat(
+                        &base, self.fs, self.credentials, name, FinalLink::NoFollow, LookupMetadata::Full,
+                    ) else { continue };
+                    // A directory entry can have been replaced since read_dir.
+                    if stat.st_ino == u64::from_le_bytes(entry[..8].try_into().unwrap()) {
+                        entry[10] = match ((stat.st_mode & S_IFMT) >> 12) as u8 {
+                            kind @ (dirent::DT_FIFO | dirent::DT_CHR | dirent::DT_DIR | dirent::DT_BLK
+                                | dirent::DT_REG | dirent::DT_LNK | dirent::DT_SOCK) => kind,
+                            _ => DT_UNKNOWN,
+                        };
+                    }
+                }
+            }
+        }
         if count != 0 {
             (self.copy_caller)(caller, &buffer[..count])?;
         }
-        description.offset = next;
+        self.files.file(index).offset = next;
         Ok(count as u32)
     }
 
@@ -4624,6 +4651,83 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn getdents_resolves_unknown_types_without_following_links_or_bypassing_search() {
+        use crate::dirent::{DirEntry, DT_LNK, DT_REG, DT_UNKNOWN};
+        use crate::filesystem::RemoteHandle;
+        use crate::stat::{S_IFDIR, S_IFLNK, S_IFREG};
+
+        struct Archive;
+        impl ArchivePort for Archive {
+            fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
+                let mut stat = Stat::default();
+                (stat.st_ino, stat.st_mode) = match path {
+                    b"" => (1, S_IFDIR | 0o755),
+                    b"catalog" => (11, S_IFDIR | 0o744),
+                    b"catalog/link" => (12, S_IFLNK | 0o777),
+                    b"catalog/replaced" => (21, S_IFREG | 0o644),
+                    _ => panic!("unexpected lookup: {path:?}"),
+                };
+                Ok(stat)
+            }
+
+            fn read_link(&mut self, _: &[u8], _: &mut [u8]) -> Result<usize, u32> {
+                panic!("getdents followed a symlink")
+            }
+
+            fn open(&mut self, path: &[u8], _: Stat, directory: bool) -> Result<RemoteHandle, u32> {
+                assert_eq!(path, b"catalog");
+                assert!(directory);
+                Ok(RemoteHandle::new(0))
+            }
+
+            fn read(&mut self, _: RemoteHandle, _: u64, _: &mut [u8]) -> Result<usize, u32> {
+                unreachable!()
+            }
+
+            fn read_dir(&mut self, _: RemoteHandle, offset: u64, output: &mut [u8], _: &[&[u8]]) -> Result<(usize, u64, bool), u32> {
+                assert_eq!(offset, 0);
+                for (entry, (ino, kind, name)) in output.chunks_exact_mut(DIRENT_BYTES).zip([
+                    (12, DT_UNKNOWN, b"link".as_slice()),
+                    (13, DT_UNKNOWN, b"replaced"),
+                    (14, DT_REG, b"known"),
+                ]) {
+                    DirEntry::encode(entry, ino, kind, name);
+                }
+                Ok((output.len(), 73, false))
+            }
+
+            fn directory<'a>(&mut self, _: RemoteHandle, _: &'a mut [u8; ABSOLUTE_MEMBER_MAX]) -> Result<&'a [u8], u32> {
+                Ok(b"catalog")
+            }
+
+            fn close(&mut self, _: RemoteHandle) {}
+        }
+
+        const SIZE: usize = 3 * DIRENT_BYTES;
+        let mut archive = Archive;
+        let mut scratch = [0; SIZE];
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut archive).with_buffer_copy(|_, _| Ok(()));
+        let call = |server: &mut Server<'_, NoDisk>, request| {
+            server.dispatch(1, request, |_| unreachable!(), |_| unreachable!())
+        };
+        assert_eq!(call(&mut server, [OPEN_BEGIN | 8 << 16, O_RDONLY | crate::O_DIRECTORY, 0, 0]), [0; 4]);
+        let [0, fd, 0, 0] = call(&mut server, [
+            OPEN_CHUNK | 8 << 16, 0, u32::from_le_bytes(*b"/cat"), u32::from_le_bytes(*b"alog"),
+        ]) else { panic!("unable to open /catalog") };
+        let read = |server: &mut Server<'_, NoDisk>, flags| {
+            assert_eq!(call(server, [GETDENTS_WIDE | (flags << 16), fd, 0, SIZE as u32]), [0, SIZE as u32, 0, 0]);
+            assert_eq!(call(server, [LSEEK | (SEEK_CUR << 16), fd, 0, 0]), [0, 73, 0, 0]);
+            assert_eq!(call(server, [LSEEK, fd, 0, 0]), [0; 4]);
+            core::array::from_fn::<_, 3, _>(|index| server.scratch[index * DIRENT_BYTES + 10])
+        };
+        assert_eq!(read(&mut server, 0), [DT_UNKNOWN, DT_UNKNOWN, DT_REG]);
+        assert_eq!(read(&mut server, DT_FORCE_TYPE), [DT_LNK, DT_UNKNOWN, DT_REG]);
+        server.processes[0].credentials.set_user(1000, false, true).unwrap();
+        assert_eq!(read(&mut server, DT_FORCE_TYPE), [DT_UNKNOWN, DT_UNKNOWN, DT_REG]);
+    }
 
     #[test]
     fn private_file_mapping_keeps_its_open_file_after_descriptor_replacement() {
