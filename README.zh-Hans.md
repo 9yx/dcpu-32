@@ -57,6 +57,7 @@ DCPU-32 是一个单处理器 32 位虚拟机，用于应用程序和类 Unix �
 | 列出客户机目录 | [ls 实用程序](os/programs/README.zh-Hans.md#просмотр-каталогов) |
 | 查找使用某文件的进程 | [fuser 实用程序](os/programs/README.zh-Hans.md#поиск-процессов-по-файлу) |
 | 高精度计算表达式 | [bc 实用程序](os/programs/README.zh-Hans.md#десятичные-вычисления) |
+| 在客户机中处理文本记录 | [awk 工具](os/programs/third-party/one-true-awk/README.md) |
 | 查看哪些机器属性已被证明 | [Lean 模型和证明](verification/README.zh-Hans.md) |
 
 <a id="первый-запуск"></a>

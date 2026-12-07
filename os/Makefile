@@ -21,10 +21,16 @@ LOCALE_SOURCES := $(addprefix usr/share/i18n/locales/,de_DE en_US)
 SHELL_ETC := passwd group hosts networks protocols services console-login
 SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
 TEXT_EXTRAS := bc compress uncompress zcat
-SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time bpfprof timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
+SHELL_TOOLS := sh cat dd awk gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp make sccs
+SHELL_TOOLS += $(if $(wildcard programs/src/bin/bpfprof.rs),bpfprof)
 SHELL_EXES := $(addprefix $(BINS)/,$(SHELL_TOOLS))
 SCCS_COMMANDS := admin delta get prs rmdel sact unget val
+AWK_SRC := programs/third-party/one-true-awk
+AWK_LICENSE := usr/share/licenses/one-true-awk/LICENSE
+AWK_OBJECTS := $(addprefix $(OUT)/awk/,$(addsuffix .o,awkgram.tab b lex lib main math parse proctab run tran))
+AWK_RUNTIME := $(addprefix $(BINS)/examples/,libdcpu32crt.rlib libdcpu32c.a)
+AWK_TOOLCHAIN := $(OUT)/awk/toolchain
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check user-system-menu-check bench-wc c-runtime
 image: boot-direct-binaries image-tool
@@ -40,9 +46,50 @@ boot-9p-binaries:
 image-tool:
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 
-shell-programs:
-	$(GUEST) build $(FLAGS) -p dcpu32-programs $(addprefix --bin ,$(filter-out $(TEXT_EXTRAS),$(SHELL_TOOLS)))
+shell-programs: $(BINS)/awk
+	$(GUEST) build $(FLAGS) -p dcpu32-programs $(addprefix --bin ,$(filter-out awk $(TEXT_EXTRAS),$(SHELL_TOOLS)))
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --features text-extras $(addprefix --bin ,$(TEXT_EXTRAS))
+
+.PHONY: awk-toolchain
+awk-toolchain:
+
+$(AWK_TOOLCHAIN): awk-toolchain
+	@set -e; \
+	mkdir -p "$(@D)"; \
+	llvm_bin=$$("$(LLVM_CONFIG)" --bindir); \
+	plugin=$$($(GUEST) --backend); \
+	sysroot=$$("$(GUEST_RUSTC)" --print sysroot); \
+	host=$$("$(GUEST_RUSTC)" -vV | sed -n 's/^host: //p'); \
+	linker="$$sysroot/lib/rustlib/$$host/bin/dcpu32-ld"; \
+	temp="$@.$$$$.tmp"; \
+	trap 'rm -f -- "$$temp"' EXIT; \
+	{ printf '%s\n' "$$llvm_bin" "$$plugin" "$$linker"; \
+	  stat -Lc '%n %s %y %z' "$$llvm_bin/clang" "$$llvm_bin/llc" "$$plugin" "$$linker"; } > "$$temp"; \
+	if ! cmp -s "$$temp" "$@"; then mv "$$temp" "$@"; fi
+
+$(OUT)/awk/%.o: $(AWK_SRC)/%.c $(AWK_TOOLCHAIN) Makefile
+	@set -e; \
+	llvm_bin=$$(sed -n '1p' "$(AWK_TOOLCHAIN)"); \
+	plugin=$$(sed -n '2p' "$(AWK_TOOLCHAIN)"); \
+	"$$llvm_bin/clang" -target armv7-unknown-none-eabi -ffreestanding -fno-builtin -nostdinc \
+	    -Iuser/include -D_POSIX_C_SOURCE=202405L -std=c17 -Os -MD -MP -MF "$@.d" -MT "$@" \
+	    -S -emit-llvm "$<" -o "$@.frontend.ll"; \
+	sed -E 's/^target datalayout = .*/target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"/; s/ "target-(cpu|features)"="[^"]*"//g' \
+	    "$@.frontend.ll" > "$@.ll"; \
+	LD_PRELOAD="$$plugin" "$$llvm_bin/llc" -march=dcpu32 -mtriple=$(TARGET) -filetype=obj "$@.ll" -o "$@.tmp"; \
+	mv "$@.tmp" "$@"
+
+-include $(addsuffix .d,$(AWK_OBJECTS))
+
+$(AWK_RUNTIME): c-runtime
+	@test -f "$@"
+
+$(BINS)/awk: $(AWK_OBJECTS) $(AWK_RUNTIME) $(AWK_TOOLCHAIN)
+	@set -e; \
+	linker=$$(sed -n '3p' "$(AWK_TOOLCHAIN)"); \
+	mkdir -p "$(@D)"; \
+	"$$linker" --gc-sections -o "$@.tmp" $(foreach input,$(AWK_OBJECTS) $(AWK_RUNTIME),"$(input)"); \
+	mv "$@.tmp" "$@"
 
 test-binaries:
 	$(GUEST) build $(FLAGS) -p dcpu32-user -p dcpu32-programs --bins
@@ -72,14 +119,15 @@ $(OUT)/primary-equivalences.bin: Makefile Cargo.toml Cargo.lock collation/Cargo.
 	cargo run --locked --target-dir "$(OUT)" --release -p dcpu32-collation --example primary-equivalences > "$$temp"; \
 	mv "$$temp" "$@"
 
-$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin
+$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin $(AWK_SRC)/LICENSE
 	@set -e; \
 	tzdata=; \
 	if test -n "$(TZDATA_DIR)" && test -d "$(TZDATA_DIR)"; then \
 	    tzdata=$$(cd "$(TZDATA_DIR)" && pwd -P); \
 	fi; \
-	if test -f "$@" && test -f "$@.tzdata" && test "$$(cat "$@.tzdata")" = "$$tzdata"; then \
-	    stale=$$(find Makefile $(SHELL_FILES) "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
+	inputs=$$(printf '%s\n' "$$tzdata" "$(SHELL_TOOLS)"); \
+	if test -f "$@" && test -f "$@.inputs" && test "$$(cat "$@.inputs")" = "$$inputs"; then \
+	    stale=$$(find Makefile $(SHELL_FILES) "$(AWK_SRC)/LICENSE" "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
 	        \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
 	    if test -z "$$stale" && test -n "$$tzdata"; then \
 	        stale=$$(find "$$tzdata" \( -name posix -o -name right \) -prune -o \
@@ -93,6 +141,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
 	for command in $(SCCS_COMMANDS); do ln -sfn sccs "$(SHELL_ROOT)/bin/$$command"; done; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
+	install -D -m 644 "$(AWK_SRC)/LICENSE" "$(SHELL_ROOT)/$(AWK_LICENSE)"; \
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
 	install -D -m 644 "$(OUT)/primary-equivalences.bin" "$(SHELL_ROOT)/$(PRIMARY_EQUIVALENCES)"; \
 	install -D -m 644 $(addprefix rootfs/,$(LOCALE_SOURCES)) -t "$(SHELL_ROOT)/usr/share/i18n/locales"; \
@@ -101,14 +150,15 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS) $(SCCS_COMMANDS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
-	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES); \
+	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES) \
+	    usr/share/licenses usr/share/licenses/one-true-awk "$(AWK_LICENSE)"; \
 	if test -n "$$tzdata"; then \
 	    tar --format=ustar --append --hard-dereference --numeric-owner --owner=0 --group=0 --sort=name \
 	        --exclude=./posix --exclude=./right --transform='flags=rh;s,^\.$$,usr/share/zoneinfo,;s,^\./,usr/share/zoneinfo/,' \
 	        -C "$$tzdata" -f "$$temp" .; \
 	fi; \
 	mv "$$temp" "$@"; \
-	printf '%s\n' "$$tzdata" > "$@.tzdata"
+	printf '%s\n' "$$inputs" > "$@.inputs"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar emulator
 	"$(EMU)" run "$(OUT)/shell-9p.bin" $(INTERACTIVE_STEPS) --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"
@@ -315,6 +365,7 @@ shell-check: shell-image emulator test-binaries
 	python3 tests/tput.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/fuser.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/bc.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/awk.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/more.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/man.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/ctags.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
