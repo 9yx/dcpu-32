@@ -229,6 +229,27 @@ unalias -a
         expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_adjacent_field_splitting(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "printf")}
+    script = br"""IFS=' :'
+V='a '
+report() { printf '%s <%s> <%s>\n' "$#" "$1" "$2"; }
+report $V`printf :b`
+report $V`printf ''`$(printf :b)
+alias delegated='report $(printf "a ")\
+$(printf :b)'
+delegated
+report $V\:
+report $V":b"
+"""
+    disk(volume, programs, {"field-splitting": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /field-splitting\nexit 0\n"))
+    expected = (b"$ sh /field-splitting\n2 <a> <b>\n2 <a> <b>\n2 <a> <b>\n"
+                b"2 <a> <:>\n2 <a> <:b>\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -597,6 +618,7 @@ exit $?
             check_redirection_order(shell_images, volume, temp / "redirections.events", args.bins)
             check_noclobber(shell_images, volume, temp / "noclobber.events", args.bins)
             check_alias_continuations(shell_images, volume, temp / "alias-continuations.events", args.bins)
+            check_adjacent_field_splitting(shell_images, volume, temp / "field-splitting.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

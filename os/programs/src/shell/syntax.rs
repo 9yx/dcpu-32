@@ -1013,6 +1013,10 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         let mut inherited_content = false;
         let mut tilde_prefix = true;
         while let Some(byte) = self.peek() {
+            if quote != b'\'' && byte == b'\\' && self.line.get(self.at + 1) == Some(&b'\n') {
+                self.at += 2;
+                continue;
+            }
             if byte == 0 {
                 return Err(Error::Syntax);
             }
@@ -1030,13 +1034,12 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             let dollar_quote = !quoted && byte == b'$'
                 && self.line.get(self.after_line_continuations(self.at + 1)) == Some(&b'\'');
             let split = mode.replacement && !quoted && fields.arguments.is_some();
-            if fields.whitespace && byte != b'$' && (!split || opens_quote || byte == b'\\') {
+            if fields.whitespace && !matches!(byte, b'$' | b'`') && (!split || opens_quote || byte == b'\\') {
                 fields.flush(self.used)?;
             }
             let first_output = self.used;
             self.at += 1;
-            let starts_prefix = tilde_prefix;
-            let tilde = starts_prefix && !quoted && byte == b'~' && self.expand_tilde(data, mode)?;
+            let tilde = tilde_prefix && !quoted && byte == b'~' && self.expand_tilde(data, mode)?;
             tilde_prefix = mode.assignment && !quoted && byte == b':';
             let literal = quoted || byte == b'\\' || tilde || dollar_quote;
             match byte {
@@ -1063,10 +1066,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                 }
                 b'\\' if quote != b'\'' => {
                     let escaped = self.peek().ok_or(Error::EscapedNewline)?;
-                    if escaped == b'\n' {
-                        self.at += 1;
-                        tilde_prefix = starts_prefix;
-                    } else if escaped == 0 {
+                    if escaped == 0 {
                         return Err(Error::Syntax);
                     } else if !quoted || matches!(escaped, b'"' | b'\\' | b'$' | b'`')
                         || (mode.replacement && escaped == b'}')
