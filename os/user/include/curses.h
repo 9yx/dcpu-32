@@ -134,6 +134,17 @@ int keypad(WINDOW *window, bool enabled);
 int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
 int wgetch(WINDOW *window);
+chtype winch(WINDOW *window);
+chtype mvwinch(WINDOW *window, int row, int col);
+/* Extraction buffers need one additional element for the terminating zero. */
+int winchnstr(WINDOW *window, chtype *output, int count);
+int mvwinchnstr(WINDOW *window, int row, int col, chtype *output, int count);
+int winnstr(WINDOW *window, char *output, int count);
+int mvwinnstr(WINDOW *window, int row, int col, char *output, int count);
+int winnwstr(WINDOW *window, wchar_t *output, int count);
+int mvwinnwstr(WINDOW *window, int row, int col, wchar_t *output, int count);
+int win_wchnstr(WINDOW *window, cchar_t *output, int count);
+int mvwin_wchnstr(WINDOW *window, int row, int col, cchar_t *output, int count);
 int setcchar(cchar_t *cell, const wchar_t *characters, attr_t attributes, short pair,
              const void *options);
 int getcchar(const cchar_t *cell, wchar_t *characters, attr_t *attributes, short *pair,
@@ -188,6 +199,26 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define refresh() wrefresh(stdscr)
 #define timeout(delay) wtimeout(stdscr, (delay))
 #define getch() wgetch(stdscr)
+#define inch() winch(stdscr)
+#define mvinch(row, col) mvwinch(stdscr, (row), (col))
+#define inchnstr(output, count) winchnstr(stdscr, (output), (count))
+#define mvinchnstr(row, col, output, count) mvwinchnstr(stdscr, (row), (col), (output), (count))
+#define winchstr(win, output) winchnstr((win), (output), -1)
+#define mvwinchstr(win, row, col, output) mvwinchnstr((win), (row), (col), (output), -1)
+#define inchstr(output) winchstr(stdscr, (output))
+#define mvinchstr(row, col, output) mvwinchstr(stdscr, (row), (col), (output))
+#define innstr(output, count) winnstr(stdscr, (output), (count))
+#define mvinnstr(row, col, output, count) mvwinnstr(stdscr, (row), (col), (output), (count))
+#define winstr(win, output) (winnstr((win), (output), -1) == ERR ? ERR : OK)
+#define mvwinstr(win, row, col, output) (mvwinnstr((win), (row), (col), (output), -1) == ERR ? ERR : OK)
+#define instr(output) winstr(stdscr, (output))
+#define mvinstr(row, col, output) mvwinstr(stdscr, (row), (col), (output))
+#define innwstr(output, count) winnwstr(stdscr, (output), (count))
+#define mvinnwstr(row, col, output, count) mvwinnwstr(stdscr, (row), (col), (output), (count))
+#define winwstr(win, output) (winnwstr((win), (output), -1) == ERR ? ERR : OK)
+#define mvwinwstr(win, row, col, output) (mvwinnwstr((win), (row), (col), (output), -1) == ERR ? ERR : OK)
+#define inwstr(output) winwstr(stdscr, (output))
+#define mvinwstr(row, col, output) mvwinwstr(stdscr, (row), (col), (output))
 #define add_wch(cell) wadd_wch(stdscr, (cell))
 #define mvadd_wch(row, col, cell) mvwadd_wch(stdscr, (row), (col), (cell))
 #define waddwstr(window, text) waddnwstr((window), (text), -1)
@@ -198,6 +229,12 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define mvaddwstr(row, col, text) mvaddnwstr((row), (col), (text), -1)
 #define in_wch(cell) win_wch(stdscr, (cell))
 #define mvin_wch(row, col, cell) mvwin_wch(stdscr, (row), (col), (cell))
+#define in_wchnstr(output, count) win_wchnstr(stdscr, (output), (count))
+#define mvin_wchnstr(row, col, output, count) mvwin_wchnstr(stdscr, (row), (col), (output), (count))
+#define win_wchstr(win, output) win_wchnstr((win), (output), -1)
+#define mvwin_wchstr(win, row, col, output) mvwin_wchnstr((win), (row), (col), (output), -1)
+#define in_wchstr(output) win_wchstr(stdscr, (output))
+#define mvin_wchstr(row, col, output) mvwin_wchstr(stdscr, (row), (col), (output))
 #define get_wch(key) wget_wch(stdscr, (key))
 #define mvget_wch(row, col, key) mvwget_wch(stdscr, (row), (col), (key))
 #define echo_wchar(cell) wecho_wchar(stdscr, (cell))

@@ -654,6 +654,54 @@ static void check_window_editing(void) {
     check(delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_window_extraction(void) {
+    WINDOW *parent = newpad(2, 8);
+    check(parent != NULL);
+    check(waddstr(parent, "L") == OK && waddch(parent, 'a' | A_BOLD) == OK);
+    check(waddch(parent, 'b' | A_REVERSE) == OK && waddstr(parent, "cdR") == OK);
+    check(wmove(parent, 1, 0) == OK && waddstr(parent, "Lsecond") == OK);
+    WINDOW *window = subpad(parent, 2, 4, 0, 1);
+    check(window != NULL && untouchwin(window) == OK);
+
+    check(winch(window) == ('a' | A_BOLD));
+    check(mvwinch(window, 0, 1) == ('b' | A_REVERSE));
+    check(mvwinch(window, 0, 4) == (chtype)ERR && winch(window) == ('b' | A_REVERSE));
+    chtype cells[5] = {0, 0, 0, 0, '#'};
+    check(winchnstr(window, cells, 2) == OK);
+    check(cells[0] == ('b' | A_REVERSE) && cells[1] == 'c' && cells[2] == 0 && cells[4] == '#');
+    check(winchnstr(window, cells, INT_MAX) == OK);
+    check(cells[2] == 'd' && cells[3] == 0 && cells[4] == '#');
+    check(winchnstr(window, cells, 0) == OK && cells[0] == 0);
+
+    char text[6] = {0, 0, 0, 0, '#', '#'};
+    check(mvwinnstr(window, 0, 0, text, 2) == 2 && strcmp(text, "ab") == 0);
+    check(winnstr(window, text, 0) == ERR && strcmp(text, "ab") == 0);
+    check(winstr(window, text) == OK && strcmp(text, "abcd") == 0 && text[5] == '#');
+    check(mvwinstr(window, 1, 2, text) == OK && strcmp(text, "co") == 0);
+    check(mvwinnstr(window, 2, 0, text, 1) == ERR && strcmp(text, "co") == 0);
+    check(winnstr(window, NULL, 1) == ERR);
+
+    wchar_t wide[4] = {0, 0, 0, L'#'};
+    check(mvwinnwstr(window, 0, 1, wide, 2) == 2);
+    check(wide[0] == L'b' && wide[1] == L'c' && wide[2] == L'\0' && wide[3] == L'#');
+    check(winnwstr(window, wide, 0) == ERR && wide[0] == L'b');
+    check(mvwinwstr(window, 1, 3, wide) == OK && wide[0] == L'o' && wide[1] == L'\0');
+
+    cchar_t complex[4];
+    check(setcchar(&complex[3], L"#", WA_NORMAL, 0, NULL) == OK);
+    check(mvwin_wchnstr(window, 0, 0, complex, 2) == OK);
+    attr_t attributes;
+    short pair;
+    check(getcchar(&complex[0], wide, &attributes, &pair, NULL) == OK);
+    check(wide[0] == L'a' && attributes == WA_BOLD && pair == 0);
+    check(getcchar(&complex[1], wide, &attributes, &pair, NULL) == OK);
+    check(wide[0] == L'b' && attributes == WA_REVERSE && pair == 0);
+    check(getcchar(&complex[2], NULL, NULL, NULL, NULL) == 1);
+    check(getcchar(&complex[3], wide, &attributes, &pair, NULL) == OK && wide[0] == L'#');
+    check(winch(window) == ('a' | A_BOLD) && !is_wintouched(window));
+    check(delwin(window) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -704,6 +752,7 @@ void _start(void) {
     check_window_duplicate();
     check_window_movement();
     check_window_editing();
+    check_window_extraction();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

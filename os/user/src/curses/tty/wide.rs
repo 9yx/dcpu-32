@@ -21,6 +21,10 @@ impl CChar {
         Self { characters: [character, 0, 0, 0, 0, 0], attributes, pair }
     }
 
+    pub(super) fn from_cell(cell: u32) -> Self {
+        Self::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)
+    }
+
     fn background(self) -> Option<u32> {
         let byte = wctob(self.characters[0] as Wint);
         (self.pair == 0 && matches!(byte, 0 | 32..=126)).then_some(byte as u32 | (self.attributes & ATTRIBUTES))
@@ -186,9 +190,7 @@ pub unsafe extern "C" fn win_wch(window: *mut Window, output: *mut CChar) -> c_i
     if output.is_null() {
         return ERR;
     }
-    let grid = window.grid;
-    let cell = unsafe { window.cells.add(grid.offset(grid.row, grid.col)).read() };
-    unsafe { output.write(CChar::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)) };
+    unsafe { output.write(CChar::from_cell(window.cursor_line(1)[0])) };
     OK
 }
 
