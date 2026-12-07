@@ -56,6 +56,7 @@ pub(super) struct CaptureContext<'a, 'env> {
     pub pipefail: bool,
     pub monitor: bool,
     pub ignore_eof: bool,
+    pub notify: bool,
     pub errexit: bool,
     pub nounset: bool,
     pub testing_status: bool,
@@ -122,6 +123,7 @@ pub(super) struct Expansion<'a> {
     pub pipefail: bool,
     pub monitor: bool,
     pub ignore_eof: bool,
+    pub notify: bool,
     pub errexit: bool,
     pub nounset: bool,
     pub testing_status: bool,
@@ -150,7 +152,7 @@ impl<'a> Expansion<'a> {
             status, last_background, name: b"sh", pid: 0,
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, monitor: false, errexit: false,
             nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
-            checking: false, ignore_eof: false,
+            checking: false, ignore_eof: false, notify: false,
             variables: Bindings::Read(View::EMPTY), locale_lookup: None, wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
@@ -173,6 +175,7 @@ impl<'a> Expansion<'a> {
             name: self.name, pid: self.pid, values: self.values,
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, pipefail: self.pipefail, monitor: self.monitor,
             ignore_eof: self.ignore_eof,
+            notify: self.notify,
             errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             verbose: self.verbose, xtrace: self.xtrace,
             variables: &mut self.variables, command_depth: self.command_depth, source_depth: self.source_depth,
@@ -249,7 +252,7 @@ impl<'a> Expansion<'a> {
             b"-" => {
                 let mut used = 0;
                 for (enabled, flag) in [
-                    (self.allexport, b'a'), (self.noclobber, b'C'), (self.errexit, b'e'),
+                    (self.allexport, b'a'), (self.notify, b'b'), (self.noclobber, b'C'), (self.errexit, b'e'),
                     (self.noglob, b'f'), (self.interactive, b'i'), (self.monitor, b'm'), (self.nounset, b'u'),
                     (self.verbose, b'v'), (self.xtrace, b'x'),
                 ] {

@@ -114,20 +114,24 @@ impl Job {
     }
 
     pub(super) fn status(&self) -> Option<u8> {
-        let last = self.last_status()?;
+        self.completion().map(|(status, _)| status)
+    }
+
+    pub(super) fn completion(&self) -> Option<(u8, u8)> {
+        let Stage::Done(last, signal) = self.stages[self.len - 1] else { return None };
         if self.running() || self.stop_signal().is_some() {
             return None;
         }
         let policy = self.pipeline_status;
-        let status = if policy.pipefail && last == 0 {
+        let (status, signal) = if policy.pipefail && last == 0 {
             self.stages[..self.len].iter().rev().find_map(|stage| match *stage {
-                Stage::Done(status, _) if status != 0 => Some(status),
+                Stage::Done(status, signal) if status != 0 => Some((status, signal)),
                 _ => None,
-            }).unwrap_or(0)
+            }).unwrap_or((last, signal))
         } else {
-            last
+            (last, signal)
         };
-        Some(policy.report(status))
+        Some((policy.report(status), signal))
     }
 
     fn process_status(&self) -> Option<u8> {
@@ -305,6 +309,13 @@ impl Jobs {
             } else {
                 job.notice = false;
             }
+        }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn notice_delivered(&mut self, id: usize) {
+        if let Some(job) = self.slots[id - 1].as_mut() {
+            job.notice = false;
         }
     }
 

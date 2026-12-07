@@ -2,7 +2,7 @@
 use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::REDIRECT_FDS};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
-    kill, raise, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+    kill, raise, sigpending, sigprocmask, signal_bit, signal_name, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
     SIG_BLOCK, SIG_SETMASK,
 };
 use dcpu32_user::{
@@ -150,10 +150,18 @@ pub(super) fn refresh(jobs: &mut Jobs) {
 
 pub(super) fn notify(jobs: &mut Jobs) {
     refresh(jobs);
+    report_notices(jobs, true);
+}
+
+pub(super) fn report_notices(jobs: &mut Jobs, retire: bool) {
     for id in 1..=MAX_JOBS {
         if let Some(job) = jobs.get(id).filter(|job| job.notice) {
             if report(jobs, job, Listing::Default, 2).is_ok() {
-                jobs.reported(id);
+                if retire {
+                    jobs.reported(id);
+                } else {
+                    jobs.notice_delivered(id);
+                }
             }
         }
     }
@@ -170,7 +178,7 @@ pub(super) fn announce(jobs: &mut Jobs, job: Job) {
         .and_then(|()| write_all(2, b"\n"));
 }
 
-fn collect_pipeline(jobs: &mut Jobs, job: &mut Job) -> bool {
+fn collect_pipeline(jobs: &mut Jobs, job: &mut Job, notify: bool) -> bool {
     // Wait for any direct child so a stage that has moved to a different
     // process group still contributes to the result. Other jobs can change
     // state while this pipeline has the terminal.
@@ -185,6 +193,9 @@ fn collect_pipeline(jobs: &mut Jobs, job: &mut Job) -> bool {
             Ok((pid, status)) => {
                 if !job.record(pid, status) {
                     jobs.record(pid, status);
+                    if notify {
+                        report_notices(jobs, true);
+                    }
                 }
             }
             Err(EINTR) => continue,
@@ -195,7 +206,7 @@ fn collect_pipeline(jobs: &mut Jobs, job: &mut Job) -> bool {
 
 pub(super) fn wait_in_subshell(jobs: &mut Jobs, mut job: Job) -> u8 {
     loop {
-        if collect_pipeline(jobs, &mut job) {
+        if collect_pipeline(jobs, &mut job, false) {
             return 1;
         }
         if let Some(code) = job.status() {
@@ -223,8 +234,9 @@ pub(super) fn wait(
     mut job: Job,
     tty: Option<(Terminal, Termios)>,
     resumed: bool,
+    notify: bool,
 ) -> (u8, Event) {
-    let failed = collect_pipeline(jobs, &mut job);
+    let failed = collect_pipeline(jobs, &mut job, notify);
     let stopped = !job.running() && job.stop_signal().is_some();
     let event = if stopped {
         Event::Stopped
@@ -272,6 +284,7 @@ pub(super) fn resume<'a>(
     jobs: &mut Jobs,
     terminal: Option<Terminal>,
     job_control: bool,
+    notify: bool,
     mut args: impl Iterator<Item = &'a [u8]>,
 ) -> (u8, Event) {
     if !job_control {
@@ -312,7 +325,7 @@ pub(super) fn resume<'a>(
         continue_job.map(|()| tty)
     })();
     match start {
-        Ok(tty) => wait(jobs, job, tty, true),
+        Ok(tty) => wait(jobs, job, tty, true, notify),
         Err(_) => {
             jobs.restore(job);
             refresh(jobs);
@@ -473,9 +486,18 @@ fn report(jobs: &Jobs, job: &Job, listing: Listing, fd: i32) -> Result<(), u32> 
         write_all(fd, number(job.group.unwrap() as u64, &mut digits))?;
         write_all(fd, b" ")?;
     }
-    match job.status() {
-        Some(0) => write_all(fd, b"Done ")?,
-        Some(code) => {
+    match job.completion() {
+        Some((_, signal)) if signal != 0 => {
+            write_all(fd, b"Killed(")?;
+            let name = signal_name(i32::from(signal)).map_or_else(
+                || number(u64::from(signal), &mut digits),
+                |name| name.to_bytes(),
+            );
+            write_all(fd, name)?;
+            write_all(fd, b") ")?;
+        }
+        Some((0, _)) => write_all(fd, b"Done ")?,
+        Some((code, _)) => {
             write_all(fd, b"Done(")?;
             write_all(fd, number(code as u64, &mut digits))?;
             write_all(fd, b") ")?;

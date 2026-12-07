@@ -77,6 +77,38 @@ def ignore_eof(master, explicit_exit):
         os.write(master, b"\x04")
 
 
+def asynchronous_notification(master):
+    command_at_prompt(master, b"set -o notify")
+    job = b"(sleep 1; exit 37)"
+    command_at_prompt(master, job + b" &")
+    done = receive(master, lambda data: b"Done(37) " + job + b"\r\n" in data)
+    assert b"Done(37) " + job in done, done
+    status = command_at_prompt(master, b"wait \"$!\"; printf 'wait=%s\\n' \"$?\"")
+    assert b"wait=37\r\n" in status, status
+    assert b"Done(37)" not in status, status
+    command_at_prompt(master, b"trap 'CHLD_SEEN=yes' CHLD")
+    command_at_prompt(master, job + b" &")
+    receive(master, lambda data: b"Done(37) " + job + b"\r\n" in data)
+    seen = command_at_prompt(master, b"trap - CHLD; printf 'trap=%s\\n' \"$CHLD_SEEN\"")
+    assert b"trap=yes\r\n" in seen, seen
+    waiting = command_at_prompt(master, b"(sleep 1; exit 38) & wait %+; printf 'wait=%s\\n' \"$?\"")
+    assert b"Done(38) " in waiting and b"wait=38\r\n" in waiting, waiting
+
+    command_at_prompt(master, job + b" &")
+    os.write(master, b"read NOTIFY_LINE\n")
+    pending = receive(master, lambda data: b"Done(37) " + job + b"\r\n" in data)
+    assert b"$ " not in pending, pending
+    os.write(master, b"input after notice\n")
+    prompt(master)
+    value = command_at_prompt(master, b"printf 'read=%s\\n' \"$NOTIFY_LINE\"")
+    assert b"read=input after notice\r\n" in value, value
+
+    signaled = b"""sh -c 'sleep 1; kill -TERM "$$"'"""
+    command_at_prompt(master, signaled + b" &")
+    receive(master, lambda data: b"Killed(TERM) " + signaled + b"\r\n" in data)
+    command_at_prompt(master, b"set +b")
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -578,6 +610,7 @@ def run(image, archive, check_fork_failure):
                 read_input(master)
                 background_script_input(master)
                 monitor_option(master)
+                asynchronous_notification(master)
                 ignore_eof(master, explicit_exit=check_fork_failure)
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
@@ -662,7 +695,7 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.type = tarfile.DIRTYPE
         directory.mode = 0o755
         disk.addfile(directory)
-        for name in ("cat", "job-probe", "printf", "sh", "time", "wc"):
+        for name in ("cat", "job-probe", "printf", "sh", "sleep", "time", "wc"):
             binary = Path(binaries) / name
             entry = disk.gettarinfo(binary, arcname=f"bin/{name}")
             entry.mode = 0o755

@@ -11,10 +11,10 @@ use dcpu32_user::{
     time::Timespec, waitpid, EAGAIN, EINTR, WNOHANG,
 };
 
-pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>) -> u8 {
+pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>, notify: bool) -> u8 {
     let caught = traps::caught_mask();
     if caught == 0 {
-        return wait_for_jobs(jobs, args, None);
+        return wait_for_jobs(jobs, args, None, notify);
     }
     let watched = caught | signal_bit(SIGCHLD).unwrap();
     let Ok(previous) = sigprocmask(SIG_BLOCK, Some(watched)) else { return wait_error() };
@@ -24,7 +24,7 @@ pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>) -> 
         // An explicitly ignored SIGCHLD does not notify sigwaitinfo.
         child_ignored: sigaction(SIGCHLD, None).is_ok_and(|action| action.is_ignored()),
     };
-    let status = wait_for_jobs(jobs, args, Some(signals));
+    let status = wait_for_jobs(jobs, args, Some(signals), notify);
     if sigprocmask(SIG_SETMASK, Some(previous)).is_ok() { status } else { wait_error() }
 }
 
@@ -36,16 +36,19 @@ struct WaitSignals {
 }
 
 fn wait_for_jobs<'a>(
-    jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>, signals: Option<WaitSignals>,
+    jobs: &mut Jobs, mut args: impl Iterator<Item = &'a [u8]>, signals: Option<WaitSignals>, notify: bool,
 ) -> u8 {
     foreground::refresh(jobs);
+    if notify {
+        foreground::report_notices(jobs, false);
+    }
     let first = match args.next() {
         Some(b"--") => args.next(),
         first => first,
     };
     let Some(first) = first else {
         while jobs.has_unfinished_known_jobs() {
-            if let Err(status) = receive(jobs, -1, WAIT_CHANGES, signals) {
+            if let Err(status) = receive(jobs, -1, WAIT_CHANGES, signals, notify) {
                 return status;
             }
         }
@@ -78,8 +81,10 @@ fn wait_for_jobs<'a>(
                 WaitStatus::Pending(child) => {
                     // A partially reaped pipeline can still have other live
                     // stages, including ones that changed process groups.
-                    let (pid, options) = child.map_or((-1, WAIT_CHANGES), |pid| (pid, 0));
-                    if let Err(code) = receive(jobs, pid, options, signals) {
+                    let (pid, options) = if notify { (-1, WAIT_CHANGES) } else {
+                        child.map_or((-1, WAIT_CHANGES), |pid| (pid, 0))
+                    };
+                    if let Err(code) = receive(jobs, pid, options, signals, notify) {
                         return code;
                     }
                 }
@@ -89,18 +94,21 @@ fn wait_for_jobs<'a>(
     status
 }
 
-fn receive(jobs: &mut Jobs, pid: i32, options: u32, signals: Option<WaitSignals>) -> Result<(), u8> {
+fn receive(jobs: &mut Jobs, pid: i32, options: u32, signals: Option<WaitSignals>, notify: bool) -> Result<(), u8> {
     if let Some(signals) = signals {
-        return receive_with_signals(jobs, pid, options, signals);
-    }
-    match waitpid(pid, options) {
-        Ok((pid, status)) => {
-            jobs.record(pid, status);
-            Ok(())
+        receive_with_signals(jobs, pid, options, signals)?;
+    } else {
+        match waitpid(pid, options) {
+            Ok((pid, status)) => jobs.record(pid, status),
+            Err(EINTR) => return Err(128 + SIGINT as u8),
+            Err(_) => return Err(wait_error()),
         }
-        Err(EINTR) => Err(128 + SIGINT as u8),
-        Err(_) => Err(wait_error()),
     }
+    if notify {
+        // Keep job numbers valid for the operands of this wait invocation.
+        foreground::report_notices(jobs, false);
+    }
+    Ok(())
 }
 
 fn receive_with_signals(jobs: &mut Jobs, pid: i32, options: u32, signals: WaitSignals) -> Result<(), u8> {

@@ -22,7 +22,7 @@ use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
-use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, exit, fork, getcwd, getpid, isatty, pipe, waitpid,
     CWD_MAX, EINTR,
@@ -126,10 +126,10 @@ impl CommandInput<'_> {
         !matches!(self, Self::Bytes { echo_input: false, .. })
     }
 
-    fn byte(&mut self, interruptible: bool) -> Result<Option<u8>, u32> {
+    fn byte(&mut self, shell: &mut Shell<'_>) -> Result<Option<u8>, u32> {
         match self {
             Self::Bytes { bytes, .. } => Ok(bytes.next().copied()),
-            Self::Descriptor(fd) => input_byte(*fd, interruptible),
+            Self::Descriptor(fd) => shell.input_byte(*fd),
             Self::File(file) | Self::Dot { file, .. } => file.byte(),
         }
     }
@@ -145,19 +145,39 @@ impl CommandInput<'_> {
     }
 }
 
-fn input_byte(fd: i32, interruptible: bool) -> Result<Option<u8>, u32> {
-    if !interruptible {
+fn input_byte(fd: i32, interruptible: bool, mut jobs: Option<&mut Jobs>) -> Result<Option<u8>, u32> {
+    if !interruptible && jobs.is_none() {
         return read_byte(fd);
     }
-    // Cover both an already-handled interrupt and one arriving before the read sleeps.
-    let mask = sigprocmask(SIG_BLOCK, signal_bit(SIGINT))?;
-    let result = if INTERRUPTED.load(Ordering::Relaxed) {
-        Err(EINTR)
-    } else {
-        dcpu32_user::read_byte_with_sigmask(fd, mask)
-    };
+    let child = if jobs.is_some() { signal_bit(SIGCHLD).unwrap() } else { 0 };
+    let signals = child | if interruptible { signal_bit(SIGINT).unwrap() } else { 0 };
+    let mask = sigprocmask(SIG_BLOCK, Some(signals))?;
+    let result = (|| {
+        // Check the job table with SIGCHLD blocked, then atomically restore
+        // the old signal mask while reading so a completion can wake us.
+        let temporary = child != 0 && traps::enable_child_read_wakeup()?;
+        let result = loop {
+            if let Some(jobs) = jobs.as_deref_mut() {
+                foreground::notify(jobs);
+            }
+            if (interruptible && INTERRUPTED.load(Ordering::Relaxed)) || traps::pending(child).is_some() {
+                break Err(EINTR);
+            }
+            let result = dcpu32_user::read_byte_with_sigmask(fd, mask);
+            if temporary && traps::take_pending_child()
+                && result == Err(EINTR) && traps::pending(u32::MAX).is_none()
+            {
+                continue;
+            }
+            break result;
+        };
+        if temporary {
+            sigaction(SIGCHLD, Some(SigAction::DEFAULT))?;
+        }
+        result
+    })();
     sigprocmask(SIG_SETMASK, Some(mask))?;
-    if INTERRUPTED.load(Ordering::Relaxed) { Err(EINTR) } else { result }
+    if interruptible && INTERRUPTED.load(Ordering::Relaxed) { Err(EINTR) } else { result }
 }
 
 enum Invocation<'a> {
@@ -169,6 +189,7 @@ enum Invocation<'a> {
 #[derive(Default)]
 struct ShortOptions {
     allexport: bool,
+    notify: bool,
     ignore_eof: bool,
     noclobber: bool,
     errexit: bool,
@@ -181,7 +202,7 @@ struct ShortOptions {
 }
 
 impl ShortOptions {
-    const FLAGS: &'static [u8] = b"aCefmnuvx";
+    const FLAGS: &'static [u8] = b"abCefmnuvx";
 
     fn apply(&mut self, word: &[u8]) -> bool {
         let [sign @ (b'-' | b'+'), flags @ ..] = word else { return false };
@@ -201,6 +222,7 @@ impl ShortOptions {
         }
         let option = match flag {
             b'a' => &mut self.allexport,
+            b'b' => &mut self.notify,
             b'C' => &mut self.noclobber,
             b'e' => &mut self.errexit,
             b'f' => &mut self.noglob,
@@ -220,6 +242,7 @@ impl ShortOptions {
         }
         let flag = match name {
             b"allexport" => b'a',
+            b"notify" => b'b',
             b"noclobber" => b'C',
             b"errexit" => b'e',
             b"noglob" => b'f',
@@ -353,6 +376,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         noglob: short.noglob,
         noexec: short.noexec && !interactive,
         monitor: short.monitor.unwrap_or(interactive),
+        notify: short.notify,
         ignore_eof: short.ignore_eof,
         pipefail,
         errexit: short.errexit,
@@ -410,7 +434,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-aCefimnuvx] [-o option] [-s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-abCefimnuvx] [-o option] [-s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -421,6 +445,7 @@ struct Shell<'a> {
     noglob: bool,
     noexec: bool,
     monitor: bool,
+    notify: bool,
     ignore_eof: bool,
     pipefail: bool,
     errexit: bool,
@@ -481,6 +506,15 @@ impl Shell<'_> {
         self.monitor && !self.job_subshell
     }
 
+    fn asynchronous_notices(&self) -> bool {
+        self.notify && self.job_control()
+    }
+
+    fn input_byte(&mut self, fd: i32) -> Result<Option<u8>, u32> {
+        let watch = self.asynchronous_notices() && self.jobs.has_tracked_children();
+        input_byte(fd, self.signal_prompt, watch.then_some(&mut *self.jobs))
+    }
+
     fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>, here: Option<Here<'s>>) -> Expansion<'s> {
         let allexport = self.variables.allexport;
         let variables = if evaluate {
@@ -494,6 +528,7 @@ impl Shell<'_> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, monitor: self.monitor,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             ignore_eof: self.ignore_eof,
+            notify: self.notify,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
@@ -586,7 +621,7 @@ impl Shell<'_> {
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
                 let eof = loop {
-                    let byte = input.byte(self.signal_prompt);
+                    let byte = input.byte(self);
                     if let (Some(trace), Ok(Some(byte))) = (&mut input_trace, &byte) {
                         trace.push(*byte);
                     }
@@ -1182,7 +1217,8 @@ impl Shell<'_> {
             b"jobs" => foreground::list(&mut self.jobs, args),
             b"fg" => {
                 let job_control = self.job_control() || terminal.is_some();
-                let (status, event) = foreground::resume(&mut self.jobs, terminal, job_control, args);
+                let notify = self.asynchronous_notices();
+                let (status, event) = foreground::resume(&mut self.jobs, terminal, job_control, notify, args);
                 self.status = status;
                 return Flow::job(event);
             }
@@ -1190,7 +1226,10 @@ impl Shell<'_> {
                 let job_control = self.job_control() || terminal.is_some();
                 foreground::resume_background(&mut self.jobs, job_control, args, &mut self.last_background)
             }
-            b"wait" => super::wait::run(&mut self.jobs, args),
+            b"wait" => {
+                let notify = self.asynchronous_notices();
+                super::wait::run(&mut self.jobs, args, notify)
+            }
             b"kill" => {
                 foreground::refresh(&mut self.jobs);
                 crate::kill_command::run(args, |operand| {
@@ -1349,6 +1388,7 @@ impl Shell<'_> {
             verbose: self.verbose, xtrace: self.xtrace, noexec: self.noexec,
             monitor: Some(self.monitor),
             ignore_eof: self.ignore_eof,
+            notify: self.notify,
         };
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
@@ -1391,6 +1431,7 @@ impl Shell<'_> {
         self.noexec = short.noexec && !self.interactive;
         self.monitor = short.monitor.unwrap_or(self.monitor);
         self.ignore_eof = short.ignore_eof;
+        self.notify = short.notify;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
         self.nounset = short.nounset;
@@ -1401,6 +1442,7 @@ impl Shell<'_> {
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
                 (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
                 (b"monitor\n", self.monitor), (b"ignoreeof\n", self.ignore_eof),
+                (b"notify\n", self.notify),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
@@ -1578,7 +1620,8 @@ impl Shell<'_> {
             }
             if let Some(launch) = &launch {
                 let job = Job::new(Some(launch.group()), &pids[..n], job_command, policy);
-                return foreground::wait(&mut self.jobs, job, foreground, false);
+                let notify = self.asynchronous_notices();
+                return foreground::wait(&mut self.jobs, job, foreground, false, notify);
             }
             if self.job_subshell {
                 let job = Job::new(None, &pids[..n], Vec::new(), policy);
@@ -1725,7 +1768,7 @@ impl Shell<'_> {
         if is_builtin(command) {
             if matches!(command, b"." | b"eval" | b"command" | b"fg" | b"bg") {
                 self.enter_job_subshell();
-            } else if matches!(command, b"jobs" | b"wait" | b"kill") {
+            } else if matches!(command, b"jobs" | b"wait" | b"kill" | b"read") {
                 self.jobs.clear();
             }
             self.loop_depth = 0;

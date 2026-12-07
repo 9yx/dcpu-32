@@ -61,10 +61,9 @@ enum InputError {
 
 fn line(
     options: Options,
-    interactive: bool,
     preserve_escapes: bool,
-    mut next_byte: impl FnMut() -> Result<Option<u8>, u32>,
-    mut prompt: impl FnMut(),
+    shell: &mut Shell<'_>,
+    temporary: Option<&Edits>,
     bytes: &mut Vec<u8>,
     escaped: &mut Vec<u8>,
 ) -> Result<bool, InputError> {
@@ -96,16 +95,16 @@ fn line(
         }
         bytes.push(byte);
     };
-    while let Some(mut byte) = next_byte().map_err(InputError::Descriptor)? {
+    while let Some(mut byte) = shell.input_byte(0).map_err(InputError::Descriptor)? {
         if byte == options.delimiter {
             terminated = true;
             break;
         }
         let quoted = !options.raw && byte == b'\\';
         if quoted {
-            let following = next_byte().map_err(InputError::Descriptor)?;
-            if following == Some(b'\n') && interactive && isatty(0).unwrap_or(false) {
-                prompt();
+            let following = shell.input_byte(0).map_err(InputError::Descriptor)?;
+            if following == Some(b'\n') && shell.interactive && isatty(0).unwrap_or(false) {
+                shell.prompt(b"PS2", b"> ", temporary);
             }
             // Continue at the selected delimiter, which defaults to newline.
             if following == Some(options.delimiter) {
@@ -158,14 +157,12 @@ pub(super) fn run<'a>(
 
     let mut bytes = Vec::new();
     let mut escaped = Vec::new();
-    let interruptible = shell.signal_prompt;
     let view = shell.variables.view();
     let view = temporary.map_or(view, |edits| view.with(edits));
     let preserve_escapes = view.ifs().is_empty();
     // Empty IFS skips field splitting and its removal of escape backslashes.
     let terminated = match line(
-        options, shell.interactive, preserve_escapes, || super::input_byte(0, interruptible),
-        || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped,
+        options, preserve_escapes, shell, temporary, &mut bytes, &mut escaped,
     ) {
         Ok(input) => input,
         Err(InputError::Descriptor(EINTR)) => return 128 + SIGINT as u8,

@@ -108,6 +108,19 @@ pub(in crate::shell) fn pending(mask: SigSet) -> Option<i32> {
     (pending != 0).then(|| pending.trailing_zeros() as i32 + 1)
 }
 
+pub(super) fn enable_child_read_wakeup() -> Result<bool, u32> {
+    if !sigaction(SIGCHLD, None)?.is_default() {
+        return Ok(false);
+    }
+    sigaction(SIGCHLD, Some(SigAction::handler(caught, 0, 0)))?;
+    Ok(true)
+}
+
+pub(super) fn take_pending_child() -> bool {
+    let child = signal_bit(SIGCHLD).unwrap();
+    PENDING.fetch_and(!child, Ordering::Relaxed) & child != 0
+}
+
 pub(super) fn ignored(signal: i32) -> bool {
     TABLE.0.borrow().actions[signal as usize].as_deref() == Some(b"")
 }
@@ -280,6 +293,9 @@ impl Shell<'_> {
     pub(super) fn run_pending_traps(&mut self, interactive: bool) -> Flow {
         if self.running_trap || self.noexec {
             return Flow::Continue;
+        }
+        if self.asynchronous_notices() {
+            super::foreground::notify(&mut self.jobs);
         }
         while let Some(signal) = pending(u32::MAX) {
             PENDING.fetch_and(!signal_bit(signal).unwrap(), Ordering::Relaxed);
