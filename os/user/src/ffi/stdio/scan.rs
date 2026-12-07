@@ -198,17 +198,17 @@ fn scan_locale(wide_input: bool) -> Locale {
     Locale {
         charmap,
         wide_input,
-        radix: numeric_locale().radix_byte(),
         whitespace: if wide_input && charmap != crate::encoding::Charmap::Latin1 { utf8_whitespace } else { scanf::byte_whitespace },
     }
 }
 
-unsafe fn scan<T: Copy + Default + Into<i32>>(
+unsafe fn scan<T: Copy + Default + Into<i32> + PartialEq>(
     input: &mut Input<T, impl FnMut() -> Result<Option<T>, u32>>,
     format: &[T],
     args: &mut VaList<'_>,
     locale: Locale,
-    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
+    radix: &[T],
+    decimal: impl FnMut(Format, &[T], Option<core::ops::Range<usize>>) -> Result<Option<u64>, u32>,
 ) -> Result<scanf::ResultCount, u32> {
     let positions = scanf::positions(format)?;
     let mut pointers = positions.map(|_| ptr::null_mut());
@@ -221,7 +221,7 @@ unsafe fn scan<T: Copy + Default + Into<i32>>(
             };
         }
     }
-    Ok(scanf::scan(input, format, locale, &mut TokenBuffer::new(), decimal, |position, target, value| {
+    Ok(scanf::scan(input, format, locale, radix, &mut TokenBuffer::new(), decimal, |position, target, value| {
         let pointer = match position {
             Some(index) => pointers[index],
             None => unsafe { destination(args, target) },
@@ -230,13 +230,14 @@ unsafe fn scan<T: Copy + Default + Into<i32>>(
     }))
 }
 
-unsafe fn string_units<T: Copy + Default + Into<i32>>(
+unsafe fn string_units<T: Copy + Default + Into<i32> + PartialEq>(
     data: &[T], format: &[T], args: &mut VaList<'_>, wide: bool,
-    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
+    radix: &[T],
+    decimal: impl FnMut(Format, &[T], Option<core::ops::Range<usize>>) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
     let mut data = data.iter().copied();
     let mut input = Input::new(|| Ok(data.next()));
-    let result = unsafe { scan(&mut input, format, args, scan_locale(wide), decimal) }?;
+    let result = unsafe { scan(&mut input, format, args, scan_locale(wide), radix, decimal) }?;
     if let Some(error) = result.failure {
         crate::ffi::failure(error as c_int);
     }
@@ -247,20 +248,21 @@ unsafe fn string(input: *const c_char, format: *const c_char, args: &mut VaList<
     report((|| {
         let data = unsafe { c_string(input) }?;
         let format = unsafe { c_string(format) }?;
-        unsafe { string_units(data, format, args, false, byte_decimal) }
+        unsafe { string_units(data, format, args, false, numeric_locale().radix.to_bytes(), byte_decimal) }
     })(), EOF)
 }
 
-unsafe fn stream_units<T: Copy + Default + Into<i32>>(
+unsafe fn stream_units<T: Copy + Default + Into<i32> + PartialEq>(
     stream: *mut File, format: &[T], args: &mut VaList<'_>, orientation: Orientation,
     read: fn(&mut File, usize) -> Result<Option<T>, u32>,
     push_back: fn(&mut File, &[T]) -> Result<bool, u32>,
-    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
+    radix: &[T],
+    decimal: impl FnMut(Format, &[T], Option<core::ops::Range<usize>>) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
     with_oriented_file(stream, orientation, |file, index| {
         let (result, pending) = {
             let mut input = Input::new(|| read(file, index));
-            let result = unsafe { scan(&mut input, format, args, scan_locale(orientation == Orientation::Wide), decimal) };
+            let result = unsafe { scan(&mut input, format, args, scan_locale(orientation == Orientation::Wide), radix, decimal) };
             let mut pending = [T::default(); 4];
             let length = input.pending().len();
             pending[..length].copy_from_slice(input.pending());
@@ -284,7 +286,7 @@ unsafe fn stream(file: *mut File, format: *const c_char, args: &mut VaList<'_>) 
         let format = unsafe { c_string(format) }?;
         unsafe {
             stream_units(file, format, args, Orientation::Byte, get_byte,
-                |file, bytes| Ok(file.state.restore_read(bytes)), byte_decimal)
+                |file, bytes| Ok(file.state.restore_read(bytes)), numeric_locale().radix.to_bytes(), byte_decimal)
         }
     })(), EOF)
 }
@@ -300,14 +302,17 @@ unsafe fn wide_string(input: *const Wchar, format: *const Wchar, args: &mut VaLi
     report((|| {
         let data = unsafe { wide_c_string(input) }?;
         let format = unsafe { wide_c_string(format) }?;
-        unsafe { string_units(data, format, args, true, normalized_decimal) }
+        let radix = [numeric_locale().radix_character as Wchar];
+        unsafe { string_units(data, format, args, true, &radix, normalized_decimal) }
     })(), EOF)
 }
 
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {
     report((|| {
         let format = unsafe { wide_c_string(format) }?;
-        unsafe { stream_units(file, format, args, Orientation::Wide, get_character, |file, pending| push_character(file, pending[0]), normalized_decimal) }
+        let radix = [numeric_locale().radix_character as Wchar];
+        unsafe { stream_units(file, format, args, Orientation::Wide, get_character,
+            |file, pending| push_character(file, pending[0]), &radix, normalized_decimal) }
     })(), EOF)
 }
 

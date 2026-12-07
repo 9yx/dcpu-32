@@ -4,24 +4,19 @@ use core::ffi::CStr;
 
 pub(crate) struct NumericLocale {
     pub radix: &'static CStr,
+    pub radix_character: char,
     pub thousands: &'static CStr,
     pub grouping: &'static CStr,
     pub separator: Option<char>,
 }
 
-impl NumericLocale {
-    pub fn radix_byte(&self) -> u8 {
-        self.radix.to_bytes()[0]
-    }
-}
-
 pub(crate) static POSIX_NUMERIC: NumericLocale = NumericLocale {
-    radix: c".", thousands: c"", grouping: c"", separator: None,
+    radix: c".", radix_character: '.', thousands: c"", grouping: c"", separator: None,
 };
 
 // Russian number symbols and the inherited decimal pattern from Unicode CLDR 48.
 const fn russian_numeric(thousands: &'static CStr) -> NumericLocale {
-    NumericLocale { radix: c",", thousands, grouping: c"\x03", separator: Some('\u{a0}') }
+    NumericLocale { radix: c",", radix_character: ',', thousands, grouping: c"\x03", separator: Some('\u{a0}') }
 }
 
 pub(crate) static RUSSIAN_NUMERIC: NumericLocale = russian_numeric(c" ");

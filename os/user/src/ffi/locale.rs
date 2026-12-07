@@ -158,7 +158,7 @@ pub fn write_builtin_locale_category<'a>(
         } else {
             LocaleCodeset::UTF8
         };
-        let &NumericLocale { radix, thousands, grouping, separator } = builtin_numeric(builtin);
+        let &NumericLocale { radix, thousands, grouping, separator, .. } = builtin_numeric(builtin);
         let record = locale_data::Numeric { radix, thousands, grouping, separator };
         return record.write_encoded_record(codeset, output)
             .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
@@ -862,11 +862,11 @@ fn installed_numeric(name: &[u8]) -> Result<(MessageName, &'static NumericLocale
 }
 
 /// Read the radix and thousands separator without changing another locale category.
-pub fn named_numeric_symbols(name: &CStr) -> Result<(u8, &'static [u8]), u32> {
+pub fn named_numeric_symbols(name: &CStr) -> Result<(&'static [u8], &'static [u8]), u32> {
     let mut locale = Locale::POSIX;
     locale.select_numeric(name.to_bytes())?;
     let numeric = locale.numeric();
-    Ok((numeric.radix_byte(), numeric.thousands.to_bytes()))
+    Ok((numeric.radix.to_bytes(), numeric.thousands.to_bytes()))
 }
 
 /// Resolve a category using a caller-supplied LOCPATH.

@@ -33,7 +33,7 @@ impl Format {
                 let (bits, tiny) = hex.round(fraction, bias, infinity);
                 (bits, bits == infinity || tiny)
             }
-            Kind::Decimal { nonzero } => {
+            Kind::Decimal { nonzero, .. } => {
                 let magnitude = decimal()? & !sign;
                 (magnitude, magnitude == infinity || nonzero && magnitude < (1 << fraction))
             }
@@ -50,15 +50,17 @@ pub(crate) struct Subject {
 }
 
 impl Subject {
-    pub(crate) fn is_decimal(&self) -> bool {
-        matches!(self.kind, Kind::Decimal { .. })
+    /// The decimal subject and the radix byte or character range relative to it.
+    pub(crate) fn decimal(&self) -> Option<(core::ops::Range<usize>, Option<core::ops::Range<usize>>)> {
+        let Kind::Decimal { ref radix, .. } = self.kind else { return None };
+        Some((self.start..self.end, radix.clone()))
     }
 }
 
 enum Kind {
     Infinity,
     Nan,
-    Decimal { nonzero: bool },
+    Decimal { nonzero: bool, radix: Option<core::ops::Range<usize>> },
     Hex(Hex),
 }
 
@@ -134,7 +136,7 @@ fn exponent<T: Copy + Into<i32>>(input: &[T], index: &mut usize, marker: u8) -> 
     if negative { -value } else { value }
 }
 
-fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize, radix: u8) -> Option<(Hex, usize)> {
+fn hex_at<T: Copy + Into<i32> + PartialEq>(input: &[T], start: usize, radix: &[T]) -> Option<(Hex, usize)> {
     let mut end = start;
     let mut significand = 0u64;
     let mut sticky = false;
@@ -143,8 +145,10 @@ fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize, radix: u8) -> Option<(
     let mut digits = 0;
     let mut point = false;
     while let Some(byte) = input.get(end).copied().map(ascii) {
-        if byte == radix && !point {
+        if !point && input[end..].starts_with(radix) {
             point = true;
+            end += radix.len();
+            continue;
         } else {
             let Some(digit) = (byte as char).to_digit(16) else { break };
             digits += 1;
@@ -172,7 +176,8 @@ fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize, radix: u8) -> Option<(
     Some((Hex { significand, sticky, scale }, end))
 }
 
-pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T], radix: u8) -> Option<Subject> {
+pub(crate) fn subject<T: Copy + Into<i32> + PartialEq>(input: &[T], radix: &[T]) -> Option<Subject> {
+    debug_assert!(!radix.is_empty());
     let start = input.iter().take_while(|&&value| matches!(ascii(value), b' ' | b'\t'..=b'\r')).count();
     let negative = starts_at(input, start, b"-");
     let digits = start + usize::from(negative || starts_at(input, start, b"+"));
@@ -202,12 +207,14 @@ pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T], radix: u8) -> Option<Sub
     }
 
     let mut end = digits;
-    let mut point = false;
+    let mut point = None;
     let mut seen = false;
     let mut nonzero = false;
     while let Some(byte) = input.get(end).copied().map(ascii) {
-        if byte == radix && !point {
-            point = true;
+        if point.is_none() && input[end..].starts_with(radix) {
+            point = Some(end - start..end - start + radix.len());
+            end += radix.len();
+            continue;
         } else if byte.is_ascii_digit() {
             seen = true;
             nonzero |= byte != b'0';
@@ -220,7 +227,7 @@ pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T], radix: u8) -> Option<Sub
         return None;
     }
     exponent(input, &mut end, b'e');
-    make(end, Kind::Decimal { nonzero })
+    make(end, Kind::Decimal { nonzero, radix: point })
 }
 
 #[cfg(test)]
@@ -228,7 +235,7 @@ mod tests {
     use super::*;
 
     fn parse(input: &[u8], format: Format) -> Option<(u64, bool, usize)> {
-        let token = subject(input, b'.')?;
+        let token = subject(input, b".")?;
         let (start, end) = (token.start, token.end);
         let (bits, range) = format.bits(token, || format.decimal(&input[start..end]))?;
         Some((bits, range, end))

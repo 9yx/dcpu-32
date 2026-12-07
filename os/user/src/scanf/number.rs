@@ -63,7 +63,10 @@ impl<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>, S: Scr
         Ok(true)
     }
 
-    pub(super) fn floating(&mut self, radix: u8) -> Result<(), u32> {
+    pub(super) fn floating(&mut self, radix: &[T]) -> Result<(), u32>
+    where
+        T: PartialEq,
+    {
         self.take_ascii(|b| matches!(b, b'+' | b'-'))?;
         if self.take_ascii(|b| b.eq_ignore_ascii_case(&b'i'))? {
             if self.rest(b"nf")? && self.take_ascii(|b| b.eq_ignore_ascii_case(&b'i'))? {
@@ -83,7 +86,15 @@ impl<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>, S: Scr
         let hex = zero && self.take_ascii(|b| matches!(b, b'x' | b'X'))?;
         let digit = |b: u8| if hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
         let before = self.take_ascii_while(digit)?;
-        let after = self.take_ascii(|b| b == radix)? && self.take_ascii_while(digit)?;
+        let mut after = false;
+        if self.take(|unit| unit == radix[0])? {
+            for &expected in &radix[1..] {
+                if !self.take(|unit| unit == expected)? {
+                    return Ok(());
+                }
+            }
+            after = self.take_ascii_while(digit)?;
+        }
         let marker = if hex { b'p' } else { b'e' };
         if (before || after || zero && !hex) && self.take_ascii(|b| b.eq_ignore_ascii_case(&marker))? {
             self.take_ascii(|b| matches!(b, b'+' | b'-'))?;

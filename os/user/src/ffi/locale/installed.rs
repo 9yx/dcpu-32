@@ -179,10 +179,12 @@ pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericLocale, u32> {
         // The record cache lock serializes publication of the profile.
         unsafe {
             if (*record).numeric.is_null() {
-                let number = Numeric::from_record(payload(record)).ok_or(EINVAL)?;
+                let bytes = payload(record);
+                let number = Numeric::from_record(bytes).ok_or(EINVAL)?;
+                let radix_character = number.radix_character(recorded_text_codeset(NUMERIC_CATEGORY, bytes)).ok_or(EINVAL)?;
                 let (node, grouping) = profile_storage::<NumericLocale>(number.grouping, 0)?;
                 node.write(NumericLocale {
-                    radix: number.radix, thousands: number.thousands, grouping, separator: number.separator,
+                    radix: number.radix, radix_character, thousands: number.thousands, grouping, separator: number.separator,
                 });
                 (*record).numeric = node;
             }

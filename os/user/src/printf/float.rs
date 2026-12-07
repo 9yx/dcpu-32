@@ -188,7 +188,10 @@ fn numeric<O: PrintOutput>(
     let decimal = body.iter().position(|&byte| byte == b'.');
     let integer_end = decimal.unwrap_or(body.len());
     let separator_count = style.grouping.map_or(0, |grouping| grouping.extra::<O>(integer_end));
-    let length = body.len() + usize::from(force_point) + zeros + suffix.len() + separator_count;
+    let has_point = decimal.is_some() || force_point;
+    let radix_units = if O::WIDE { 1 } else { style.radix.len() };
+    let body_length = body.len() - usize::from(decimal.is_some()) + usize::from(has_point) * radix_units;
+    let length = body_length + zeros + suffix.len() + separator_count;
     field.render(prefix, length, field.zero, out, |out| {
         let integer = &body[..integer_end];
         if let Some(grouping) = style.grouping {
@@ -196,8 +199,12 @@ fn numeric<O: PrintOutput>(
         } else {
             out.bytes(integer)?;
         }
-        if decimal.is_some() || force_point {
-            out.bytes(&[style.radix])?;
+        if has_point {
+            if O::WIDE {
+                out.wide(&[style.radix_character as i32])?;
+            } else {
+                out.bytes(style.radix)?;
+            }
         }
         if let Some(point) = decimal {
             out.bytes(&body[point + 1..])?;

@@ -21,6 +21,10 @@ LANG=ru_RU.UTF-8 LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 /bin/time -p /bin/sh -c :
 LANG=C LC_ALL= LC_NUMERIC=ru_RU.UTF-8 /bin/time -p /bin/sh -c :
 LC_ALL=C /bin/localedef -i /numeric /tmp/time-locale >/tmp/localedef || exit 98
 LC_ALL= LOCPATH=/tmp LC_NUMERIC=time-locale /bin/time -p /bin/sh -c :
+LC_ALL=C /bin/localedef -u UTF-8 -i /numeric-utf8 /tmp/time-utf8 >/tmp/localedef || exit 99
+LC_ALL= LOCPATH=/tmp LC_NUMERIC=time-utf8 /bin/time -p /bin/sh -c :
+LC_ALL= LOCPATH=/tmp LC_NUMERIC=time-utf8 /bin/sort -n -u /numbers
+LC_ALL= LOCPATH=/tmp LC_NUMERIC=time-utf8 /bin/od -An -tfF /float
 /bin/time /missing 2>/tmp/error
 /bin/printf 'status=%s\n' "$?"
 /bin/cat /tmp/error
@@ -43,6 +47,8 @@ expected = (
     + (rb"[0-9]+m[0-5]?[0-9]\.[0-9]{6}s [0-9]+m[0-5]?[0-9]\.[0-9]{6}s\n" * 2)
     + rb"times: usage: times\ninvalid=2\ntimes: cannot write stdout\nclosed=1\nstatus=37\nchild output\n" + report
     + report + report.replace(rb"\.", b",") + report.replace(rb"\.", b":")
+    + report.replace(rb"\.", b"\xd9\xab")
+    + rb"1\xd9\xab15 high\n1\xd9\xab2 low\n {11}1\xd9\xab5e0\n"
     + rb"status=127\ntime: /missing: not found\n" + report
     + rb"status=126\ntime: /blocked: cannot execute\n" + report
     + rb"time: -z: invalid option\nstatus=2\nstatus=19\n\$ exit\nconsole: stopped\n"
@@ -57,7 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
             entry = tarfile.TarInfo(directory)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             disk.addfile(entry)
-        for name in ("sh", "time", "cat", "printf", "localedef"):
+        for name in ("sh", "time", "cat", "printf", "localedef", "sort", "od"):
             path = Path(binaries) / name
             entry = disk.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
@@ -67,13 +73,16 @@ with tempfile.TemporaryDirectory() as tmp:
             ("checks", checks, 0o644), ("tools/timed", timed, 0o755),
             ("payload", b"child output\n", 0o644), ("blocked", b"exit 99\n", 0o644),
             ("numeric", b'LC_NUMERIC\ndecimal_point ":"\nthousands_sep ""\ngrouping -1\nEND LC_NUMERIC\n', 0o644),
+            ("numeric-utf8", b'LC_NUMERIC\ndecimal_point "\xd9\xab"\nEND LC_NUMERIC\n', 0o644),
+            ("numbers", "1٫2 low\n1٫15 high\n".encode(), 0o644),
+            ("float", b"\0\0\xc0\x3f", 0o644),
         ):
             entry = tarfile.TarInfo(name)
             entry.size, entry.mode = len(data), mode
             disk.addfile(entry, io.BytesIO(data))
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "110000000", "--ram-mib", "16",
+            [emulator, "run", image, "160000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events],
             capture_output=True, timeout=25,
         )

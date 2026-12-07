@@ -296,7 +296,6 @@ impl From<u32> for Stop {
 pub(crate) struct Locale {
     pub charmap: Charmap,
     pub wide_input: bool,
-    pub radix: u8,
     pub whitespace: fn(i32) -> bool,
 }
 
@@ -354,12 +353,13 @@ fn multibyte_field<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>
     Ok(matched)
 }
 
-pub(crate) fn scan<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>>(
+pub(crate) fn scan<T: Copy + Default + Into<i32> + PartialEq, F: FnMut() -> Result<Option<T>, u32>>(
     input: &mut Input<T, F>,
     mut format: &[T],
     locale: Locale,
+    radix: &[T],
     scratch: &mut impl Scratch<T>,
-    mut decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
+    mut decimal: impl FnMut(Format, &[T], Option<core::ops::Range<usize>>) -> Result<Option<u64>, u32>,
     mut assign: impl FnMut(Option<usize>, Target, Value<'_, T>) -> Result<(), u32>,
 ) -> ResultCount {
     let mut result = ResultCount { assigned: 0, completed: false, failure: None };
@@ -415,13 +415,15 @@ pub(crate) fn scan<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>
                     Value::Text(field.scratch.data(), spec.kind != b'c', length)
                 }
                 b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
-                    field.floating(locale.radix)?;
+                    field.floating(radix)?;
                     let bytes = field.scratch.data();
-                    let subject = float_parse::subject(bytes, locale.radix).filter(|token| token.end == bytes.len())
+                    let subject = float_parse::subject(bytes, radix).filter(|token| token.end == bytes.len())
                         .ok_or(Stop::Match)?;
                     let format = if spec.target == Target::Float { Format::Single } else { Format::Double };
-                    let start = subject.start;
-                    let parsed = if subject.is_decimal() { decimal(format, &bytes[start..], locale.radix)? } else { None };
+                    let parsed = match subject.decimal() {
+                        Some((span, point)) => decimal(format, &bytes[span], point)?,
+                        None => None,
+                    };
                     let (bits, _) = format.bits(subject, || parsed).ok_or(Stop::Match)?;
                     Value::Bits(bits)
                 }
@@ -482,7 +484,7 @@ mod tests {
         Input::new(move || Ok(bytes.next()))
     }
 
-    const BYTE: Locale = Locale { charmap: Charmap::Latin1, wide_input: false, radix: b'.', whitespace: byte_whitespace };
+    const BYTE: Locale = Locale { charmap: Charmap::Latin1, wide_input: false, whitespace: byte_whitespace };
     const WIDE: Locale = Locale { wide_input: true, ..BYTE };
 
     #[test]
@@ -496,7 +498,7 @@ mod tests {
             (b"ab", b"%3c", 2, None),
         ] {
             let mut input = input(text);
-            let result = scan(&mut input, format, BYTE, &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |_, _, _| panic!("no assignment"));
+            let result = scan(&mut input, format, BYTE, b".", &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |_, _, _| panic!("no assignment"));
             assert_eq!(result.assigned, 0, "{text:?}");
             assert_eq!(result.failure, None);
             assert_eq!(input.consumed, count);
@@ -508,7 +510,7 @@ mod tests {
     fn whitespace_width_and_text_count_track_consumed_input() {
         let mut input = input(b"  9:abc!");
         let mut values = 0;
-        let result = scan(&mut input, b"%*d:%3[a-c]%n", BYTE, &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |pos, target, value| {
+        let result = scan(&mut input, b"%*d:%3[a-c]%n", BYTE, b".", &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |pos, target, value| {
             assert_eq!(pos, None);
             match (target, value) {
                 (Target::Bytes, Value::Text(b"abc", true, 3)) |
@@ -533,7 +535,7 @@ mod tests {
         format[5] = 0x401;
         format[7] = 0x402;
         let mut assignments = 0;
-        let result = scan(&mut input, &format, WIDE, &mut Vec::new(), |_, _, _| unreachable!(), |_, target, value| {
+        let result = scan(&mut input, &format, WIDE, &[i32::from(b'.')], &mut Vec::new(), |_, _, _| unreachable!(), |_, target, value| {
             match (target, value) {
                 (Target::Wide, Value::Text([0x401, 0x402], true, 2)) |
                 (Target::Signed32, Value::Bits(3)) => assignments += 1,

@@ -123,9 +123,9 @@ fn run(start: &Startup<'_>) -> i32 {
     let lookahead = if decode.is_some() && __dcpu_mb_cur_max() > 1 { CHARACTER_LOOKAHEAD } else { 0 };
     let radix = if formats.iter().any(|format| format.is_float()) {
         locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
-            .and_then(|name| named_numeric_symbols(name).ok()).map_or(b'.', |(radix, _)| radix)
+            .and_then(|name| named_numeric_symbols(name).ok()).map_or(b".".as_slice(), |(radix, _)| radix)
     } else {
-        b'.'
+        b"."
     };
     let formats = if formats.is_empty() { &[Format::DEFAULT] } else { formats.as_slice() };
     let mut dump = Dump::new(address, formats, verbose, skip, decode, lookahead, radix);
@@ -160,7 +160,7 @@ struct Dump<'a, D> {
     repeated: bool,
     block: [u8; BLOCK + CHARACTER_LOOKAHEAD],
     lookahead: usize,
-    radix: u8,
+    radix: &'static [u8],
     decode: Option<D>,
     continued: usize,
     previous_characters: Option<CharacterRow>,
@@ -171,7 +171,7 @@ struct Dump<'a, D> {
 impl<'a, D: Fn(&[u8]) -> Option<(usize, usize)>> Dump<'a, D> {
     fn new(
         address: Address, formats: &'a [Format], verbose: bool, offset: u64,
-        decode: Option<D>, lookahead: usize, radix: u8,
+        decode: Option<D>, lookahead: usize, radix: &'static [u8],
     ) -> Self {
         Self {
             address, formats, verbose, offset,

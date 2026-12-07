@@ -88,7 +88,7 @@ fn run(start: &Startup<'_>) -> i32 {
     ];
     let radix = locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
         .and_then(|name| named_numeric_symbols(name).ok())
-        .map_or(b'.', |(radix, _)| radix);
+        .map_or(b".".as_slice(), |(radix, _)| radix);
     if report(ticks, rate as u64, radix).is_err() {
         diagnostic(b"time", b"", b"cannot write timing");
     }
@@ -100,8 +100,8 @@ fn failure(message: &[u8]) -> i32 {
     1
 }
 
-fn report(ticks: [i32; 3], rate: u64, radix: u8) -> Result<(), u32> {
-    let mut output = [0; 96];
+fn report(ticks: [i32; 3], rate: u64, radix: &[u8]) -> Result<(), u32> {
+    let mut output = [0; 96 + 12];
     let mut used = 0;
     for (label, ticks) in [b"real ".as_slice(), b"user ", b"sys "].into_iter().zip(ticks) {
         let ticks = ticks as u64;
@@ -111,10 +111,11 @@ fn report(ticks: [i32; 3], rate: u64, radix: u8) -> Result<(), u32> {
         let seconds = number(ticks / rate, &mut digits);
         output[used..used + seconds.len()].copy_from_slice(seconds);
         used += seconds.len();
-        let mut fractional = *b".000000\n";
-        fractional[0] = radix;
+        output[used..used + radix.len()].copy_from_slice(radix);
+        used += radix.len();
+        let mut fractional = *b"000000\n";
         let mut micros = (ticks % rate) * 1_000_000 / rate;
-        for digit in fractional[1..7].iter_mut().rev() {
+        for digit in fractional[..6].iter_mut().rev() {
             *digit += (micros % 10) as u8;
             micros /= 10;
         }

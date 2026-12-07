@@ -189,12 +189,12 @@ pub fn compare_lines(left: &[u8], right: &[u8], collate: &Collate<'_>) -> Orderi
 
 #[derive(Clone, Copy)]
 pub struct NumericSymbols<'a> {
-    pub radix: u8,
+    pub radix: &'a [u8],
     pub thousands: &'a [u8],
 }
 
 impl NumericSymbols<'_> {
-    pub const POSIX: Self = Self { radix: b'.', thousands: b"" };
+    pub const POSIX: Self = Self { radix: b".", thousands: b"" };
 }
 
 pub struct Order<'a> {
@@ -295,7 +295,7 @@ impl<'a> Decimal<'a> {
             }
         }
         let integer = &text[start.unwrap_or(end)..end];
-        let fraction = text[end..].strip_prefix(&[symbols.radix]).unwrap_or_default();
+        let fraction = text[end..].strip_prefix(symbols.radix).unwrap_or_default();
         let digits = fraction.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let length = fraction[..digits].iter().rposition(|&byte| byte != b'0').map_or(0, |i| i + 1);
         let fraction = &fraction[..length];
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn grouped_digits_and_radix_are_exact() {
-        let symbols = NumericSymbols { radix: b',', thousands: "\u{a0}".as_bytes() };
+        let symbols = NumericSymbols { radix: b",", thousands: "\u{a0}".as_bytes() };
         let cmp = |left, right| Decimal::parse(left, symbols).cmp(Decimal::parse(right, symbols), symbols.thousands);
         assert_eq!(cmp("00\u{a0}012\u{a0}345,600suffix".as_bytes(), b"12345,6"), Ordering::Equal);
         assert_eq!(cmp("-999\u{a0}000,01".as_bytes(), "-999\u{a0}000,1".as_bytes()), Ordering::Greater);

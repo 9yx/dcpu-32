@@ -349,6 +349,17 @@ pub struct Numeric<'a> {
 }
 
 impl Numeric<'_> {
+    pub(crate) fn radix_character(self, codeset: Option<LocaleCodeset>) -> Option<char> {
+        let bytes = self.radix.to_bytes();
+        if let [byte] = bytes {
+            if byte.is_ascii() {
+                return Some(char::from(*byte));
+            }
+        }
+        let (scalar, width) = codeset?.decode_first(bytes)?;
+        (width == bytes.len()).then_some(scalar)
+    }
+
     pub fn from_record(record: &[u8]) -> Option<Numeric<'_>> {
         let (codeset, payload) = NUMERIC_RECORD.read(record)?;
         let (scalar, strings) = payload.split_first_chunk::<4>()?;
@@ -366,7 +377,7 @@ impl Numeric<'_> {
 
     fn valid(self, codeset: Option<LocaleCodeset>) -> bool {
         let thousands = self.thousands.to_bytes();
-        matches!(self.radix.to_bytes(), [byte] if byte.is_ascii())
+        self.radix_character(codeset).is_some()
             && thousands.len() <= 4
             && thousands.is_empty() == self.separator.is_none()
             && self.separator != Some('\0')

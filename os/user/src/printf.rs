@@ -342,7 +342,8 @@ impl Grouping {
 
 #[derive(Clone, Copy)]
 struct NumericStyle {
-    radix: u8,
+    radix: &'static [u8],
+    radix_character: char,
     grouping: Option<Grouping>,
 }
 
@@ -540,7 +541,9 @@ unsafe fn render<O: PrintOutput>(
         },
         b's' => field.text(unsafe { string(value.address().cast(), field.precision) }, out),
         b'n' => unsafe { store_count(value.address(), kind, out.count) },
-        _ => float::write_float(field, spec.conversion, value.integer(), NumericStyle { radix: numeric.radix_byte(), grouping }, out),
+        _ => float::write_float(field, spec.conversion, value.integer(), NumericStyle {
+            radix: numeric.radix.to_bytes(), radix_character: numeric.radix_character, grouping,
+        }, out),
     }
 }
 
