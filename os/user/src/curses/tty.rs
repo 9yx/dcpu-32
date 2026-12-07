@@ -665,6 +665,14 @@ pub unsafe extern "C" fn waddch(window: *mut Window, cell: u32) -> c_int {
     unsafe { edit_window(window, |win| win.put(cell)) }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn mvwaddch(window: *mut Window, row: c_int, col: c_int, cell: u32) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR {
+        return ERR;
+    }
+    unsafe { waddch(window, cell) }
+}
+
 unsafe fn finish_edit(window: *mut Window, result: c_int) -> c_int {
     let win = unsafe { &*window };
     if win.immediate && win.owner == unsafe { SCREEN } && matches!(win.placement, Placement::Window(..))
@@ -723,6 +731,16 @@ pub unsafe extern "C" fn waddnstr(window: *mut Window, text: *const c_char, coun
             OK
         })
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwaddnstr(
+    window: *mut Window, row: c_int, col: c_int, text: *const c_char, count: c_int,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR {
+        return ERR;
+    }
+    unsafe { waddnstr(window, text, count) }
 }
 
 #[no_mangle]
@@ -1039,4 +1057,12 @@ pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
     let key = unsafe { read_key(window) };
     unsafe { echo_key(window, key) };
     key
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwgetch(window: *mut Window, row: c_int, col: c_int) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR {
+        return ERR;
+    }
+    unsafe { wgetch(window) }
 }

@@ -430,6 +430,36 @@ static void check_redraw(void) {
     check(fclose(terminal) == 0 && close(master) == 0);
 }
 
+static void check_positioned_byte_io(void) {
+    int master;
+    FILE *terminal = open_terminal(&master, 9, 35);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL);
+    WINDOW *window = newwin(2, 8, 1, 2);
+    check(window != NULL && nodelay(window, true) == OK && nodelay(stdscr, true) == OK);
+    check(mvwaddch(window, 0, 0, 'A' | A_BOLD) == OK);
+    check(mvwaddnstr(window, 0, 1, "BCD", 2) == OK);
+    check(mvwaddstr(window, 0, 3, "EF") == OK);
+    check(getcury(window) == 0 && getcurx(window) == 5);
+    check(mvwaddch(window, -1, 0, 'Z') == ERR && mvwaddnstr(window, 0, 8, "Z", 1) == ERR);
+    check(getcury(window) == 0 && getcurx(window) == 5);
+    char row[9];
+    check(wmove(window, 0, 0) == OK && winnstr(window, row, 8) == 8);
+    check(strcmp(row, "ABCEF   ") == 0 && (winch(window) & A_BOLD) != 0);
+
+    check(write(master, "K", 1) == 1 && mvwgetch(window, 2, 0) == ERR);
+    check(getcury(window) == 0 && getcurx(window) == 0);
+    check(mvwgetch(window, 1, 3) == 'K');
+    check(getcury(window) == 1 && getcurx(window) == 4 && (mvwinch(window, 1, 3) & A_CHARTEXT) == 'K');
+    check(noecho() == OK && ungetch('L') == OK && mvgetch(4, 5) == 'L');
+    check(getcury(stdscr) == 4 && getcurx(stdscr) == 5 && (winch(stdscr) & A_CHARTEXT) == ' ');
+    check(mvaddch(4, 5, 'M') == OK && mvaddnstr(4, 6, "NOZ", 2) == OK && mvaddstr(4, 8, "PQ") == OK);
+    check(wmove(stdscr, 4, 5) == OK && winnstr(stdscr, row, 5) == 5 && strcmp(row, "MNOPQ") == 0);
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_typeahead(void) {
     int master, signal_pipe[2], status;
     FILE *terminal = open_terminal(&master, 24, 25);
@@ -1881,6 +1911,7 @@ void _start(void) {
     check_screen_size();
     check_filter();
     check_typeahead();
+    check_positioned_byte_io();
     check_redraw();
     check_immediate_refresh();
     check_terminal_alerts();

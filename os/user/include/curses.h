@@ -204,9 +204,11 @@ int winsdelln(WINDOW *window, int lines);
 int wdeleteln(WINDOW *window);
 int winsertln(WINDOW *window);
 int waddch(WINDOW *window, chtype cell);
+int mvwaddch(WINDOW *window, int row, int col, chtype cell);
 int waddchnstr(WINDOW *window, const chtype *cells, int count);
 int mvwaddchnstr(WINDOW *window, int row, int col, const chtype *cells, int count);
 int waddnstr(WINDOW *window, const char *text, int count);
+int mvwaddnstr(WINDOW *window, int row, int col, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
 int wattron(WINDOW *window, int attributes);
 int wattroff(WINDOW *window, int attributes);
@@ -309,6 +311,7 @@ int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
 int flushinp(void);
 int wgetch(WINDOW *window);
+int mvwgetch(WINDOW *window, int row, int col);
 char *keyname(int key);
 char *key_name(wchar_t character);
 char *unctrl(chtype cell);
@@ -421,6 +424,7 @@ int vid_puts(attr_t attributes, short pair, void *options, int (*output)(int));
 #define deleteln() wdeleteln(stdscr)
 #define insertln() winsertln(stdscr)
 #define addch(cell) waddch(stdscr, (cell))
+#define mvaddch(row, col, cell) mvwaddch(stdscr, (row), (col), (cell))
 #define waddchstr(win, cells) waddchnstr((win), (cells), -1)
 #define mvwaddchstr(win, row, col, cells) mvwaddchnstr((win), (row), (col), (cells), -1)
 #define addchstr(cells) waddchstr(stdscr, (cells))
@@ -430,6 +434,9 @@ int vid_puts(attr_t attributes, short pair, void *options, int (*output)(int));
 #define waddstr(window, text) waddnstr((window), (text), -1)
 #define addstr(text) waddstr(stdscr, (text))
 #define addnstr(text, count) waddnstr(stdscr, (text), (count))
+#define mvwaddstr(win, row, col, text) mvwaddnstr((win), (row), (col), (text), -1)
+#define mvaddnstr(row, col, text, count) mvwaddnstr(stdscr, (row), (col), (text), (count))
+#define mvaddstr(row, col, text) mvwaddstr(stdscr, (row), (col), (text))
 #define attrset(attributes) wattrset(stdscr, (attributes))
 #define attron(attributes) wattron(stdscr, (attributes))
 #define attroff(attributes) wattroff(stdscr, (attributes))
@@ -455,6 +462,7 @@ int vid_puts(attr_t attributes, short pair, void *options, int (*output)(int));
 #define refresh() wrefresh(stdscr)
 #define timeout(delay) wtimeout(stdscr, (delay))
 #define getch() wgetch(stdscr)
+#define mvgetch(row, col) mvwgetch(stdscr, (row), (col))
 #define inch() winch(stdscr)
 #define mvinch(row, col) mvwinch(stdscr, (row), (col))
 #define inchnstr(output, count) winchnstr(stdscr, (output), (count))
