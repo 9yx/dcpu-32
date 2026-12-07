@@ -3,6 +3,9 @@
 
 extern crate alloc;
 
+#[path = "newgrp/password.rs"]
+mod password;
+
 use alloc::vec::Vec;
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 use dcpu32_user::{
@@ -70,7 +73,7 @@ fn change_group(
         let listed = account.zip(group.as_ref())
             .is_some_and(|(user, group)| group.members().any(|member| member == user.name));
         if uid != 0 && !listed && !account.is_some_and(|user| user.gid == gid) && !previous.contains(&gid) && old != gid {
-            return Err(EPERM);
+            password::authorize(group.as_ref().ok_or(EPERM)?.password)?;
         }
         let count = supplementary(previous, old, gid, &mut groups);
         (gid, count)

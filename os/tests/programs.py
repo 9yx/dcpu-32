@@ -4,6 +4,8 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import pty
+import select
 from struct import pack
 import re
 import subprocess
@@ -396,15 +398,16 @@ CDPATH=/ cd tools
 def check_newgrp(shell_images, volume, events, bins):
     programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "id", "printf")}
     programs["bin/check-cwd"] = (bins / "programs-probe").read_bytes()
-    default_group = b"old:x:7:\nextra:x:8:\nusers:x:10:\nstaff:x:30:alice\n30:x:35:alice\nprivate:*:99:\n"
+    default_group = (b"old:x:7:\nextra:x:8:\nusers:x:10:\nstaff:x:30:alice\n"
+                     b"30:abJnggxhB/yWI:35:alice\nprivate:*:99:\n")
     account = b"alice:x:1000:10::/home/alice:/bin/sh\n"
     binary = (bins / "newgrp").read_bytes()
 
-    def fixture(group_mode, script):
+    def fixture(group_mode, script, group=default_group):
         disk(volume, programs, {"newgrp-main": script, "etc/passwd": account},
              directories=("etc", "home", "home/alice"))
         with tarfile.open(volume, "a", format=tarfile.USTAR_FORMAT) as archive:
-            add_file(archive, "etc/group", default_group, group_mode)
+            add_file(archive, "etc/group", group, group_mode)
             add_file(archive, "bin/newgrp", binary, 0o4755)
 
     command = b"check-cwd --newgrp-user"
@@ -438,6 +441,58 @@ id -G
     expected = (b"$ " + command + b"\nnewgrp: staff: cannot change group\n7 8 30\n$ exit 0\n")
     for image in shell_images:
         expect(run(image, volume, 115_000_000, "--events", events, ram_mib=32), expected)
+
+    fixture(0o644, br"""printf '%s\n' 'check-cwd --newgrp-check-uid || exit 9; id -G' | newgrp protected
+""", default_group + b"protected:abJnggxhB/yWI:80:\n")
+    for image in shell_images:
+        check_newgrp_password(image, volume, command)
+
+
+def check_newgrp_password(image, volume, command):
+    master, slave = pty.openpty()
+
+    def receive(marker):
+        data = bytearray()
+        deadline = perf_counter() + 10
+        while marker not in data:
+            ready, _, _ = select.select([master], [], [], max(0, deadline - perf_counter()))
+            assert ready, data
+            chunk = os.read(master, 1024)
+            assert chunk, data
+            data.extend(chunk)
+        return data
+
+    try:
+        with subprocess.Popen([args.emulator, "run", image, "350000000", "--ram-mib", "32",
+                               "--console", "--disk-ro", volume], stdin=slave, stdout=slave,
+                              stderr=subprocess.PIPE) as guest:
+            try:
+                receive(b"$ ")
+                attempts = ((b"password", b"80 8 30 7"), (b"wrong", b"7 8 30"),
+                            (b"passwordx", b"7 8 30"))
+                for password, groups in attempts:
+                    os.write(master, command + b"\n")
+                    receive(b"Password: ")
+                    os.write(master, password + b"\n")
+                    result = receive(b"$ ")
+                    assert password not in result and b"\r\n" + groups + b"\r\n" in result, result
+                os.write(master, command + b"\n")
+                receive(b"Password: ")
+                os.write(master, b"\x03")
+                receive(b"$ ")
+                query = br"""printf 'status=%s\n' "$?"; pwd"""
+                os.write(master, query + b"\n")
+                result = receive(b"$ ")
+                assert query + b"\r\nstatus=130\r\n/\r\n" in result, result
+                os.write(master, b"exit 0\n")
+                assert guest.wait(timeout=5) == 0, guest.stderr.read()
+            finally:
+                if guest.poll() is None:
+                    guest.kill()
+                    guest.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def check_tty(shell_images, volume, events):
