@@ -76,7 +76,7 @@ enum Input {
     Eof,
 }
 
-fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool) -> Result<Input, u32> {
+fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool, previous: &[u8]) -> Result<Input, u32> {
     let byte = key[0];
     let matches_control = |index: usize| byte != 0 && byte == controls[index];
     let action = if quoted {
@@ -95,7 +95,7 @@ fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool) -> R
     } else if line.inserting() && (key == b"\x16" || matches_control(VLNEXT)) {
         return Ok(Input::Quote);
     } else {
-        line.key(key)?
+        line.key(key, previous)?
     };
     Ok(Input::Edit(action))
 }
@@ -174,7 +174,8 @@ impl Shell<'_> {
                 line.accept()?;
                 return Ok((!line.text.is_empty()).then_some(line.text));
             };
-            let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted))? {
+            let previous = history_end.checked_sub(1).and_then(|index| self.history.command(index)).unwrap_or_default();
+            let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted), previous)? {
                 Input::Edit(action) => action,
                 Input::Eof => return Ok(None),
                 Input::Quote => {
@@ -276,7 +277,7 @@ impl Shell<'_> {
             if !quoted && key == b"\x1b" {
                 break None;
             }
-            match edit_key(&mut query, key, &modes.original.c_cc, core::mem::take(&mut quoted))? {
+            match edit_key(&mut query, key, &modes.original.c_cc, core::mem::take(&mut quoted), b"")? {
                 Input::Eof => break None,
                 Input::Quote => quoted = true,
                 Input::Edit(Action::Accept) => break Some(query.text),

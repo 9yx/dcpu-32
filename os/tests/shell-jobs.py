@@ -322,6 +322,22 @@ def vi_case_toggle(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_previous_word(master):
+    examples = (
+        (b"printf '%s\\n'\x1b_\n", b"vi-last"),
+        (b"printf '%s\\n'\x1b2_\x1b3..\n", b"vi-first\r\nvi-second\r\nvi-second"),
+        (b"printf '%s\\n' tail\x1bbh_ \n", b"vi-last\r\ntail"),
+        (b"printf '%s\\n' vi-short\x1b9_\n", b"vi-short"),
+    )
+    for keys, expected in examples:
+        os.write(master, b": vi-first vi-second vi-last  \n")
+        receive(master, lambda data: data.endswith(b"\r\n$ "))
+        os.write(master, keys)
+        outcome = receive(master, lambda data: b"\r\n" + expected + b"\r\n" in data and data.endswith(b"$ "))
+        if expected == b"vi-short":
+            assert b"\x07" in outcome, outcome
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -357,6 +373,7 @@ def vi_editing(master):
     vi_path_completion(master)
     vi_repeat_edit(master)
     vi_case_toggle(master)
+    vi_previous_word(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

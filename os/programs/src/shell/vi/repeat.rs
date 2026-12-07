@@ -25,13 +25,13 @@ pub(super) enum Input {
 
 pub(super) struct Repeat {
     edit: Edit,
-    count: usize,
+    count: Option<usize>,
     input: Vec<Input>,
 }
 
 impl Line<'_> {
-    pub(super) fn edit(&mut self, edit: Edit, count: usize) -> Result<Action, u32> {
-        let action = self.perform_edit(edit, count)?;
+    pub(super) fn edit(&mut self, edit: Edit, count: Option<usize>, previous: &[u8]) -> Result<Action, u32> {
+        let action = self.perform_edit(edit, count, previous)?;
         if action != Action::Alert {
             let record = Repeat { edit, count, input: Vec::new() };
             if self.inserting() {
@@ -53,22 +53,22 @@ impl Line<'_> {
 
     pub(super) fn finish_insertion(&mut self) -> Result<(), u32> {
         if let Some(record) = self.insertion.take() {
-            let more = insert_count(record.edit, record.count) - 1;
+            let more = insert_count(record.edit, record.count.unwrap_or(1)) - 1;
             self.replay_input(&record.input, more)?;
             self.saved.repeat = Some(record);
         }
         Ok(())
     }
 
-    pub(super) fn repeat_edit(&mut self, count: Option<usize>) -> Result<Action, u32> {
+    pub(super) fn repeat_edit(&mut self, count: Option<usize>, previous: &[u8]) -> Result<Action, u32> {
         let Some(mut record) = self.saved.repeat.take() else { return Ok(Action::Alert) };
         if let Some(count) = count {
-            record.count = count;
+            record.count = Some(count);
         }
         let action = (|| {
-            let action = self.perform_edit(record.edit, record.count)?;
+            let action = self.perform_edit(record.edit, record.count, previous)?;
             if self.inserting() {
-                self.replay_input(&record.input, insert_count(record.edit, record.count))?;
+                self.replay_input(&record.input, insert_count(record.edit, record.count.unwrap_or(1)))?;
                 self.leave_insert();
             }
             Ok(action)
@@ -106,7 +106,8 @@ impl Line<'_> {
         Ok(())
     }
 
-    fn perform_edit(&mut self, edit: Edit, times: usize) -> Result<Action, u32> {
+    fn perform_edit(&mut self, edit: Edit, count: Option<usize>, previous: &[u8]) -> Result<Action, u32> {
+        let times = count.unwrap_or(1);
         match edit {
             Edit::Replace(character) => return self.replace_character(character.bytes(), times),
             Edit::Operator(op, Motion::Find(find)) => return self.find(find, times, Some(op)),
@@ -122,6 +123,7 @@ impl Line<'_> {
             Edit::Key(b'Y') => return self.operate(b'y', self.cursor..self.text.len()),
             Edit::Key(b'S') => return self.operate(b'c', 0..self.text.len()),
             Edit::Key(b'~') => return self.toggle_case(times),
+            Edit::Key(b'_') => return self.insert_previous_word(previous, count),
             Edit::Key(key @ (b'x' | b's' | b'X')) => {
                 let mut end = self.cursor;
                 for _ in 0..times.min(self.text.len()) {

@@ -204,7 +204,7 @@ impl<'a> Line<'a> {
         Ok(())
     }
 
-    pub(super) fn key(&mut self, key: &[u8]) -> Result<Action, u32> {
+    pub(super) fn key(&mut self, key: &[u8], previous: &[u8]) -> Result<Action, u32> {
         if key == b"\n" {
             return self.accept();
         }
@@ -223,7 +223,7 @@ impl<'a> Line<'a> {
             }
             let Some(character) = Character::new(key) else { return Ok(Action::Alert) };
             if command == b'r' {
-                return self.edit(Edit::Replace(character), count);
+                return self.edit(Edit::Replace(character), Some(count), previous);
             }
             let find = Find {
                 character,
@@ -259,7 +259,7 @@ impl<'a> Line<'a> {
             return self.apply_find(find, times, operator);
         }
         if let Some(op) = operator {
-            return self.edit(Edit::Operator(op, Motion::Key(key)), times);
+            return self.edit(Edit::Operator(op, Motion::Key(key)), Some(times), previous);
         }
         match key {
             b'\x1b' | b'\x0c' => (),
@@ -269,7 +269,7 @@ impl<'a> Line<'a> {
             b'/' => return Ok(Action::Search(Direction::Older)),
             b'?' => return Ok(Action::Search(Direction::Newer)),
             b'n' | b'N' => return Ok(Action::RepeatSearch(key == b'N')),
-            b'.' => return self.repeat_edit(count),
+            b'.' => return self.repeat_edit(count, previous),
             b'=' => return Ok(Action::Complete(Completion::List)),
             b'\\' => return Ok(Action::Complete(Completion::Prefix)),
             b'*' => return Ok(Action::Complete(Completion::All)),
@@ -279,8 +279,8 @@ impl<'a> Line<'a> {
             }
             b'd' | b'c' | b'y' => self.pending = Some(Pending::Operator(key, times)),
             b'r' => self.pending = Some(Pending::Argument { command: key, count: times, operator: None }),
-            b'C' | b'D' | b'Y' | b'S' | b'x' | b's' | b'X' | b'i' | b'a' | b'I' | b'A' | b'R' | b'p' | b'P' | b'~' => {
-                return self.edit(Edit::Key(key), times);
+            b'C' | b'D' | b'Y' | b'S' | b'x' | b's' | b'X' | b'i' | b'a' | b'I' | b'A' | b'R' | b'p' | b'P' | b'~' | b'_' => {
+                return self.edit(Edit::Key(key), count, previous);
             }
             b'u' => {
                 let Some((text, cursor)) = self.undo.take() else { return Ok(Action::Alert) };
@@ -318,10 +318,27 @@ impl<'a> Line<'a> {
 
     fn apply_find(&mut self, find: Find, count: usize, operator: Option<u8>) -> Result<Action, u32> {
         if let Some(operator) = operator {
-            self.edit(Edit::Operator(operator, Motion::Find(find)), count)
+            self.edit(Edit::Operator(operator, Motion::Find(find)), Some(count), b"")
         } else {
             self.find(find, count, None)
         }
+    }
+
+    fn insert_previous_word(&mut self, previous: &[u8], count: Option<usize>) -> Result<Action, u32> {
+        let mut words = previous.split(|byte| matches!(byte, b' ' | b'\t' | b'\n'))
+            .filter(|word| !word.is_empty());
+        let word = match count {
+            Some(count) => words.nth(count - 1),
+            None => words.next_back(),
+        };
+        let Some(word) = word else { return Ok(Action::Alert) };
+        let mut insertion = Vec::new();
+        insertion.try_reserve_exact(word.len() + 1).map_err(|_| ENOMEM)?;
+        insertion.push(b' ');
+        insertion.extend_from_slice(word);
+        let at = self.next(self.cursor);
+        self.replace_word(at..at, &insertion)?;
+        Ok(Action::Redraw)
     }
 
     fn toggle_case(&mut self, count: usize) -> Result<Action, u32> {
@@ -549,7 +566,7 @@ mod tests {
 
     fn input(line: &mut Line<'_>, keys: &[&[u8]]) {
         for key in keys {
-            assert_ne!(line.key(key), Ok(Action::Alert));
+            assert_ne!(line.key(key, b""), Ok(Action::Alert));
         }
     }
 
@@ -597,7 +614,7 @@ mod tests {
         line.load(b"a,b").unwrap();
         input(&mut line, &[b"\x1b", b";"]);
         assert_eq!(line.cursor, 1);
-        assert_eq!(line.key(b";"), Ok(Action::Alert));
+        assert_eq!(line.key(b";", b""), Ok(Action::Alert));
         assert_eq!(line.cursor, 1);
     }
 
@@ -617,7 +634,7 @@ mod tests {
         input(&mut line, &[b"T", "中".as_bytes()]);
         assert_eq!(&line.text[line.cursor..], "éz".as_bytes());
         input(&mut line, &[b"d", b"F"]);
-        assert_eq!(line.key(b"x"), Ok(Action::Alert));
+        assert_eq!(line.key(b"x", b""), Ok(Action::Alert));
         assert_eq!(&line.text[line.cursor..], "éz".as_bytes());
     }
 
@@ -687,5 +704,21 @@ mod tests {
         assert_eq!(line.text, "I!Ж".as_bytes());
         input(&mut line, &[b"u"]);
         assert_eq!(line.text, "I!ж".as_bytes());
+    }
+
+    #[test]
+    fn previous_word_repeat_uses_current_history_and_missing_words_leave_the_line_intact() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
+        input(&mut line, &[b":", b"\x1b", b"9"]);
+        assert_eq!(line.key(b"_", b"first last"), Ok(Action::Alert));
+        assert_eq!(line.text, b":");
+        assert_eq!(line.key(b"_", b"  first\tlast  "), Ok(Action::Redraw));
+        assert!(line.inserting());
+        input(&mut line, &[b"\x1b"]);
+        assert_eq!(line.key(b".", "different новый".as_bytes()), Ok(Action::Redraw));
+        assert_eq!(line.text, ": last новый".as_bytes());
+        input(&mut line, &[b"u"]);
+        assert_eq!(line.text, b": last");
     }
 }
