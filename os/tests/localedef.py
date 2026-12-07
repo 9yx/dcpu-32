@@ -284,6 +284,7 @@ if localedef -i /xdigit-invalid /tmp/classes; then exit 185; else case $? in 4) 
 if localedef -c -i /blank-invalid /tmp/classes; then exit 187; else case $? in 4) ;; *) exit 188;; esac; fi
 if localedef -i /digit-out-of-order /tmp/classes; then exit 189; else case $? in 4) ;; *) exit 190;; esac; fi
 if localedef -c -i /digit-with-gap /tmp/classes; then exit 191; else case $? in 4) ;; *) exit 192;; esac; fi
+if localedef -c -i /xdigit-with-gap /tmp/classes; then exit 219; else case $? in 4) ;; *) exit 220;; esac; fi
 if localedef -i /xdigit-interleaved /tmp/classes; then exit 193; else case $? in 4) ;; *) exit 194;; esac; fi
 if localedef -c -i /xdigit-out-of-order /tmp/classes; then exit 195; else case $? in 4) ;; *) exit 196;; esac; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
@@ -658,6 +659,7 @@ localedef: /xdigit-invalid: incompatible character classes
 localedef: /blank-invalid: incompatible character classes
 localedef: /digit-out-of-order: invalid LC_CTYPE digit sequence
 localedef: /digit-with-gap: invalid LC_CTYPE digit sequence
+localedef: /xdigit-with-gap: invalid LC_CTYPE digit sequence
 localedef: /xdigit-interleaved: invalid LC_CTYPE xdigit sequence
 localedef: /xdigit-out-of-order: invalid LC_CTYPE xdigit sequence
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
@@ -1047,7 +1049,7 @@ echo ifs-characters-ok
         add("charmap-no-nbsp", charmap_classes)
         add("charmap-classes", charmap_classes.replace(b"END CHARMAP", b"<nbspace> /xa0\nEND CHARMAP"))
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
-                       b'blank \\xa0\npunct !\nxdigit A;F;a;f\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
+                       b'blank \\xa0\npunct !\nxdigit 3;...;7;A;F;a;f\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
                        b'charclass CyrTest;"Empty"\n"CyrTest" <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
         add("copy-builtin-ctype", b'LC_CTYPE\ncopy "ru_RU.UTF-8"\nEND LC_CTYPE\n')
@@ -1070,6 +1072,7 @@ echo ifs-characters-ok
         add("classes-ascii", b'LC_CTYPE\ndigit 0;1;...;8;9\nxdigit 0;...;9;a;...;f;A;...;F\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("xdigit-invalid", b'LC_CTYPE\nxdigit G\nEND LC_CTYPE\n')
+        add("xdigit-with-gap", b'LC_CTYPE\nxdigit <zero>;<two>;A\nEND LC_CTYPE\n')
         add("xdigit-interleaved", b'LC_CTYPE\nxdigit A;a;B\nEND LC_CTYPE\n')
         add("xdigit-out-of-order", b'LC_CTYPE\nxdigit F;A\nEND LC_CTYPE\n')
         add("blank-invalid", b'LC_CTYPE\nblank <newline>\nEND LC_CTYPE\n')

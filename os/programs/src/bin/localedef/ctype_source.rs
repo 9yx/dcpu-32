@@ -104,14 +104,14 @@ pub(super) fn parse<'a>(
         let mut previous_digit = None;
         let mut hex_orders = [b"0123456789ABCDEFabcdef".iter(), b"0123456789abcdefABCDEF".iter()];
         parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
-            let invalid = match class {
-                Class::Digit => {
-                    if !ch.is_ascii_digit() || previous_digit.is_some_and(|previous| u32::from(ch) != previous + 1) {
-                        return Err(Failure::Invalid(b"invalid LC_CTYPE digit sequence"));
-                    }
-                    previous_digit = Some(u32::from(ch));
-                    false
+            let decimal = ch.is_ascii_digit();
+            if matches!(class, Class::Digit) || matches!(class, Class::Xdigit) && decimal {
+                if !decimal || previous_digit.is_some_and(|previous| u32::from(ch) != previous + 1) {
+                    return Err(Failure::Invalid(b"invalid LC_CTYPE digit sequence"));
                 }
+                previous_digit = Some(u32::from(ch));
+            }
+            let invalid = match class {
                 Class::Xdigit if ch.is_ascii_hexdigit() => {
                     // Either case group can come first. Always advance both candidates.
                     let mut matches = false;
