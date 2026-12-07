@@ -106,6 +106,67 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn terminal_output_state_distinguishes_devices_and_follows_alias_writes() {
+        extern crate std;
+        use core::cell::RefCell;
+        use crate::{
+            ninep::{ArchiveMount, PtyExport, Session, StandardDevices, TerminalConnection},
+            protocol::{DUP2, OPEN_BEGIN, OPEN_CHUNK, PTY_CONTROL, PTY_GRANT, PTY_UNLOCK, TERMINAL_OUTPUT_STATE, WRITE},
+            O_NOCTTY, O_RDWR,
+        };
+
+        std::thread_local! {
+            static NAMESPACE: RefCell<Session<StandardDevices>> = RefCell::new(Session::new(
+                StandardDevices::with_entropy(|bytes| { bytes.fill(0x5a); Ok(()) })
+                    .with_ptys(std::boxed::Box::leak(std::boxed::Box::new(PtyExport::new()))),
+                512,
+            ));
+        }
+        fn exchange(frame: &mut [u8], len: usize) -> Result<usize, u32> {
+            let mut output = [0; 512];
+            let len = NAMESPACE.with_borrow_mut(|peer| peer.handle(&frame[..len], &mut output).unwrap());
+            frame[..len].copy_from_slice(&output[..len]);
+            Ok(len)
+        }
+        let mut frame = [0; 512];
+        let mut terminal = TerminalConnection::new();
+        let mut mount = ArchiveMount::devices(&mut frame, exchange).with_terminal(&mut terminal);
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut [])
+            .with_terminal_session(|_| Ok(1))
+            .with_terminal_control(|_, _| Ok([0; 4]));
+        server.mount_devices(&mut mount).unwrap();
+        let mut call = |request| server.dispatch(1, request, |_| {}, |_| Ok(None));
+        fn open(call: &mut impl FnMut(Message) -> Message, path: &[u8]) -> u32 {
+            assert_eq!(call([OPEN_BEGIN | (path.len() as u32) << 16, O_RDWR | O_NOCTTY, 0, 0]), [0; 4]);
+            let mut reply = [0; 4];
+            for (index, chunk) in path.chunks(8).enumerate() {
+                let mut bytes = [0; 8];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                reply = call([OPEN_CHUNK | (chunk.len() as u32) << 16, (index * 8) as u32,
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()), u32::from_le_bytes(bytes[4..].try_into().unwrap())]);
+                assert_eq!(reply[0], 0);
+            }
+            reply[1]
+        }
+        let first = open(&mut call, b"/dev/ptmx");
+        let second = open(&mut call, b"/dev/ptmx");
+        for master in [first, second] {
+            assert_eq!(call([PTY_CONTROL, master, PTY_GRANT, 0]), [0; 4]);
+            assert_eq!(call([PTY_CONTROL, master, PTY_UNLOCK, 0]), [0; 4]);
+        }
+        let first = open(&mut call, b"/dev/pts/1");
+        let second = open(&mut call, b"/dev/pts/2");
+        let one = call([TERMINAL_OUTPUT_STATE, first, 0, 0]);
+        let two = call([TERMINAL_OUTPUT_STATE, second, 0, 0]);
+        assert_eq!((one[0], one[3], two[0], two[3]), (0, 0, 0, 0));
+        assert_ne!(&one[1..3], &two[1..3]);
+        assert_eq!(call([DUP2, first, 20, 0]), [0, 20, 0, 0]);
+        assert_eq!(call([WRITE | 1 << 16, 20, u32::from(b'x'), 0]), [0, 1, 0, 0]);
+        assert_eq!(call([TERMINAL_OUTPUT_STATE, first, 0, 0]), [0, one[1], one[2], 1]);
+        assert_eq!(call([TERMINAL_OUTPUT_STATE, second, 0, 0]), two);
+    }
+
+    #[test]
     fn a_window_resize_reports_only_changes_and_rolls_back_notification_errors() {
         use crate::{protocol::{TCGETWINSIZE, TCSETWINSIZE}, termios::WinSize};
         use dcpu32_os_abi::signal::SIGWINCH;

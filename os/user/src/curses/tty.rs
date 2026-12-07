@@ -215,6 +215,8 @@ struct Screen {
     application_keys: Option<bool>,
     input: Input,
     clear: bool,
+    painted: Option<crate::client::TerminalOutputState>,
+    inherited: bool,
 }
 
 // Curses has one process screen. Calls on that screen require external
@@ -290,7 +292,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
         terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program, saved: None, applied: shell,
         active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
-        input: Input::new(), clear: true,
+        input: Input::new(), clear: true, painted: None, inherited: false,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
         unsafe {
@@ -313,6 +315,15 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
 }
 
 impl Screen {
+    fn output_state(&self) -> Option<crate::client::TerminalOutputState> {
+        if self.terminal.capability(b"rmcup").is_some_and(|bytes| !bytes.is_empty())
+            && self.terminal.boolean_capability(b"nrrmc")
+        {
+            return None;
+        }
+        crate::client::terminal_output_state(self.terminal.output_fd()).ok()
+    }
+
     fn resume(&mut self) -> Result<(), u32> {
         if !self.active {
             self.install_mode(self.program)?;
@@ -370,13 +381,20 @@ impl Screen {
 
     fn paint(&mut self) -> fmt::Result {
         self.resume().map_err(|_| fmt::Error)?;
-        let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
+        let before = self.output_state();
+        let previous = self.painted.take();
         let current = unsafe { &mut *self.visible };
+        let confirmed = before.is_some() && previous == before && !current.dirty_lines().contains(&true);
+        if core::mem::take(&mut self.inherited) && !confirmed {
+            self.clear = true;
+        }
+        let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let visible = unsafe { cells_mut(current.cells, current.grid) };
         let mut physical_cursor = (current.grid.row, current.grid.col);
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
-        if self.clear || current.clear_on_refresh {
+        let repaint = self.clear || current.clear_on_refresh;
+        if repaint {
             if self.line_chars.supported() {
                 output.optional(&self.terminal, b"rmacs", 1)?;
                 output.optional(&self.terminal, b"enacs", 1)?;
@@ -455,6 +473,14 @@ impl Screen {
             physical_cursor = cursor;
         }
         output.flush()?;
+        if let Some(before) = before.filter(|_| output.preserves_byte_count && (repaint || confirmed)) {
+            // Curses normally emits printable cells and escape sequences.
+            // Output processing and any other write invalidate byte equality.
+            self.painted = self.output_state().filter(|after| {
+                after.device == before.device
+                    && before.generation.checked_add(output.written) == Some(after.generation)
+            });
+        }
         current.dirty_lines_mut().fill(false);
         current.grid.move_to(physical_cursor.0, physical_cursor.1);
         current.clear_on_refresh = false;
@@ -475,16 +501,22 @@ struct Output {
     fd: c_int,
     bytes: [u8; 256],
     length: usize,
+    written: u32,
+    preserves_byte_count: bool,
     delay: Delay,
 }
 
 impl Output {
     fn new(terminal: &Terminal) -> Self {
-        Self { fd: terminal.output_fd(), bytes: [0; 256], length: 0, delay: Delay::new(Some(terminal)) }
+        Self {
+            fd: terminal.output_fd(), bytes: [0; 256], length: 0, written: 0,
+            preserves_byte_count: true, delay: Delay::new(Some(terminal)),
+        }
     }
 
     fn flush(&mut self) -> fmt::Result {
         write_all(self.fd, &self.bytes[..self.length])?;
+        self.written = self.written.saturating_add(self.length as u32);
         self.length = 0;
         Ok(())
     }
@@ -495,6 +527,7 @@ impl Output {
         }
         self.bytes[self.length] = byte;
         self.length += 1;
+        self.preserves_byte_count &= !matches!(byte, b'\r' | b'\n');
         Ok(())
     }
     fn capability(&mut self, sequence: &[u8], lines: u32) -> fmt::Result {

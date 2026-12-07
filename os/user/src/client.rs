@@ -404,6 +404,19 @@ pub fn tcgetwinsize(fd: i32) -> Result<crate::termios::WinSize, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalOutputState {
+    pub device: u64,
+    pub generation: u32,
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn terminal_output_state(fd: i32) -> Result<TerminalOutputState, u32> {
+    let [_, lo, hi, generation] = call_words([TERMINAL_OUTPUT_STATE, fd as u32, 0, 0])?;
+    Ok(TerminalOutputState { device: u64::from(lo) | (u64::from(hi) << 32), generation })
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn tcsetwinsize(fd: i32, size: &crate::termios::WinSize) -> Result<(), u32> {
     call([TCSETWINSIZE, fd as u32, size.encode(), 0]).map(|_| ())
 }

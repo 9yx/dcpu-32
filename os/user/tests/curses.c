@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <term.h>
 #include <termios.h>
 #include <time.h>
@@ -1321,6 +1322,35 @@ static void check_screen_dump(void) {
     check(scr_restore(path) == ERR);
 }
 
+static void check_screen_inheritance(void) {
+    char path[] = "/tmp/curses-inherit-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0 && close(fd) == 0);
+    WINDOW *window = newwin(1, 10, 21, 60);
+    check(window != NULL && waddstr(window, "SAVED") == OK);
+
+    check(write(1, "INHERIT-FRESH", 13) == 13);
+    check(clearok(curscr, true) == OK && wrefresh(window) == OK);
+    check(scr_dump(path) == OK && scr_set(path) == OK && doupdate() == OK);
+    check(scr_dump(path) == OK);
+    check(wmove(window, 0, 0) == OK && waddstr(window, "PEND!") == OK);
+    check(wnoutrefresh(window) == OK && scr_init(path) == OK && doupdate() == OK);
+    check((mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'P');
+
+    pid_t writer = fork();
+    check(writer >= 0);
+    if (writer == 0) _Exit(write(1, "INHERIT-STALE", 13) == 13 ? 0 : 1);
+    int status;
+    check(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    check(scr_set(path) == OK && doupdate() == OK);
+    check((mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'S');
+    check(write(1, "INHERIT-END", 11) == 11);
+
+    check(truncate(path, 80) == 0);
+    check(scr_init(path) == ERR && scr_set(path) == ERR);
+    check(delwin(window) == OK && unlink(path) == 0);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check_key_names();
@@ -1399,6 +1429,7 @@ void _start(void) {
     check_formatted_io();
     check_window_storage();
     check_screen_dump();
+    check_screen_inheritance();
     check_meta_input();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);

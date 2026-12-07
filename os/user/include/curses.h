@@ -134,6 +134,8 @@ int putwin(WINDOW *window, FILE *stream);
 WINDOW *getwin(FILE *stream);
 int scr_dump(const char *filename);
 int scr_restore(const char *filename);
+int scr_init(const char *filename);
+int scr_set(const char *filename);
 int mvwin(WINDOW *window, int row, int col);
 int mvderwin(WINDOW *window, int row, int col);
 int getbegy(const WINDOW *window);

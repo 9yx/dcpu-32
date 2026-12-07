@@ -285,6 +285,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_events: fn(bool) -> Result<(u32, u32), u32>,
     scratch: &'a mut [u8],
     terminal: Terminal,
+    terminal_epoch: Option<u64>,
     network: Option<&'a mut dyn NetworkPort>,
     fs: FileSystem<'a, D>,
     next_pending: usize,
@@ -373,6 +374,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             files: OpenFiles::new(),
             fork_caller,
             terminal: Terminal::new(),
+            terminal_epoch: None,
             network: None,
             fs: FileSystem::new(disk),
             next_pending: 0,
@@ -615,6 +617,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     pub fn mount_devices_from(&mut self, devices: &'a mut dyn ArchivePort, page_owner: u32) -> Result<(), u32> {
         let console = self.fs.set_devices(devices, page_owner)?;
         self.files.mount_boot_console(console);
+        self.terminal_epoch = None;
         Ok(())
     }
 
@@ -895,7 +898,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | TCDRAIN
             | TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
-            | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
+            | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE | TERMINAL_OUTPUT_STATE
             | SOCKET | SOCKETPAIR | SOCKET_BIND | SOCKET_LISTEN | SOCKET_NAME | SOCKET_PEER | SHUTDOWN
             | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SOCKET_DISCONNECT
             | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
@@ -1428,6 +1431,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_events: self.terminal_events,
             scratch: self.scratch,
             terminal: &mut self.terminal,
+            terminal_epoch: &mut self.terminal_epoch,
             output_wait: None,
             terminal_buffer: transfer.pipe.internet_buffer(),
             network: &mut self.network,
@@ -2324,6 +2328,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     terminal_events: fn(bool) -> Result<(u32, u32), u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
+    terminal_epoch: &'a mut Option<u64>,
     output_wait: Option<OutputWait>,
     terminal_buffer: &'a mut [u8],
     network: &'a mut Option<&'ram mut dyn NetworkPort>,
@@ -2647,6 +2652,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     if !writable { return Err(EBADF); }
                     (self.terminal_access)(caller, SIGTTOU)?;
                     (self.terminal_output_line)(line, lo != 0)?;
+                    self.terminal.record_output(1);
                     Ok(0)
                 })
             }
@@ -2663,6 +2669,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 } else {
                     put(byte);
                 }
+                self.terminal.record_output(1);
                 Ok(0)
             }),
             TERMINAL_QUEUE_STATUS if header == TERMINAL_QUEUE_STATUS && lo <= 1 && hi == 0 => {
@@ -2761,6 +2768,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             TTYNAME if header == TTYNAME && lo == 0 && hi == 0 => self.terminal_name(fd),
             TCGETWINSIZE if header == TCGETWINSIZE && lo == 0 && hi == 0 => {
                 self.get_window_size(fd)
+            }
+            TERMINAL_OUTPUT_STATE if header == TERMINAL_OUTPUT_STATE && lo == 0 && hi == 0 => {
+                return match self.terminal_output_state(fd) {
+                    Ok((device, generation)) => [0, device as u32, (device >> 32) as u32, generation],
+                    Err(errno) => [errno, 0, 0, 0],
+                };
             }
             TCSETWINSIZE if header == TCSETWINSIZE && hi == 0 => {
                 self.set_window_size(caller, fd, WinSize::decode(lo)).map(|()| 0)
@@ -4263,6 +4276,26 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.check_terminal(fd).map(|()| self.terminal.window_size.encode())
     }
 
+    fn terminal_output_state(&mut self, fd: u32) -> Result<(u64, u32), u32> {
+        let (device, generation) = if let Some(node) = self.pty_description(fd)? {
+            let slave = node.pty_slave().ok_or(ENOTTY)?;
+            (slave.number(), self.fs.pty_control(node, PtyControl::OutputGeneration)?)
+        } else {
+            self.check_terminal(fd)?;
+            (0, self.terminal.output_generation()?)
+        };
+        let epoch = if let Some(epoch) = *self.terminal_epoch {
+            epoch
+        } else {
+            let mut bytes = [0; 8];
+            self.fs.read_entropy(&mut bytes)?;
+            let epoch = u64::from_le_bytes(bytes);
+            *self.terminal_epoch = Some(epoch);
+            epoch
+        };
+        Ok((epoch ^ u64::from(device), generation))
+    }
+
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
         if let Some(node) = self.pty_description(fd)? {
             check_pty_change(self.terminal_control, caller, node, false)?;
@@ -4277,6 +4310,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.terminal.window_size = previous;
                 return Err(EIO);
             }
+            self.terminal.record_output(1);
         }
         Ok(())
     }

@@ -109,7 +109,7 @@ for image in images:
     archive = Path(image).with_suffix(".ustar")
     create_archive(archive)
     with subprocess.Popen(
-        [emulator, "run", image, "100000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
+        [emulator, "run", image, "200000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
@@ -148,6 +148,10 @@ for image in images:
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
             assert b"\x1b[?1034lMETA-SEVEN" in output and b"\x1b[?1034hMETA-EIGHT" in output, output
+            inherited = output.split(b"INHERIT-FRESH", 1)[1].split(b"INHERIT-END", 1)[0]
+            fresh, stale = inherited.split(b"INHERIT-STALE", 1)
+            assert fresh.count(b"\x1b[02J") == 1 and b"SAVED" in fresh and b"PEND!" in fresh, fresh
+            assert stale.count(b"\x1b[02J") == 1 and b"SAVED" in stale, stale
             alerts = output.split(b"ALERT-NONE", 1)[1].split(b"ALERT-END", 1)[0]
             assert alerts == (b"ALERT-VISUAL" + 2 * b"\x1b[?5h\x1b[?5l"
                               + b"ALERT-AUDIBLE\x07\x07"
