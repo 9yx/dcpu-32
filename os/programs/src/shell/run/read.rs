@@ -92,10 +92,11 @@ fn line(
         let quoted = !options.raw && byte == b'\\';
         if quoted {
             let following = next_byte().map_err(InputError::Descriptor)?;
-            if following.is_some_and(|byte| byte == b'\n' || byte == options.delimiter) {
-                if following == Some(b'\n') && interactive && isatty(0).unwrap_or(false) {
-                    prompt();
-                }
+            if following == Some(b'\n') && interactive && isatty(0).unwrap_or(false) {
+                prompt();
+            }
+            // Continue at the selected delimiter, which defaults to newline.
+            if following == Some(options.delimiter) {
                 continue;
             }
             if preserve_escapes {

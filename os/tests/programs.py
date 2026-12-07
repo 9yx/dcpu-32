@@ -1541,6 +1541,7 @@ unset IFS
 { read -rd: -- first; check-cwd --arguments "$first"; read -r -d '' second; check-cwd --arguments "$second"; cat; } </read-binary
 { while IFS= read -r item; do check-cwd --arguments "$item"; done; check-cwd --arguments "$item"; } </read-loop
 { read first; check-cwd --arguments "$first"; read -d : first; check-cwd --arguments "$first"; } </read-continued
+{ read -d : first; check-cwd --arguments "$first"; read -d : second; check-cwd --arguments "$second"; } </read-custom-continued
 sh -s </read-stdin
 { IFS= read -r value; check-cwd --arguments "$?" "${#value}"; read tail; check-cwd --arguments "$tail"; } </read-limit
 first=parent
@@ -1561,6 +1562,7 @@ check-cwd --arguments "$first"
                 "read-binary": b"left\\:a:b\nc\0tail\n",
                 "read-loop": b"  first \\\n\nlast with no newline",
                 "read-continued": b"ab\\\ncd\nx\\:y:",
+                "read-custom-continued": b"left\\\nline\\:continued:tail:",
                 "read-stdin": b'IFS= read -r item\na line of data\ncheck-cwd --arguments "$item"\n',
                 "read-limit": b"x" * 2048 + b"\nend\n",
                 "read-long": b"x" * 2049 + b"\nnext\n",
@@ -2524,7 +2526,8 @@ test -f /too-big && test ! -e .mv-* && cat dest
                         b"[one,]\n[head]\n[tail ,]\n[,]\n"
                         b"[  left\\ part  middle  tail \t\\ \t]\n[]\n"
                         b"[0]\n[left\\ part\\\\tailnext]\n[]\n[1]\n[trailing\\]\n[]\n/\n"
-                        b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n[a line of data]\n"
+                        b"[left\\]\n[a:b\nc]\ntail\n[  first \\]\n[]\n[last with no newline]\n[abcd]\n[xy]\n"
+                        b"[left\nlinecontinued]\n[tail]\n[a line of data]\n"
                         b"[0]\n[2048]\n[end]\n[,one,]\n[parent]\n"
                         b"read: bad-name: invalid variable name or too many operands\n,one,\n"
                         b"read: input exceeds shell limits\n[parent]\n[next]\n$ exit\n")
