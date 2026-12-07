@@ -3,8 +3,10 @@
 use super::{conversion::decode_utf8, Charmap};
 use crate::locale_data::classes::{Case, Class, ClassRecord};
 
+pub(crate) const ALPHA: u16 = 1 << 0;
 pub(crate) const LOWERCASE: u16 = 1 << 1;
 pub(crate) const UPPERCASE: u16 = 1 << 2;
+pub(crate) const BLANK: u16 = 1 << 3;
 
 mod unicode17;
 
@@ -35,6 +37,22 @@ impl CaseMapping {
             decode_utf8(bytes).ok()
         } else {
             self.charmap.decode_byte(*bytes.first()?).map(|ch| (ch, 1))
+        }
+    }
+
+    pub fn is_alnum(self, ch: char) -> bool {
+        self.in_class(ch, Class::Alnum, ALPHA)
+    }
+
+    pub fn is_blank(self, ch: char) -> bool {
+        self.in_class(ch, Class::Blank, BLANK)
+    }
+
+    fn in_class(self, ch: char, class: Class, mask: u16) -> bool {
+        match self.classes {
+            Some(classes) => classes.contains(ch as u32, class),
+            None if ch.is_ascii() => class.portable(ch as u8),
+            None => self.charmap.unicode(ch as u32) && properties(ch as u32) & mask != 0,
         }
     }
 

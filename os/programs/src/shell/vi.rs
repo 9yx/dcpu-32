@@ -460,7 +460,13 @@ impl<'a> Line<'a> {
         let length = self.text.len();
         match key {
             b'0' => return Some(0),
-            b'^' => return Some(self.text.iter().position(|byte| !matches!(byte, b' ' | b'\t')).unwrap_or(0)),
+            b'^' => {
+                at = 0;
+                while at < length && self.class(at, true) == 0 {
+                    at = self.next(at);
+                }
+                return Some(if at < length { at } else { 0 });
+            }
             b'$' => return Some(self.last()),
             b'|' if self.case.is_utf8() => return Some(LocaleCodeset::UTF8.byte_offset(&self.text, times - 1)),
             b'|' => return Some((times - 1).min(length)),
@@ -511,16 +517,13 @@ impl<'a> Line<'a> {
     }
 
     fn class(&self, at: usize, big: bool) -> u8 {
-        let Some(&byte) = self.text.get(at) else { return 0 };
-        let ch = if self.case.is_utf8() {
-            core::str::from_utf8(&self.text[at..self.next(at)]).ok()
-                .and_then(|text| text.chars().next()).unwrap_or(char::from(byte))
-        } else {
-            char::from(byte)
-        };
-        if matches!(ch, ' ' | '\t') {
+        if at == self.text.len() {
+            return 0;
+        }
+        let character = self.case.decode(&self.text[at..]).map(|(ch, _)| ch);
+        if character.is_some_and(|ch| self.case.is_blank(ch)) {
             0
-        } else if big || ch == '_' || ch.is_alphanumeric() {
+        } else if big || character.is_some_and(|ch| ch == '_' || self.case.is_alnum(ch)) {
             1
         } else {
             2
@@ -744,5 +747,16 @@ mod tests {
         assert_eq!(line.text, b"@x");
         assert_eq!(line.key(b"x", b""), Ok(Action::Redraw));
         assert_eq!(line.text, b"@");
+    }
+
+    #[test]
+    fn word_motions_respect_locale_letters_and_blanks() {
+        let mut saved = Saved::default();
+        let mut portable = Line::new(CaseMapping::PORTABLE, &mut saved);
+        input(&mut portable, &[b"A", b"\xff", b"B", b"\x1b", b"0", b"w"]);
+        assert_eq!(portable.cursor, 1);
+        let mut utf8 = Line::new(CaseMapping::UTF8, &mut saved);
+        input(&mut utf8, &["\u{2003}".as_bytes(), "я".as_bytes(), b"\x1b", b"^"]);
+        assert_eq!(utf8.cursor, 3);
     }
 }

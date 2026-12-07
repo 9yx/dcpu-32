@@ -410,6 +410,24 @@ def vi_alias_macros(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_locale_words(master):
+    examples = (
+        (b"C", b"A\xffB!", b"wx", b"AB!"),
+        (b"ru_RU.CP1251", "AЁB!".encode("cp1251"), b"wx", "AЁB".encode("cp1251")),
+        (b"C.UTF-8", "A\u2003б!".encode(), b"dw.", b"!"),
+        (b"vi_TEST", b"QpZ!", b"wx", b"Qp!"),
+    )
+    os.write(master, b"LOCPATH=/vi-locales\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    for locale, original, edit, expected in examples:
+        os.write(master, b"LC_ALL=" + locale + b"\n")
+        receive(master, lambda data: data.endswith(b"\r\n$ "))
+        os.write(master, b"printf '%s\\n' vi-word-" + original + b"\x1bF-l" + edit + b"\n")
+        receive(master, lambda data: b"\r\nvi-word-" + expected + b"\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"unset LC_ALL LOCPATH\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -448,6 +466,7 @@ def vi_editing(master):
     vi_previous_word(master)
     vi_external_editor(master)
     vi_alias_macros(master)
+    vi_locale_words(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

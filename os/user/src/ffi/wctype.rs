@@ -6,10 +6,8 @@ use crate::locale_data::classes::{Case, Class};
 use crate::pattern::{self, ByteClass, PatternCtype};
 use super::locale::{ctype_for, ctype_profile, named_ctype_at, CtypeProfile, Locale};
 
-use crate::encoding::case::{CaseMapping, LOWERCASE, UPPERCASE, properties};
+use crate::encoding::case::{CaseMapping, ALPHA, BLANK, LOWERCASE, UPPERCASE, properties};
 
-const ALPHA: u16 = 1 << 0;
-const BLANK: u16 = 1 << 3;
 const CONTROL: u16 = 1 << 4;
 const SPACE: u16 = 1 << 5;
 const PRINT: u16 = 1 << 6;
