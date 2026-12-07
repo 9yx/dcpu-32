@@ -69,10 +69,6 @@ fn ascii(value: impl Into<i32>) -> u8 {
     u8::try_from(value.into()).unwrap_or(u8::MAX)
 }
 
-pub(crate) fn byte_whitespace(value: i32) -> bool {
-    matches!(ascii(value), b' ' | b'\t'..=b'\r')
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Target {
     Signed8, Signed16, Signed32, Signed64,
@@ -319,16 +315,16 @@ impl Locale {
 /// Read at most one character while applying the byte conversion's scanset
 /// and whitespace rules. A failed source read leaves the prefix unread.
 fn multibyte_field<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>>(
-    input: &mut Input<T, F>, scratch: &mut impl Scratch<T>, spec: &Spec<'_, T>, charmap: Charmap,
+    input: &mut Input<T, F>, scratch: &mut impl Scratch<T>, spec: &Spec<'_, T>, locale: Locale,
 ) -> Result<usize, u32> {
     let mut matched = 0;
     while matched < spec.width {
         let mut state = 0;
         let mut length = 0;
         let mut pull_error = false;
-        let character = decode(charmap, &mut state, || {
+        let character = decode(locale.charmap, &mut state, || {
             let next = input.peek_at(length).inspect_err(|_| pull_error = true)?;
-            let Some(value) = next.filter(|&value| spec.accepts(value, byte_whitespace)) else {
+            let Some(value) = next.filter(|&value| spec.accepts(value, locale.whitespace)) else {
                 return Ok(None);
             };
             length += 1;
@@ -402,7 +398,7 @@ pub(crate) fn scan<T: Copy + Default + Into<i32> + PartialEq, F: FnMut() -> Resu
             let value = match spec.kind {
                 b'c' | b's' | b'[' => {
                     let (matched, length) = if locale.decodes(spec.target) {
-                        let matched = multibyte_field(field.input, field.scratch, &spec, locale.charmap)?;
+                        let matched = multibyte_field(field.input, field.scratch, &spec, locale)?;
                         (matched, matched)
                     } else {
                         field.take_while(|value| spec.accepts(value, locale.whitespace))?;
@@ -417,7 +413,7 @@ pub(crate) fn scan<T: Copy + Default + Into<i32> + PartialEq, F: FnMut() -> Resu
                 b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                     field.floating(radix)?;
                     let bytes = field.scratch.data();
-                    let subject = float_parse::subject(bytes, radix).filter(|token| token.end == bytes.len())
+                    let subject = float_parse::subject(bytes, radix, |_| false).filter(|token| token.end == bytes.len())
                         .ok_or(Stop::Match)?;
                     let format = if spec.target == Target::Float { Format::Single } else { Format::Double };
                     let parsed = match subject.decimal() {
@@ -437,7 +433,9 @@ pub(crate) fn scan<T: Copy + Default + Into<i32> + PartialEq, F: FnMut() -> Resu
                     field.integer(base)?;
                     let bytes = field.scratch.data();
                     let (max, signed) = spec.target.integer();
-                    let converted = crate::integer::scan(|index| bytes.get(index).copied().map_or(0, ascii), base, max, signed)
+                    let converted = crate::integer::scan(
+                        |index| bytes.get(index).copied().map_or(0, Into::into), |_| false, base, max, signed,
+                    )
                         .filter(|value| value.consumed > 0 && value.consumed == bytes.len())
                         .ok_or(Stop::Match)?;
                     Value::Bits(converted.value)
@@ -484,7 +482,7 @@ mod tests {
         Input::new(move || Ok(bytes.next()))
     }
 
-    const BYTE: Locale = Locale { charmap: Charmap::Latin1, wide_input: false, whitespace: byte_whitespace };
+    const BYTE: Locale = Locale { charmap: Charmap::Latin1, wide_input: false, whitespace: |value| matches!(value, 9..=13 | 32) };
     const WIDE: Locale = Locale { wide_input: true, ..BYTE };
 
     #[test]

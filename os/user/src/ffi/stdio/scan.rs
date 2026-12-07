@@ -12,7 +12,7 @@ use crate::{
 
 use super::{c_string, get_byte, report, stdin, wide::{get_character, push_character},
     with_oriented_file, File, Orientation, EOF};
-use super::super::{locale::{charmap, numeric_locale}, wctype::utf8_whitespace};
+use super::super::{ctype::byte_whitespace, locale::{charmap, numeric_locale}, wctype::wide_whitespace};
 
 struct TokenBuffer<T> {
     local: [T; 128],
@@ -198,7 +198,7 @@ fn scan_locale(wide_input: bool) -> Locale {
     Locale {
         charmap,
         wide_input,
-        whitespace: if wide_input && charmap != crate::encoding::Charmap::Latin1 { utf8_whitespace } else { scanf::byte_whitespace },
+        whitespace: if wide_input { wide_whitespace } else { byte_whitespace },
     }
 }
 

@@ -70,8 +70,8 @@ classes! {
     xdigit => iswxdigit, iswxdigit_l, Xdigit, class_xdigit, _mask => false;
 }
 
-pub(super) fn utf8_whitespace(wc: i32) -> bool {
-    class_space(wc as Wint, true) != 0
+pub(super) fn wide_whitespace(wc: i32) -> bool {
+    iswspace(wc as Wint) != 0
 }
 
 /// # Safety

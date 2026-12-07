@@ -2,7 +2,7 @@ use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong};
 use core::ptr;
 
 use crate::{integer::scan, EINVAL, ERANGE};
-use super::{failure, multibyte::Wchar};
+use super::{ctype::byte_whitespace, failure, multibyte::Wchar, wctype::wide_whitespace};
 
 const RADIX64_DIGITS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 static mut RADIX64_TEXT: [u8; 7] = [0; 7];
@@ -45,12 +45,13 @@ pub extern "C" fn l64a(value: c_long) -> *mut c_char {
 unsafe fn convert<T>(
     input: *const T,
     end: *mut *mut T,
-    byte: impl Fn(T) -> u8,
+    unit: impl Fn(T) -> i32,
+    whitespace: fn(i32) -> bool,
     base: c_int,
     maximum: u64,
     signed: bool,
 ) -> u64 {
-    let Some(result) = scan(|index| byte(unsafe { input.add(index).read() }), base, maximum, signed) else {
+    let Some(result) = scan(|index| unit(unsafe { input.add(index).read() }), whitespace, base, maximum, signed) else {
         failure(EINVAL as c_int);
         return 0;
     };
@@ -67,28 +68,28 @@ unsafe fn convert<T>(
 /// `input` must be a readable C string. A non-null `end` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn strtol(input: *const c_char, end: *mut *mut c_char, base: c_int) -> c_long {
-    unsafe { convert(input, end, |byte| byte as u8, base, c_long::MAX as u64, true) as c_long }
+    unsafe { convert(input, end, |byte| i32::from(byte as u8), byte_whitespace, base, c_long::MAX as u64, true) as c_long }
 }
 
 /// # Safety
 /// `input` must be a readable C string. A non-null `end` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn strtoll(input: *const c_char, end: *mut *mut c_char, base: c_int) -> c_longlong {
-    unsafe { convert(input, end, |byte| byte as u8, base, c_longlong::MAX as u64, true) as c_longlong }
+    unsafe { convert(input, end, |byte| i32::from(byte as u8), byte_whitespace, base, c_longlong::MAX as u64, true) as c_longlong }
 }
 
 /// # Safety
 /// `input` must be a readable C string. A non-null `end` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn strtoul(input: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulong {
-    unsafe { convert(input, end, |byte| byte as u8, base, c_ulong::MAX as u64, false) as c_ulong }
+    unsafe { convert(input, end, |byte| i32::from(byte as u8), byte_whitespace, base, c_ulong::MAX as u64, false) as c_ulong }
 }
 
 /// # Safety
 /// `input` must be a readable C string. A non-null `end` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn strtoull(input: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulonglong {
-    unsafe { convert(input, end, |byte| byte as u8, base, c_ulonglong::MAX, false) as c_ulonglong }
+    unsafe { convert(input, end, |byte| i32::from(byte as u8), byte_whitespace, base, c_ulonglong::MAX, false) as c_ulonglong }
 }
 
 /// # Safety
@@ -112,12 +113,6 @@ pub unsafe extern "C" fn atoll(input: *const c_char) -> c_longlong {
     unsafe { strtoll(input, ptr::null_mut(), 10) }
 }
 
-fn integer_byte(wc: Wchar) -> u8 {
-    // All digits and whitespace of the C locale fit in one byte.
-    // Codes outside that range must behave like ordinary non-digits.
-    u8::try_from(wc).unwrap_or(u8::MAX)
-}
-
 /// # Safety
 /// `input` must be a readable NUL-terminated wide string. A non-null `end` must be writable.
 #[no_mangle]
@@ -126,7 +121,7 @@ pub unsafe extern "C" fn wcstol(
     end: *mut *mut Wchar,
     base: c_int,
 ) -> c_long {
-    unsafe { convert(input, end, integer_byte, base, c_long::MAX as u64, true) as c_long }
+    unsafe { convert(input, end, |wide| wide, wide_whitespace, base, c_long::MAX as u64, true) as c_long }
 }
 
 /// # Safety
@@ -137,7 +132,7 @@ pub unsafe extern "C" fn wcstoll(
     end: *mut *mut Wchar,
     base: c_int,
 ) -> c_longlong {
-    unsafe { convert(input, end, integer_byte, base, c_longlong::MAX as u64, true) as c_longlong }
+    unsafe { convert(input, end, |wide| wide, wide_whitespace, base, c_longlong::MAX as u64, true) as c_longlong }
 }
 
 /// # Safety
@@ -148,7 +143,7 @@ pub unsafe extern "C" fn wcstoul(
     end: *mut *mut Wchar,
     base: c_int,
 ) -> c_ulong {
-    unsafe { convert(input, end, integer_byte, base, c_ulong::MAX as u64, false) as c_ulong }
+    unsafe { convert(input, end, |wide| wide, wide_whitespace, base, c_ulong::MAX as u64, false) as c_ulong }
 }
 
 macro_rules! signed_arithmetic {
@@ -212,5 +207,5 @@ pub unsafe extern "C" fn wcstoull(
     end: *mut *mut Wchar,
     base: c_int,
 ) -> c_ulonglong {
-    unsafe { convert(input, end, integer_byte, base, c_ulonglong::MAX, false) }
+    unsafe { convert(input, end, |wide| wide, wide_whitespace, base, c_ulonglong::MAX, false) }
 }

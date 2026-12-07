@@ -7,7 +7,10 @@ use crate::{
     ENOMEM, ERANGE,
 };
 
-use super::{failure, free, malloc, multibyte::Wchar, wide_strings::wcslen, locale::numeric_locale};
+use super::{
+    ctype::byte_whitespace, failure, free, malloc, multibyte::Wchar, wide_strings::wcslen,
+    locale::numeric_locale, wctype::wide_whitespace,
+};
 
 /// # Safety
 /// Input must point to a readable NUL-terminated string.
@@ -21,12 +24,13 @@ unsafe fn convert<T: Copy + Into<i32> + PartialEq>(
     end: *mut *mut T,
     text: &[T],
     radix: &[T],
+    whitespace: fn(i32) -> bool,
     format: Format,
     decimal: impl FnOnce(Format, &[T], Option<Range<usize>>) -> Result<Option<u64>, u32>,
 ) -> u64 {
     let mut consumed = 0;
     let mut bits = 0;
-    if let Some(token) = float_parse::subject(text, radix) {
+    if let Some(token) = float_parse::subject(text, radix, whitespace) {
         let subject = token.decimal();
         let end = token.end;
         if let Some((value, range)) = format.bits(token, || match {
@@ -58,7 +62,7 @@ unsafe fn narrow(input: *const c_char, end: *mut *mut c_char, format: Format) ->
         return 0;
     };
     let radix = numeric_locale().radix.to_bytes();
-    unsafe { convert(input.cast::<u8>(), end.cast(), input_c.to_bytes(), radix, format, byte_decimal) }
+    unsafe { convert(input.cast::<u8>(), end.cast(), input_c.to_bytes(), radix, byte_whitespace, format, byte_decimal) }
 }
 
 pub(super) fn byte_decimal(format: Format, text: &[u8], radix: Option<Range<usize>>) -> Result<Option<u64>, u32> {
@@ -104,7 +108,7 @@ unsafe fn wide(input: *const Wchar, end: *mut *mut Wchar, format: Format) -> u64
     }
     let text = unsafe { slice::from_raw_parts(input, wcslen(input)) };
     let radix = [numeric_locale().radix_character as Wchar];
-    unsafe { convert(input, end, text, &radix, format, normalized_decimal) }
+    unsafe { convert(input, end, text, &radix, wide_whitespace, format, normalized_decimal) }
 }
 
 macro_rules! float_entry {

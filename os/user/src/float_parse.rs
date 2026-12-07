@@ -176,9 +176,11 @@ fn hex_at<T: Copy + Into<i32> + PartialEq>(input: &[T], start: usize, radix: &[T
     Some((Hex { significand, sticky, scale }, end))
 }
 
-pub(crate) fn subject<T: Copy + Into<i32> + PartialEq>(input: &[T], radix: &[T]) -> Option<Subject> {
+pub(crate) fn subject<T: Copy + Into<i32> + PartialEq>(
+    input: &[T], radix: &[T], whitespace: fn(i32) -> bool,
+) -> Option<Subject> {
     debug_assert!(!radix.is_empty());
-    let start = input.iter().take_while(|&&value| matches!(ascii(value), b' ' | b'\t'..=b'\r')).count();
+    let start = input.iter().take_while(|&&value| whitespace(value.into())).count();
     let negative = starts_at(input, start, b"-");
     let digits = start + usize::from(negative || starts_at(input, start, b"+"));
     let make = |end, kind| Some(Subject { start, end, negative, kind });
@@ -235,7 +237,7 @@ mod tests {
     use super::*;
 
     fn parse(input: &[u8], format: Format) -> Option<(u64, bool, usize)> {
-        let token = subject(input, b".")?;
+        let token = subject(input, b".", |value| matches!(value, 9..=13 | 32))?;
         let (start, end) = (token.start, token.end);
         let (bits, range) = format.bits(token, || format.decimal(&input[start..end]))?;
         Some((bits, range, end))

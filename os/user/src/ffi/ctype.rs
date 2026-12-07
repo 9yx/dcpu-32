@@ -34,6 +34,10 @@ class!(isspace, isspace_l, class_space, Space);
 class!(isupper, isupper_l, class_upper, Upper);
 class!(isxdigit, isxdigit_l, class_xdigit, Xdigit);
 
+pub(super) fn byte_whitespace(value: c_int) -> bool {
+    isspace(value) != 0
+}
+
 fn classify(c: c_int, profile: &CtypeProfile, class: Class, builtin: fn(u32, bool) -> c_int) -> c_int {
     let Ok(byte) = u8::try_from(c) else { return 0 };
     if let Some(classes) = profile.classes {

@@ -59,6 +59,7 @@ fn run() -> i32 {
         formatted_input();
         wide_formatted_input();
         localized_radix();
+        localized_whitespace();
         signal_diagnostics();
         temporary_names();
         temporary_file_flags();
@@ -1154,6 +1155,75 @@ unsafe fn localized_radix() {
     assert!(!setlocale(LC_NUMERIC, c"C".as_ptr()).is_null());
     assert_eq!(unsetenv(c"LOCPATH".as_ptr()), 0);
     unlink(file).unwrap();
+    rmdir(dir).unwrap();
+}
+
+unsafe fn localized_whitespace() {
+    use dcpu32_user::{
+        encoding::conversion::LocaleCodeset,
+        ffi::{isspace, iswspace, setenv, setlocale, sscanf, strtod, strtol, swscanf, unsetenv, wcstod, wcstol, LC_CTYPE, Wchar},
+        locale_data::classes::{write_class_record, Class},
+        mkdir, open_mode, O_CREAT, O_EXCL,
+    };
+
+    let wide_text = [0x2003, 52, 50, 33, 0];
+    let mut wide_end = ptr::null_mut();
+    assert!(!setlocale(LC_CTYPE, c"C".as_ptr()).is_null());
+    assert_eq!(wcstod(wide_text.as_ptr(), &mut wide_end), 0.0);
+    assert_eq!(wide_end, wide_text.as_ptr().cast_mut());
+    assert!(!setlocale(LC_CTYPE, c"C.UTF-8".as_ptr()).is_null());
+    assert_ne!(iswspace(wide_text[0] as u32), 0);
+    assert_eq!(wcstod(wide_text.as_ptr(), &mut wide_end), 42.0);
+    assert_eq!(wide_end, wide_text.as_ptr().add(3).cast_mut());
+    assert_eq!(wcstol(wide_text.as_ptr(), &mut wide_end, 10), 42);
+    assert_eq!(wide_end, wide_text.as_ptr().add(3).cast_mut());
+    let only_space = [0x2003, 0];
+    assert_eq!(wcstol(only_space.as_ptr(), &mut wide_end, 10), 0);
+    assert_eq!(wide_end, only_space.as_ptr().cast_mut());
+
+    let utf8_text = c"\u{2003}42!";
+    let mut end = ptr::null_mut();
+    assert_eq!(strtod(utf8_text.as_ptr(), &mut end), 0.0);
+    assert_eq!(end, utf8_text.as_ptr().cast_mut());
+
+    let dir = b"/tmp/numeric-ctype-probe";
+    let path = b"/tmp/numeric-ctype-probe/LC_CTYPE";
+    mkdir(dir, 0o700).unwrap();
+    let mut record = [0; 128];
+    let codeset = LocaleCodeset::named(b"CP1251").unwrap();
+    let classes = [(' ', Class::Space.bit()), ('\u{a0}', Class::Space.bit())];
+    let bytes = write_class_record(codeset, b"", classes.into_iter(),
+        [core::iter::empty(), core::iter::empty()],
+        core::iter::empty::<(&[u8], core::iter::Empty<char>)>(), &mut record).unwrap();
+    let fd = open_mode(path, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
+    assert_eq!(write(fd, bytes), Ok(bytes.len()));
+    close(fd).unwrap();
+    assert_eq!(setenv(c"LOCPATH".as_ptr(), c"/tmp".as_ptr(), 1), 0);
+    assert!(!setlocale(LC_CTYPE, c"numeric-ctype-probe".as_ptr()).is_null());
+
+    assert_ne!(isspace(0xa0), 0);
+    assert_ne!(iswspace(0xa0), 0);
+    let text = c"\xa042!";
+    assert_eq!(strtod(text.as_ptr(), &mut end), 42.0);
+    assert_eq!(end, text.as_ptr().add(3).cast_mut());
+    assert_eq!(strtol(text.as_ptr(), &mut end, 10), 42);
+    assert_eq!(end, text.as_ptr().add(3).cast_mut());
+    let (mut value, mut count) = (0i32, -1i32);
+    assert_eq!(sscanf(text.as_ptr(), c"%d%n".as_ptr(), &mut value as *mut i32, &mut count as *mut i32), 1);
+    assert_eq!((value, count), (42, 3));
+    let wide_text = [0xa0, 52, 50, 33, 0];
+    let mut double = 0.0f64;
+    count = -1;
+    assert_eq!(swscanf(wide_text.as_ptr(), b"%lf%n\0".map(Wchar::from).as_ptr(),
+        &mut double as *mut f64, &mut count as *mut i32), 1);
+    assert_eq!((double, count), (42.0, 3));
+    let mut wide = [0i32; 4];
+    assert_eq!(sscanf(c"A\xa0B".as_ptr(), c"%ls%n".as_ptr(), wide.as_mut_ptr(), &mut count as *mut i32), 1);
+    assert_eq!((&wide[..2], count), (&[65, 0][..], 1));
+
+    assert!(!setlocale(LC_CTYPE, c"C".as_ptr()).is_null());
+    assert_eq!(unsetenv(c"LOCPATH".as_ptr()), 0);
+    unlink(path).unwrap();
     rmdir(dir).unwrap();
 }
 

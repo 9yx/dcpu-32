@@ -1,4 +1,4 @@
-//! Integer subject sequences in the C and POSIX locales.
+//! Integer subject sequences with caller-supplied whitespace classification.
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Conversion {
@@ -16,9 +16,10 @@ fn digit(byte: u8) -> u8 {
     }
 }
 
-/// `byte_at` supplies bytes up to and including the first NUL.
+/// `unit_at` supplies bytes or wide characters up to and including the first NUL.
 pub(crate) fn scan(
-    mut byte_at: impl FnMut(usize) -> u8,
+    mut unit_at: impl FnMut(usize) -> i32,
+    whitespace: fn(i32) -> bool,
     base: i32,
     maximum: u64,
     signed: bool,
@@ -27,11 +28,14 @@ pub(crate) fn scan(
         return None;
     }
     let mut end = 0;
-    let mut byte = byte_at(end);
-    while matches!(byte, b' ' | b'\t'..=b'\r') {
+    let mut unit = unit_at(end);
+    while unit != 0 && whitespace(unit) {
         end += 1;
-        byte = byte_at(end);
+        unit = unit_at(end);
     }
+    let ascii = |value| u8::try_from(value).unwrap_or(u8::MAX);
+    let mut byte = ascii(unit);
+    let mut byte_at = |index| ascii(unit_at(index));
     let negative = byte == b'-';
     if matches!(byte, b'+' | b'-') {
         end += 1;
@@ -85,8 +89,12 @@ pub(crate) fn scan(
 mod tests {
     use super::*;
 
+    fn whitespace(value: i32) -> bool {
+        matches!(value, 9..=13 | 32)
+    }
+
     fn check(input: &[u8], base: i32, max: u64, signed: bool, value: u64, consumed: usize, overflow: bool) {
-        assert_eq!(scan(|index| input[index], base, max, signed), Some(Conversion { value, consumed, overflow }));
+        assert_eq!(scan(|index| i32::from(input[index]), whitespace, base, max, signed), Some(Conversion { value, consumed, overflow }));
     }
 
     #[test]
@@ -106,7 +114,7 @@ mod tests {
             check(input, base, i64::MAX as u64, true, value, end, false);
         }
         for base in [-1, 1, 37] {
-            assert_eq!(scan(|_| panic!("invalid base must not read input"), base, u32::MAX.into(), false), None);
+            assert_eq!(scan(|_| panic!("invalid base must not read input"), whitespace, base, u32::MAX.into(), false), None);
         }
     }
 
