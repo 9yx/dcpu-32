@@ -2279,7 +2279,16 @@ check-cwd --file-mode /tmp/outside
             for image in shell_images:
                 expect(run(image, chmod_volume, 155_000_000, "--events", events), expected)
             print("POSIX chmod passed with symbolic modes, umask, recursive links and unprivileged post-order traversal")
-            directories_main = b"check-cwd --unprivileged-directories\n"
+            directories_main = br"""
+check-cwd --unprivileged-directories
+cd /tmp
+mkdir -p mount-boundary/leaf after-boundary/leaf
+rmdir -p /tmp/mount-boundary/leaf after-boundary/leaf
+check-cwd --arguments "$?"
+test -d /tmp && test ! -e mount-boundary && test ! -e after-boundary && pwd
+rmdir /bin
+check-cwd --arguments "$?"
+"""
             directories_work = br"""
 umask 777
 mkdir -pm u=rx,g=x,o= clean//deep///
@@ -2326,6 +2335,13 @@ check-cwd --file-mode masked
 check-cwd --file-mode parent
 check-cwd --file-mode parent/leaf
 umask
+mkdir link/child
+rmdir -p link/child
+check-cwd --arguments "$?"
+test -L link && test ! -e blocked/child && pwd
+mkdir -m 000 no-search
+rmdir no-search/missing
+check-cwd --arguments "$?"
 """
             directories_volume = temp / "directories.ustar"
             directory_programs = {name: programs[name] for name in ("bin/sh", "bin/touch", "bin/check-cwd")}
@@ -2342,9 +2358,13 @@ umask
                         b"rmdir: blocked: directory not empty\n[1]\n"
                         b"rmdir: blocked/remove: directory does not exist\n"
                         b"rmdir: good: directory does not exist\n[1]\n000\n0777\n"
-                        b"777\n555\n777\n750\n750\n777\n0027\n$ exit\n")
+                        b"777\n555\n777\n750\n750\n777\n0027\n"
+                        b"rmdir: link: path component is not a directory\n[1]\n/tmp/dirs\n"
+                        b"rmdir: no-search/missing: permission denied\n[1]\n"
+                        b"rmdir: /tmp: directory is busy\n[1]\n/tmp\n"
+                        b"rmdir: /bin: read-only file system\n[1]\n$ exit\n")
             for image in shell_images:
-                expect(run(image, directories_volume, 155_000_000, "--events", events), expected)
+                expect(run(image, directories_volume, 350_000_000, "--events", events), expected)
             print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
             deep_cwd_main = b"component=" + b"x" * 220 + br"""
 cd /tmp || exit 1

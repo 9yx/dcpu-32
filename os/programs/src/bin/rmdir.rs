@@ -2,7 +2,10 @@
 #![no_main]
 
 use dcpu32_programs::{io::diagnostic, path::parent_component, startup::Startup};
-use dcpu32_user::{unlinkat, AT_FDCWD, AT_REMOVEDIR, ENOENT, ENOTDIR, ENOTEMPTY};
+use dcpu32_user::{
+    unlinkat, AT_FDCWD, AT_REMOVEDIR, EACCES, EBUSY, EEXIST, ENOENT, ENOTDIR, ENOTEMPTY,
+    EPERM, EROFS,
+};
 
 dcpu32_programs::entry!(run; allocator);
 
@@ -33,7 +36,10 @@ fn run(start: &Startup<'_>) -> i32 {
                 let message = match error {
                     ENOENT => b"directory does not exist".as_slice(),
                     ENOTDIR => b"path component is not a directory",
-                    ENOTEMPTY => b"directory not empty",
+                    EEXIST | ENOTEMPTY => b"directory not empty",
+                    EACCES | EPERM => b"permission denied",
+                    EBUSY => b"directory is busy",
+                    EROFS => b"read-only file system",
                     _ => b"cannot remove directory",
                 };
                 diagnostic(b"rmdir", path, message);
