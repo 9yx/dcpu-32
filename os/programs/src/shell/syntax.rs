@@ -40,7 +40,6 @@ pub(super) use conditional::LoopLists;
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
 pub(super) const MAX_ARGS: usize = 64;
-const MAX_REDIRECTIONS: usize = 32;
 pub(super) const REDIRECT_FDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +75,6 @@ pub(super) struct Word {
 }
 
 impl Word {
-    const EMPTY: Self = Self { start: 0, end: 0 };
-
     pub(super) fn get(self, text: &[u8]) -> &[u8] {
         &text[self.start..self.end]
     }
@@ -121,10 +118,6 @@ struct RedirectWord {
     kind: RedirectKind,
     operand: Word,
     document: Option<usize>,
-}
-
-impl RedirectWord {
-    const EMPTY: Self = Self { fd: 0, kind: RedirectKind::Input, operand: Word::EMPTY, document: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +266,7 @@ pub struct Pipeline {
     text: Vec<u8>,
     quoted: Vec<u8>,
     words: Vec<Word>,
-    redirects: [RedirectWord; MAX_REDIRECTIONS],
+    redirects: Vec<RedirectWord>,
     assignments: [(usize, usize); MAX_ARGS],
     stages: [Stage; MAX_STAGES],
     len: usize,
@@ -287,7 +280,7 @@ impl Pipeline {
             text: Vec::new(),
             quoted: Vec::new(),
             words: Vec::new(),
-            redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
+            redirects: Vec::new(),
             assignments: [(0, 0); MAX_ARGS],
             stages: [Stage::EMPTY; MAX_STAGES],
             len: 0,
@@ -350,6 +343,7 @@ impl Pipeline {
     ) -> Result<Boundary, Error> {
         self.len = 0;
         self.words.clear();
+        self.redirects.clear();
         self.text.clear();
         self.quoted.clear();
         expansion.capture_status = None;
@@ -456,9 +450,9 @@ impl Pipeline {
                         };
                         (operand, None)
                     };
-                    *self.redirects.get_mut(stage.end_redirect).ok_or(Error::Limit)? =
-                        RedirectWord { fd, kind, operand, document };
-                    stage.end_redirect += 1;
+                    self.redirects.try_reserve(1).map_err(|_| Error::Limit)?;
+                    self.redirects.push(RedirectWord { fd, kind, operand, document });
+                    stage.end_redirect = self.redirects.len();
                     present = true;
                 }
                 token @ (Token::Pipe(end) | Token::Boundary(_, end)) => {

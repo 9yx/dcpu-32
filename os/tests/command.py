@@ -296,6 +296,12 @@ eval-long=4097:yes
 sh: syntax error: unexpected end of input
 eval-invalid=2:yes
 eval-no-side-effect=0
+/tools
+many-redirects=0
+redirect-order=0
+sh: /missing/many-redirects: cannot open output
+long-redirect-rollback=1
+ordered-data
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -445,7 +451,20 @@ cat /tmp/here-once
 command eval "UNCHANGED='$PATTERN';" 'EVAL_LONG_OK=no; : >/tmp/eval-invalid; if true; then'
 printf 'eval-invalid=%s:%s\n' "$?" "$EVAL_LONG_OK"
 test ! -e /tmp/eval-invalid; printf 'eval-no-side-effect=%s\n' "$?"
-''', 0o644),
+'''
+                                      + b"pwd" + b" 8>&-" * 17
+                                      + br' | { read DIR; test "$DIR" = /tools && pwd; }'
+                                      + b" 9>&-" * 17 + br"""
+printf 'many-redirects=%s\n' "$?"
+"""
+                                      + br"printf 'ordered-data\n' >|/tmp/here-once" + b" 1>&1" * 34
+                                      + b" >|/tmp/here-expanded\n"
+                                      + br"""test ! -s /tmp/here-once; printf "redirect-order=%s\n" "$?"
+command pwd""" + b" 1>&1" * 34
+                                      + br""" >|/tmp/here-once >/missing/many-redirects >|/tmp/here-expanded
+printf 'long-redirect-rollback=%s\n' "$?"
+cat /tmp/here-expanded
+""", 0o644),
                                      ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line
