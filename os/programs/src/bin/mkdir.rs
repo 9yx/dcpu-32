@@ -57,8 +57,7 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let default = PERMISSIONS & !mask;
     let mode = if let Some(input) = explicit {
-        // Symbolic additions and removals start from the default creation mode.
-        let Some(mode) = octal_mode(input).or_else(|| symbolic_mode(input, default, mask, true)) else {
+        let Some(mode) = octal_mode(input).or_else(|| symbolic_mode(input, PERMISSIONS, mask, true)) else {
             diagnostic(b"mkdir", input, b"invalid mode");
             return 2;
         };
