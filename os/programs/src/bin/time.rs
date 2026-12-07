@@ -5,6 +5,7 @@ use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{
     config::{sysconf, SC_CLK_TCK},
     execvp_iter, exit, fork,
+    ffi::{LC_NUMERIC, locale_name_from_environment, named_numeric_symbols},
     signal::{sigaction, signal_bit, sigprocmask, SigAction, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT},
     time::times, waitpid, EINTR, ENOENT, ENOTDIR,
 };
@@ -85,7 +86,10 @@ fn run(start: &Startup<'_>) -> i32 {
         usage.children_user - initial.children_user,
         usage.children_system - initial.children_system,
     ];
-    if report(ticks, rate as u64).is_err() {
+    let radix = locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
+        .and_then(|name| named_numeric_symbols(name).ok())
+        .map_or(b'.', |(radix, _)| radix);
+    if report(ticks, rate as u64, radix).is_err() {
         diagnostic(b"time", b"", b"cannot write timing");
     }
     command_status
@@ -96,7 +100,7 @@ fn failure(message: &[u8]) -> i32 {
     1
 }
 
-fn report(ticks: [i32; 3], rate: u64) -> Result<(), u32> {
+fn report(ticks: [i32; 3], rate: u64, radix: u8) -> Result<(), u32> {
     let mut output = [0; 96];
     let mut used = 0;
     for (label, ticks) in [b"real ".as_slice(), b"user ", b"sys "].into_iter().zip(ticks) {
@@ -108,6 +112,7 @@ fn report(ticks: [i32; 3], rate: u64) -> Result<(), u32> {
         output[used..used + seconds.len()].copy_from_slice(seconds);
         used += seconds.len();
         let mut fractional = *b".000000\n";
+        fractional[0] = radix;
         let mut micros = (ticks % rate) * 1_000_000 / rate;
         for digit in fractional[1..7].iter_mut().rev() {
             *digit += (micros % 10) as u8;
