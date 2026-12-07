@@ -14,7 +14,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     EINVAL, ENOMEM, accounts,
-    calendar::{TimeLocale, format::format_localized},
+    calendar::{TimeLocale, TimeZone, format::format_localized},
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec},
 };
 
@@ -24,7 +24,7 @@ pub(super) fn write_long(
     reader: &Reader<'_>,
     member: &Member,
     now: Timespec,
-    timezone: &[u8],
+    timezone: &TimeZone<'_>,
     locale: &TimeLocale,
 ) -> Result<(), u32> {
     let entry = Entry {
@@ -187,11 +187,15 @@ impl ListFormat {
         !matches!(self.payload, Payload::Unused)
     }
 
+    pub fn uses_timestamp(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Conversion { kind: b'T', .. }))
+    }
+
     pub fn write(
         &self,
         reader: &mut Reader<'_>,
         member: &Member,
-        timezone: &[u8],
+        timezone: Option<&TimeZone<'_>>,
         locale: &TimeLocale,
         original_link: Option<&[u8]>,
     ) -> Result<bool, u32> {
@@ -407,7 +411,7 @@ fn device(entry: &Entry<'_, '_>) -> Result<String, u32> {
     Ok(format!("{major},{minor}"))
 }
 
-fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8], locale: &TimeLocale) -> Result<Vec<u8>, u32> {
+fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: Option<&TimeZone<'_>>, locale: &TimeLocale) -> Result<Vec<u8>, u32> {
     let (key, pattern) = match key.iter().position(|&byte| byte == b'=') {
         Some(split) => (&key[..split], &key[split + 1..]),
         None => (key, b"%b %e %H:%M %Y".as_slice()),
@@ -431,7 +435,7 @@ fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8], locale: &TimeLocale)
     let Some(epoch) = epoch else {
         return Ok(Vec::new());
     };
-    let local = LocalTime::new(epoch, timezone).ok_or(EINVAL)?;
+    let local = LocalTime::from_zone(epoch, timezone.ok_or(EINVAL)?).ok_or(EINVAL)?;
     let mut output = Vec::new();
     format_localized(&mut |bytes: &[u8]| append_date_bytes(&mut output, bytes), pattern, &local, locale)?;
     Ok(output)

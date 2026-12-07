@@ -31,10 +31,11 @@ use alloc::{collections::BTreeMap, format, vec, vec::Vec};
 use archive::{Format, Kind, Reader};
 use create::{ArchiveFile, Walker, identity};
 use dcpu32_programs::{
+    calendar::resolve_timezone,
     io::{diagnostic, write_all},
     startup::Startup,
 };
-use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, calendar::TimeLocale, fstat, open, pattern::fnmatch, stat, stat::Timespec};
+use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, calendar::{TimeLocale, TimeZone}, fstat, open, pattern::fnmatch, stat, stat::Timespec};
 use extract::Extractor;
 use rename::Naming;
 use stream::{Fd, Writer};
@@ -413,6 +414,10 @@ fn read_archive(
     let mut directories = Vec::<Vec<u8>>::new();
     let mut links = BTreeMap::<LinkKey, (Vec<u8>, create::Identity)>::new();
     let long_listing = !options.read && options.verbose && options.list_format.is_none();
+    let list_timestamps = !options.read
+        && (long_listing || options.list_format.as_ref().is_some_and(listopt::ListFormat::uses_timestamp));
+    let mut zone_data = Vec::new();
+    let timezone = if list_timestamps { resolve_timezone(timezone, &mut zone_data) } else { None };
     let now = if long_listing {
         dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME)
             .unwrap_or_default()
@@ -536,13 +541,13 @@ fn read_archive(
         } else {
             if let Some(format) = &options.list_format {
                 failed |=
-                    !format.write(&mut reader, &member, timezone, locale, original_link.as_deref())?;
+                    !format.write(&mut reader, &member, timezone.as_ref(), locale, original_link.as_deref())?;
             } else {
                 if long_listing {
                     if let Some(target) = listed_target {
                         naming.listed_hardlink(&mut member, target)?;
                     }
-                    listopt::write_long(&reader, &member, now, timezone, locale)?;
+                    listopt::write_long(&reader, &member, now, timezone.as_ref().unwrap_or(&TimeZone::UTC), locale)?;
                 } else {
                     print_name(1, &member.name)?;
                 }

@@ -1,7 +1,7 @@
 //! Calendar formatting for guest utilities.
 use core::fmt::{self, Write};
 use dcpu32_user::{
-    calendar::{TimeLocale, format::{self as calendar, CalendarField, CalendarFields}},
+    calendar::{TimeLocale, TimeZone, format::{self as calendar, CalendarField, CalendarFields}},
     stat::Timespec,
     EIO,
 };
@@ -17,9 +17,9 @@ pub fn format(out: &mut impl Write, pattern: &str, time: &LocalTime<'_>) -> fmt:
 
 pub fn long_listing_date(
     out: &mut impl FnMut(&[u8]) -> Result<(), u32>,
-    timestamp: Timespec, now: Timespec, timezone: &[u8], locale: &TimeLocale,
+    timestamp: Timespec, now: Timespec, timezone: &TimeZone<'_>, locale: &TimeLocale,
 ) -> Result<(), u32> {
-    if let Some(time) = LocalTime::new(timestamp.tv_sec, timezone).or_else(|| LocalTime::new(timestamp.tv_sec, b"UTC0")) {
+    if let Some(time) = LocalTime::from_zone(timestamp.tv_sec, timezone) {
         calendar::format_localized(out, listing_pattern(timestamp, now), &time, locale)?;
     }
     Ok(())

@@ -13,7 +13,7 @@ mod time_locale;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use dcpu32_programs::{
-    accounts, calendar_format,
+    accounts, calendar::resolve_timezone, calendar_format,
     io::{diagnostic, number, write_all},
     listing::{block_units, display_name, permissions, Grid, Hidden, Layout, Mark, NameCharacter, NameDecoder, Sort, Timestamp},
     startup::Startup,
@@ -21,7 +21,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
     readlinkat, stat, tcgetwinsize,
-    calendar::TimeLocale,
+    calendar::{TimeLocale, TimeZone},
     ffi::wcwidth,
     stat::{Stat, Timespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
@@ -163,11 +163,18 @@ fn run(start: &Startup<'_>) -> i32 {
         (Timespec::default(), dcpu32_user::ffi::time_locale())
     };
     let collate = (!matches!(options.sort, Sort::DirectoryOrder)).then(|| collation::from_environment(start));
+    let mut zone_data = Vec::new();
+    let timezone = if options.long() {
+        let name = start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or_default();
+        resolve_timezone(name, &mut zone_data).unwrap_or(TimeZone::UTC)
+    } else {
+        TimeZone::UTC
+    };
     let mut listing = Listing {
         options,
         collate,
         decode_name: decode.as_ref().map(|decode| decode as &NameDecoder<'_>),
-        timezone: start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or(b"UTC0"),
+        timezone,
         timestamp_locale,
         width,
         now,
@@ -197,7 +204,7 @@ struct Listing<'a, C> {
     options: Options,
     collate: Option<C>,
     decode_name: Option<&'a NameDecoder<'a>>,
-    timezone: &'a [u8],
+    timezone: TimeZone<'a>,
     timestamp_locale: &'a TimeLocale,
     width: usize,
     now: Timespec,
@@ -464,7 +471,7 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
                 self.line.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
                 self.line.extend_from_slice(bytes);
                 Ok(())
-            }, self.options.time.select(info), self.now, self.timezone, self.timestamp_locale)?;
+            }, self.options.time.select(info), self.now, &self.timezone, self.timestamp_locale)?;
             self.line.push(b' ');
         }
         let prefix = self.line.len() - start;

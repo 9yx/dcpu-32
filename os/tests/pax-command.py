@@ -2,6 +2,7 @@
 from io import BytesIO
 from pathlib import Path
 from shutil import which
+from struct import pack
 import subprocess
 import sys
 import tarfile
@@ -189,6 +190,10 @@ verbose_script = rb"""set -e
 cd /tmp
 TZ=EST5 pax -v -f /verbose.tar >verbose-tar
 cmp verbose-tar /verbose-tar-expected
+TZ=America/New_York pax -v -f /verbose.tar >verbose-named
+cmp verbose-named /verbose-tar-expected
+TZ=:America/New_York pax -f /verbose.tar -o 'listopt=%(mtime=%F %T %z %Z)T' report >time-named
+cmp time-named /time-named-expected
 TZ=EST5 LC_TIME=ru_RU.UTF-8 pax -v -f /verbose.tar report >verbose-localized
 cmp verbose-localized /verbose-localized-expected
 TZ=EST5 LC_TIME=ru_RU.UTF-8 pax -f /verbose.tar -o 'listopt=%(mtime=%b|%e)T' report >time-localized
@@ -860,6 +865,11 @@ with TemporaryDirectory() as directory:
     progress_tar = fixture(tarfile.USTAR_FORMAT, lambda tar: add(tar, "progress-file", b"local\n"))
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin", mode=0o755, kind=tarfile.DIRTYPE)
+        for name in ("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
+            add(archive, name, mode=0o755, kind=tarfile.DIRTYPE)
+        est = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 4)
+        est += pack(">iBB", -18000, 0, 0) + b"EST\0"
+        add(archive, "usr/share/zoneinfo/America/New_York", est)
         add(archive, "boundary-remote", mode=0o755, kind=tarfile.DIRTYPE)
         add(archive, "boundary-remote/remote", b"other filesystem\n")
         add(archive, "etc", mode=0o755, kind=tarfile.DIRTYPE)
@@ -908,6 +918,7 @@ with TemporaryDirectory() as directory:
             ),
             "verbose-localized-expected": "-rw-r----- 1 legacy staff 4 дек. 31  1999 report\n".encode(),
             "time-localized-expected": "дек.|31\n".encode(),
+            "time-named-expected": b"1999-12-31 19:00:00 -0500 EST\n",
             "verbose-devices-expected": (
                 b"crw-r--r-- 1 0 0 12,34 Dec 31  1999 character\n"
                 b"brw-r--r-- 1 0 0 7,1 Dec 31  1999 block\n"

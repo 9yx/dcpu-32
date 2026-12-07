@@ -2,26 +2,33 @@
 use dcpu32_user::calendar::{civil_from_days, days_from_civil, month_length, CivilTime, TimeZone, SECONDS_PER_DAY as DAY};
 use dcpu32_user::stat::Timespec;
 
-#[cfg(target_arch = "dcpu32")]
 extern crate alloc;
+use alloc::vec::Vec;
 
-/// Resolve a TZ rule or a named guest zone for one calendar operation.
-pub fn with_timezone<R>(timezone: &[u8], use_zone: impl FnOnce(&TimeZone<'_>) -> R) -> Option<R> {
+/// Resolve a TZ rule or a named guest zone, borrowing the supplied storage.
+pub fn resolve_timezone<'a>(timezone: &'a [u8], storage: &'a mut Vec<u8>) -> Option<TimeZone<'a>> {
     if let Some(zone) = TimeZone::parse(timezone) {
-        return Some(use_zone(&zone));
+        return Some(zone);
     }
     #[cfg(target_arch = "dcpu32")]
     {
         const ZONE_FILE_LIMIT: usize = 64 * 1024;
         let name = timezone.strip_prefix(b":").unwrap_or(timezone);
-        let mut bytes = alloc::vec::Vec::new();
-        bytes.try_reserve_exact(ZONE_FILE_LIMIT).ok()?;
-        bytes.resize(ZONE_FILE_LIMIT, 0);
-        let zone = dcpu32_user::calendar::load_named_zone(name, &mut bytes).ok()?;
-        Some(use_zone(&zone))
+        storage.try_reserve_exact(ZONE_FILE_LIMIT.saturating_sub(storage.len())).ok()?;
+        storage.resize(ZONE_FILE_LIMIT, 0);
+        dcpu32_user::calendar::load_named_zone(name, storage).ok()
     }
     #[cfg(not(target_arch = "dcpu32"))]
-    None
+    {
+        let _ = storage;
+        None
+    }
+}
+
+/// Resolve a TZ rule or a named guest zone for one calendar operation.
+pub fn with_timezone<R>(timezone: &[u8], use_zone: impl FnOnce(&TimeZone<'_>) -> R) -> Option<R> {
+    let mut storage = Vec::new();
+    resolve_timezone(timezone, &mut storage).map(|zone| use_zone(&zone))
 }
 
 pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {

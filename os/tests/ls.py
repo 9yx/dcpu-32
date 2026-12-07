@@ -3,6 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 import re
+from struct import pack
 import subprocess
 import sys
 import tarfile
@@ -89,6 +90,9 @@ cases = [
     (b"LOCPATH=/tmp LC_TIME=timefmt ls -l link | cat",
      re.compile(rb"lrwxrwxrwx 1 root root \d+ " + re.escape("янв.  1  1970 link -> nested\n".encode("cp1251"))), 0),
     (b"LC_TIME=ru_RU.UTF-8 date -u +%b", "нояб.\n".encode(), 0),
+    (b"TZ=America/New_York ls -ln /blocks/one /dates/recent",
+     b"-rw-r--r-- 1 42 77 1 Dec 31  1969 /blocks/one\n"
+     b"-rw-r--r-- 1 0 0 0 May 17 17:13 /dates/recent\n", 0),
 ]
 
 with TemporaryDirectory() as directory:
@@ -103,6 +107,11 @@ with TemporaryDirectory() as directory:
         add(archive, "bin/cat", 0o755, data=binary.with_name("cat").read_bytes())
         add(archive, "bin/localedef", 0o755, data=binary.with_name("localedef").read_bytes())
         add(archive, "bin/date", 0o755, data=binary.with_name("date").read_bytes())
+        for name in ("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
+            add(archive, name, 0o755)
+        est = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 4)
+        est += pack(">iBB", -18000, 0, 0) + b"EST\0"
+        add(archive, "usr/share/zoneinfo/America/New_York", 0o644, data=est)
         add(archive, "etc", 0o755)
         add(archive, "etc/passwd", 0o644, data=b"root:x:0:0:root:/:/bin/sh\n")
         add(archive, "etc/group", 0o644, data=b"root:x:0:\n")
