@@ -122,3 +122,32 @@ impl<D: FrameSink> GraphicsExport<'_, D> {
         }
     }
 }
+
+impl<D: FrameSink> GraphicsExport<'_, D> {
+    pub(super) fn pm_point_hit_candidate(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        use super::{pm_queue::{POINT_HIT_HEADER, POINT_HIT_LIMIT}, EINVAL};
+
+        let (header, exclusions) = bytes.split_first_chunk::<POINT_HIT_HEADER>().ok_or(EINVAL)?;
+        let [flags, _, root, x, y] = header.as_chunks::<4>().0 else { unreachable!() };
+        let (exclusions, tail) = exclusions.as_chunks::<4>();
+        let flags = u32::from_le_bytes(*flags);
+        if !matches!(flags, 1 | 3) || !tail.is_empty() || exclusions.len() > POINT_HIT_LIMIT {
+            return Err(EINVAL);
+        }
+        let process = self.pm_queues.query_process(queue)?;
+        let root = u32::from_le_bytes(*root);
+        let point = [*x, *y].map(|word| i32::from(i32::from_le_bytes(word) as i16));
+        let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+        let candidate = self.windows.pm_window_at_point(root, point, true, screen,
+            |window| !exclusions.contains(&window.to_le_bytes())).unwrap_or_default();
+        let reply = if self.windows.pm_hit_test(candidate) {
+            let [dx, dy] = self.windows.pm_map_offset(root, candidate).ok_or(EINVAL)?;
+            [candidate as i32, 1, point[0] + dx, point[1] + dy]
+        } else {
+            if flags & 2 != 0 && candidate != 0 { self.lock_pm_window(process, candidate, true)?; }
+            [candidate as i32, 0, 0, 0]
+        };
+        self.pm_queues.set_rect_reply(queue, reply);
+        Ok(bytes.len())
+    }
+}

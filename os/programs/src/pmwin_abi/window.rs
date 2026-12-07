@@ -615,11 +615,52 @@ pub(super) extern "C" fn is_child(thread: &Thread<'_>, hwnd: u32, parent: u32) -
 }
 
 pub(super) extern "C" fn window_from_point(
-    thread: &Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32,
+    thread: &mut Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32,
 ) -> u32 {
     let Some(point) = point else { return 0; };
-    let request = wire::window_from_point(session_window(hwnd), [point.x, point.y], descendants != 0, lock != 0);
-    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+    let root = session_window(hwnd);
+    let point = [point.x, point.y];
+    if descendants == 0 {
+        let request = wire::window_from_point(root, point, false, lock != 0);
+        return public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default());
+    }
+
+    let mut rejected = [0; wire::POINT_HIT_LIMIT];
+    let mut buffer = [0; wire::POINT_HIT_HEADER + 4 * wire::POINT_HIT_LIMIT];
+    for rejected_count in 0..rejected.len() {
+        let request = wire::point_hit_candidate(root, point, lock != 0, &rejected[..rejected_count], &mut buffer);
+        let Some(reply) = window_query::<16>(thread, request) else { return 0; };
+        let [candidate, hit_test, x, y] = <[[u8; 4]; 4]>::try_from(reply.as_chunks::<4>().0).unwrap().map(u32::from_le_bytes);
+        if candidate == 0 { return 0; }
+        let coords = u32::from(x as u16) | (u32::from(y as u16) << 16);
+        if hit_test == 0 { return public_window(candidate); }
+        let accepted = evaluate_hit_test(thread, candidate, coords)
+            .is_some_and(|result| result as i32 != wire::HT_TRANSPARENT);
+        if accepted && (lock == 0 && is_window(thread, 0, candidate) != 0 || lock != 0 && lock_window(thread, candidate, 1) != 0) {
+            return public_window(candidate);
+        }
+        rejected[rejected_count] = candidate;
+    }
+    0
+}
+
+fn evaluate_hit_test(thread: &mut Thread<'_>, window: u32, coords: u32) -> Option<u32> {
+    if let Some(proc) = thread.window_proc(window) {
+        return Some(proc(thread, window, wire::WM_HITTEST, coords as usize, 0) as u32);
+    }
+    let (mut owner, mut tid) = (0, 0);
+    if query_window_process(thread, window, Some(&mut owner), Some(&mut tid)) == 0 { return None; }
+    if getpid() == Ok(owner) && dcpu32_user::pthread::thread_self() == tid {
+        let proc = query_window_proc(window)?;
+        return Some(proc(thread, window, wire::WM_HITTEST, coords as usize, 0) as u32);
+    }
+    let queue = queue_descriptor(thread);
+    let source = queue.map_or(0, |(queue, _)| queue);
+    let fd = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let request = wire::send_message(source, window, wire::WM_HITTEST as u16, coords, 0);
+    let result = write_record(fd, &request).and_then(|()| super::await_send(thread, queue, fd));
+    let _ = close(fd);
+    result.ok()
 }
 
 pub(super) extern "C" fn lock_window(thread: &Thread<'_>, hwnd: u32, acquire: u32) -> u32 {

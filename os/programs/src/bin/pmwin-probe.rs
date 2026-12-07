@@ -6893,6 +6893,52 @@ fn check_broadcast(
     Ok(())
 }
 
+static QUERY_HIT_COORDS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn query_transparent_hit(
+    _: &mut Thread<'_>, _: u32, message: u32, first: usize, _: usize,
+) -> usize {
+    if message != dcpu32_user::ninep::pm_queue::WM_HITTEST { return 0; }
+    QUERY_HIT_COORDS.store(first, Relaxed);
+    dcpu32_user::ninep::pm_queue::HT_TRANSPARENT as usize
+}
+
+#[inline(never)]
+fn check_transparent_point_query(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, root: u32,
+    foreground: u32, expected: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::ninep::pm_queue::CS_HITTEST;
+    let register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(3, b"WINREGISTERCLASS")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let hit: extern "C" fn(&mut Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(35, b"WINWINDOWFROMPOINT")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let class = c"ProbeTransparentPoint".as_ptr().cast();
+    if unsafe { register(thread, thread.anchor(), class, Some(query_transparent_hit), CS_HITTEST, 0) } != 1 {
+        return Err(line!());
+    }
+    let overlay = unsafe { create(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 739,
+        behind: HWND_TOP, owner: 0, height: 12, width: 12, y: 4, x: 5, style: 0x8000_0000,
+        text: core::ptr::null(), class, parent: root,
+    }) };
+    let point = Point::new(7, 7);
+    QUERY_HIT_COORDS.store(0, Relaxed);
+    if overlay == 0 || hit(thread, root, Some(&point), 0, 0) != overlay
+        || QUERY_HIT_COORDS.load(Relaxed) != 0
+        || hit(thread, root, Some(&point), 1, 1) != expected
+        || QUERY_HIT_COORDS.load(Relaxed) != 0x0003_0002 || count(thread, overlay) != 0
+        || count(thread, expected) != 1 || lock(thread, expected, 0) != expected
+        || destroy(thread, overlay) != 1 || hit(thread, root, Some(&point), 0, 0) != foreground
+    { return Err(line!()); }
+    Ok(())
+}
+
 fn check_window_queries(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     root: u32, child: u32, grandchild: u32,
@@ -6901,14 +6947,14 @@ fn check_window_queries(
         unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
     let is_child: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(22, b"WINISCHILD")?) };
-    let hit: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
+    let hit: extern "C" fn(&mut Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(35, b"WINWINDOWFROMPOINT")?) };
     let map: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32 =
         unsafe { core::mem::transmute(entry(36, b"WINMAPWINDOWPOINTS")?) };
     let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
     let mut messages = [];
-    let unbound = Thread::new(&mut messages);
+    let mut unbound = Thread::new(&mut messages);
 
     if is_window(&unbound, 0, root) != 1 || is_window(thread, 0, 0) != 0
         || is_child(thread, child, child) != 1 || is_child(&unbound, grandchild, root) != 1
@@ -6925,7 +6971,8 @@ fn check_window_queries(
         return Err(line!());
     }
     if hit(thread, root, Some(&Point::new(7, 7)), 0, 0) != child { return Err(line!()); }
-    if hit(&unbound, root, Some(&Point::new(7, 7)), 1, 0) != grandchild { return Err(line!()); }
+    check_transparent_point_query(entry, thread, root, child, grandchild)?;
+    if hit(&mut unbound, root, Some(&Point::new(7, 7)), 1, 0) != grandchild { return Err(line!()); }
     if hit(thread, root, Some(&Point::new(38, 55)), 1, 0) != root { return Err(line!()); }
     if hit(thread, root, Some(&Point::new(60, 55)), 1, 0) != 0 { return Err(line!()); }
     if hit(thread, root, Some(&Point::new(16, 7)), 1, 0) != root { return Err(line!()); }
@@ -7704,12 +7751,12 @@ fn check_window_lock(
     let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
     let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
     let is_window: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
-    let hit: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
+    let hit: extern "C" fn(&mut Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(35, b"WINWINDOWFROMPOINT")?) };
     let mut buffer = [];
-    let unbound = Thread::new(&mut buffer);
+    let mut unbound = Thread::new(&mut buffer);
     if count(thread, hwnd) != 0 || lock(&unbound, hwnd, 0) != 0
-        || hit(&unbound, parent, Some(&Point::new(7, 7)), 1, 1) != hwnd
+        || hit(&mut unbound, parent, Some(&Point::new(7, 7)), 1, 1) != hwnd
         || count(thread, hwnd) != 1 || lock(thread, hwnd, 1) != hwnd
         || count(&unbound, hwnd) != 2 || lock(&unbound, hwnd, 0) != hwnd
         || count(thread, hwnd) != 1

@@ -566,7 +566,7 @@ pub struct QueueApi {
     pub end_paint: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32,
     pub is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub is_child: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
-    pub window_from_point: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32,
+    pub window_from_point: extern "C" fn(&mut Thread<'_>, u32, Option<&Point>, u32, u32) -> u32,
     pub map_window_points: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32,
     pub lock_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_window_lock_count: extern "C" fn(&Thread<'_>, u32) -> u32,

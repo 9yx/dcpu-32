@@ -66,7 +66,7 @@ WinSetWindowPos と WinShowWindow は、ジオメトリ、順序、可視性を�
 
 WinSetMultWindowPos は、同じ親を持つウィンドウをグラフィックスサービスの一回の操作で更新する。大きな配列は 9P で分割転送する。ウィンドウプロシージャは、サービスが一括更新を適用する前に位置を調整でき、すべての更新が反映された後に通知を受け取る。
 
-WinIsWindow は HWND の有効性をチェックし、WinIsChild はウィンドウ自体を含むサブツリーへの所属をチェックします。WinMapWindowPoints はサーバツリーからオフセットを取得し、OS/2 4.99 の符号付き下位ワードに関する規則に従って座標を変換します。WinWindowFromPoint は可視性とウィンドウ順序を考慮し、直接の子の中またはすべての子孫の中を検索し、見つかった HWND をロックできます。これらのクエリは HMQ が作成される前でも機能します。CS_HITTEST の特別な処理はまだ未解決です。
+WinIsWindow は HWND の有効性をチェックし、WinIsChild はウィンドウ自体を含むサブツリーへの所属をチェックします。WinMapWindowPoints はサーバツリーからオフセットを取得し、OS/2 4.99 の符号付き下位ワードに関する規則に従って座標を変換します。WinWindowFromPoint は可視性とウィンドウ順序を考慮し、直接の子の中またはすべての子孫の中を検索し、見つかった HWND をロックできます。これらのクエリは HMQ が作成される前でも機能します。子孫ウィンドウを検索する場合、WinWindowFromPoint は CS_HITTEST クラスに WM_HITTEST を送ります。HT_TRANSPARENT が返ると背後のウィンドウを調べます。直接の子ウィンドウの検索では範囲を使います。
 
 WinLockWindow は HWND ごとにプロセス単位のロックカウントを維持する。WinQueryWindowLockCount は合計カウントを返す。同じプロセスの別スレッドがロックを解放でき、プロセス終了はそのロックを解放する。WinDestroyWindow は WM_DESTROY を送信し、その後 POSIX poll を介してグラフィックスサービスがサブツリーを削除できるまで待機する。待機中、そのサブツリーへの新規ロックは拒否される。
 

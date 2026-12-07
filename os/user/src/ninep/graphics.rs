@@ -1696,6 +1696,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
         if let Some(op) = bytes.get(4..8).map(|op| u32::from_le_bytes(op.try_into().unwrap())) {
+            if op == pm_queue::POINT_HIT_CANDIDATE {
+                return self.pm_point_hit_candidate(queue, bytes);
+            }
             if op == pm_queue::BEGIN_TRACK_RECT && bytes.len() >= pm_queue::TRACK_RECT_HEADER_BYTES
                 || op == pm_queue::UPDATE_TRACK_RECT && bytes.len() == pm_queue::TRACK_RECT_UPDATE_BYTES
                 || op == pm_queue::END_TRACK_RECT && bytes.len() == 8
@@ -4701,8 +4704,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 if bytes.len() != pm_queue::SEND_BYTES { return Err(EINVAL); }
                 let source = u32::from_le_bytes(*source);
                 let (caller, _) = self.calls.sender(slot)?;
-                if self.pm_queues.owner_for_window_request(source)? != caller { return Err(EPERM); }
                 let id = u32::from_le_bytes(*id);
+                if source == 0 {
+                    if id != pm_queue::WM_HITTEST || !self.windows.pm_hit_test(u32::from_le_bytes(*window)) {
+                        return Err(EPERM);
+                    }
+                } else if self.pm_queues.owner_for_window_request(source)? != caller {
+                    return Err(EPERM);
+                }
                 let address = u32::from_le_bytes(*window);
                 let (window, target) = match id & !u32::from(u16::MAX) {
                     0 => (address, self.windows.pm_queue(address).ok_or(ENOENT)?),
@@ -6818,6 +6827,38 @@ mod tests {
         };
         let (below_fd, _, below) = create(30, 15, pm_queue::CREATE_NAMED_WINDOW);
         let (above_fd, above_queue, above) = create(40, 20, pm_queue::CREATE_HIT_TEST_WINDOW);
+
+        let mut query = [0; pm_queue::POINT_HIT_HEADER + 4 * pm_queue::POINT_HIT_LIMIT];
+        let request = pm_queue::point_hit_candidate(1, [22, 3], true, &[], &mut query);
+        export.write(below_fd, 0, request).unwrap();
+        let mut point_reply = [0; 16];
+        assert_eq!(export.read(below_fd, 0, &mut point_reply), Ok(point_reply.len()));
+        let word = |offset: usize, reply: &[u8]| u32::from_le_bytes(reply[offset..offset+4].try_into().unwrap());
+        assert_eq!([0, 4, 8, 12].map(|offset| word(offset, &point_reply)), [above, 1, 2, 3]);
+        assert_eq!(export.windows.pm_lock_count(above), 0);
+
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        assert_eq!(export.write(call, 0, &pm_queue::send_message(0, above, 0x400, 0, 0)), Err(EPERM));
+        let send = pm_queue::send_message(0, above, pm_queue::WM_HITTEST as u16, 0x0003_0002, 0);
+        assert_eq!(export.write(call, 0, &send), Ok(send.len()));
+        export.write(above_fd, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        let mut query_sent = [0; pm_queue::SEND_BYTES];
+        export.read(above_fd, 0, &mut query_sent).unwrap();
+        let pending = SessionMessage::from_bytes(query_sent);
+        assert_eq!((pending.window, pending.id, pending.wparam), (above, pm_queue::WM_HITTEST, 0x0003_0002));
+        export.write(above_fd, 0, &pm_queue::sent_reply(pending.process, pm_queue::HT_TRANSPARENT as u32)).unwrap();
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES];
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(word(4, &result), pm_queue::HT_TRANSPARENT as u32);
+        export.close(call);
+
+        let request = pm_queue::point_hit_candidate(1, [22, 3], true, &[above], &mut query);
+        export.write(below_fd, 0, request).unwrap();
+        assert_eq!(export.read(below_fd, 0, &mut point_reply), Ok(point_reply.len()));
+        assert_eq!([0, 4, 8, 12].map(|offset| word(offset, &point_reply)), [below, 0, 0, 0]);
+        assert_eq!(export.windows.pm_lock_count(below), 1);
+        export.lock_pm_window(30, below, false).unwrap();
+
         let select = pm_queue::select(0x71, 0x71, pm_queue::GET);
         let y = HGC_HEIGHT as u16 - 4;
         export.enqueue_hardware_pointer(22, y, 1, 1).unwrap();

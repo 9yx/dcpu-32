@@ -66,7 +66,7 @@ WinSetWindowPos 和 WinShowWindow 将几何形状、顺序和可见性存储在�
 
 WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。
 
-WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包括窗口本身。WinMapWindowPoints 从服务器树获取偏移量，并根据 OS/2 4.99 的有符号低字规则转换坐标。WinWindowFromPoint 考虑可见性和窗口顺序，在直接子窗口或所有后代中搜索，并可锁定找到的 HWND。这些查询在创建 HMQ 之前即可工作。对 CS_HITTEST 的特殊处理仍有待完成。
+WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包括窗口本身。WinMapWindowPoints 从服务器树获取偏移量，并根据 OS/2 4.99 的有符号低字规则转换坐标。WinWindowFromPoint 考虑可见性和窗口顺序，在直接子窗口或所有后代中搜索，并可锁定找到的 HWND。这些查询在创建 HMQ 之前即可工作。搜索后代窗口时，WinWindowFromPoint 向 CS_HITTEST 类窗口发送 WM_HITTEST，返回 HT_TRANSPARENT 时继续搜索其下方。搜索直接子窗口时使用几何区域。
 
 WinLockWindow 为 HWND 维护每进程的锁计数。WinQueryWindowLockCount 返回总计数。同一进程的另一个线程可以释放锁，进程终止会释放其锁。WinDestroyWindow 发送 WM_DESTROY，然后通过 POSIX poll 等待，直到图形服务能够删除该子树。在等待期间，对该子树的新锁会被拒绝。
 

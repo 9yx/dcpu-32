@@ -154,6 +154,9 @@ pub const PHYS_INPUT_ENABLE: u32 = 2;
 pub const BEGIN_SHUTDOWN: u32 = 129;
 pub const CANCEL_SHUTDOWN: u32 = 130;
 pub const QUERY_HUNG_PROCESS: u32 = 132;
+pub const POINT_HIT_CANDIDATE: u32 = 133;
+pub const POINT_HIT_HEADER: usize = 20;
+pub const POINT_HIT_LIMIT: usize = crate::session_windows::MAX_WINDOWS + 1;
 pub const WM_SHUTDOWN_COMPLETE: u16 = 0x0054;
 const WM_QUIT: u16 = 0x002a;
 pub const CANCEL_TRACK_RECT_MESSAGE: u16 = 0x7ffe;
@@ -310,6 +313,19 @@ pub fn window_from_point(window: u32, point: [i32; 2], descendants: bool, lock: 
         *field = value.to_le_bytes();
     }
     out
+}
+
+/// The rejected HWNDs have already returned HT_TRANSPARENT to this query.
+pub fn point_hit_candidate<'a>(
+    window: u32, point: [i32; 2], lock: bool, rejected: &[u32],
+    out: &'a mut [u8; POINT_HIT_HEADER + 4 * POINT_HIT_LIMIT],
+) -> &'a [u8] {
+    out[..POINT_HIT_HEADER].copy_from_slice(&window_from_point(window, point, true, lock));
+    out[4..8].copy_from_slice(&POINT_HIT_CANDIDATE.to_le_bytes());
+    for (field, hwnd) in out[POINT_HIT_HEADER..].as_chunks_mut::<4>().0.iter_mut().zip(rejected) {
+        *field = hwnd.to_le_bytes();
+    }
+    &out[..POINT_HIT_HEADER + rejected.len() * 4]
 }
 
 pub fn post(queue: u32, id: u16, first: u32, second: u32) -> [u8; 16] {

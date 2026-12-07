@@ -461,7 +461,7 @@ pub extern "C" fn WINENDENUMWINDOWS(thread: &Thread<'_>, enumeration: u32) -> u3
 
 #[link_section = ".text.os2.35"]
 #[no_mangle]
-pub extern "C" fn WINWINDOWFROMPOINT(thread: &Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32) -> u32 {
+pub extern "C" fn WINWINDOWFROMPOINT(thread: &mut Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.window_from_point)(thread, hwnd, point, descendants, lock) }
 }
 
