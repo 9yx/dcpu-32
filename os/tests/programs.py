@@ -198,6 +198,37 @@ echo noclobber-ok
         expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_alias_continuations(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "echo")}
+    script = br"""set -e
+alias hello='echo expanded'
+alias caller='he\
+llo'
+caller
+alias say='echo first '
+alias message='second'
+alias nested='say me\
+ssage'
+nested
+alias separated='say \
+message'
+separated
+alias quoted="say 'message'"
+quoted
+self() { echo recursion-stopped; }
+alias self='se\
+lf'
+self
+unalias -a
+"""
+    disk(volume, programs, {"alias-continuations": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /alias-continuations\nexit 0\n"))
+    expected = (b"$ sh /alias-continuations\nexpanded\nfirst second\nfirst second\n"
+                b"first message\nrecursion-stopped\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -565,6 +596,7 @@ exit $?
             check_file_confirmations(shell_images, volume, temp / "confirmations.events", args.bins)
             check_redirection_order(shell_images, volume, temp / "redirections.events", args.bins)
             check_noclobber(shell_images, volume, temp / "noclobber.events", args.bins)
+            check_alias_continuations(shell_images, volume, temp / "alias-continuations.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

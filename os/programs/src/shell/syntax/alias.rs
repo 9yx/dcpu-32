@@ -1,6 +1,6 @@
 //! Alias definitions and source substitution before command expansion.
 use core::{cell::Cell, ops::Range};
-use super::{CommandList, Documents, Error, Vec};
+use super::{continued_prefix, joined_name, CommandList, Documents, Error, Vec};
 
 #[derive(Default)]
 pub(in crate::shell) struct Aliases {
@@ -104,8 +104,11 @@ fn copy(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|byte|
-        byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'%' | b',' | b'-' | b'@' | b'_'))
+    !name.is_empty() && name.iter().copied().all(alias_byte)
+}
+
+fn alias_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'%' | b',' | b'-' | b'@' | b'_')
 }
 
 struct Origin {
@@ -148,16 +151,20 @@ pub(super) struct Probe<'a> {
 impl Probe<'_> {
     pub(super) fn token(&self, source: &[u8], bytes: Range<usize>, command: bool) -> Result<(), Error> {
         if !command && !self.origins.iter().any(|origin| {
-            origin.trailing_blank && origin.bytes.end <= bytes.start
-                && source[origin.bytes.end..bytes.start].iter().all(|byte| matches!(byte, b' ' | b'\t'))
+            if !origin.trailing_blank || origin.bytes.end > bytes.start {
+                return false;
+            }
+            let gap = &source[origin.bytes.end..bytes.start];
+            continued_prefix(gap, |byte| matches!(byte, b' ' | b'\t')) == gap.len()
         }) {
             return Ok(());
         }
         let name = &source[bytes.clone()];
-        if !valid_name(name) {
+        if continued_prefix(name, alias_byte) != name.len() {
             return Ok(());
         }
-        let Ok(alias) = self.aliases.find(name) else { return Ok(()) };
+        let name = joined_name(name)?;
+        let Ok(alias) = self.aliases.find(&name) else { return Ok(()) };
         if self.origins.iter().any(|origin| origin.alias == alias && origin.bytes.contains(&bytes.start)) {
             return Ok(());
         }
