@@ -60,6 +60,7 @@ DCPU-32 は、アプリケーションプログラム用の単一プロセッサ
 | ゲストでテキストレコードを処理する | [awk ユーティリティ](os/programs/third-party/one-true-awk/README.md) |
 | ゲストでマクロを展開する | [m4 ユーティリティ](os/programs/third-party/openbsd-m4/README.md) |
 | ゲストで C パーサーを生成する | [yacc ユーティリティ](os/programs/third-party/openbsd-yacc/README.md) |
+| ゲストで C 字句解析器を生成する | [lex ユーティリティ](os/programs/third-party/openbsd-flex/README.md) |
 | どのマシン特性が証明されているかを見る | [Lean モデルと証明](verification/README.ja.md) |
 
 <a id="первый-запуск"></a>

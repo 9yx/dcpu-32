@@ -56,6 +56,7 @@ DCPU-32 — однопроцессорная 32-битная виртуальн�
 | Обработать текстовые записи в гостевой системе | [Утилита awk](os/programs/third-party/one-true-awk/README.md) |
 | Раскрыть макросы в гостевой системе | [Утилита m4](os/programs/third-party/openbsd-m4/README.md) |
 | Сгенерировать парсер C в гостевой системе | [Утилита yacc](os/programs/third-party/openbsd-yacc/README.md) |
+| Сгенерировать лексический анализатор C в гостевой системе | [Утилита lex](os/programs/third-party/openbsd-flex/README.md) |
 | Посмотреть, какие свойства машины доказаны | [Модель и доказательства Lean](verification/README.ru.md) |
 
 ## Первый запуск

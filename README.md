@@ -58,6 +58,7 @@ For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is av
 | Process text records in the guest | [awk utility](os/programs/third-party/one-true-awk/README.md) |
 | Expand macro files in the guest | [m4 utility](os/programs/third-party/openbsd-m4/README.md) |
 | Generate C parsers in the guest | [yacc utility](os/programs/third-party/openbsd-yacc/README.md) |
+| Generate C scanners in the guest | [lex utility](os/programs/third-party/openbsd-flex/README.md) |
 | See which machine properties are proven | [Lean model and proofs](verification/README.md) |
 
 <a id="первый-запуск"></a>

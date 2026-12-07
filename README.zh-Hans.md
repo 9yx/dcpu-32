@@ -60,6 +60,7 @@ DCPU-32 是一个单处理器 32 位虚拟机，用于应用程序和类 Unix �
 | 在客户机中处理文本记录 | [awk 工具](os/programs/third-party/one-true-awk/README.md) |
 | 在客户机中展开宏 | [m4 工具](os/programs/third-party/openbsd-m4/README.md) |
 | 在客户机中生成 C 解析器 | [yacc 工具](os/programs/third-party/openbsd-yacc/README.md) |
+| 在客户机中生成 C 词法分析器 | [lex 工具](os/programs/third-party/openbsd-flex/README.md) |
 | 查看哪些机器属性已被证明 | [Lean 模型和证明](verification/README.zh-Hans.md) |
 
 <a id="первый-запуск"></a>
