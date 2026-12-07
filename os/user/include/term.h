@@ -10,6 +10,7 @@ typedef struct dcpu32_curses_terminal TERMINAL;
 extern TERMINAL *cur_term;
 
 int setupterm(const char *term, int filedes, int *errret);
+int restartterm(const char *term, int filedes, int *errret);
 TERMINAL *set_curterm(TERMINAL *terminal);
 int del_curterm(TERMINAL *terminal);
 int tigetflag(const char *code);

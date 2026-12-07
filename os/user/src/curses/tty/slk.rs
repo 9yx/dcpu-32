@@ -120,14 +120,25 @@ pub(super) struct Labels {
 }
 
 impl Labels {
-    pub(super) fn hardware(terminal: &Terminal) -> Option<Self> {
+    fn hardware_width(terminal: &Terminal) -> Option<usize> {
         if terminal.numeric_capability(b"nlab")? < COUNT as i32
             || terminal.capability(b"pln").is_none_or(<[u8]>::is_empty)
         {
             return None;
         }
-        let width = terminal.numeric_capability(b"lw").unwrap_or(WIDTH as i32).clamp(1, WIDTH as i32) as usize;
+        Some(terminal.numeric_capability(b"lw").unwrap_or(WIDTH as i32).clamp(1, WIDTH as i32) as usize)
+    }
+
+    pub(super) fn hardware(terminal: &Terminal) -> Option<Self> {
+        let width = Self::hardware_width(terminal)?;
         Some(Self::new(Backend::Hardware { width, frame: None, dirty: false }))
+    }
+
+    pub(super) fn matches_terminal(&self, terminal: &Terminal) -> bool {
+        match self.backend {
+            Backend::Hardware { width, .. } => Self::hardware_width(terminal) == Some(width),
+            Backend::Line { .. } => true,
+        }
     }
 
     pub(super) unsafe fn line(window: *mut Window, format: Format) -> Self {

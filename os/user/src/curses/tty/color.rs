@@ -19,10 +19,10 @@ pub(super) fn clear_globals() {
 }
 
 pub(super) fn publish(screen: &Screen) {
-    if let Some((colors, pairs, _)) = screen.colors.as_ref().and_then(|_| capabilities(&screen.terminal)) {
+    if let Some(state) = &screen.colors {
         unsafe {
-            COLORS = colors;
-            COLOR_PAIRS = pairs;
+            COLORS = state.colors;
+            COLOR_PAIRS = state.count;
         }
     } else {
         clear_globals();
@@ -54,6 +54,7 @@ impl Pair {
 
 pub(super) struct ColorState {
     pairs: *mut Pair,
+    colors: i32,
     count: i32,
     legacy: bool,
     palette: Option<Palette>,
@@ -152,6 +153,20 @@ fn capabilities(terminal: &Terminal) -> Option<(i32, i32, bool)> {
 }
 
 impl ColorState {
+    pub(super) fn retarget(&mut self, terminal: &Terminal) -> Option<()> {
+        let (colors, count, legacy) = capabilities(terminal)?;
+        if colors < self.colors || count < self.count
+            || (self.palette.is_some() && !mutable_palette(terminal))
+        {
+            return None;
+        }
+        self.legacy = legacy;
+        if let Some(palette) = &mut self.palette {
+            palette.hls = terminal.boolean_capability(b"hls");
+        }
+        Some(())
+    }
+
     fn slot(&self, pair: c_short) -> Option<*mut Pair> {
         (pair >= 0 && i32::from(pair) < self.count)
             .then(|| unsafe { self.pairs.add(pair as usize) })
@@ -261,7 +276,7 @@ pub unsafe extern "C" fn start_color() -> c_int {
     if pairs.is_null() {
         return ERR;
     }
-    let state = ColorState { pairs, count, legacy, palette };
+    let state = ColorState { pairs, colors, count, legacy, palette };
     unsafe {
         pairs.write(Pair::DEFAULT);
         for index in 1..count as usize {

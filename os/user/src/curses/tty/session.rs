@@ -1,6 +1,6 @@
 //! Screen ownership, stream selection, and the process-wide Curses bindings.
 
-use core::{ffi::{c_char, CStr}, mem::size_of, ptr, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+use core::{ffi::{c_char, c_int, CStr}, mem::size_of, ptr, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 
 use crate::ffi::{fflush, fileno, File};
 
@@ -9,7 +9,7 @@ use super::{
     Grid, Input, Placement, Screen, Terminal, Termios, Window, COLS, ECHO, ECHONL, ICANON, LINES,
     OK, SCREEN, VMIN, VTIME,
 };
-use super::super::terminfo::cur_term;
+use super::super::terminfo::{cur_term, terminal_status};
 
 type LineInit = unsafe extern "C" fn(*mut Window, i32) -> i32;
 
@@ -73,6 +73,15 @@ unsafe fn select(next: *mut Screen) -> *mut Screen {
     previous
 }
 
+fn supports_screen(terminal: &Terminal) -> bool {
+    let has = |code: &[u8]| terminal.capability(code).is_some_and(|bytes| !bytes.is_empty());
+    if terminal.is_filtered() {
+        has(b"home")
+    } else {
+        has(b"clear") && terminal.validates_cursor(&mut [0; 256])
+    }
+}
+
 unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*mut Screen> {
     let (shell, input_tty) = match tcgetattr(input_fd) {
         Ok(attrs) => (attrs, true),
@@ -82,12 +91,8 @@ unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*
     let mut terminal = unsafe { Terminal::load(term, output_fd) }.ok()?;
     if FILTER.load(Relaxed) {
         terminal.filter();
-        if terminal.capability(b"home").is_none_or(<[u8]>::is_empty) {
-            return None;
-        }
-    } else if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
-        || !terminal.validates_cursor(&mut [0; 256])
-    {
+    }
+    if !supports_screen(&terminal) {
         return None;
     }
     let (rows, cols) = terminal.dimensions();
@@ -185,6 +190,67 @@ pub unsafe extern "C" fn newterm(term: *const c_char, output: *mut File, input: 
     }
     let term = (!term.is_null()).then(|| unsafe { CStr::from_ptr(term) });
     unsafe { create(term, input_fd, output_fd) }.unwrap_or(ptr::null_mut())
+}
+
+impl Screen {
+    fn restart(&mut self, mut terminal: Terminal) -> Result<(), c_int> {
+        terminal.retain_state(&self.terminal);
+        if !supports_screen(&terminal)
+            || self.labels.as_ref().is_some_and(|labels| !labels.matches_terminal(&terminal))
+        {
+            return Err(0);
+        }
+
+        let current = self.input_mode().map_err(|_| -1)?;
+        if self.colors.as_mut().is_some_and(|colors| colors.retarget(&terminal).is_none()) {
+            return Err(0);
+        }
+        let old_terminal = core::mem::replace(&mut self.terminal, terminal);
+        let (old_program, old_shell, old_applied, active) = (self.program, self.shell, self.applied, self.active);
+        self.program.c_cflag = current.c_cflag;
+        self.shell.c_cflag = current.c_cflag;
+        self.active = false;
+        let restored = if active { self.resume() } else { self.install_mode(self.program) };
+        if restored.is_err() {
+            self.terminal = old_terminal;
+            if let Some(colors) = &mut self.colors {
+                let _ = colors.retarget(&self.terminal);
+            }
+            let _ = self.install_mode(current);
+            self.program = old_program;
+            self.shell = old_shell;
+            self.applied = old_applied;
+            self.active = active;
+            return Err(-1);
+        }
+        if let Some(saved) = &mut self.saved {
+            saved.c_cflag = current.c_cflag;
+        }
+        self.key_map = self.terminal.key_map();
+        self.line_chars = border::LineChars::new(&self.terminal);
+        self.painted = None;
+        self.application_keys = None;
+        self.clear = true;
+        Ok(())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn restartterm(term: *const c_char, filedes: c_int, errret: *mut c_int) -> c_int {
+    let term = (!term.is_null()).then(|| unsafe { CStr::from_ptr(term) });
+    let result = unsafe { Terminal::load(term, filedes) }.and_then(|mut terminal| {
+        if let Some(screen) = unsafe { screen() } {
+            screen.restart(terminal)?;
+            unsafe { cur_term = ptr::addr_of_mut!(screen.terminal) };
+        } else {
+            let previous = unsafe { cur_term.as_mut() }.ok_or(-1)?;
+            terminal.retain_state(previous);
+            terminal.restore_restarted_mode().map_err(|_| -1)?;
+            *previous = terminal;
+        }
+        Ok(())
+    });
+    unsafe { terminal_status(result, errret, b"restartterm: terminal could not be restored\n") }
 }
 
 #[no_mangle]

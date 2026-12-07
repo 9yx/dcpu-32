@@ -2358,6 +2358,50 @@ static void check_terminfo_modes(void) {
     check(del_curterm(cur_term) == OK && close(ends[0]) == 0 && close(ends[1]) == 0);
 }
 
+static void check_restartterm(void) {
+    int input, output, status;
+    FILE *a = open_terminal(&input, 8, 24);
+    FILE *b = open_terminal(&output, 9, 35);
+    int fd_a = fileno(a), fd_b = fileno(b);
+    struct termios mode;
+    check(tcgetattr(fd_b, &mode) == 0 && cfsetospeed(&mode, B19200) == 0);
+    check(tcsetattr(fd_b, TCSANOW, &mode) == 0);
+    check(setupterm("vt510-test", fd_a, &status) == OK && status == 1);
+    TERMINAL *terminal = cur_term;
+    check(restartterm("v-invalid", fd_b, &status) == ERR && status == 0 && cur_term == terminal);
+    check(restartterm("vt510", fd_b, &status) == OK && status == 1 && cur_term == terminal);
+    check(strcmp(termname(), "vt510") == 0 && baudrate() == 19200);
+    check(tigetnum("lines") == 8 && tigetnum("cols") == 24);
+    check(del_curterm(terminal) == OK);
+
+    SCREEN *active = newterm("vt510-test", a, a);
+    WINDOW *window = newwin(2, 15, 2, 1);
+    check(active != NULL && window != NULL && raw() == OK && noecho() == OK);
+    check(keypad(window, true) == OK && waddstr(window, "Restarted") == OK);
+    check(wrefresh(window) == OK);
+    check_terminal_output(input, "Restarted");
+    terminal = cur_term;
+    check(restartterm("term-wide", fd_b, &status) == ERR && status == 0 && cur_term == terminal);
+    check(strcmp(termname(), "vt510-test") == 0 && has_il());
+    check(restartterm("vt510", fd_b, &status) == OK && status == 1 && cur_term == terminal);
+    check(strcmp(termname(), "vt510") == 0 && baudrate() == 19200 && !has_il());
+    check(LINES == 8 && COLS == 24 && getmaxy(window) == 2 && getmaxx(window) == 15);
+    check(tcgetattr(fd_a, &mode) == 0 && !(mode.c_lflag & (ICANON | ISIG)));
+    check(wrefresh(window) == OK);
+    check_terminal_output(output, "Restarted");
+    check(write(input, "\033OA", 3) == 3 && wgetch(window) == KEY_UP);
+
+    check(restartterm("vt510-test", fd_b, &status) == OK && start_color() == OK);
+    check(init_pair(1, COLOR_GREEN, COLOR_BLACK) == OK && init_color(COLOR_GREEN, 100, 800, 200) == OK);
+    check(restartterm("vt510", fd_b, &status) == ERR && status == 0);
+    check(restartterm("v-region", fd_b, &status) == OK && status == 1);
+    short red, green, blue;
+    check(color_content(COLOR_GREEN, &red, &green, &blue) == OK && red == 100 && green == 800 && blue == 200);
+    check(delwin(window) == OK && endwin() == OK);
+    delscreen(active);
+    check(cur_term == NULL && fclose(a) == 0 && close(input) == 0 && fclose(b) == 0 && close(output) == 0);
+}
+
 void _start(void) {
     check_multiple_screens();
     check_soft_labels();
@@ -2369,6 +2413,7 @@ void _start(void) {
     check(curs_set(1) == ERR);
     check_terminfo();
     check_terminfo_modes();
+    check_restartterm();
     check_video_attributes();
     check_screen_size();
     check_filter();

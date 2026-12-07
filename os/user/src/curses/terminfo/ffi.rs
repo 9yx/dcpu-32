@@ -103,6 +103,27 @@ impl Terminal {
             .is_some_and(|attrs| crate::tcsetattr(self.output_fd, TCSANOW, &attrs).is_ok())
     }
 
+    pub(crate) fn retain_state(&mut self, previous: &Self) {
+        self.dimensions = previous.dimensions;
+        self.filtered = previous.filtered;
+        self.parameters = previous.parameters;
+        self.modes = previous.modes;
+        self.next_loaded = previous.next_loaded;
+    }
+
+    pub(crate) fn restore_restarted_mode(&mut self) -> Result<(), u32> {
+        if let (Ok(current), Some(program)) =
+            (crate::tcgetattr(self.output_fd), self.modes[SavedMode::Program as usize])
+        {
+            let program = Termios { c_cflag: current.c_cflag, ..program };
+            crate::tcsetattr(self.output_fd, TCSANOW, &program)?;
+            for mode in self.modes.iter_mut().flatten() {
+                mode.c_cflag = current.c_cflag;
+            }
+        }
+        Ok(())
+    }
+
     fn flag(&self, code: &[u8], index: usize) -> bool {
         match &self.description {
             Description::File(file) => file.layout.flag(file.bytes(), index),
@@ -467,10 +488,14 @@ pub unsafe extern "C" fn setupterm(term: *const c_char, filedes: c_int, errret: 
         }
         Ok(())
     });
+    unsafe { terminal_status(result, errret, b"setupterm: terminal description unavailable\n") }
+}
+
+pub(crate) unsafe fn terminal_status(result: Result<(), c_int>, errret: *mut c_int, diagnostic: &[u8]) -> c_int {
     if let Some(errret) = unsafe { errret.as_mut() } {
         *errret = result.err().unwrap_or(1);
     } else if result.is_err() {
-        let _ = crate::write(2, b"setupterm: terminal description unavailable\n");
+        let _ = crate::write(2, diagnostic);
         crate::exit(1);
     }
     if result.is_ok() { 0 } else { -1 }
