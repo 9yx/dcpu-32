@@ -7,6 +7,10 @@ impl Shell<'_> {
         let Some(source) = concatenate(args) else {
             return self.eval_limit(!fatal);
         };
+        self.eval_source(&source, interactive, fatal)
+    }
+
+    pub(super) fn eval_source(&mut self, source: &[u8], interactive: bool, fatal: bool) -> Flow {
         if source.iter().all(|&byte| byte == b' ') {
             self.status = 0;
             return Flow::Continue;
@@ -35,7 +39,7 @@ impl Shell<'_> {
         }
     }
 
-    fn eval_limit(&mut self, interactive: bool) -> Flow {
+    pub(super) fn eval_limit(&mut self, interactive: bool) -> Flow {
         if self.parse_error(Error::Limit, interactive) { Flow::Exit } else { Flow::Continue }
     }
 }

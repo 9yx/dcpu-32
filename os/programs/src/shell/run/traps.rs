@@ -8,25 +8,10 @@ use dcpu32_user::signal::{
     sigaction, signal_bit, signal_name, signal_number, SigAction, SigSet,
     SA_RESTART, SIGCHLD, SIGINT, SIGKILL, SIGQUIT, SIGRTMAX, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
 };
-use super::{interrupt_prompt, Flow, Shell, MAX_LINE};
-
-struct Trap {
-    length: Option<usize>,
-    source: [u8; MAX_LINE],
-}
-
-impl Trap {
-    const fn new() -> Self {
-        Self { length: None, source: [0; MAX_LINE] }
-    }
-
-    fn action(&self) -> Option<&[u8]> {
-        self.length.map(|length| &self.source[..length])
-    }
-}
+use super::{interrupt_prompt, Flow, Shell, Vec};
 
 struct Traps {
-    actions: [Trap; SIGRTMAX as usize + 1],
+    actions: [Option<Vec<u8>>; SIGRTMAX as usize + 1],
     entry_ignored: SigSet,
     inherited: bool,
     interactive: bool,
@@ -36,8 +21,8 @@ impl Traps {
     fn clear_inherited(&mut self) {
         if self.inherited {
             for trap in &mut self.actions {
-                if trap.length != Some(0) {
-                    trap.length = None;
+                if trap.as_deref() != Some(b"") {
+                    *trap = None;
                 }
             }
             self.inherited = false;
@@ -50,7 +35,7 @@ struct Storage(RefCell<Traps>);
 unsafe impl Sync for Storage {}
 
 static TABLE: Storage = Storage(RefCell::new(Traps {
-    actions: [const { Trap::new() }; SIGRTMAX as usize + 1],
+    actions: [const { None }; SIGRTMAX as usize + 1],
     entry_ignored: 0,
     inherited: false,
     interactive: false,
@@ -67,7 +52,7 @@ pub(super) fn initialize(interactive: bool, prompt: bool) -> Result<(), u32> {
                 traps.entry_ignored |= signal_bit(signal).unwrap();
             }
             if !interactive || signal != SIGINT {
-                traps.actions[signal as usize].length = Some(0);
+                traps.actions[signal as usize] = Some(Vec::new());
             }
         }
     }
@@ -105,7 +90,7 @@ pub(in crate::shell) fn caught_mask() -> SigSet {
         return 0;
     }
     let mask = (1..=SIGRTMAX).fold(0, |mask, signal| {
-        if traps.actions[signal as usize].length.is_some_and(|length| length != 0) {
+        if traps.actions[signal as usize].as_ref().is_some_and(|action| !action.is_empty()) {
             mask | signal_bit(signal).unwrap()
         } else {
             mask
@@ -124,7 +109,7 @@ pub(in crate::shell) fn pending(mask: SigSet) -> Option<i32> {
 }
 
 pub(super) fn ignored(signal: i32) -> bool {
-    TABLE.0.borrow().actions[signal as usize].length == Some(0)
+    TABLE.0.borrow().actions[signal as usize].as_deref() == Some(b"")
 }
 
 pub(super) fn interactive_ignores() -> &'static [i32] {
@@ -135,8 +120,8 @@ pub(super) fn enter_child() -> Result<(), u32> {
     let mut traps = TABLE.0.borrow_mut();
     traps.clear_inherited();
     for signal in 1..=SIGRTMAX {
-        let action = traps.actions[signal as usize].length;
-        if action.is_some_and(|length| length != 0)
+        let action = traps.actions[signal as usize].as_deref();
+        if action.is_some_and(|source| !source.is_empty())
             || (action.is_none() && traps.interactive && INTERACTIVE_IGNORES.contains(&signal))
         {
             sigaction(signal, Some(SigAction::DEFAULT))?;
@@ -204,8 +189,8 @@ impl Shell<'_> {
                 if matches!(signal as i32, SIGKILL | SIGSTOP) {
                     continue;
                 }
-                if print || trap.length.is_some() {
-                    let status = report(print_trap(signal as i32, trap.action()));
+                if print || trap.is_some() {
+                    let status = report(print_trap(signal as i32, trap.as_deref()));
                     if status != 0 { return status; }
                 }
             }
@@ -215,7 +200,7 @@ impl Shell<'_> {
         if print {
             for name in core::iter::once(first).chain(args) {
                 let Some(signal) = condition(name) else { return invalid(name) };
-                let status = report(print_trap(signal, traps.actions[signal as usize].action()));
+                let status = report(print_trap(signal, traps.actions[signal as usize].as_deref()));
                 if status != 0 { return status; }
             }
             return 0;
@@ -228,10 +213,6 @@ impl Shell<'_> {
             diagnostic(b"trap", b"", b"expected a condition");
             return 2;
         };
-        if action.is_some_and(|source| source.len() > MAX_LINE) {
-            diagnostic(b"trap", b"", b"action exceeds shell limits");
-            return 2;
-        }
         let mut selected = [false; SIGRTMAX as usize + 1];
         for name in core::iter::once(start).chain(args) {
             let Some(signal) = condition(name) else { return invalid(name) };
@@ -240,15 +221,29 @@ impl Shell<'_> {
             }
             selected[signal as usize] = true;
         }
+        let mut prepared = [const { None }; SIGRTMAX as usize + 1];
+        for (signal, enabled) in selected.iter_mut().enumerate() {
+            if matches!(signal as i32, SIGKILL | SIGSTOP)
+                || signal_bit(signal as i32).is_some_and(|bit| traps.entry_ignored & bit != 0)
+            {
+                *enabled = false;
+            }
+            if *enabled {
+                if let Some(action) = action {
+                    let Some(source) = copy_source(action) else {
+                        diagnostic(b"trap", b"", b"cannot allocate action");
+                        return 2;
+                    };
+                    prepared[signal] = Some(source);
+                }
+            }
+        }
         traps.clear_inherited();
         for (signal, enabled) in selected.into_iter().enumerate() {
-            if !enabled || matches!(signal as i32, SIGKILL | SIGSTOP) {
+            if !enabled {
                 continue;
             }
-            if let Some(bit) = signal_bit(signal as i32) {
-                if traps.entry_ignored & bit != 0 {
-                    continue;
-                }
+            if signal != 0 {
                 let disposition = match action {
                     None if traps.interactive && INTERACTIVE_IGNORES.contains(&(signal as i32)) => SigAction::IGNORE,
                     None if traps.interactive && signal as i32 == SIGINT && !self.signal_prompt => {
@@ -263,11 +258,7 @@ impl Shell<'_> {
                     return 1;
                 }
             }
-            let trap = &mut traps.actions[signal];
-            trap.length = action.map(<[u8]>::len);
-            if let Some(action) = action {
-                trap.source[..action.len()].copy_from_slice(action);
-            }
+            traps.actions[signal] = prepared[signal].take();
         }
         0
     }
@@ -308,23 +299,24 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn run_trap(&mut self, signal: usize, interactive: bool) -> Flow {
-        let mut source = [0; MAX_LINE];
-        let length = {
+        let source = {
             let traps = TABLE.0.borrow();
             if traps.inherited {
                 return Flow::Continue;
             }
-            let Some(action) = traps.actions[signal].action().filter(|action| !action.is_empty()) else {
+            let Some(action) = traps.actions[signal].as_deref().filter(|action| !action.is_empty()) else {
                 return Flow::Continue;
             };
-            source[..action.len()].copy_from_slice(action);
-            action.len()
+            copy_source(action)
+        };
+        let Some(source) = source else {
+            return self.eval_limit(interactive);
         };
         let status = self.status;
         let status_tested = self.status_tested;
         let running = core::mem::replace(&mut self.running_trap, true);
         let child_trap = RUNNING_CHILD_TRAP.swap(signal as i32 == SIGCHLD, Ordering::Relaxed);
-        let flow = self.eval(core::iter::once(&source[..length]), interactive, !interactive);
+        let flow = self.eval_source(&source, interactive, !interactive);
         RUNNING_CHILD_TRAP.store(child_trap, Ordering::Relaxed);
         self.running_trap = running;
         if flow != Flow::Exit {
@@ -333,4 +325,11 @@ impl Shell<'_> {
         }
         flow
     }
+}
+
+fn copy_source(action: &[u8]) -> Option<Vec<u8>> {
+    let mut source = Vec::new();
+    source.try_reserve_exact(action.len()).ok()?;
+    source.extend_from_slice(action);
+    Some(source)
 }

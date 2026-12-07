@@ -22,6 +22,14 @@ trap - USR2
 eval "$saved"
 kill -USR2 "$$"
 echo signal-status:$?
+LONG_ACTION=': """ + b"x" * 2048 + br"""; trap "echo long-replaced" USR2; echo long-action'
+trap "$LONG_ACTION" USR2 EXIT
+saved=$(trap -p USR2)
+trap - USR2 EXIT
+eval "$saved"
+kill -USR2 "$$"
+kill -USR2 "$$"
+trap - USR2
 trap 'echo inherited-exit' EXIT
 echo "substitute:$(echo output)"
 echo "owned:$(trap 'echo own-exit' EXIT; echo body)"
@@ -59,7 +67,7 @@ echo done
 expected = [
     b"trap is a special shell builtin", b"exit:29:last", b"exit-status:29",
     b"exit-override:11", b"eof:1", b"eof-status:1",
-    b"saved:a'b", b"signal-status:0", b"substitute:output",
+    b"saved:a'b", b"signal-status:0", b"long-action", b"long-replaced", b"substitute:output",
     b"owned:body", b"own-exit", b"inherited-ignore", b"default-status:143",
     b"on-wait:138", b"wait-status:138", b"waited-again:0",
     b"foreground", b"on-foreground:23", b"foreground-status:23", b"child-notice", b"child-wait:146", b"done",
