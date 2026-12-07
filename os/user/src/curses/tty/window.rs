@@ -20,6 +20,7 @@ impl Window {
         };
         let child = Self::with_cells(grid, placement, unsafe { window.cells.add(offset) }, window.owner, parent, origin);
         if let Some(child_window) = unsafe { child.as_mut() } {
+            child_window.physical = window.physical;
             child_window.next_sibling = window.first_child;
             window.first_child = child;
         }
@@ -125,8 +126,9 @@ pub unsafe extern "C" fn mvwin(window: *mut Window, row: c_int, col: c_int) -> c
         return ERR;
     };
     let screen = unsafe { &*window.owner };
+    let bounds = if window.physical { screen.grid } else { screen.area };
     if !matches!(window.placement, Placement::Window(..))
-        || screen.grid.subgrid(window.grid.rows as c_int, window.grid.cols as c_int, row, col).is_none()
+        || bounds.subgrid(window.grid.rows as c_int, window.grid.cols as c_int, row, col).is_none()
     {
         return ERR;
     }
@@ -154,6 +156,7 @@ pub unsafe extern "C" fn dupwin(window: *mut Window) -> *mut Window {
         }
     }
     target.attributes = source.attributes;
+    target.physical = source.physical;
     target.timeout = source.timeout;
     target.keypad = source.keypad;
     target.no_escape_timeout = source.no_escape_timeout;

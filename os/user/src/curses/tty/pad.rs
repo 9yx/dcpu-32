@@ -33,10 +33,10 @@ impl Screen {
         let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.storage_len()) };
         for offset in 0..view.rows {
             let source = pad.grid.offset(view.source.0 + offset, view.source.1);
-            let target = (view.target.0 + offset) * self.grid.cols + view.target.1;
+            let target = (self.top + view.target.0 + offset) * self.grid.cols + view.target.1;
             pending[target..target + view.cols].copy_from_slice(&cells[source..source + view.cols]);
         }
-        self.cursor = if pad.leave_cursor { None } else { view.map_cursor(pad.grid) };
+        self.cursor = if pad.leave_cursor { None } else { view.map_cursor(pad.grid).map(|(row, col)| (self.top + row, col)) };
         self.clear |= core::mem::take(&mut pad.clear_on_refresh);
         pad.placement = Placement::Pad(Some(view));
         pad.dirty_lines_mut()[view.source.0..view.source.0 + view.rows].fill(false);
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn pnoutrefresh(
     if pad.owner != unsafe { SCREEN } || !matches!(pad.placement, Placement::Pad(_)) {
         return ERR;
     }
-    let Some(view) = Viewport::new(pad.grid, screen.grid, [pad_row, pad_col, top, left, bottom, right]) else {
+    let Some(view) = Viewport::new(pad.grid, screen.area, [pad_row, pad_col, top, left, bottom, right]) else {
         return ERR;
     };
     screen.stage_pad(pad, view);

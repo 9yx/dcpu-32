@@ -14,7 +14,8 @@ pub(super) const NO_ESCAPE_TIMEOUT: u32 = 1 << 4;
 pub(super) const CLEAR: u32 = 1 << 5;
 pub(super) const LEAVE_CURSOR: u32 = 1 << 6;
 pub(super) const SYNC: u32 = 1 << 7;
-const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC;
+pub(super) const PHYSICAL: u32 = 1 << 8;
+const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL;
 
 pub(super) struct Snapshot {
     pub grid: Grid,
@@ -46,7 +47,7 @@ impl Snapshot {
         bytes
     }
 
-    pub fn decode(bytes: &[u8; HEADER_SIZE], screen: Grid, rendition_mask: u32) -> Option<Self> {
+    pub fn decode(bytes: &[u8; HEADER_SIZE], screen: Grid, area: Grid, rendition_mask: u32) -> Option<Self> {
         let values = bytes.strip_prefix(MAGIC)?;
         let mut words = [0; 16];
         for (word, source) in words.iter_mut().zip(values.chunks_exact(4)) {
@@ -59,6 +60,7 @@ impl Snapshot {
             || background & !(rendition_mask | 0xff) != 0 || !matches!(background as u8, b' '..=b'~')
             || attributes & !rendition_mask != 0
             || flags & !(PAD | VIEW | SCROLL | OPTIONS) != 0
+            || flags & (PAD | PHYSICAL) == (PAD | PHYSICAL)
         {
             return None;
         }
@@ -70,9 +72,10 @@ impl Snapshot {
         }
         grid.background = background;
         grid.scroll_enabled = flags & SCROLL != 0;
+        let bounds = if flags & PHYSICAL != 0 { screen } else { area };
         let placement = match flags & (PAD | VIEW) {
             0 if [py, px, view_rows, view_cols] == [0; 4] => {
-                screen.subgrid(rows as i32, cols as i32, i32::try_from(y).ok()?, i32::try_from(x).ok()?)?;
+                bounds.subgrid(rows as i32, cols as i32, i32::try_from(y).ok()?, i32::try_from(x).ok()?)?;
                 Placement::Window(y as usize, x as usize)
             }
             PAD if [y, x, py, px, view_rows, view_cols] == [0; 6] => Placement::Pad(None),
@@ -82,7 +85,7 @@ impl Snapshot {
                     x.checked_add(view_cols.checked_sub(1)?)?,
                 ];
                 let [py, px, top, left, bottom, right] = viewport.map(|value| i32::try_from(value).ok());
-                Placement::Pad(Some(Viewport::new(grid, screen, [py?, px?, top?, left?, bottom?, right?])?))
+                Placement::Pad(Some(Viewport::new(grid, bounds, [py?, px?, top?, left?, bottom?, right?])?))
             }
             _ => return None,
         };
@@ -102,18 +105,21 @@ mod tests {
         grid.scroll_enabled = true;
         let record = Snapshot { grid, placement: Placement::Window(2, 4), attributes: 0, timeout: -1, options: KEYPAD };
         let bytes = record.encode();
-        let loaded = Snapshot::decode(&bytes, screen, 0).unwrap();
+        let loaded = Snapshot::decode(&bytes, screen, screen, 0).unwrap();
         assert_eq!(loaded.placement.origin(), (2, 4));
         assert_eq!((loaded.grid.row, loaded.grid.col), (4, 5));
         assert_eq!((loaded.grid.scroll_top(), loaded.grid.scroll_bottom()), (1, 3));
         assert!(loaded.grid.scroll_enabled);
         assert_eq!((loaded.timeout, loaded.options), (-1, KEYPAD));
-        assert!(Snapshot::decode(&bytes, Grid::new(6, 80).unwrap(), 0).is_none());
+        let area = Grid::new(6, 80).unwrap();
+        assert!(Snapshot::decode(&bytes, screen, area, 0).is_none());
+        let physical = Snapshot { options: PHYSICAL, ..record }.encode();
+        assert!(Snapshot::decode(&physical, screen, area, 0).is_some());
         let mut invalid = bytes;
         invalid[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(Snapshot::decode(&invalid, screen, 0).is_none());
+        assert!(Snapshot::decode(&invalid, screen, screen, 0).is_none());
         invalid = bytes;
         invalid[0] = 0;
-        assert!(Snapshot::decode(&invalid, screen, 0).is_none());
+        assert!(Snapshot::decode(&invalid, screen, screen, 0).is_none());
     }
 }

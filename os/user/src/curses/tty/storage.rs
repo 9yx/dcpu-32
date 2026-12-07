@@ -6,7 +6,7 @@ use crate::client::TerminalOutputState;
 use crate::ffi::{fclose, flockfile, fopen, fread, funlockfile, fwrite, File};
 
 use super::{allocate_cells, cells_mut, display_cell, free, screen, status, Grid, Placement, Screen, Window, ERR, OK, RENDITION_MASK, SCREEN};
-use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, KEYPAD, LEAVE_CURSOR, NO_ESCAPE_TIMEOUT, SYNC};
+use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, KEYPAD, LEAVE_CURSOR, NO_ESCAPE_TIMEOUT, PHYSICAL, SYNC};
 
 const CELL_MASK: u32 = RENDITION_MASK | 0xff;
 const BLOCK_CELLS: usize = 64;
@@ -32,7 +32,7 @@ unsafe fn write_window(window: &Window, stream: *mut File) -> bool {
     let options = [
         (window.keypad, KEYPAD), (window.no_escape_timeout, NO_ESCAPE_TIMEOUT),
         (window.clear_on_refresh, CLEAR), (window.leave_cursor, LEAVE_CURSOR),
-        (window.sync_on_change, SYNC),
+        (window.sync_on_change, SYNC), (window.physical, PHYSICAL),
     ].into_iter().filter(|(enabled, _)| *enabled).fold(0, |flags, (_, bit)| flags | bit);
     let snapshot = Snapshot {
         grid: window.grid, placement: window.placement, attributes: window.attributes, timeout: window.timeout, options,
@@ -79,16 +79,16 @@ unsafe fn read_cells(cells: &mut [u32], stream: *mut File) -> bool {
     true
 }
 
-unsafe fn read_header(screen: Grid, stream: *mut File) -> Option<Snapshot> {
+unsafe fn read_header(screen: Grid, area: Grid, stream: *mut File) -> Option<Snapshot> {
     let mut header = [0; HEADER_SIZE];
     if !unsafe { read(stream, &mut header) } {
         return None;
     }
-    Snapshot::decode(&header, screen, RENDITION_MASK)
+    Snapshot::decode(&header, screen, area, RENDITION_MASK)
 }
 
-unsafe fn read_window(screen: Grid, stream: *mut File, owner: *mut Screen) -> Option<*mut Window> {
-    let snapshot = unsafe { read_header(screen, stream) }?;
+unsafe fn read_window(screen: Grid, area: Grid, stream: *mut File, owner: *mut Screen) -> Option<*mut Window> {
+    let snapshot = unsafe { read_header(screen, area, stream) }?;
     let result = Window::allocate(snapshot.grid, snapshot.placement, owner);
     let window = unsafe { result.as_mut() }?;
     if !unsafe { read_cells(cells_mut(window.cells, window.grid), stream) } {
@@ -102,6 +102,7 @@ unsafe fn read_window(screen: Grid, stream: *mut File, owner: *mut Screen) -> Op
     window.clear_on_refresh = snapshot.options & CLEAR != 0;
     window.leave_cursor = snapshot.options & LEAVE_CURSOR != 0;
     window.sync_on_change = snapshot.options & SYNC != 0;
+    window.physical = snapshot.options & PHYSICAL != 0;
     Some(result)
 }
 
@@ -124,7 +125,7 @@ pub unsafe extern "C" fn getwin(stream: *mut File) -> *mut Window {
         return ptr::null_mut();
     }
     unsafe { flockfile(stream) };
-    let result = unsafe { read_window(screen.grid, stream, SCREEN) };
+    let result = unsafe { read_window(screen.grid, screen.area, stream, SCREEN) };
     unsafe { funlockfile(stream) };
     result.unwrap_or(ptr::null_mut())
 }
@@ -168,7 +169,7 @@ unsafe fn restore(filename: *const c_char, virtual_screen: bool, physical_screen
         return ERR;
     }
 
-    let header = unsafe { read_header(screen.grid, stream) }.filter(|snapshot| {
+    let header = unsafe { read_header(screen.grid, screen.grid, stream) }.filter(|snapshot| {
         matches!(snapshot.placement, Placement::Window(0, 0))
             && (snapshot.grid.rows, snapshot.grid.cols) == (screen.grid.rows, screen.grid.cols)
     });

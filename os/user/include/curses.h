@@ -128,6 +128,7 @@ WINDOW *initscr(void);
 SCREEN *newterm(const char *type, FILE *outfile, FILE *infile);
 SCREEN *set_term(SCREEN *screen);
 void delscreen(SCREEN *screen);
+int ripoffline(int line, int (*init)(WINDOW *, int));
 int endwin(void);
 bool isendwin(void);
 WINDOW *newwin(int rows, int cols, int row, int col);

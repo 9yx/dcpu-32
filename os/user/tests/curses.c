@@ -41,24 +41,74 @@ static void check_terminal_output(int master, const char *expected) {
     check(strstr(output, expected) != NULL);
 }
 
+static WINDOW *reserved_lines[5];
+static int reserved_count;
+
+static int tiny_reservations;
+
+static int initialize_tiny_line(WINDOW *window, int columns) {
+    check(tiny_reservations < 2 && columns == 25);
+    check(tiny_reservations == 0 ? window != NULL && getmaxy(window) == 1 : window == NULL);
+    tiny_reservations++;
+    return OK;
+}
+
+static int initialize_reserved_line(WINDOW *window, int columns) {
+    const int rows[] = {0, 8, 1, 7, 2};
+    check(reserved_count < 5 && window != NULL && columns == 35);
+    check(getmaxy(window) == 1 && getmaxx(window) == columns);
+    check(getbegy(window) == rows[reserved_count]);
+    check(waddch(window, 'A' + reserved_count) == OK && wnoutrefresh(window) == OK);
+    reserved_lines[reserved_count++] = window;
+    return OK;
+}
+
 static void check_multiple_screens(void) {
     int master_a, master_b;
     FILE *a = open_terminal(&master_a, 9, 35);
     FILE *b = open_terminal(&master_b, 6, 25);
-    check(newterm("v-invalid", a, a) == NULL && stdscr == NULL);
+    check(ripoffline(0, initialize_reserved_line) == OK);
+    for (int i = 0; i < 6; i++)
+        check(ripoffline(i % 2 ? -7 : 7, initialize_reserved_line) == OK);
+    check(newterm("v-invalid", a, a) == NULL && stdscr == NULL && reserved_count == 0);
     SCREEN *first = newterm("vt510-test", a, a);
-    check(first != NULL && LINES == 9 && COLS == 35 && cur_term != NULL);
+    check(first != NULL && LINES == 4 && COLS == 35 && cur_term != NULL && reserved_count == 5);
+    check(getbegy(stdscr) == 0 && getmaxy(stdscr) == 4 && getmaxy(curscr) == 9);
+    check(newwin(1, 1, LINES, 0) == NULL);
     TERMINAL *term_a = cur_term;
     WINDOW *window_a = stdscr;
     check(start_color() == OK && COLORS == 8);
     check(addstr("FIRST-PTY") == OK && refresh() == OK);
     check_terminal_output(master_a, "FIRST-PTY");
+    int row, col;
+    getsyx(row, col);
+    check(row == 3 && col == 9);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == 'A');
+    check((mvwinch(curscr, 3, 0) & A_CHARTEXT) == 'F');
+    check((mvwinch(curscr, 8, 0) & A_CHARTEXT) == 'B');
+
+    WINDOW *pad = newpad(1, 2);
+    check(pad != NULL && waddch(pad, 'P') == OK);
+    check(pnoutrefresh(pad, 0, 0, 4, 0, 4, 1) == ERR);
+    check(prefresh(pad, 0, 0, 3, 0, 3, 1) == OK);
+    check((mvwinch(curscr, 6, 0) & A_CHARTEXT) == 'P');
+    check((mvwinch(curscr, 7, 0) & A_CHARTEXT) == 'D');
+    check(delwin(pad) == OK);
+
+    FILE *snapshot = tmpfile();
+    check(snapshot != NULL && putwin(reserved_lines[1], snapshot) == OK);
+    rewind(snapshot);
+    WINDOW *restored = getwin(snapshot);
+    check(restored != NULL && fclose(snapshot) == 0 && getbegy(restored) == 8);
+    check(wmove(restored, 0, 0) == OK && waddch(restored, 'R') == OK && wrefresh(restored) == OK);
+    check((mvwinch(curscr, 8, 0) & A_CHARTEXT) == 'R' && delwin(restored) == OK);
+
     check(ungetch('A') == OK);
-    WINDOW *parent = newwin(2, 4, 7, 31);
+    WINDOW *parent = newwin(2, 4, 2, 31);
     check(parent != NULL && derwin(parent, 1, 2, 1, 1) != NULL);
 
     SCREEN *second = newterm("vt510-test", b, b);
-    check(second != NULL && second != first && LINES == 6 && COLS == 25);
+    check(second != NULL && second != first && LINES == 6 && COLS == 25 && reserved_count == 5);
     check(stdscr != window_a && cur_term != term_a && COLORS == 0);
     WINDOW *window_b = stdscr;
     check(wrefresh(window_a) == ERR && delwin(window_a) == ERR);
@@ -68,7 +118,7 @@ static void check_multiple_screens(void) {
     check(write(master_b, "b", 1) == 1 && getch() == 'b');
 
     check(set_term(first) == second && stdscr == window_a && cur_term == term_a);
-    check(LINES == 9 && COLS == 35 && COLORS == 8 && getch() == 'A');
+    check(LINES == 4 && COLS == 35 && COLORS == 8 && getch() == 'A');
     check(write(master_a, "a", 1) == 1 && getch() == 'a');
     check((mvwinch(window_a, 0, 0) & A_CHARTEXT) == 'F');
     check(endwin() == OK && set_term(second) == first);
@@ -78,6 +128,14 @@ static void check_multiple_screens(void) {
     check(endwin() == OK);
     delscreen(second);
     check(stdscr == NULL && curscr == NULL && cur_term == NULL && LINES == 0 && COLS == 0);
+
+    struct winsize tiny = { .ws_row = 2, .ws_col = 25 };
+    check(tcsetwinsize(master_b, &tiny) == 0);
+    check(ripoffline(1, initialize_tiny_line) == OK && ripoffline(-1, initialize_tiny_line) == OK);
+    SCREEN *third = newterm("vt510-test", b, b);
+    check(third != NULL && tiny_reservations == 2 && LINES == 1 && getmaxy(curscr) == 2);
+    check(endwin() == OK);
+    delscreen(third);
     check(write(fileno(b), "z", 1) == 1 && fclose(b) == 0 && close(master_b) == 0);
 }
 

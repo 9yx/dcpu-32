@@ -70,6 +70,7 @@ pub struct Window {
     cells: *mut u32,
     parent: *mut Self,
     owner: *mut Screen,
+    physical: bool,
     parent_origin: (usize, usize),
     first_child: *mut Self,
     next_sibling: *mut Self,
@@ -117,7 +118,7 @@ impl Window {
             let dirty = window.add(1).cast::<bool>();
             dirty.write_bytes(1, grid.rows);
             window.write(Self {
-                grid, placement, cells, owner, parent, parent_origin, first_child: ptr::null_mut(),
+                grid, placement, cells, owner, physical: false, parent, parent_origin, first_child: ptr::null_mut(),
                 next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
                 leave_cursor: false, sync_on_change: false, dirty,
@@ -211,6 +212,8 @@ pub struct Screen {
     colors: Option<color::ColorState>,
     key_map: Option<KeyMap>,
     grid: Grid,
+    area: Grid,
+    top: usize,
     pending: *mut u32,
     visible: *mut Window,
     standard: *mut Window,
@@ -556,19 +559,10 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
     let Some(screen) = (unsafe { screen() }) else {
         return ptr::null_mut();
     };
-    if rows < 0 || cols < 0 || row < 0 || col < 0
-        || row as usize >= screen.grid.rows || col as usize >= screen.grid.cols
-    {
+    let Some((grid, _)) = screen.area.subgrid(rows, cols, row, col) else {
         return ptr::null_mut();
-    }
-    let (row, col) = (row as usize, col as usize);
-    let (available_rows, available_cols) = (screen.grid.rows - row, screen.grid.cols - col);
-    let rows = if rows == 0 { available_rows } else { rows as usize };
-    let cols = if cols == 0 { available_cols } else { cols as usize };
-    if rows > available_rows || cols > available_cols {
-        return ptr::null_mut();
-    }
-    Window::allocate(Grid::new(rows, cols).unwrap(), Placement::Window(row, col), unsafe { SCREEN })
+    };
+    Window::allocate(grid.packed(), Placement::Window(row as usize, col as usize), unsafe { SCREEN })
 }
 
 #[no_mangle]
@@ -765,6 +759,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
     let Placement::Window(row, col) = window.placement else {
         return ERR;
     };
+    let row = row + if window.physical { 0 } else { screen.top };
     window.sync_down();
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
     let grid = window.grid;
