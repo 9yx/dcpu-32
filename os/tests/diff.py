@@ -1,5 +1,6 @@
 """Verify diff edits, presentations and directory handling in both guest profiles."""
 from io import BytesIO
+from itertools import product
 from pathlib import Path
 from struct import pack
 import subprocess
@@ -19,6 +20,28 @@ context = (
 )
 ed_script = b"5a\ntrail\n.\n4d\n2c\nnew\n.\n0a\nstart\n.\n"
 dot_script = b"0a\n..\ntext\n..\n.\n1s/^\\.\\.$/./\n3s/^\\.\\.$/./\n"
+deep_component = b"d" * 220
+deep_script = b"d=" + deep_component + br"""
+for side in before after
+do
+    (
+        mkdir "/tmp/$side" && cd "/tmp/$side" || exit 3
+        for level in 1 2 3 4 5 6
+        do
+            mkdir "$d" && cd "$d" || exit 3
+        done
+        printf '%s\n' "$side" > changed
+        printf '%s\n' same > same
+        if test "$side" = before; then : > extra; fi
+    ) || exit 3
+done
+diff -r /tmp/before /tmp/after
+"""
+deep_suffix = (b"/" + deep_component) * 6
+deep_before = b"/tmp/before" + deep_suffix
+deep_after = b"/tmp/after" + deep_suffix
+deep_case = (b"( . /deep )", b"diff -r " + deep_before + b"/changed " + deep_after + b"/changed\n"
+             b"1c1\n< before\n---\n> after\nOnly in " + deep_before + b": extra\n", 1)
 cases = (
     (b"diff /old /old", b"", 0),
     (b"diff /old /new", normal, 1),
@@ -74,6 +97,7 @@ cases = (
 )
 
 files = {
+    "deep": deep_script,
     "old": b"keep\nold\nsame\nremove\nend\n",
     "new": b"start\nkeep\nnew\nsame\nend\ntrail\n",
     "empty": b"",
@@ -112,6 +136,8 @@ def add(archive, name, data, mode=0o644):
 with TemporaryDirectory() as directory:
     volume = Path(directory) / "diff.ustar"
     events = Path(directory) / "uart.events"
+    # Give the deep fixture a fresh writable filesystem.
+    groups = (("checks", cases), ("checks-deep", (deep_case,)))
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         for folder in ("bin", "treeA", "treeB", "treeA/common", "treeB/common",
                        "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
@@ -125,24 +151,26 @@ with TemporaryDirectory() as directory:
         add(archive, "usr/share/zoneinfo/America/Test_EST", est)
         for name, data in files.items():
             add(archive, name, data)
-        add(archive, "checks", b"".join(
-            command + b"\nprintf 'status:%s\\n' \"$?\"\n" for command, _, _ in cases
-        ))
+        for script, group in groups:
+            add(archive, script, b"".join(
+                command + b"\nprintf 'status:%s\\n' \"$?\"\n" for command, _, _ in group
+            ))
 
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
-    for image in direct, ninep:
+    for image, (script, group) in product((direct, ninep), groups):
+        invocation = f"sh /{script}".encode()
+        events.write_text("".join(f"0 rx {byte}\n" for byte in invocation + b"\nexit\n"))
         result = subprocess.run(
             [emulator, "run", image, "350000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[-300:])
-        opening = b"$ sh /checks\n"
+        opening = b"$ " + invocation + b"\n"
         assert result.stdout.startswith(opening), result.stdout[:100]
         output = result.stdout[len(opening):]
-        for command, data, status in cases:
+        for command, data, status in group:
             expected = data + f"status:{status}\n".encode()
             assert output.startswith(expected), (image, command, expected, output[:240])
             output = output[len(expected):]
         assert output == b"$ exit\nconsole: stopped\n", output
 
-print(f"POSIX diff passed {len(cases)} guest cases in each filesystem profile")
+print(f"POSIX diff passed {len(cases) + 1} guest cases in each filesystem profile")

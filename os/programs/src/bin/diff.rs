@@ -17,12 +17,12 @@ mod time_locale;
 
 use alloc::vec::Vec;
 use core::{cmp::Ordering, iter::Peekable};
-use dcpu32_programs::{calendar::resolve_timezone, io::{diagnostic, input}, startup::Startup};
+use dcpu32_programs::{calendar::resolve_timezone, io::diagnostic, path::with_path_at, startup::Startup};
 use dcpu32_user::{
     EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOMEM, EINTR, O_CLOEXEC, O_DIRECTORY,
-    O_RDONLY, PATH_MAX, allocator::Buffer, calendar::TimeZone, close, dirent::DirEntry, fstat,
+    O_RDONLY, allocator::Buffer, calendar::TimeZone, close, dirent::DirEntry, fstat, fstatat,
     encoding::case::CaseMapping,
-    open, read, read_dir, stat, stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG, Stat, Timespec},
+    openat, read, read_dir, stat, stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG, Stat, Timespec},
     time::{CLOCK_REALTIME, clock_gettime},
 };
 use changes::push;
@@ -143,11 +143,11 @@ impl Diff<'_> {
             (S_IFDIR, S_IFDIR) => self.directories(left, right, a, b),
             (S_IFDIR, _) => {
                 let name = join(left, basename(right))?;
-                self.files(&name, right, metadata(&name)?, b, false)
+                self.files(&name, right, descendant_stat(&name)?, b, false)
             }
             (_, S_IFDIR) => {
                 let name = join(right, basename(left))?;
-                self.files(left, &name, a, metadata(&name)?, false)
+                self.files(left, &name, a, descendant_stat(&name)?, false)
             }
             _ => self.files(left, right, a, b, false),
         }
@@ -157,8 +157,8 @@ impl Diff<'_> {
         if left == b"-" && right == b"-" {
             return Ok(false);
         }
-        let a_bytes = input(left, read_file)?;
-        let b_bytes = input(right, read_file)?;
+        let a_bytes = read_operand(left)?;
+        let b_bytes = read_operand(right)?;
         let difference = compare::files(&a_bytes, &b_bytes, self.options.format, self.ctype)?;
         if matches!(difference, Difference::Same) { return Ok(false); }
         if nested {
@@ -199,8 +199,8 @@ impl Diff<'_> {
                 Ordering::Equal => {
                     let x = join(&frame.left, &frame.before.next().unwrap())?;
                     let y = join(&frame.right, &frame.after.next().unwrap())?;
-                    let a = metadata(&x)?;
-                    let b = metadata(&y)?;
+                    let a = descendant_stat(&x)?;
+                    let b = descendant_stat(&y)?;
                     match (kind(a), kind(b)) {
                         (S_IFDIR, S_IFDIR) if self.options.recursive => {
                             let (before, after) = (identity(a), identity(b));
@@ -280,6 +280,10 @@ fn metadata(path: &[u8]) -> Result<Stat, u32> {
     if path == b"-" { fstat(0) } else { stat(path) }
 }
 
+fn descendant_stat(path: &[u8]) -> Result<Stat, u32> {
+    with_path_at(path, |directory, name| fstatat(directory, name, 0))
+}
+
 fn kind(stat: Stat) -> u32 {
     stat.st_mode & S_IFMT
 }
@@ -295,9 +299,6 @@ fn basename(path: &[u8]) -> &[u8] {
 fn join(parent: &[u8], child: &[u8]) -> Result<Vec<u8>, u32> {
     let slash = !parent.ends_with(b"/");
     let length = parent.len() + usize::from(slash) + child.len();
-    if length >= PATH_MAX {
-        return Err(ENAMETOOLONG);
-    }
     let mut path = Vec::new();
     path.try_reserve_exact(length).map_err(|_| ENOMEM)?;
     path.extend_from_slice(parent);
@@ -310,7 +311,9 @@ fn join(parent: &[u8], child: &[u8]) -> Result<Vec<u8>, u32> {
 
 #[inline(never)]
 fn directory_names(path: &[u8]) -> Result<Vec<Vec<u8>>, u32> {
-    let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)?;
+    let fd = with_path_at(path, |directory, name| {
+        openat(directory, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    })?;
     let result = (|| {
         let mut entries = Vec::new();
         let mut batch = [DirEntry::EMPTY; 4];
@@ -347,4 +350,14 @@ fn read_file(fd: i32) -> Result<Buffer<u8>, u32> {
             Err(error) => return Err(error),
         }
     }
+}
+
+fn read_operand(path: &[u8]) -> Result<Buffer<u8>, u32> {
+    if path == b"-" {
+        return read_file(0);
+    }
+    let fd = with_path_at(path, |directory, name| openat(directory, name, O_RDONLY, 0))?;
+    let contents = read_file(fd);
+    let closed = close(fd);
+    contents.and_then(|data| closed.map(|()| data))
 }

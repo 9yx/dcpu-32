@@ -5,7 +5,7 @@ pub use dcpu32_user::path_component::parent_component;
 #[cfg(target_arch = "dcpu32")]
 mod guest {
     use dcpu32_user::{
-        chdir, close, fchdir, fstatat, open, openat, stat, stat::Stat, EINVAL,
+        chdir, close, fchdir, fstatat, open, openat, stat, stat::Stat, AT_FDCWD, EINVAL, ENAMETOOLONG,
         O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_SEARCH, PATH_MAX,
     };
 
@@ -56,10 +56,30 @@ mod guest {
     pub(crate) fn search_directory(path: &[u8]) -> Result<(), u32> {
         open_directory(path).map(drop)
     }
+
+    /// Access a descendant path, resolving its parent a component at a time
+    /// if the complete name cannot be passed to the filesystem.
+    pub fn with_path_at<T>(
+        path: &[u8], mut access: impl FnMut(i32, &[u8]) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        match access(AT_FDCWD, path) {
+            Err(ENAMETOOLONG) => (),
+            result => return result,
+        }
+        let last = path.iter().rposition(|&byte| byte != b'/').ok_or(ENAMETOOLONG)?;
+        let (parent, name) = match path[..last].iter().rposition(|&byte| byte == b'/') {
+            Some(slash) => path.split_at(slash + 1),
+            None => (b".".as_slice(), path),
+        };
+        let directory = open_directory(parent)?;
+        access(directory.0, name)
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use guest::{directory_stat, enter_directory, search_directory};
+#[cfg(target_arch = "dcpu32")]
+pub use guest::with_path_at;
 
 /// Build an absolute logical path, checking each directory discarded by `..`.
 /// Reserve the final byte for the pathname terminator.
