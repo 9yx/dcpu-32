@@ -168,6 +168,36 @@ echo redirections-ok
         expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_noclobber(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes()
+                for name in ("sh", "test", "cat", "echo", "ln", "mkfifo")}
+    script = br"""set -e
+echo preserved >/tmp/noclobber-target
+ln -s /tmp/noclobber-target /tmp/noclobber-link
+ln -s /tmp/noclobber-missing /tmp/noclobber-dangling
+ln -s /dev/null /tmp/noclobber-null
+mkfifo /tmp/noclobber-fifo
+set -C
+echo created >/tmp/noclobber-new
+echo discarded >/tmp/noclobber-null
+if pwd 2>/dev/null >/tmp/noclobber-link; then exit 8; fi
+if pwd 2>/dev/null >/tmp/noclobber-dangling; then exit 9; fi
+test "$(cat /tmp/noclobber-target)" = preserved
+test ! -e /tmp/noclobber-missing
+cat /tmp/noclobber-fifo >/tmp/noclobber-read &
+receiver=$!
+echo fifo >/tmp/noclobber-fifo
+wait "$receiver"
+test "$(cat /tmp/noclobber-read)" = fifo
+echo noclobber-ok
+"""
+    disk(volume, programs, {"noclobber": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /noclobber\nexit 0\n"))
+    expected = b"$ sh /noclobber\nnoclobber-ok\n$ exit 0\n"
+    for image in shell_images:
+        expect(run(image, volume, 120_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -534,6 +564,7 @@ exit $?
             check_link(shell_images, volume, temp / "link.events", args.bins)
             check_file_confirmations(shell_images, volume, temp / "confirmations.events", args.bins)
             check_redirection_order(shell_images, volume, temp / "redirections.events", args.bins)
+            check_noclobber(shell_images, volume, temp / "noclobber.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

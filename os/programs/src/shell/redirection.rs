@@ -61,14 +61,17 @@ pub(super) fn document(target: i32, bytes: &[u8]) -> Result<(), Failure> {
 fn open_noclobber(path: &[u8]) -> Result<i32, u32> {
     use dcpu32_user::stat::{S_IFMT, S_IFREG};
 
-    match stat(path) {
+    let existing = match stat(path) {
         Ok(info) if info.st_mode & S_IFMT == S_IFREG => return Err(EEXIST),
-        Ok(_) => (),
+        Ok(_) => open(path, O_WRONLY),
+        Err(error) => Err(error),
+    };
+    let fd = match existing {
+        // The non-regular entry can disappear before open, too.
         Err(ENOENT) => return open(path, O_WRONLY | O_CREAT | O_EXCL),
-        Err(error) => return Err(error),
-    }
+        result => result?,
+    };
     // A rename can replace a device or FIFO between stat and open.
-    let fd = open(path, O_WRONLY)?;
     match fstat(fd) {
         Ok(info) if info.st_mode & S_IFMT != S_IFREG => Ok(fd),
         result => {
