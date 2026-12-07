@@ -21,6 +21,7 @@ mod copy;
 mod cursor;
 mod edit;
 mod formatted;
+mod key_names;
 mod line;
 mod mode;
 mod pad;
@@ -36,6 +37,7 @@ pub use copy::*;
 pub use cursor::*;
 pub use edit::*;
 pub use formatted::*;
+pub use key_names::*;
 pub use line::*;
 pub use mode::*;
 pub use pad::*;
@@ -221,6 +223,7 @@ struct Screen {
     applied: Termios,
     active: bool,
     newline: bool,
+    meta_input: Option<bool>,
     echo: bool,
     application_keys: Option<bool>,
     input: Input,
@@ -299,7 +302,8 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
         key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
         terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program, saved: None, applied: shell,
-        active: false, newline: true, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
+        active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
+        input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
         unsafe {
@@ -325,6 +329,10 @@ impl Screen {
     fn resume(&mut self) -> Result<(), u32> {
         if !self.active {
             self.install_mode(self.program)?;
+            if self.meta_input.is_some_and(|enabled| self.emit_meta(enabled).is_err()) {
+                let _ = self.install_mode(self.shell);
+                return Err(crate::EIO);
+            }
             if let Some(visibility) = self.cursor_visibility {
                 if self.emit_cursor_visibility(visibility).is_err() {
                     let _ = self.install_mode(self.shell);
@@ -545,6 +553,7 @@ pub unsafe extern "C" fn endwin() -> c_int {
     screen.active = false;
     let rows = screen.grid.rows;
     let keys = screen.set_application_keys(false);
+    let meta = if screen.meta_input == Some(true) { screen.emit_meta(false) } else { Ok(()) };
     let visibility = if matches!(screen.cursor_visibility, Some(0 | 2)) && screen.cursor_capability(1).is_some() {
         screen.emit_cursor_visibility(1)
     } else {
@@ -564,7 +573,7 @@ pub unsafe extern "C" fn endwin() -> c_int {
         output.write_byte(b'\n')?;
         output.flush()
     })();
-    status(keys.and(visibility).and(cursor).is_ok())
+    status(keys.and(meta).and(visibility).and(cursor).is_ok())
 }
 
 #[no_mangle]

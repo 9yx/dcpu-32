@@ -44,6 +44,8 @@ def create_archive(path):
         87: b"\x1bOZ",                       # kcuu1
         88: b"\x1b[?01l\x1b>",              # rmkx
         89: b"\x1b[?01h\x1b=",              # smkx
+        101: b"\x1b[?1034l",                # rmm
+        102: b"\x1b[?1034h",                # smm
         105: b"\x1b[%p1%dP",                 # dch
         115: b"%p2%s",                      # pfkey, shared with numeric hpa below
         117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
@@ -133,6 +135,10 @@ for image in images:
                 process.stdin.write(b" " * 40)
                 time.sleep(0.03)
             process.stdin.write(b"99 1234\n")
+            wait_for(process, output, b"META-SEVEN")
+            process.stdin.write(b"\xc1")
+            wait_for(process, output, b"META-EIGHT")
+            process.stdin.write(b"\xc1")
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.
@@ -141,6 +147,7 @@ for image in images:
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
+            assert b"\x1b[?1034lMETA-SEVEN" in output and b"\x1b[?1034hMETA-EIGHT" in output, output
             alerts = output.split(b"ALERT-NONE", 1)[1].split(b"ALERT-END", 1)[0]
             assert alerts == (b"ALERT-VISUAL" + 2 * b"\x1b[?5h\x1b[?5l"
                               + b"ALERT-AUDIBLE\x07\x07"

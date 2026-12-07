@@ -8,6 +8,7 @@
 #include <term.h>
 #include <termios.h>
 #include <time.h>
+#include <unctrl.h>
 #include <unistd.h>
 
 static void check(int condition) {
@@ -1198,8 +1199,43 @@ static void check_formatted_io(void) {
     check(delwin(pad) == OK && delwin(window) == OK);
 }
 
+static void check_key_names(void) {
+    check(strcmp(unctrl('Z' | A_BOLD), "Z") == 0);
+    check(strcmp(unctrl(0), "^@") == 0 && strcmp(unctrl(127), "^?") == 0);
+    check(strcmp(keyname(27), "^[") == 0 && strcmp(keyname(KEY_LEFT), "KEY_LEFT") == 0);
+    check(strcmp(keyname(KEY_F(0)), "KEY_F(0)") == 0);
+    check(strcmp(keyname(KEY_F(20)), "KEY_F(20)") == 0);
+    check(strcmp(keyname(KEY_F(63)), "KEY_F(63)") == 0);
+    check(strcmp(keyname(-2), "UNKNOWN KEY") == 0);
+    check(meta(NULL, true) == ERR);
+
+    cchar_t cell;
+    check(setcchar(&cell, L"\1", WA_BOLD, 0, NULL) == OK);
+    check(wcscmp(wunctrl(&cell), L"^A") == 0 && wunctrl(NULL) == NULL);
+    check(strcmp(key_name(127), "^?") == 0);
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    check(strcmp(key_name(0x0104), "\xc4\x84") == 0 && strcmp(keyname(KEY_LEFT), "KEY_LEFT") == 0);
+    check(setcchar(&cell, L"\u0416", WA_BOLD, 0, NULL) == OK);
+    check(wcscmp(wunctrl(&cell), L"\u0416") == 0);
+    check(setlocale(LC_CTYPE, "C") != NULL);
+}
+
+static void check_meta_input(void) {
+    struct termios attrs;
+    check(meta(NULL, false) == OK && raw() == OK);
+    check(tcgetattr(0, &attrs) == 0 && (attrs.c_iflag & ISTRIP));
+    check(strcmp(keyname(0xc1), "UNKNOWN KEY") == 0);
+    check(write(1, "META-SEVEN", 10) == 10 && getch() == 'A');
+    check(meta(stdscr, true) == OK);
+    check(tcgetattr(0, &attrs) == 0 && !(attrs.c_iflag & ISTRIP));
+    check(strcmp(keyname(0xc1), "-A") == 0 && strcmp(keyname(0x81), "-^A") == 0);
+    check(write(1, "META-EIGHT", 10) == 10 && getch() == 0xc1);
+    check(noraw() == OK && cbreak() == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
+    check_key_names();
     check(def_prog_mode() == ERR && def_shell_mode() == ERR && savetty() == ERR);
     check(reset_prog_mode() == ERR && reset_shell_mode() == ERR && resetty() == ERR);
     check(flushinp() == ERR);
@@ -1273,6 +1309,7 @@ void _start(void) {
     check_input_flush();
     check_line_input();
     check_formatted_io();
+    check_meta_input();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

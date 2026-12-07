@@ -1,13 +1,19 @@
 //! Curses input modes over the POSIX terminal line discipline.
-use core::ffi::c_int;
+use core::{ffi::c_int, fmt};
 
 use crate::termios::{ICANON, ICRNL, IEXTEN, IGNCR, INLCR, INPCK, ISIG, ISTRIP, IXANY, IXOFF, IXON, NOFLSH};
 
-use super::{screen, status, tcgetattr, tcsetattr, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
+use super::{screen, status, tcgetattr, tcsetattr, Output, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
 
 const RAW_INPUT: u32 = IGNCR | INLCR | INPCK | ISTRIP | IXANY | IXOFF;
 
 impl Screen {
+    pub(super) fn emit_meta(&self, enabled: bool) -> fmt::Result {
+        let mut output = Output::new(&self.terminal);
+        output.optional(&self.terminal, if enabled { b"smm" } else { b"rmm" }, 1)?;
+        output.flush()
+    }
+
     pub(super) fn install_mode(&mut self, attrs: Termios) -> Result<(), u32> {
         tcsetattr(0, TCSANOW, &attrs)?;
         self.applied = attrs;
@@ -42,6 +48,30 @@ impl Screen {
             timeout
         }
     }
+}
+
+fn set_meta_width(program: &mut Termios, enabled: bool) {
+    if enabled { program.c_iflag &= !ISTRIP } else { program.c_iflag |= ISTRIP }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn meta(_window: *mut Window, enabled: bool) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    let mut program = screen.mode_for_update();
+    set_meta_width(&mut program, enabled);
+    if screen.active {
+        let saved = screen.applied;
+        if screen.install_mode(program).is_err() {
+            return ERR;
+        }
+        if screen.emit_meta(enabled).is_err() {
+            let _ = screen.install_mode(saved);
+            return ERR;
+        }
+    }
+    screen.program = program;
+    screen.meta_input = Some(enabled);
+    OK
 }
 
 unsafe fn define_mode(select: impl FnOnce(&mut Screen) -> &mut Termios) -> c_int {
@@ -109,6 +139,9 @@ unsafe fn set_mode(mode: Mode) -> c_int {
     if matches!(mode, Mode::RestoreCooked) {
         program.c_lflag |= ISIG;
         program.c_iflag |= IXON;
+    }
+    if let Some(enabled) = screen.meta_input {
+        set_meta_width(&mut program, enabled);
     }
     let (min, time) = match mode {
         Mode::Cooked | Mode::RestoreCooked => {

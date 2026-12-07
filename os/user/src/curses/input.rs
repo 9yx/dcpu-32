@@ -6,7 +6,7 @@ pub(super) const KEY_LEFT: i32 = 0x104;
 const KEY_RIGHT: i32 = 0x105;
 const KEY_HOME: i32 = 0x106;
 pub(super) const KEY_BACKSPACE: i32 = 0x107;
-const KEY_F0: i32 = 0x108;
+pub(super) const KEY_F0: i32 = 0x108;
 const KEY_DC: i32 = 0x14a;
 const KEY_IC: i32 = 0x14b;
 const KEY_NPAGE: i32 = 0x152;
@@ -17,7 +17,7 @@ const KEY_END: i32 = 0x168;
 
 // Keep enough lookahead to replay an entire rejected sequence.
 const MAX_SEQUENCE: usize = 32;
-const MAX_BINDINGS: usize = 64 + 13; // KEY_F(0..=63) and named keys.
+const MAX_BINDINGS: usize = 64 + NAMED_KEYS.len(); // KEY_F(0..=63) and named keys.
 
 #[derive(Clone, Copy)]
 struct Binding {
@@ -65,21 +65,31 @@ impl KeyMap {
     }
 }
 
+const NAMED_KEYS: &[(&[u8], i32, &[u8])] = &[
+    (b"kcud1", KEY_DOWN, b"KEY_DOWN\0"),
+    (b"kcuu1", KEY_UP, b"KEY_UP\0"),
+    (b"kcub1", KEY_LEFT, b"KEY_LEFT\0"),
+    (b"kcuf1", KEY_RIGHT, b"KEY_RIGHT\0"),
+    (b"khome", KEY_HOME, b"KEY_HOME\0"),
+    (b"kbs", KEY_BACKSPACE, b"KEY_BACKSPACE\0"),
+    (b"kdch1", KEY_DC, b"KEY_DC\0"),
+    (b"kich1", KEY_IC, b"KEY_IC\0"),
+    (b"knp", KEY_NPAGE, b"KEY_NPAGE\0"),
+    (b"kpp", KEY_PPAGE, b"KEY_PPAGE\0"),
+    (b"kent", KEY_ENTER, b"KEY_ENTER\0"),
+    (b"kcbt", KEY_BTAB, b"KEY_BTAB\0"),
+    (b"kend", KEY_END, b"KEY_END\0"),
+];
+
+pub(super) fn key_label(value: i32) -> Option<&'static [u8]> {
+    NAMED_KEYS.iter().find(|(_, key, _)| *key == value).map(|&(_, _, label)| label)
+}
+
 fn code(name: &[u8]) -> Option<i32> {
+    if let Some((_, key, _)) = NAMED_KEYS.iter().find(|(terminal, _, _)| *terminal == name) {
+        return Some(*key);
+    }
     Some(match name {
-        b"kcud1" => KEY_DOWN,
-        b"kcuu1" => KEY_UP,
-        b"kcub1" => KEY_LEFT,
-        b"kcuf1" => KEY_RIGHT,
-        b"khome" => KEY_HOME,
-        b"kbs" => KEY_BACKSPACE,
-        b"kdch1" => KEY_DC,
-        b"kich1" => KEY_IC,
-        b"knp" => KEY_NPAGE,
-        b"kpp" => KEY_PPAGE,
-        b"kent" => KEY_ENTER,
-        b"kcbt" => KEY_BTAB,
-        b"kend" => KEY_END,
         [b'k', b'f', a @ b'0'..=b'9'] => KEY_F0 + i32::from(a - b'0'),
         [b'k', b'f', a @ b'1'..=b'6', b @ b'0'..=b'9'] => {
             let number = (a - b'0') * 10 + b - b'0';
@@ -249,6 +259,16 @@ fn classify_vt510(bytes: &[u8]) -> Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_keys_share_one_decoder_and_label_table() {
+        for &(capability, key, label) in NAMED_KEYS {
+            assert_eq!(code(capability), Some(key));
+            assert_eq!(key_label(key), Some(label));
+            assert!(label.starts_with(b"KEY_") && label.ends_with(&[0]));
+        }
+        assert_eq!(key_label(KEY_F0), None);
+    }
 
     #[test]
     fn recognized_vt_keys_and_unrecognized_input_keep_their_order() {
