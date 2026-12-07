@@ -58,15 +58,20 @@ pub(crate) fn decode(fields: &[u8; TIMESTAMP_BYTES], kind: Kind) -> Timespec {
     Timespec::new(seconds, i32::from(ticks % 100) * 10_000_000)
 }
 
+pub(crate) fn validate(time: Timespec) -> Result<(), u32> {
+    if !(MIN_DATE..=MAX_DATE).contains(&time.tv_sec) || !(0..1_000_000_000).contains(&time.tv_nsec)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 pub(crate) fn encode(
     fields: &mut [u8; TIMESTAMP_BYTES],
     kind: Kind,
     time: Timespec,
 ) -> Result<(), u32> {
-    if !(MIN_DATE..=MAX_DATE).contains(&time.tv_sec) || !(0..1_000_000_000).contains(&time.tv_nsec)
-    {
-        return Err(EINVAL);
-    }
+    validate(time)?;
     let local = time.tv_sec - MIN_DATE;
     let mut days = local / SECONDS_PER_DAY;
     let seconds = (local % SECONDS_PER_DAY) as u32;

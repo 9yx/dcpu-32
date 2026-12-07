@@ -7,6 +7,7 @@ mod repair;
 mod timestamp;
 mod volume;
 pub(crate) use volume::WriteData;
+pub(crate) use timestamp::validate as validate_timestamp;
 
 pub use directory::{repair_label, Device, Entry, Filesystem, Links, UnixMetadata, UpcaseTable};
 pub use format::{

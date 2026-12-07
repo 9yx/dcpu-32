@@ -68,19 +68,33 @@ def check_touch_range(directory, emulator, image, touch_binary):
     events = directory / "touch-range.events"
     fixture(disk, [("touch", touch_binary.read_bytes())], b"timestamps\n")
 
+    def hello_entry():
+        volume = disk.read_bytes()
+        sector = 1 << volume[108]
+        cluster_size = sector << volume[109]
+        heap, _, root = unpack_from("<III", volume, 88)
+        offset = heap * sector + (root - 2) * cluster_size
+        name = "hello".encode("utf-16le")
+        for at in range(offset, offset + cluster_size, 32):
+            if volume[at] == 0x85 and volume[at + 66:at + 66 + len(name)] == name:
+                return volume[at:at + 32 * (1 + volume[at + 1])]
+        raise AssertionError("missing exFAT fixture entry")
+
     def check(commands, expected):
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-        result = run([emulator, "run", image, "85000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "85000000", "--ram-mib", "32",
                       "--rtc-us", "1700000000000000", "--disk", str(disk),
                       "--events", str(events)], capture_output=True)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected + b"$ exit $?\nconsole: stopped\n", result
 
+    original = hello_entry()
     for option in (b"-d 2200-01-01T00:00:00Z", b"-t 220001010000"):
         command = b"/bin/touch " + option + b" /hello /tmp/too-late"
         verify = b'test "$?" -eq 1 && test ! -e /tmp/too-late && pwd'
         check(command + b"\n" + verify + b"\nexit $?\n",
               b"$ " + command + b"\ntouch: /hello: cannot set times\n$ " + verify + b"\n/\n")
+        assert hello_entry() == original, "out-of-range timestamp rewrote the exFAT entry"
 
     command = b"/bin/touch -t 220001010000 /created /tmp/too-late"
     verify = b'test "$?" -eq 1 && test -f /created && test ! -e /tmp/too-late && pwd'
@@ -94,10 +108,16 @@ def check_touch_range(directory, emulator, image, touch_binary):
     verify = b'test "$?" -eq 1 && test -f /tmp/copied && pwd'
     check(command + b"\n" + copy + b"\n" + verify + b"\nexit $?\n",
           b"$ " + command + b"\n$ " + copy + b"\ntouch: /hello: cannot set times\n$ " + verify + b"\n/\n")
+    assert hello_entry() == original, "out-of-range reference timestamp rewrote the exFAT entry"
     command = b"/bin/touch -t 202401010000 /missing/child /tmp/after-error"
     verify = b'test "$?" -eq 1 && test -f /tmp/after-error && pwd'
     check(command + b"\n" + verify + b"\nexit $?\n",
           b"$ " + command + b"\ntouch: /missing/child: cannot set times\n$ " + verify + b"\n/\n")
+    command = b"/bin/touch -t 210712312359.58 /hello"
+    verify = b'test "$?" -eq 0 && pwd'
+    check(command + b"\n" + verify + b"\nexit $?\n",
+          b"$ " + command + b"\n$ " + verify + b"\n/\n")
+    assert hello_entry() != original, "valid timestamp did not update the exFAT entry"
 
 
 def checksum(payload):

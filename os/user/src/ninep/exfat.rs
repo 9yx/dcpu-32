@@ -8,7 +8,7 @@ use crate::{
     block::BlockDevice,
     dirent::{DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
     exfat::{
-        encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Device, Entry, EntryParent,
+        encode_name, stream_and_checksum_fit_sector, validate_symlink_target, validate_timestamp, Device, Entry, EntryParent,
         Filesystem, Links, Resize, UnixMetadata, WriteData,
     },
     stat::{Stat, TimeUpdate, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
@@ -1067,6 +1067,12 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             && (writable == Some(false) || (writable.is_none() && file.entry.attributes & 1 != 0))
         {
             return Err(EACCES);
+        }
+        // Metadata preparation can publish records even before times are written.
+        for update in request.times {
+            if let TimeUpdate::Explicit(time) = update {
+                validate_timestamp(time)?;
+            }
         }
         if self.filesystem.geometry().fat_count == 2 {
             if !file.linked && !file.orphan {
