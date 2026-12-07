@@ -8,8 +8,8 @@ use dcpu32_win_user::pmwin::{
 
 use super::{frame_flags, FCF_NOMOVEWITHOWNER};
 use super::super::{
-    begin_enum_windows, call_local_window, current_owned_position, end_enum_windows,
-    get_next_window, lock_window, query_window, query_window_data, registered_process_window,
+    begin_enum_windows, call_local_window, end_enum_windows, get_next_window, lock_window,
+    query_placement, query_window, query_window_data,
 };
 
 pub(in crate::pmwin_abi) mod transport;
@@ -35,7 +35,7 @@ pub(super) fn adjust_owned_windows(thread: &mut Thread<'_>, root: WindowPos, han
     for (hwnd, owner) in &mut siblings {
         let sibling = get_next_window(thread, enumeration);
         if sibling == 0 { break; }
-        if sibling != root.window && registered_process_window(None, sibling, None).is_some() {
+        if sibling != root.window {
             *owner = query_window(thread, sibling, QW_FRAMEOWNER, 0);
             *hwnd = sibling;
         }
@@ -56,7 +56,7 @@ pub(super) fn adjust_owned_windows(thread: &mut Thread<'_>, root: WindowPos, han
         index += 1;
         for (hwnd, _) in siblings.iter_mut().filter(|(hwnd, candidate_owner)| *hwnd != 0 && *candidate_owner == owner) {
             let window = core::mem::take(hwnd);
-            let Some(current) = current_owned_position(thread, window) else {
+            let Some(current) = query_placement(thread, window) else {
                 thread.reject_frame_positions(handle);
                 return;
             };
@@ -86,7 +86,7 @@ pub(super) fn adjust_owned_windows(thread: &mut Thread<'_>, root: WindowPos, han
 }
 
 pub(super) fn adjust_owned_position(thread: &Thread<'_>, next: &mut WindowPos, owner: WindowPos) {
-    let Some(old_owner) = current_owned_position(thread, owner.window) else { return; };
+    let Some(old_owner) = query_placement(thread, owner.window) else { return; };
     let current = *next;
     let info = frame_info(thread, next.window);
     next.flags = 0;

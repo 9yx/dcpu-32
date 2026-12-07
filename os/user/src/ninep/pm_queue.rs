@@ -168,6 +168,12 @@ pub const PREPARE_WINDOW_POSITION: u32 = 139;
 pub const COLLECT_WINDOW_POSITIONS: u32 = 140;
 pub const REPLY_WINDOW_POSITION_PAIR: u32 = 141;
 pub const PAINT_PLACED_WINDOW: u32 = 142;
+pub const REPLY_PREPARED_POSITION: u32 = 143;
+pub const BEGIN_SAVED_POSITIONS: u32 = 144;
+pub const WRITE_SAVED_POSITIONS: u32 = 145;
+pub const TAKE_SAVED_POSITIONS: u32 = 146;
+pub const REPLY_SAVED_POSITIONS: u32 = 147;
+pub const SYNC_COMMITTED_POSITION: u32 = 148;
 pub const INVALIDATE_RECT_PAINT_SCOPE: u32 = 4;
 pub const ACTIVATION_NO_RAISE: u16 = 0x0040;
 pub const ACTIVATION_REPLACE: u16 = 1;
@@ -190,11 +196,14 @@ pub const FRAME_RECT_REQUEST_BYTES: usize = 16 + FRAME_RECT_BYTES;
 pub const FRAME_RECT_REPLY_BYTES: usize = 12 + FRAME_RECT_BYTES;
 pub const WINDOW_POS_BYTES: usize = 9 * 4;
 pub const WINDOW_POS_PAIR_BYTES: usize = 2 * WINDOW_POS_BYTES;
+pub const PREPARED_POSITION_BYTES: usize = WINDOW_POS_PAIR_BYTES + 20 + 24;
+pub const SAVED_POSITION_CHUNK_BYTES: usize = TEXT_CHUNK_BYTES / WINDOW_POS_BYTES * WINDOW_POS_BYTES;
 pub const WINDOW_POS_REQUEST_BYTES: usize = 20 + WINDOW_POS_PAIR_BYTES;
 pub const WINDOW_POS_REPLY_BYTES: usize = 12 + WINDOW_POS_BYTES;
 pub const WINDOW_POS_PAIR_REPLY_BYTES: usize = 12 + WINDOW_POS_PAIR_BYTES;
 pub const OWNED_POSITION_BATCH_VERSION: u16 = 2;
 pub const PROCESS_POSITION_BATCH_VERSION: u16 = 3;
+pub const SESSION_POSITION_BATCH_VERSION: u16 = 4;
 pub const CREATE_CURSOR_BYTES: usize = 48;
 pub const CURSOR_INFO_BYTES: usize = 40;
 pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;
@@ -743,6 +752,7 @@ pub(super) struct RegionUpload {
 
 pub(super) struct PositionUpload {
     pub version: u16,
+    pub parent: u32,
     pub records: RecordUpload<RESIZE_POSITION_FIELDS_BYTES>,
 }
 
@@ -997,14 +1007,14 @@ impl Queues {
     }
 
     pub fn begin_position_batch(
-        &mut self, handle: u32, count: u16, version: u16, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+        &mut self, handle: u32, count: u16, version: u16, parent: u32, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
     ) -> Result<(), u32> {
         self.owner_for_window_request(handle)?;
         if count == 0 { return Err(EINVAL); }
         let index = self.index(handle)?;
         self.position_uploads[index] = None;
         let storage = allocate(usize::from(count) * RESIZE_POSITION_FIELDS_BYTES)?;
-        self.position_uploads[index] = Some(PositionUpload { version, records: RecordUpload { storage, received: 0 } });
+        self.position_uploads[index] = Some(PositionUpload { version, parent, records: RecordUpload { storage, received: 0 } });
         Ok(())
     }
 

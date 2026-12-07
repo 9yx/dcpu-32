@@ -50,7 +50,7 @@ FSRSemEnter 和 FSRSemLeave 使用调用方拥有的 FsrSemaphore。同一 PID �
 
 WinSaveWindowPos 在处理 WM_ADJUSTFRAMEPOS 时暂存窗口位置数组。框架窗口过程接收临时句柄，最多提交一个非空数组。WinSetWindowPos 和 WinSetMultWindowPos 将框架位置与同一父窗口下暂存的窗口位置放在同一批 9P 请求中应用。
 
-标准框架向同一进程和同一结构父窗口下的属主层次结构发送 WM_OWNERPOSCHANGE。跨队列时，9P 将位置记录传给目标线程，并将修改后的位置返回给发送方。回调接收所属窗口的当前位置以及根框架的拟议位置。标准所属框架跟随根框架左上角的位移，设置了禁止随属主移动的样式时除外。它们还跟随显示、隐藏及框架状态变更。WM_QUERYFRAMEINFO 报告这些规则以及框架能否激活。 在框架本身按下鼠标主键会激活该框架。
+标准框架向同一图形会话内且具有相同结构父窗口的属主层次结构发送 WM_OWNERPOSCHANGE。跨队列时，9P 将位置记录传给目标线程，并将修改后的位置返回给发送方。回调接收所属窗口的当前位置以及根框架的拟议位置。标准所属框架跟随根框架左上角的位移，设置了禁止随属主移动的样式时除外。它们还跟随显示、隐藏及框架状态变更。WM_QUERYFRAMEINFO 报告这些规则以及框架能否激活。 在框架本身按下鼠标主键会激活该框架。
 
 在 4.99 版中，WinTerminateSystem 直接返回成功，WinProfControl 返回时不处理参数。
 
@@ -62,17 +62,17 @@ WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelecto
 
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 从图形服务读取窗口的快照，包括其他队列中的窗口。快照包含几何信息、可见性、框架状态和 Z 序中的前一个窗口。最上方的窗口返回 HWND_TOP。WinQueryWindowRect 返回其他队列中的窗口以及桌面的客户区边界。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
-WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。
+WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及子窗口。同一图形会话中，可以在其他队列的父窗口下创建子窗口。子窗口的消息仍发送到创建它的队列。 插入位置可指定为同级窗口、HWND_TOP 或 HWND_BOTTOM。
 
-如果窗口属于同一进程的另一个队列，WinSetWindowPos 会在拥有该队列的线程中执行。窗口过程通过常规消息调整位置变更。WinSetWindowPos 和 WinShowWindow 将几何形状、顺序和可见性存储在图形服务注册表中。WinIsWindowVisible 考虑祖先可见性。具有无效区域的可见窗口在已发布消息和定时器之后接收 WM_PAINT。WinInvalidateRect 将区域裁剪到窗口边界，WinQueryUpdateRect 返回其边界矩形。使用子窗口标志时，WinInvalidateRect 将区域转换为每个可见后代的坐标。WinValidateRect 支持验证整个窗口区域，并在使用相同标志时验证整个子树。
+如果窗口属于同一图形会话的另一个队列，WinSetWindowPos 会在拥有该队列的线程中执行。窗口过程通过常规消息调整位置变更。WinSetWindowPos 和 WinShowWindow 将几何形状、顺序和可见性存储在图形服务注册表中。WinIsWindowVisible 考虑祖先可见性。具有无效区域的可见窗口在已发布消息和定时器之后接收 WM_PAINT。WinInvalidateRect 将区域裁剪到窗口边界，WinQueryUpdateRect 返回其边界矩形。使用子窗口标志时，WinInvalidateRect 将区域转换为每个可见后代的坐标。WinValidateRect 支持验证整个窗口区域，并在使用相同标志时验证整个子树。
 
-WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。 SWP_ACTIVATE 和 SWP_DEACTIVATE 使用现有的标准框架焦点切换。所属框架保持在属主框架之上，显式 SWP_ZORDER 优先于默认的 Z 序变更。 同一批次可以包含同一进程的多个队列。各窗口在自己的线程中调整位置，图形服务在应用批次前检查每个窗口的进程和父窗口。 调整未设置 CS_SIZEREDRAW 的窗口大小时，WM_CALCVALIDRECTS 可用对齐标志或两个矩形指定要保留的像素。图形服务复制有效像素，并将新露出的区域和移位后的无效区域标记为需要重绘。CVR_REDRAW 请求完整重绘。 对于设置了 WS_SYNCPAINT 的窗口，WinSetWindowPos 和 WinSetMultWindowPos 在位置通知之后发送待处理的绘制消息。WinInvalidateRect 在返回前向可绘制窗口发送同步绘制消息。
+WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。 SWP_ACTIVATE 和 SWP_DEACTIVATE 使用现有的标准框架焦点切换。所属框架保持在属主框架之上，显式 SWP_ZORDER 优先于默认的 Z 序变更。 同一批次可包含同一图形会话中的多个进程。图形服务验证发送方队列，并在应用批次前确认各窗口仍具有预期的父窗口。各窗口在自己的线程中调整位置，并通过 9P 返回位置数据。 调整未设置 CS_SIZEREDRAW 的窗口大小时，WM_CALCVALIDRECTS 可用对齐标志或两个矩形指定要保留的像素。图形服务复制有效像素，并将新露出的区域和移位后的无效区域标记为需要重绘。CVR_REDRAW 请求完整重绘。 对于设置了 WS_SYNCPAINT 的窗口，WinSetWindowPos 和 WinSetMultWindowPos 在位置通知之后发送待处理的绘制消息。WinInvalidateRect 在返回前向可绘制窗口发送同步绘制消息。
 
 WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包括窗口本身。WinMapWindowPoints 从服务器树获取偏移量，并根据 OS/2 4.99 的有符号低字规则转换坐标。WinWindowFromPoint 考虑可见性和窗口顺序，在直接子窗口或所有后代中搜索，并可锁定找到的 HWND。这些查询在创建 HMQ 之前即可工作。搜索后代窗口时，WinWindowFromPoint 向 CS_HITTEST 类窗口发送 WM_HITTEST，返回 HT_TRANSPARENT 时继续搜索其下方。搜索直接子窗口时使用几何区域。
 
 WinLockWindow 为 HWND 维护每进程的锁计数。WinQueryWindowLockCount 返回总计数。同一进程的另一个线程可以释放锁，进程终止会释放其锁。WinDestroyWindow 发送 WM_DESTROY，然后通过 POSIX poll 等待，直到图形服务能够删除该子树。在等待期间，对该子树的新锁会被拒绝。
 
-WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一队列的属主。WinSetOwner 更改或清除此关联。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。QW_NEXTTOP 和 QW_PREVTOP 按 ALT+ESC 的枚举顺序循环查找可见且已启用的框架窗口。遍历按 Z 序访问同级窗口，并在归一化的属主之后立即访问其拥有的框架。从 HWND_DESKTOP 开始时，QW_NEXTTOP 返回第一个框架，QW_PREVTOP 返回 NULL。
+WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一图形会话任一队列的属主。WinSetOwner 可清除关联或指定与窗口同队列的属主。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。QW_NEXTTOP 和 QW_PREVTOP 按 ALT+ESC 的枚举顺序循环查找可见且已启用的框架窗口。遍历按 Z 序访问同级窗口，并在归一化的属主之后立即访问其拥有的框架。从 HWND_DESKTOP 开始时，QW_NEXTTOP 返回第一个框架，QW_PREVTOP 返回 NULL。
 
 WinSetParent 将窗口移到新父窗口的子窗口 Z 序顶部，并保留其局部坐标和属主。将父窗口设为当前父窗口时，Z 序保持不变。图形服务维护跨队列的窗口层级。应用程序销毁子树时，服务会将 WM_DESTROY 发送给各后代窗口的窗口过程。
 

@@ -213,9 +213,14 @@ impl Thread<'_> {
     }
 
     pub fn remember_window(&mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos, class_style: u32) -> bool {
-        if handle <= parent || self.windows.find(handle).is_some() || !self.window_child_allowed(parent) {
-            return false;
-        }
+        self.window_child_allowed(parent) && self.remember_confirmed_window(handle, parent, proc, position, class_style)
+    }
+
+    /// The window service has authorized the parent and registered the handle.
+    pub fn remember_confirmed_window(
+        &mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos, class_style: u32,
+    ) -> bool {
+        if handle <= parent || self.windows.find(handle).is_some() { return false; }
         self.add_window(handle, WindowState { parent, proc, position, class_style })
     }
 

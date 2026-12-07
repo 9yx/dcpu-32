@@ -4143,6 +4143,7 @@ fn check_standard_window(
     check_default_window_messages(entry, thread, frame)?;
     check_main_window_order(entry, thread)?;
     check_owned_frame_placement(entry, thread)?;
+    check_foreign_process_windows(entry, thread)?;
     check_saved_frame_positions(entry, thread, hab)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
     check_titlebar(entry, api, thread, hab, frame, title)?;
@@ -5987,6 +5988,145 @@ unsafe extern "C" fn receive_owned_frame(argument: *mut core::ffi::c_void) -> *m
 }
 
 #[inline(never)]
+fn check_foreign_process_windows(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, exit, fork, pipe, read, waitpid};
+    use dcpu32_win_user::pmwin::{QWL_HMQ, WC_FRAME};
+
+    const FINISH: u16 = 0x1703;
+    const REPARENT_AT: i32 = 101;
+    type Reparent = extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32;
+    static SET_PARENT: AtomicUsize = AtomicUsize::new(0);
+    static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
+    static ALTERNATE_PARENT: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
+        if id == dcpu32_win_user::pmwin::WM_ADJUSTWINDOWPOS && thread.in_send_message() && first != 0
+            && unsafe { (*(first as *const WindowPos)).x } == REPARENT_AT
+        {
+            let set_parent: Reparent = unsafe { core::mem::transmute(SET_PARENT.load(Relaxed)) };
+            set_parent(thread, hwnd, ALTERNATE_PARENT.load(Relaxed), 0);
+        }
+        let frame: WindowProc = unsafe { core::mem::transmute(FRAME_PROC.load(Relaxed)) };
+        frame(thread, hwnd, id, first, second)
+    }
+    let initialize: Initialize = unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) };
+    let create_queue: CreateQueue = unsafe { core::mem::transmute(entry(58, b"WINCREATEMSGQUEUE")?) };
+    let create: CreateHwnd = unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let get: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let multi: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let reparent: Reparent = unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
+    SET_PARENT.store(reparent as usize, Relaxed);
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let queue_for: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+
+    let process_for: extern "C" fn(&Thread<'_>, u32, Option<&mut u32>, Option<&mut u32>) -> u32 =
+        unsafe { core::mem::transmute(entry(27, b"WINQUERYWINDOWPROCESS")?) };
+    let caller = dcpu32_user::getpid().map_err(|_| line!())?;
+    let queue = thread.current_queue((caller, dcpu32_user::pthread::thread_self())).ok_or(line!())?;
+
+    let spec = CreateWindow {
+        parent: HWND_DESKTOP, class: WC_FRAME as usize as *const u8, text: core::ptr::null(),
+        style: 0, x: 30, y: 40, width: 70, height: 50, owner: 0, behind: HWND_TOP, id: 0,
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    };
+    let (reader, writer) = pipe().map_err(|_| line!())?;
+    let pid = fork().map_err(|_| line!())?;
+    if pid == 0 {
+        let _ = close(reader);
+        let mut storage = [];
+        let mut receiver = Thread::new(&mut storage);
+        let anchor = initialize(&mut receiver, 0);
+        let queue = create_queue(&mut receiver, anchor, 8);
+        let foreign = if queue == 0 { 0 } else { unsafe { create(&mut receiver, &spec) } };
+        let alternate = if foreign == 0 { 0 } else { unsafe { create(&mut receiver, &spec) } };
+        if alternate == 0 { exit(1); }
+        let Some(old) = subclass(foreign, Some(procedure)) else { exit(1); };
+        FRAME_PROC.store(old as usize, Relaxed);
+        ALTERNATE_PARENT.store(alternate, Relaxed);
+        if write_all(writer, &foreign.to_le_bytes()).is_err() || close(writer).is_err() {
+            exit(1);
+        }
+        let passed = get(&mut receiver, anchor, Some(&mut Message::default()), foreign, FINISH, FINISH) == 1
+            && destroy(&mut receiver, foreign) == 1;
+        exit(i32::from(!passed));
+    }
+    close(writer).map_err(|_| line!())?;
+    let mut handle = [0; 4];
+    let received = read(reader, &mut handle) == Ok(handle.len());
+    close(reader).map_err(|_| line!())?;
+    let foreign = u32::from_le_bytes(handle);
+    if !received || foreign == 0 {
+        let _ = waitpid(pid, 0);
+        return Err(line!());
+    }
+
+    let checked = (|| {
+        let request = WindowPos {
+            flags: SWP_MOVE | SWP_SIZE, x: 42, y: 51, width: 83, height: 61,
+            window: foreign, ..WindowPos::default()
+        };
+        let mut process = 0;
+        if process_for(thread, foreign, Some(&mut process), None) != 1 || process != pid as u32 {
+            return Err(line!());
+        }
+        let mut actual = WindowPos::default();
+        if set(thread, &request) != 1 || query(thread, foreign, Some(&mut actual)) != 1
+            || (actual.x, actual.y, actual.width, actual.height) != (42, 51, 83, 61)
+        { return Err(line!()); }
+
+        let child = unsafe { create(thread, &CreateWindow { parent: foreign, ..spec }) };
+        let owned = unsafe { create(thread, &CreateWindow { owner: foreign, ..spec }) };
+        if child == 0 || owned == 0 || relation(thread, child, QW_PARENT, 0) != foreign
+            || relation(thread, owned, QW_OWNER, 0) != foreign
+            || queue_for(thread, child, QWL_HMQ) != queue || queue_for(thread, owned, QWL_HMQ) != queue
+            || destroy(thread, child) != 1
+        { return Err(line!()); }
+
+        let peer = unsafe { create(thread, &spec) };
+        let request = [
+            WindowPos { flags: SWP_MOVE, x: 51, y: 58, window: foreign, ..WindowPos::default() },
+            WindowPos { flags: SWP_MOVE, x: 70, y: 83, window: peer, ..WindowPos::default() },
+        ];
+        let query_xy = |thread: &Thread<'_>, hwnd| {
+            let mut position = WindowPos::default();
+            (query(thread, hwnd, Some(&mut position)) == 1).then_some((position.x, position.y))
+        };
+        let anchor = thread.anchor();
+        if peer == 0 || unsafe { multi(thread, anchor, request.as_ptr(), request.len() as u16) } != 1
+            || query_xy(thread, foreign) != Some((51, 58)) || query_xy(thread, peer) != Some((70, 83))
+            || query_xy(thread, owned) != Some((39, 47)) || destroy(thread, owned) != 1
+        { return Err(line!()); }
+
+        let changed_parent = [
+            WindowPos { x: 99, ..request[1] },
+            WindowPos { x: REPARENT_AT, ..request[0] },
+        ];
+        if unsafe { multi(thread, anchor, changed_parent.as_ptr(), changed_parent.len() as u16) } != 0
+            || query_xy(thread, peer) != Some((70, 83)) || query_xy(thread, foreign) != Some((51, 58))
+            || relation(thread, foreign, QW_PARENT, 0) == DESKTOP_WINDOW
+            || destroy(thread, peer) != 1
+        { return Err(line!()); }
+        Ok(())
+    })();
+    if post(thread, foreign, FINISH, 0, 0) != 1 || waitpid(pid, 0) != Ok((pid, 0)) { return Err(line!()); }
+    checked
+}
+
+#[inline(never)]
 fn check_owned_frame_placement(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
 ) -> Result<(), u32> {
@@ -6139,6 +6279,22 @@ fn check_owned_frame_placement(
     let moved = set(thread, &WindowPos { flags: SWP_MOVE, x: 42, y: 52, ..change });
     let relative: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
         unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let create_child: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let spec = CreateWindow {
+        parent: second, class: 0xffff_0005usize as *const u8,
+        text: core::ptr::null(), style: 0, x: 2, y: 3, width: 20, height: 10, owner: second,
+        behind: dcpu32_win_user::pmwin::HWND_TOP, id: 0x77aa,
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    };
+    let child = unsafe { create_child(thread, &spec) };
+    let sibling = unsafe { create_child(thread, &CreateWindow { behind: child, id: 0x77ab, ..spec }) };
+    let child_routed = child != 0 && relative(thread, child, dcpu32_win_user::pmwin::QW_PARENT, 0) == second
+        && relative(thread, child, dcpu32_win_user::pmwin::QW_OWNER, 0) == second
+        && queue_of(thread, child, dcpu32_win_user::pmwin::QWL_HMQ) == queue_of(thread, first, dcpu32_win_user::pmwin::QWL_HMQ)
+        && sibling != 0 && relative(thread, sibling, dcpu32_win_user::pmwin::QW_PREV, 0) == child
+        && unsafe { create_child(thread, &CreateWindow { behind: first, id: 0x77ac, ..spec }) } == 0
+        && destroy(thread, sibling) == 1 && destroy(thread, child) == 1;
     let mut position = WindowPos::default();
     let previous = relative(thread, second, dcpu32_win_user::pmwin::QW_PREV, 0);
     let expected = if previous == 0 { dcpu32_win_user::pmwin::HWND_TOP } else { previous };
@@ -6174,7 +6330,7 @@ fn check_owned_frame_placement(
     }
     for fd in [report, reports] { dcpu32_user::close(fd).map_err(|_| line!())?; }
     if moved != 1 || !direct_moved || !remote_query_matches || !rects_match
-        || !separate || !rejected_atomically || !mixed_moved
+        || !separate || !rejected_atomically || !mixed_moved || !child_routed
         || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
         || location(thread, third) != Some((288, 183))
     { return Err(line!()); }

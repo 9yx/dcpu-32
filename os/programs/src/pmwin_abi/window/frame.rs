@@ -804,7 +804,7 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
     }
     let flags = unsafe { create.flags.as_ref() }.copied().unwrap_or(FCF_STANDARD);
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
-    if !thread.window_child_allowed(create.parent) { return 0; }
+    if !super::can_create_child(thread, create.parent) { return 0; }
     let title = unsafe { title_text(create.title, flags) };
     let mut frame = CreateWindow {
         presentation: core::ptr::null(), control: core::ptr::null(), id: u32::from(create.id), behind: HWND_TOP,

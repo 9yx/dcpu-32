@@ -498,8 +498,12 @@ impl<'a> Thread<'a> {
     }
 
     pub fn call_sent_proc(&mut self, proc: WindowProc, target: u32, id: u32, first: usize, second: usize) -> usize {
+        self.with_sent_context(|thread| proc(thread, target, id, first, second))
+    }
+
+    pub fn with_sent_context<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
         let previous = core::mem::replace(&mut self.in_send_message, true);
-        let result = proc(self, target, id, first, second);
+        let result = call(self);
         self.in_send_message = previous;
         result
     }
