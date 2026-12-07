@@ -283,6 +283,7 @@ int scroll(WINDOW *window);
 int wnoutrefresh(WINDOW *window);
 int doupdate(void);
 int wrefresh(WINDOW *window);
+int typeahead(int fd);
 int cbreak(void);
 int nocbreak(void);
 int raw(void);

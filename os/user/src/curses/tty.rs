@@ -210,6 +210,7 @@ pub struct Screen {
     terminal: Terminal,
     input_fd: c_int,
     input_tty: bool,
+    typeahead_fd: c_int,
     line_chars: border::LineChars,
     colors: Option<color::ColorState>,
     labels: Option<slk::Labels>,
@@ -340,6 +341,10 @@ impl Screen {
 
     fn paint(&mut self) -> fmt::Result {
         self.resume().map_err(|_| fmt::Error)?;
+        let typeahead_fd = self.typeahead_fd;
+        if input_pending(typeahead_fd, 0) {
+            return Ok(());
+        }
         let before = self.output_state();
         let previous = self.painted.take();
         let current = unsafe { &mut *self.visible };
@@ -382,10 +387,22 @@ impl Screen {
         let mut attributes = None;
         let mut colored = false;
         let mut alternate = false;
+        let mut deferred = false;
+        let mut checked_bytes = 0;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
         for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
         {
+            if typeahead_fd >= 0 && row != 0 && row % 5 == 0
+                && (output.length != 0 || output.written != checked_bytes)
+            {
+                output.flush()?;
+                checked_bytes = output.written;
+                if input_pending(typeahead_fd, 0) {
+                    deferred = true;
+                    break;
+                }
+            }
             let passes = if filtered {
                 // A carriage return plus a prefix rewrite works even on a
                 // terminal with neither horizontal addressing nor backspace.
@@ -465,18 +482,22 @@ impl Screen {
                 output.optional(&self.terminal, b"op", 1)?;
             }
         }
-        if let Some(labels) = &self.labels {
-            labels.emit(&mut self.terminal, &mut output)?;
-        }
-        if let Some(cursor) = self.cursor.filter(|_| !filtered) {
-            output.cursor(&mut self.terminal, cursor, &mut sequence)?;
-            physical_cursor = cursor;
+        if !deferred {
+            if let Some(labels) = &self.labels {
+                labels.emit(&mut self.terminal, &mut output)?;
+            }
+            if let Some(cursor) = self.cursor.filter(|_| !filtered) {
+                output.cursor(&mut self.terminal, cursor, &mut sequence)?;
+                physical_cursor = cursor;
+            }
         }
         output.flush()?;
-        if let Some(labels) = &mut self.labels {
-            labels.mark_emitted();
+        if !deferred {
+            if let Some(labels) = &mut self.labels {
+                labels.mark_emitted();
+            }
         }
-        if let Some(before) = before.filter(|_| output.preserves_byte_count && (repaint || confirmed)) {
+        if let Some(before) = before.filter(|_| !deferred && output.preserves_byte_count && (repaint || confirmed)) {
             // Curses normally emits printable cells and escape sequences.
             // Output processing and any other write invalidate byte equality.
             self.painted = self.output_state().filter(|after| {
@@ -846,6 +867,18 @@ pub unsafe extern "C" fn wrefresh(window: *mut Window) -> c_int {
     unsafe { doupdate() }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn typeahead(fd: c_int) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    if fd != -1 && crate::fcntl(fd, crate::F_GETFD, 0).is_err() {
+        return ERR;
+    }
+    screen.typeahead_fd = fd;
+    OK
+}
+
 unsafe fn set_echo(enabled: bool) -> c_int {
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
@@ -915,12 +948,14 @@ pub unsafe extern "C" fn flushinp() -> c_int {
     OK
 }
 
+fn input_pending(fd: c_int, timeout: c_int) -> bool {
+    let mut ready = [PollFd::new(fd, POLLIN)];
+    fd >= 0 && matches!(poll(&mut ready, timeout), Ok(1)) && ready[0].revents & POLLIN != 0
+}
+
 fn read_byte(fd: c_int, timeout: c_int) -> Option<u8> {
-    if timeout >= 0 {
-        let mut ready = [PollFd::new(fd, POLLIN)];
-        if !matches!(poll(&mut ready, timeout), Ok(1)) || ready[0].revents & POLLIN == 0 {
-            return None;
-        }
+    if timeout >= 0 && !input_pending(fd, timeout) {
+        return None;
     }
     let mut byte = [0];
     (crate::read(fd, &mut byte) == Ok(1)).then_some(byte[0])

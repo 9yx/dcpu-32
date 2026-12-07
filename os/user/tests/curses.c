@@ -257,6 +257,55 @@ static void check_string_parameters(void) {
     check(tiparm(tigetstr("pfkey"), 1, "key") == NULL);
 }
 
+static void check_typeahead(void) {
+    int master, signal_pipe[2], status;
+    FILE *terminal = open_terminal(&master, 24, 25);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL && noecho() == OK && nodelay(stdscr, true) == OK);
+    struct pollfd output = { .fd = master, .events = POLLIN };
+    check(write(master, "k", 1) == 1);
+    check(move(0, 0) == OK && addstr("FIRST") == OK && refresh() == OK);
+    check(poll(&output, 1, 0) == 0 && getch() == 'k');
+    check(doupdate() == OK);
+    check_terminal_output(master, "FIRST");
+
+    check(pipe(signal_pipe) == 0);
+    check(typeahead(signal_pipe[0]) == OK && typeahead(-2) == ERR);
+    check(write(signal_pipe[1], "p", 1) == 1);
+    check(move(0, 0) == OK && addstr("ALT") == OK && refresh() == OK);
+    check(poll(&output, 1, 0) == 0);
+    char pending;
+    check(read(signal_pipe[0], &pending, 1) == 1 && pending == 'p');
+    check(doupdate() == OK);
+    check_terminal_output(master, "ALT");
+
+    /* Supply input when the first row starts reaching the terminal. */
+    pid_t writer = fork();
+    check(writer >= 0);
+    if (writer == 0) {
+        char byte;
+        _Exit(read(master, &byte, 1) == 1 && write(signal_pipe[1], "m", 1) == 1 ? 0 : 1);
+    }
+    for (int row = 0; row < 24; ++row)
+        check(move(row, 0) == OK && addstr("MIDFRAME") == OK);
+    check(refresh() == OK);
+    check(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == 'M');
+    check((mvwinch(curscr, 23, 0) & A_CHARTEXT) == ' ');
+    check(read(signal_pipe[0], &pending, 1) == 1 && pending == 'm');
+    check(doupdate() == OK && getcury(curscr) == 23 && getcurx(curscr) == 8);
+    check((mvwinch(curscr, 23, 0) & A_CHARTEXT) == 'M');
+
+    check(write(signal_pipe[1], "x", 1) == 1 && typeahead(-1) == OK && write(master, "d", 1) == 1);
+    check(move(0, 0) == OK && addstr("DISABLED") == OK && refresh() == OK);
+    check((mvwinch(curscr, 0, 0) & A_CHARTEXT) == 'D' && getch() == 'd');
+    check(read(signal_pipe[0], &pending, 1) == 1 && pending == 'x');
+    check(endwin() == OK);
+    delscreen(active);
+    check(close(signal_pipe[0]) == 0 && close(signal_pipe[1]) == 0);
+    check(fclose(terminal) == 0 && close(master) == 0);
+}
+
 static void check_filter(void) {
     int master, status;
     FILE *terminal = open_terminal(&master, 9, 11);
@@ -1624,6 +1673,7 @@ void _start(void) {
     check_terminfo();
     check_screen_size();
     check_filter();
+    check_typeahead();
     check_terminal_alerts();
     check_relative_cursor();
     struct termios before, during, after;
