@@ -1009,7 +1009,7 @@ fn check_getdate() {
         unlink(MASK).unwrap();
 
         let fd = open_mode(MASK, O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
-        let masks = b"%m/%d/%y\n%d/%m/%y\nAt %T\n%A\n%B %a\n%B\n%Y-%m-%d %R %Z";
+        let masks = b"%m/%d/%y\n%d/%m/%y\nAt %T\n%A\n%B %a\n%B\n%Y-%m-%d %R %Z\nzone %Z";
         assert_eq!(write(fd, masks), Ok(masks.len()));
         close(fd).unwrap();
         assert_eq!(setenv(c"TZ".as_ptr(), c"UTC0".as_ptr(), 1), 0);
@@ -1044,6 +1044,23 @@ fn check_getdate() {
             assert!(getdate(input.as_ptr()).is_null());
             assert_eq!(status.read(), 8);
         }
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c"EST5EST4,M3.2.0,M11.1.0".as_ptr(), 1), 0);
+        let tm = getdate(c"2024-07-01 09:30 EST".as_ptr());
+        assert!(!tm.is_null());
+        assert_eq!(((*tm).tm_isdst, (*tm).tm_gmtoff), (1, -14_400));
+
+        assert_eq!(setenv(c"TZ".as_ptr(), c":getdate-transition".as_ptr(), 1), 0);
+        let tm = getdate(c"zone NEW".as_ptr());
+        assert!(!tm.is_null());
+        assert_eq!(((*tm).tm_hour, (*tm).tm_min, (*tm).tm_sec), (22, 13, 20));
+        let tm = getdate(c"2020-09-13 12:45 NEW".as_ptr());
+        assert!(!tm.is_null());
+        assert_eq!(CStr::from_ptr((*tm).tm_zone), c"NEW");
+        assert_eq!((*tm).tm_gmtoff, 0);
+        assert!(getdate(c"2019-01-02 12:00 NEW".as_ptr()).is_null());
+        assert_eq!(status.read(), 8);
+
         assert_eq!(unsetenv(c"DATEMSK".as_ptr()), 0);
         assert_eq!(unsetenv(c"TZ".as_ptr()), 0);
         unlink(MASK).unwrap();

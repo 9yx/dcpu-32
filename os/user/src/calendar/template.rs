@@ -5,14 +5,16 @@ use super::parse::{ParsedTime, ParsedZone};
 
 /// Resolve supplied fields and fill defaults using the caller's reference time.
 pub fn resolve(time: &ParsedTime, now: i64, zone: &TimeZone<'_>) -> Option<i64> {
-    let dst = match time.zone {
-        Some(ParsedZone::Standard) => Some(false),
-        Some(ParsedZone::Daylight) => Some(true),
+    let (standard, daylight, _) = zone.standard_info();
+    let named = match time.zone {
+        Some(ParsedZone::Standard) => Some((standard, false)),
+        Some(ParsedZone::Daylight) => Some((daylight?, true)),
         _ => None,
     };
-    let west = match dst {
-        Some(dst) => zone.resolve_wall_time(0, Some(dst))?,
-        None => zone.at(now).0,
+    let (active_west, active_name, _) = zone.at(now);
+    let west = match named {
+        Some((name, dst)) if name != active_name => zone.abbreviation_offset(dst),
+        _ => active_west,
     };
     let current = CivilTime::from_epoch(now.checked_sub(west)?);
     let year = time.year.map(|year| i64::from(year) + 1900).unwrap_or_else(|| {
@@ -52,11 +54,8 @@ pub fn resolve(time: &ParsedTime, now: i64, zone: &TimeZone<'_>) -> Option<i64> 
     }
 
     let local = days.checked_mul(SECONDS_PER_DAY)?.checked_add(hour * 3600 + minute * 60 + second)?;
-    match dst {
+    match named {
         None => zone.to_utc(local),
-        Some(dst) => {
-            let utc = zone.resolve_wall_time(local, Some(dst))?;
-            (zone.at(utc).2 == dst).then_some(utc)
-        }
+        Some((name, _)) => zone.to_utc_named(local, name),
     }
 }

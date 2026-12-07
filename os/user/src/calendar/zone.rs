@@ -77,7 +77,6 @@ impl<'a> TimeZone<'a> {
         self.table.as_ref()?.designation(name)
     }
 
-    #[cfg(target_arch = "dcpu32")]
     pub(crate) fn abbreviation_offset(&self, dst: bool) -> i64 {
         if !dst {
             return self.standard.0;
@@ -117,7 +116,7 @@ impl<'a> TimeZone<'a> {
     pub fn resolve_wall_time(&self, local: i64, dst: Option<bool>) -> Option<i64> {
         let standard = local.checked_add(self.standard.0);
         if let Some(table) = &self.table {
-            if let Some(utc) = self.table_wall_time(table, local, dst) {
+            if let Some(utc) = self.table_wall_time(table, local, dst, None) {
                 return Some(utc);
             }
             if let Some((before, after)) = table.gap(local) {
@@ -138,28 +137,42 @@ impl<'a> TimeZone<'a> {
 
     /// Resolve a local timestamp, choosing the earlier instant in an overlap.
     pub fn to_utc(&self, local: i64) -> Option<i64> {
+        self.to_utc_with_name(local, None)
+    }
+
+    pub(super) fn to_utc_named(&self, local: i64, name: &str) -> Option<i64> {
+        self.to_utc_with_name(local, Some(name))
+    }
+
+    fn to_utc_with_name(&self, local: i64, name: Option<&str>) -> Option<i64> {
         if let Some(table) = &self.table {
-            return self.table_wall_time(table, local, None);
+            return self.table_wall_time(table, local, None, name);
         }
-        let standard = local.checked_add(self.standard.0);
-        let Some((offset, _, _, _)) = self.daylight else { return standard };
-        let standard = standard.filter(|&time| self.offset_at(time) == self.standard.0);
-        let daylight = local.checked_add(offset).filter(|&time| self.offset_at(time) == offset);
+        let candidate = |west| {
+            let utc = local.checked_add(west)?;
+            let (actual_west, actual_name, _) = self.at(utc);
+            (west == actual_west && name.is_none_or(|name| name == actual_name)).then_some(utc)
+        };
+        let standard = candidate(self.standard.0);
+        let daylight = self.daylight.and_then(|(west, _, _, _)| candidate(west));
         match (standard, daylight) {
             (Some(standard), Some(daylight)) => Some(standard.min(daylight)),
             _ => standard.or(daylight),
         }
     }
 
-    fn table_wall_time(&self, table: &Tzif<'_>, local: i64, hint: Option<bool>) -> Option<i64> {
+    fn table_wall_time(
+        &self, table: &Tzif<'_>, local: i64, hint: Option<bool>, name: Option<&str>,
+    ) -> Option<i64> {
         table.types().map(|(west, _, dst)| (west, dst))
             .chain(core::iter::once((self.standard.0, false)))
             .chain(self.daylight.map(|(west, _, _, _)| (west, true)))
             .filter(|&(_, dst)| hint.is_none_or(|hint| hint == dst))
             .filter_map(|(west, dst)| {
                 let utc = local.checked_add(west)?;
-                let (actual_west, _, actual_dst) = self.at(utc);
-                (west == actual_west && dst == actual_dst).then_some(utc)
+                let (actual_west, actual_name, actual_dst) = self.at(utc);
+                (west == actual_west && dst == actual_dst
+                    && name.is_none_or(|name| name == actual_name)).then_some(utc)
             })
             .min()
     }
