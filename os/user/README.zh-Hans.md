@@ -1333,6 +1333,8 @@ XSI `drand48` 系列使用单独的 48 位线性同余生成器。`drand48` 返�
 
 `<stdio.h>` 提供 `stdin`、`stdout`、`stderr` 以及通过 `fopen`、`fdopen` 和 `freopen` 打开。正常模式使用最多 1024 字节的缓冲区，终端 `stdin` 和 `stdout` 使用行缓冲模式，`stderr` 立即写入。`setvbuf` 允许在操作流之前选择模式或传递自定义缓冲区。使用 `fdopen(fd, "a")` 时，`O_APPEND` 标志适用于共享打开描述。`freopen` 接受文件路径。
 
+POSIX.1-2024 的模式修饰符 `e` 设置 `FD_CLOEXEC`。`fopen` 和 `freopen` 在打开文件时原子设置该标志。`fdopen` 在现有描述符上设置该标志，并保留其他描述符标志。`x` 在 `w` 和 `a` 模式下要求排他创建文件，在 `r` 模式及调用 `fdopen` 时无效。
+
 打开流时，libc 在访问 POSIX 服务或分配内存之前原子地在 `FILE` 表中保留一个槽位。打开失败将槽位返回给表。两个 pthread 可以同时调用 `tmpfile()` 并获得独立的流。
 
 提供逐字节、字符串和块操作，通过 `ungetc` 返回单个字节，EOF 和错误指示符，`fflush` 和 64 位 `fseeko` 和 `ftello`。流位置考虑未读和回推的字节。

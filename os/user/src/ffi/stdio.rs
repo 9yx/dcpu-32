@@ -29,7 +29,8 @@ use core::{
 use crate::{
     config::STREAM_MAX,
     stdio::{Descriptor, Stream},
-    EBADF, EINVAL, EMFILE, EOVERFLOW, F_GETFL, F_SETFL, O_ACCMODE, O_APPEND, O_CREAT,
+    EBADF, EINVAL, EMFILE, EOVERFLOW, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT,
     O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET,
 };
 
@@ -350,6 +351,13 @@ struct OpenMode {
     flags: u32,
 }
 
+impl OpenMode {
+    fn open_file(self, path: &[u8]) -> Result<c_int, u32> {
+        let flags = if self.flags & O_CREAT == 0 { self.flags & !O_EXCL } else { self.flags };
+        crate::client::open_mode_internal(path, flags, 0o666)
+    }
+}
+
 unsafe fn c_string<'a>(text: *const c_char) -> Result<&'a [u8], u32> {
     if text.is_null() {
         return Err(EINVAL);
@@ -369,7 +377,8 @@ fn open_mode(mode: &[u8]) -> Result<OpenMode, u32> {
         match ch {
             b'b' if !binary => binary = true,
             b'+' if access != READ | WRITE => access = READ | WRITE,
-            b'x' if mode[0] == b'w' && flags & O_EXCL == 0 => flags |= O_EXCL,
+            b'e' if flags & O_CLOEXEC == 0 => flags |= O_CLOEXEC,
+            b'x' if flags & O_EXCL == 0 => flags |= O_EXCL,
             _ => return Err(EINVAL),
         }
     }
@@ -387,7 +396,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let reservation = free_slot()?;
-        let fd = crate::client::open_mode_internal(path, mode.flags, 0o666)?;
+        let fd = mode.open_file(path)?;
         Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
@@ -414,9 +423,6 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     report((|| {
         let mode = open_mode(unsafe { c_string(mode) }?)?;
-        if mode.flags & O_EXCL != 0 {
-            return Err(EINVAL);
-        }
         let reservation = free_slot()?;
         let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
         let access = match flags & O_ACCMODE {
@@ -430,6 +436,10 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
         }
         if mode.flags & O_APPEND != 0 && flags & O_APPEND == 0 {
             crate::fcntl(fd, F_SETFL, flags | O_APPEND)?;
+        }
+        if mode.flags & O_CLOEXEC != 0 {
+            let descriptor_flags = crate::fcntl(fd, F_GETFD, 0)? as u32;
+            crate::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC)?;
         }
         Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
@@ -485,7 +495,7 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
         }
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
-        let fd = crate::client::open_mode_internal(path, mode.flags, 0o666)?;
+        let fd = mode.open_file(path)?;
         let buffering = if index == 2 { Buffering::None } else { Buffering::Terminal };
         *file = File::new(fd, mode.access, buffering);
         Ok(stream)

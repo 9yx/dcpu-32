@@ -1247,6 +1247,8 @@ On deferred cancellation during `pclose`, the library terminates the child shell
 
 `<stdio.h>` provides `stdin`, `stdout`, `stderr` and opening via `fopen`, `fdopen` and `freopen`. The normal mode uses a buffer of up to 1024 bytes, terminal `stdin` and `stdout` use line-buffered mode, `stderr` writes immediately. `setvbuf` allows choosing the mode or passing a custom buffer before working with the stream. With `fdopen(fd, "a")`, the `O_APPEND` flag applies to the shared open description. `freopen` accepts a file path.
 
+The POSIX.1-2024 mode modifier `e` sets `FD_CLOEXEC`. With `fopen` and `freopen`, the flag is set atomically when the file is opened. `fdopen` sets it on the existing descriptor and preserves the other descriptor flags. The modifier `x` requests exclusive creation in `w` and `a` modes. In `r` mode and with `fdopen`, `x` has no effect.
+
 When opening a stream, libc atomically reserves a slot in the `FILE` table before accessing the POSIX service or allocating memory. An open failure returns the slot to the table. Two pthreads can call `tmpfile()` simultaneously and obtain independent streams.
 
 Byte-wise, string and block operations are available, a single return byte via `ungetc`, EOF and error indicators, `fflush` and 64-bit `fseeko` and `ftello`. The stream position accounts for unread and pushed-back bytes.

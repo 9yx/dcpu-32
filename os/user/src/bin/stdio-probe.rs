@@ -47,6 +47,7 @@ fn run() -> i32 {
         growing_memory_stream();
         growing_wide_memory_stream();
         append_and_reopen();
+        file_mode_modifiers();
         pipe_streams();
         process_streams();
         system_commands();
@@ -1248,6 +1249,37 @@ unsafe fn append_and_reopen() {
     assert!(fdopen(fd, c"r".as_ptr()).is_null());
     assert!(fstat(fd).is_ok());
     close(fd).unwrap();
+}
+
+unsafe fn file_mode_modifiers() {
+    use dcpu32_user::{fcntl, EEXIST, FD_CLOEXEC, FD_CLOFORK, F_GETFD, O_CLOFORK};
+
+    let path = c"/tmp/stream-modes";
+    let stream = fopen(path.as_ptr(), c"axeb+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fcntl(fileno(stream), F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    assert_eq!(fputc(i32::from(b'A'), stream), i32::from(b'A'));
+    assert_eq!(fclose(stream), 0);
+
+    assert!(fopen(path.as_ptr(), c"ax".as_ptr()).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EEXIST as i32);
+
+    let fd = open(path.to_bytes(), O_RDWR | O_CLOFORK).unwrap();
+    let stream = fdopen(fd, c"wx+".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok(FD_CLOFORK as i32));
+    assert_eq!(fgetc(stream), i32::from(b'A'));
+    assert_eq!(fclose(stream), 0);
+
+    let fd = open(path.to_bytes(), O_RDWR | O_CLOFORK).unwrap();
+    let stream = fdopen(fd, c"a+xe".as_ptr());
+    assert!(!stream.is_null());
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok((FD_CLOEXEC | FD_CLOFORK) as i32));
+    assert_eq!(freopen(path.as_ptr(), c"re".as_ptr(), stream), stream);
+    assert_eq!(fcntl(fileno(stream), F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    assert_eq!(fgetc(stream), i32::from(b'A'));
+    assert_eq!(fclose(stream), 0);
+    unlink(path.to_bytes()).unwrap();
 }
 
 unsafe fn pipe_streams() {

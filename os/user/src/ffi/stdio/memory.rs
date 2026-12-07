@@ -5,7 +5,7 @@ use super::{c_string, free_slot, open_mode, report, Backing, Buffering, File, RE
 use crate::{
     allocator::{allocate, release, ALIGN},
     stdio::Descriptor,
-    EINVAL, ENOMEM, ENOSPC, O_APPEND, O_EXCL, O_TRUNC, SEEK_CUR, SEEK_END, SEEK_SET,
+    EINVAL, ENOMEM, ENOSPC, O_APPEND, O_CLOEXEC, O_EXCL, O_TRUNC, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 
 pub(super) struct Memory {
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn fmemopen(buffer: *mut c_void, capacity: usize, mode: *c
     report((|| {
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let owned = buffer.is_null();
-        if capacity > isize::MAX as usize || mode.flags & O_EXCL != 0
+        if capacity > isize::MAX as usize || mode.flags & (O_CLOEXEC | O_EXCL) != 0
             || (owned && mode.access != READ | WRITE)
         {
             return Err(EINVAL);
