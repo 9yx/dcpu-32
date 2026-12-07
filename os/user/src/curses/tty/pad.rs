@@ -12,12 +12,32 @@ pub unsafe extern "C" fn newpad(rows: c_int, cols: c_int) -> *mut Window {
         .map_or(ptr::null_mut(), |grid| Window::allocate(grid, Placement::Pad(None)))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn subpad(
+    parent: *mut Window, rows: c_int, cols: c_int, row: c_int, col: c_int,
+) -> *mut Window {
+    let Some(pad) = (unsafe { parent.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    if !matches!(pad.placement, Placement::Pad(_)) {
+        return ptr::null_mut();
+    }
+    let Some((grid, offset)) = pad.grid.subgrid(rows, cols, row, col) else {
+        return ptr::null_mut();
+    };
+    let child = Window::with_cells(grid, Placement::Pad(None), unsafe { pad.cells.add(offset) }, parent);
+    if !child.is_null() {
+        pad.children += 1;
+    }
+    child
+}
+
 impl Screen {
     fn stage_pad(&mut self, pad: &mut Window, view: Viewport) {
         let pending = unsafe { cells_mut(self.pending, self.grid) };
-        let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.rows * pad.grid.cols) };
+        let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.storage_len()) };
         for offset in 0..view.rows {
-            let source = (view.source.0 + offset) * pad.grid.cols + view.source.1;
+            let source = pad.grid.offset(view.source.0 + offset, view.source.1);
             let target = (view.target.0 + offset) * self.grid.cols + view.target.1;
             pending[target..target + view.cols].copy_from_slice(&cells[source..source + view.cols]);
         }

@@ -159,7 +159,7 @@ pub unsafe extern "C" fn win_wch(window: *mut Window, output: *mut CChar) -> c_i
         return ERR;
     }
     let grid = window.grid;
-    let cell = unsafe { window.cells.add(grid.row * grid.cols + grid.col).read() };
+    let cell = unsafe { window.cells.add(grid.offset(grid.row, grid.col)).read() };
     unsafe { output.write(CChar::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)) };
     OK
 }

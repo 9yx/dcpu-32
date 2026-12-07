@@ -56,6 +56,7 @@ int endwin(void);
 bool isendwin(void);
 WINDOW *newwin(int rows, int cols, int row, int col);
 WINDOW *newpad(int rows, int cols);
+WINDOW *subpad(WINDOW *parent, int rows, int cols, int row, int col);
 int pnoutrefresh(WINDOW *pad, int pad_row, int pad_col,
                  int top, int left, int bottom, int right);
 int prefresh(WINDOW *pad, int pad_row, int pad_col,

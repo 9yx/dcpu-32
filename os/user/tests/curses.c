@@ -327,6 +327,44 @@ static void check_pads(void) {
     check(delwin(pad) == OK);
 }
 
+static void check_subpads(void) {
+    WINDOW *pad = newpad(4, 8);
+    check(pad != NULL);
+    check(subpad(NULL, 1, 1, 0, 0) == NULL && subpad(stdscr, 1, 1, 0, 0) == NULL);
+    check(subpad(pad, 1, 1, -1, 0) == NULL && subpad(pad, 2, 1, 3, 0) == NULL);
+    check(subpad(pad, 0, 0, 0, 8) == NULL);
+    check(wmove(pad, 1, 0) == OK && waddstr(pad, "L12345R") == OK);
+    check(wmove(pad, 2, 0) == OK && waddstr(pad, "LuVWxyR") == OK);
+    WINDOW *child = subpad(pad, 2, 3, 1, 2);
+    check(child != NULL && delwin(pad) == ERR);
+    check_cell(child, 0, 0, L'2', WA_NORMAL);
+    check(wmove(pad, 1, 2) == OK && waddch(pad, 'A') == OK);
+    check_cell(child, 0, 0, L'A', WA_NORMAL);
+
+    WINDOW *nested = subpad(child, 0, 0, 1, 1);
+    check(nested != NULL && delwin(child) == ERR);
+    check(wmove(nested, 0, 2) == ERR);
+    check_cell(nested, 0, 0, L'W', WA_NORMAL);
+    check(waddch(nested, 'Q') == OK);
+    check_cell(pad, 2, 3, L'Q', WA_NORMAL);
+    check(delwin(nested) == OK);
+
+    check(scrollok(child, true) == OK && wscrl(child, 1) == OK);
+    check(wbkgd(child, '.' | A_BOLD) == OK);
+    check(wmove(child, 0, 2) == OK && wclrtobot(child) == OK);
+    check_cell(pad, 1, 1, L'1', WA_NORMAL);
+    check_cell(pad, 1, 2, L'V', WA_BOLD);
+    check_cell(pad, 1, 3, L'Q', WA_BOLD);
+    check_cell(pad, 1, 5, L'5', WA_NORMAL);
+    check_cell(pad, 2, 1, L'u', WA_NORMAL);
+    check_cell(pad, 2, 5, L'y', WA_NORMAL);
+    check(wmove(child, 0, 0) == OK);
+    check(write(1, "SUBPAD-START", 12) == 12);
+    check(prefresh(child, 0, 0, 6, 30, 7, 32) == OK);
+    check(write(1, "SUBPAD-END", 10) == 10);
+    check(delwin(child) == OK && delwin(pad) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -370,6 +408,7 @@ void _start(void) {
     check_physical_screen();
     check_cursor_options();
     check_pads();
+    check_subpads();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

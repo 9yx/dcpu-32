@@ -134,11 +134,14 @@ for image in images:
             staged, pad = pad.split(b"PAD-UPDATE", 1)
             projected, pad = pad.split(b"PAD-ECHO", 1)
             echoed, pad = pad.split(b"PAD-SLIDE", 1)
-            slided, _ = pad.split(b"PAD-END", 1)
+            slided, after_pad = pad.split(b"PAD-END", 1)
             assert staged == b"", output
             assert b"\x1b[13;21H\x1b[00mIJK\x1b[14;21HVWX" in projected, output
             assert b"\x1b[13;22H\x1b[00m!" in echoed and b"\x1b[13;23H\x1b[00m\x1b[01m?" in echoed, output
             assert b"\x1b[19;1H\x1b[00mCLIP" in slided, output
+            _, subpad = after_pad.split(b"SUBPAD-START", 1)
+            subpad, _ = subpad.split(b"SUBPAD-END", 1)
+            assert b"\x1b[07;31H\x1b[00m\x1b[01mVQ.\x1b[08;31H..." in subpad, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

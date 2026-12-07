@@ -30,6 +30,8 @@ pub struct Window {
     grid: Grid,
     placement: Placement,
     cells: *mut u32,
+    parent: *mut Self,
+    children: usize,
     attributes: u32,
     timeout: c_int,
     keypad: bool,
@@ -47,18 +49,25 @@ enum Placement {
 
 impl Window {
     fn allocate(grid: Grid, placement: Placement) -> *mut Self {
+        let cells = allocate_cells(grid);
+        if cells.is_null() {
+            return ptr::null_mut();
+        }
+        let window = Self::with_cells(grid, placement, cells, ptr::null_mut());
+        if window.is_null() {
+            unsafe { free(cells.cast()) };
+        }
+        window
+    }
+
+    fn with_cells(grid: Grid, placement: Placement, cells: *mut u32, parent: *mut Self) -> *mut Self {
         let window = malloc(size_of::<Self>()).cast::<Self>();
         if window.is_null() {
             return window;
         }
-        let cells = allocate_cells(grid);
-        if cells.is_null() {
-            unsafe { free(window.cast()) };
-            return ptr::null_mut();
-        }
         unsafe {
             window.write(Self {
-                grid, placement, cells, attributes: 0, timeout: -1, keypad: false,
+                grid, placement, cells, parent, children: 0, attributes: 0, timeout: -1, keypad: false,
                 no_escape_timeout: false, clear_on_refresh: false, leave_cursor: false, dirty: 0..grid.rows,
             });
         }
@@ -67,7 +76,11 @@ impl Window {
 
     unsafe fn release(window: *mut Self) {
         unsafe {
-            free((*window).cells.cast());
+            if let Some(parent) = (*window).parent.as_mut() {
+                parent.children -= 1;
+            } else {
+                free((*window).cells.cast());
+            }
             free(window.cast());
         }
     }
@@ -94,11 +107,11 @@ impl Window {
 }
 
 fn allocate_cells(grid: Grid) -> *mut u32 {
-    let count = grid.rows * grid.cols;
+    let count = grid.storage_len();
     let Some(bytes) = count.checked_mul(size_of::<u32>()) else {
         return ptr::null_mut();
     };
-    let cells = malloc(bytes).cast::<u32>();
+    let cells = if bytes <= isize::MAX as usize { malloc(bytes).cast::<u32>() } else { ptr::null_mut() };
     if !cells.is_null() {
         unsafe { cells_mut(cells, grid).fill(BLANK) };
     }
@@ -106,7 +119,7 @@ fn allocate_cells(grid: Grid) -> *mut u32 {
 }
 
 unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
-    unsafe { slice::from_raw_parts_mut(cells, grid.rows * grid.cols) }
+    unsafe { slice::from_raw_parts_mut(cells, grid.storage_len()) }
 }
 
 struct Screen {
@@ -434,6 +447,7 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
 pub unsafe extern "C" fn delwin(window: *mut Window) -> c_int {
     if window.is_null() || window == unsafe { stdscr }
         || unsafe { screen() }.is_some_and(|screen| window == screen.visible)
+        || unsafe { (*window).children != 0 }
     {
         return ERR;
     }
@@ -508,10 +522,8 @@ pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
-    unsafe { cells_mut(window.cells, window.grid).fill(window.grid.background) };
     window.grid.move_to(0, 0);
-    window.dirty = 0..window.grid.rows;
-    OK
+    clear_from_cursor(Some(window), true)
 }
 
 #[no_mangle]
@@ -628,10 +640,9 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         return ERR;
     };
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
-    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.rows * window.grid.cols) };
+    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.storage_len()) };
     for offset in core::mem::take(&mut window.dirty) {
-        let local = offset * window.grid.cols;
-        let line = &cells[local..local + window.grid.cols];
+        let line = &cells[window.grid.row_range(offset)];
         let start = (row + offset) * screen.grid.cols + col;
         pending[start..start + line.len()].copy_from_slice(line);
     }

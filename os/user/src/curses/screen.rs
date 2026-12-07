@@ -40,6 +40,7 @@ impl Viewport {
 pub struct Grid {
     pub rows: usize,
     pub cols: usize,
+    stride: usize,
     pub row: usize,
     pub col: usize,
     pub background: u32,
@@ -52,9 +53,39 @@ impl Grid {
     pub fn new(rows: usize, cols: usize) -> Option<Self> {
         (rows != 0 && cols != 0 && rows.checked_mul(cols).is_some())
             .then(|| Self {
-                rows, cols, row: 0, col: 0, background: BLANK, scroll_top: 0, scroll_bottom: rows - 1,
+                rows, cols, stride: cols, row: 0, col: 0, background: BLANK, scroll_top: 0, scroll_bottom: rows - 1,
                 scroll_enabled: false,
             })
+    }
+
+    pub fn subgrid(&self, rows: i32, cols: i32, row: i32, col: i32) -> Option<(Self, usize)> {
+        let rows = usize::try_from(rows).ok()?;
+        let cols = usize::try_from(cols).ok()?;
+        let row = usize::try_from(row).ok()?;
+        let col = usize::try_from(col).ok()?;
+        let available_rows = self.rows.checked_sub(row)?;
+        let available_cols = self.cols.checked_sub(col)?;
+        let rows = if rows == 0 { available_rows } else { rows };
+        let cols = if cols == 0 { available_cols } else { cols };
+        if rows > available_rows || cols > available_cols {
+            return None;
+        }
+        let mut grid = Self::new(rows, cols)?;
+        grid.stride = self.stride;
+        Some((grid, self.offset(row, col)))
+    }
+
+    pub fn offset(&self, row: usize, col: usize) -> usize {
+        row * self.stride + col
+    }
+
+    pub fn storage_len(&self) -> usize {
+        self.offset(self.rows - 1, self.cols)
+    }
+
+    pub fn row_range(&self, row: usize) -> Range<usize> {
+        let start = self.offset(row, 0);
+        start..start + self.cols
     }
 
     pub fn move_to(&mut self, row: usize, col: usize) -> bool {
@@ -83,18 +114,26 @@ impl Grid {
             return true;
         }
         let rows = self.scroll_top..self.scroll_bottom + 1;
-        let count = (lines.unsigned_abs() as usize).min(rows.len()) * self.cols;
-        let region = &mut cells[rows.start * self.cols..rows.end * self.cols];
-        let remaining = region.len() - count;
+        let count = (lines.unsigned_abs() as usize).min(rows.len());
         if lines > 0 {
-            region.copy_within(count.., 0);
-            region[remaining..].fill(self.background);
+            for row in rows.start..rows.end - count {
+                cells.copy_within(self.row_range(row + count), self.offset(row, 0));
+            }
+            self.fill_rows(cells, rows.end - count..rows.end);
         } else {
-            region.copy_within(..remaining, count);
-            region[..count].fill(self.background);
+            for row in (rows.start + count..rows.end).rev() {
+                cells.copy_within(self.row_range(row - count), self.offset(row, 0));
+            }
+            self.fill_rows(cells, rows.start..rows.start + count);
         }
         mark_dirty(dirty, rows);
         true
+    }
+
+    fn fill_rows(&self, cells: &mut [u32], rows: Range<usize>) {
+        for row in rows {
+            cells[self.row_range(row)].fill(self.background);
+        }
     }
 
     fn advance_line(&mut self, cells: &mut [u32], dirty: &mut Range<usize>) -> bool {
@@ -110,22 +149,24 @@ impl Grid {
 
     pub fn clear_from_cursor(&self, cells: &mut [u32], to_bottom: bool, dirty: &mut Range<usize>) {
         let end = if to_bottom { self.rows } else { self.row + 1 };
-        cells[self.row * self.cols + self.col..end * self.cols].fill(self.background);
+        cells[self.offset(self.row, self.col)..self.offset(self.row, self.cols)].fill(self.background);
+        self.fill_rows(cells, self.row + 1..end);
         mark_dirty(dirty, self.row..end);
     }
 
     pub fn apply_background(&self, cells: &mut [u32], old: u32, dirty: &mut Range<usize>) {
         let old_attributes = old & !0xff;
         let new_attributes = self.background & !0xff;
-        for cell in cells {
-            let character = if *cell as u8 == old as u8 { self.background as u8 } else { *cell as u8 };
-            *cell = (*cell & !0xff & !old_attributes) | new_attributes | u32::from(character);
+        for row in 0..self.rows {
+            for cell in &mut cells[self.row_range(row)] {
+                let character = if *cell as u8 == old as u8 { self.background as u8 } else { *cell as u8 };
+                *cell = (*cell & !0xff & !old_attributes) | new_attributes | u32::from(character);
+            }
         }
         *dirty = 0..self.rows;
     }
 
     pub fn put(&mut self, cells: &mut [u32], cell: u32, dirty: &mut Range<usize>) -> bool {
-        let start = self.row * self.cols;
         match cell as u8 {
             b'\r' => self.col = 0,
             8 => self.col = self.col.saturating_sub(1),
@@ -138,7 +179,7 @@ impl Grid {
                 return (0..spaces).all(|_| self.put(cells, (cell & !0xff) | BLANK, dirty));
             }
             b' '..=b'~' => {
-                cells[start + self.col] = if cell as u8 == b' ' {
+                cells[self.offset(self.row, self.col)] = if cell as u8 == b' ' {
                     (cell & !0xff) | self.background
                 } else {
                     cell | (self.background & !0xff)
@@ -164,6 +205,25 @@ fn mark_dirty(dirty: &mut Range<usize>, rows: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strided_subgrid_scroll_and_clear_preserve_neighbor_cells() {
+        let parent = Grid::new(3, 4).unwrap();
+        let mut cells = b"LabRLcdRLefR".map(u32::from);
+        let (mut child, start) = parent.subgrid(0, 2, 0, 1).unwrap();
+        let mut dirty = 0..0;
+        {
+            let view = &mut cells[start..start + child.storage_len()];
+            child.background = u32::from(b'.');
+            child.scroll_enabled = true;
+            assert!(child.scroll(view, 1, &mut dirty));
+            assert!(child.scroll(view, -1, &mut dirty));
+            assert!(child.move_to(1, 1));
+            child.clear_from_cursor(view, false, &mut dirty);
+        }
+        assert_eq!(cells, b"L..RLc.RLefR".map(u32::from));
+        assert_eq!(dirty, 0..3);
+    }
 
     #[test]
     fn viewport_normalizes_origins_and_checks_both_rectangles() {
