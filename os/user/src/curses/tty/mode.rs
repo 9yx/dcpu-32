@@ -1,0 +1,155 @@
+//! Curses input modes over the POSIX terminal line discipline.
+use core::ffi::c_int;
+
+use crate::termios::{ICANON, ICRNL, IEXTEN, IGNCR, INLCR, INPCK, ISIG, ISTRIP, IXANY, IXOFF, IXON, NOFLSH};
+
+use super::{screen, tcsetattr, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
+
+const RAW_INPUT: u32 = IGNCR | INLCR | INPCK | ISTRIP | IXANY | IXOFF;
+
+impl Screen {
+    fn apply_program(&mut self, program: Termios) -> c_int {
+        if self.active && tcsetattr(0, TCSANOW, &program).is_err() {
+            return ERR;
+        }
+        self.program = program;
+        OK
+    }
+
+    fn newline_flags(program: &mut Termios, enabled: bool) {
+        program.c_iflag &= !ICRNL;
+        if enabled && program.c_lflag & ICANON != 0 {
+            program.c_iflag = program.c_iflag & !IGNCR | ICRNL;
+        }
+    }
+
+    pub(super) fn input_timeout(&self, timeout: c_int) -> c_int {
+        let tenths = self.program.c_cc[VTIME];
+        if self.program.c_lflag & ICANON == 0 && self.program.c_cc[VMIN] == 0 && tenths != 0 {
+            let halfdelay = i32::from(tenths) * 100;
+            if timeout < 0 { halfdelay } else { timeout.min(halfdelay) }
+        } else {
+            timeout
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Cooked,
+    RestoreCooked,
+    Cbreak,
+    HalfDelay(u8),
+    Raw,
+}
+
+unsafe fn set_mode(mode: Mode) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let mut program = screen.program;
+    if matches!(mode, Mode::Raw) {
+        program.c_iflag &= !(RAW_INPUT | IXON);
+        program.c_lflag &= !(ISIG | IEXTEN);
+    } else {
+        program.c_iflag = (program.c_iflag & !RAW_INPUT) | (screen.shell.c_iflag & RAW_INPUT);
+        program.c_lflag = (program.c_lflag & !IEXTEN) | (screen.shell.c_lflag & IEXTEN);
+    }
+    if matches!(mode, Mode::RestoreCooked) {
+        program.c_lflag |= ISIG;
+        program.c_iflag |= IXON;
+    }
+    let (min, time) = match mode {
+        Mode::Cooked | Mode::RestoreCooked => {
+            program.c_lflag |= ICANON;
+            (screen.shell.c_cc[VMIN], screen.shell.c_cc[VTIME])
+        }
+        Mode::HalfDelay(tenths) => {
+            program.c_lflag &= !ICANON;
+            (0, tenths)
+        }
+        Mode::Cbreak | Mode::Raw => {
+            program.c_lflag &= !ICANON;
+            (1, 0)
+        }
+    };
+    program.c_cc[VMIN] = min;
+    program.c_cc[VTIME] = time;
+    Screen::newline_flags(&mut program, screen.newline);
+    screen.apply_program(program)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cbreak() -> c_int {
+    unsafe { set_mode(Mode::Cbreak) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nocbreak() -> c_int {
+    unsafe { set_mode(Mode::Cooked) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn raw() -> c_int {
+    unsafe { set_mode(Mode::Raw) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn noraw() -> c_int {
+    unsafe { set_mode(Mode::RestoreCooked) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn halfdelay(tenths: c_int) -> c_int {
+    if !(1..=255).contains(&tenths) {
+        return ERR;
+    }
+    unsafe { set_mode(Mode::HalfDelay(tenths as u8)) }
+}
+
+unsafe fn set_newline(enabled: bool) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let mut program = screen.program;
+    Screen::newline_flags(&mut program, enabled);
+    if screen.apply_program(program) == ERR {
+        return ERR;
+    }
+    screen.newline = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nl() -> c_int {
+    unsafe { set_newline(true) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nonl() -> c_int {
+    unsafe { set_newline(false) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn intrflush(_window: *mut Window, enabled: bool) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let mut program = screen.program;
+    if enabled {
+        program.c_lflag &= !NOFLSH;
+    } else {
+        program.c_lflag |= NOFLSH;
+    }
+    screen.apply_program(program)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qiflush() {
+    unsafe { intrflush(core::ptr::null_mut(), true) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn noqiflush() {
+    unsafe { intrflush(core::ptr::null_mut(), false) };
+}

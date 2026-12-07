@@ -128,15 +128,17 @@ impl Input {
         key_map: Option<&KeyMap>,
         timeout: i32,
         escape_timeout: i32,
+        newline: bool,
         mut read: impl FnMut(i32) -> Option<u8>,
     ) -> Option<i32> {
         if self.count != 0 {
             self.count -= 1;
             return Some(self.pending[self.count]);
         }
+        let character = |byte| i32::from(if newline && byte == b'\r' { b'\n' } else { byte });
         let first = self.next_byte(timeout, &mut read)?;
         if !keypad {
-            return Some(i32::from(first));
+            return Some(character(first));
         }
 
         let mut bytes = [first; MAX_SEQUENCE];
@@ -172,9 +174,9 @@ impl Input {
             Some(key)
         } else {
             for &byte in bytes[1..length].iter().rev() {
-                self.push(i32::from(byte));
+                self.push(character(byte));
             }
-            Some(i32::from(first))
+            Some(character(first))
         }
     }
 }
@@ -235,7 +237,7 @@ mod tests {
     fn recognized_vt_keys_and_unrecognized_input_keep_their_order() {
         let mut input = Input::new();
         let mut bytes = b"\x1b[A\x8fS\x9b34~\x1b[99~x\x1b".iter().copied();
-        let events = core::iter::from_fn(|| input.read(true, None, -1, 100, |_| bytes.next()));
+        let events = core::iter::from_fn(|| input.read(true, None, -1, 100, false, |_| bytes.next()));
         let mut events = events.zip([KEY_UP, KEY_F0 + 4, KEY_F0 + 20, 27, 91, 57, 57, 126, 120, 27]);
         for (actual, expected) in &mut events {
             assert_eq!(actual, expected);
@@ -248,15 +250,15 @@ mod tests {
     fn first_and_escape_timeouts_are_distinct_and_pushback_is_literal() {
         let mut input = Input::new();
         let mut timeouts = [5, 100].into_iter();
-        assert_eq!(input.read(true, None, 5, 100, |timeout| {
+        assert_eq!(input.read(true, None, 5, 100, false, |timeout| {
             assert_eq!(Some(timeout), timeouts.next());
             (timeout == 5).then_some(27)
         }), Some(27));
         assert!(timeouts.next().is_none());
         assert!(input.push(KEY_UP));
         assert!(input.push(27));
-        assert_eq!(input.read(true, None, 0, -1, |_| panic!()), Some(27));
-        assert_eq!(input.read(false, None, 0, 100, |_| panic!()), Some(KEY_UP));
+        assert_eq!(input.read(true, None, 0, -1, false, |_| panic!()), Some(27));
+        assert_eq!(input.read(false, None, 0, 100, false, |_| panic!()), Some(KEY_UP));
     }
 
     #[test]
@@ -266,7 +268,7 @@ mod tests {
         });
         let mut bytes = b"\x1bOZ!\x1bOZ\x1b[85~\x1b[A".iter().copied();
         let mut input = Input::new();
-        let mut read = || input.read(true, Some(&map), -1, 100, |_| bytes.next());
+        let mut read = || input.read(true, Some(&map), -1, 100, false, |_| bytes.next());
         for expected in [KEY_DOWN, KEY_UP, KEY_F0 + 63, 27, 91, 65] {
             assert_eq!(read(), Some(expected));
         }
@@ -280,10 +282,10 @@ mod tests {
         });
         let mut bytes = b"abcab".iter().copied();
         let mut input = Input::new();
-        assert_eq!(input.read(false, Some(&map), 0, 100, |_| bytes.next()), Some(97));
-        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(98));
-        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(99));
-        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(KEY_F0 + 1));
+        assert_eq!(input.read(false, Some(&map), 0, 100, false, |_| bytes.next()), Some(97));
+        assert_eq!(input.read(true, Some(&map), 0, 100, false, |_| bytes.next()), Some(98));
+        assert_eq!(input.read(true, Some(&map), 0, 100, false, |_| bytes.next()), Some(99));
+        assert_eq!(input.read(true, Some(&map), 0, 100, false, |_| bytes.next()), Some(KEY_F0 + 1));
     }
 
 }

@@ -18,6 +18,7 @@ mod border;
 mod color;
 mod copy;
 mod edit;
+mod mode;
 mod pad;
 mod read;
 mod rendition;
@@ -27,6 +28,7 @@ pub use border::*;
 pub use color::*;
 pub use copy::*;
 pub use edit::*;
+pub use mode::*;
 pub use pad::*;
 pub use read::*;
 pub use rendition::*;
@@ -206,6 +208,7 @@ struct Screen {
     shell: Termios,
     program: Termios,
     active: bool,
+    newline: bool,
     echo: bool,
     application_keys: Option<bool>,
     input: Input,
@@ -270,7 +273,10 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
         return ptr::null_mut();
     }
     let mut program = shell;
-    program.c_lflag &= !(ECHO | ECHONL);
+    program.c_lflag &= !(ICANON | ECHO | ECHONL);
+    program.c_iflag &= !crate::termios::ICRNL;
+    program.c_cc[VMIN] = 1;
+    program.c_cc[VTIME] = 0;
     let window = Window::allocate(grid, Placement::Window(0, 0));
     if window.is_null() {
         return ptr::null_mut();
@@ -281,7 +287,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
         key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
         terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
         cursor_visibility: None, shell, program,
-        active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
+        active: false, newline: true, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
         unsafe {
@@ -801,37 +807,6 @@ pub unsafe extern "C" fn wrefresh(window: *mut Window) -> c_int {
     unsafe { doupdate() }
 }
 
-unsafe fn set_cbreak(enabled: bool) -> c_int {
-    let Some(screen) = (unsafe { screen() }) else {
-        return ERR;
-    };
-    let mut attrs = screen.program;
-    if enabled {
-        attrs.c_lflag &= !ICANON;
-        attrs.c_cc[VMIN] = 1;
-        attrs.c_cc[VTIME] = 0;
-    } else {
-        attrs.c_lflag |= ICANON;
-        attrs.c_cc[VMIN] = screen.shell.c_cc[VMIN];
-        attrs.c_cc[VTIME] = screen.shell.c_cc[VTIME];
-    }
-    if screen.active && tcsetattr(0, TCSANOW, &attrs).is_err() {
-        return ERR;
-    }
-    screen.program = attrs;
-    OK
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cbreak() -> c_int {
-    unsafe { set_cbreak(true) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nocbreak() -> c_int {
-    unsafe { set_cbreak(false) }
-}
-
 unsafe fn set_echo(enabled: bool) -> c_int {
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
@@ -917,7 +892,10 @@ pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
         return ERR;
     }
     let escape_timeout = if no_escape_timeout { -1 } else { 100 };
-    let Some(key) = screen.input.read(keypad, screen.key_map.as_ref(), timeout, escape_timeout, read_byte) else {
+    let timeout = screen.input_timeout(timeout);
+    let Some(key) = screen.input.read(
+        keypad, screen.key_map.as_ref(), timeout, escape_timeout, screen.newline, read_byte,
+    ) else {
         return ERR;
     };
     if screen.echo && (0..=255).contains(&key) {

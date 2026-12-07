@@ -44,6 +44,7 @@ def create_archive(path):
         117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
         127: b"%p1%s",                      # malformed numeric vpa
         146: b"lAkBmCjDqHxV",                 # acsc, non-identity glyph map
+        165: b"\r",                           # kent
         225: b"\x1b[34~",                    # kf20
         268: b"\x1b[85~",                    # kf63
         297: b"\x1b[39;49m",                 # op
@@ -94,6 +95,10 @@ for image in images:
     ) as process:
         try:
             output = bytearray()
+            wait_for(process, output, b"INPUT-RAW")
+            process.stdin.write(b"\x03\x13\r")
+            wait_for(process, output, b"INPUT-NL")
+            process.stdin.write(b"\r\r")
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.

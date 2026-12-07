@@ -878,6 +878,44 @@ static void check_window_borders(void) {
     check(delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_input_modes(const struct termios *shell) {
+    struct termios attrs;
+    struct timespec start, finish;
+    check(halfdelay(0) == ERR && halfdelay(256) == ERR);
+    check(halfdelay(1) == OK);
+    check(tcgetattr(0, &attrs) == 0 && !(attrs.c_lflag & ICANON));
+    check(attrs.c_cc[VMIN] == 0 && attrs.c_cc[VTIME] == 1);
+    check(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    check(getch() == ERR);
+    check(clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    check((finish.tv_sec - start.tv_sec) * 1000000000L + finish.tv_nsec - start.tv_nsec >= 90000000);
+    check(nocbreak() == OK);
+    check(tcgetattr(0, &attrs) == 0 && (attrs.c_lflag & ICANON) && (attrs.c_iflag & ICRNL));
+
+    check(raw() == OK && nonl() == OK);
+    check(tcgetattr(0, &attrs) == 0 && !(attrs.c_lflag & (ICANON | ISIG)));
+    check(!(attrs.c_iflag & (ICRNL | IXON)) && attrs.c_cc[VMIN] == 1 && attrs.c_cc[VTIME] == 0);
+    check(write(1, "INPUT-RAW", 9) == 9);
+    check(getch() == 3 && getch() == 19 && getch() == '\r');
+    check(nl() == OK);
+    check(write(1, "INPUT-NL", 8) == 8);
+    check(getch() == '\n');
+    check(keypad(stdscr, true) == OK);
+    check(getch() == KEY_ENTER);
+    check(keypad(stdscr, false) == OK);
+    check(ungetch('\r') == OK && getch() == '\r');
+
+    noqiflush();
+    check(tcgetattr(0, &attrs) == 0 && (attrs.c_lflag & NOFLSH));
+    qiflush();
+    check(tcgetattr(0, &attrs) == 0 && !(attrs.c_lflag & NOFLSH));
+    check(intrflush(stdscr, !(shell->c_lflag & NOFLSH)) == OK);
+    check(noraw() == OK);
+    check(tcgetattr(0, &attrs) == 0 && (attrs.c_lflag & ICANON) && (attrs.c_lflag & ISIG));
+    check(attrs.c_iflag & IXON);
+    check(cbreak() == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -934,6 +972,7 @@ void _start(void) {
     check_window_borders();
     check_window_colors();
     check_terminal_palette();
+    check_input_modes(&before);
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
@@ -956,6 +995,7 @@ void _start(void) {
     } else check(input_type == OK);
     check(endwin() == OK && isendwin());
     check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag);
+    check(after.c_iflag == before.c_iflag && after.c_oflag == before.c_oflag);
     for (unsigned int i = 0; i < NCCS; i++) check(after.c_cc[i] == before.c_cc[i]);
     check(write(1, "curses ok\n", 10) == 10);
     _Exit(0);
