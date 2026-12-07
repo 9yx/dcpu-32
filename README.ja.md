@@ -58,6 +58,7 @@ DCPU-32 は、アプリケーションプログラム用の単一プロセッサ
 | ファイルを使用しているプロセスを見つける | [fuser ユーティリティ](os/programs/README.ja.md#поиск-процессов-по-файлу) |
 | 高精度で式を評価する | [bc ユーティリティ](os/programs/README.ja.md#десятичные-вычисления) |
 | ゲストでテキストレコードを処理する | [awk ユーティリティ](os/programs/third-party/one-true-awk/README.md) |
+| ゲストでマクロを展開する | [m4 ユーティリティ](os/programs/third-party/openbsd-m4/README.md) |
 | どのマシン特性が証明されているかを見る | [Lean モデルと証明](verification/README.ja.md) |
 
 <a id="первый-запуск"></a>

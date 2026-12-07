@@ -56,6 +56,7 @@ For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is av
 | Find processes using a file | [fuser utility](os/programs/README.md#поиск-процессов-по-файлу) |
 | Evaluate an expression with high precision | [bc utility](os/programs/README.md#десятичные-вычисления) |
 | Process text records in the guest | [awk utility](os/programs/third-party/one-true-awk/README.md) |
+| Expand macro files in the guest | [m4 utility](os/programs/third-party/openbsd-m4/README.md) |
 | See which machine properties are proven | [Lean model and proofs](verification/README.md) |
 
 <a id="первый-запуск"></a>
