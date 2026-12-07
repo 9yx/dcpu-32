@@ -120,6 +120,37 @@ def check_touch_range(directory, emulator, image, touch_binary):
     assert hello_entry() != original, "valid timestamp did not update the exFAT entry"
 
 
+def check_copy_times(directory, emulator, image, cat_binary, copy_binary, touch_binary):
+    disk = directory / "copy-times.img"
+    events = directory / "copy-times.events"
+    payload = b"cross-mount copy\n"
+    script = b"""
+/bin/touch -t 202401020304.06 /hello &&
+    /bin/cp -p /hello /tmp/from-exfat &&
+    /bin/cp -p /tmp/from-exfat /from-tmp &&
+    /bin/cat /from-tmp || exit 1
+/bin/touch -t 220001010000 /tmp/from-exfat || exit 1
+/bin/cp -p /tmp/from-exfat /range-copy 2>/tmp/copy-errors
+test "$?" -eq 1 && /bin/cat /tmp/copy-errors /range-copy || exit 1
+"""
+    fixture(disk, [
+        ("cat", Path(cat_binary).read_bytes()),
+        ("cp", Path(copy_binary).read_bytes()),
+        ("touch", touch_binary.read_bytes()),
+        ("copy-times", script),
+    ], payload)
+    commands = b". /bin/copy-times\nexit $?\n"
+    events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+    result = run([emulator, "run", image, "85000000", "--ram-mib", "32",
+                  "--rtc-us", "1700000000000000", "--disk", str(disk),
+                  "--events", str(events)], capture_output=True, check=True)
+    assert b"Halted " in result.stderr, result
+    assert result.stdout == (b"$ . /bin/copy-times\n" + payload
+                             + b"cp: /tmp/from-exfat: cannot copy file or preserve its metadata\n"
+                             + payload + b"$ exit $?\nconsole: stopped\n"), result
+    run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
+
+
 def checksum(payload):
     total = 0
     for byte in payload:
@@ -654,6 +685,8 @@ with TemporaryDirectory() as directory:
     directory = Path(directory)
     if args.touch:
         check_touch_range(directory, emulator, image, args.touch)
+        if copy_binary is not None:
+            check_copy_times(directory, emulator, image, cat, copy_binary, args.touch)
     disk = directory / "root.img"
     events = directory / "uart.events"
     text = b"isolated exFAT POSIX read\n"
