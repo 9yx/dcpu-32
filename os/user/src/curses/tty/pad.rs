@@ -1,15 +1,16 @@
 //! Off-screen windows projected onto the virtual screen.
 use core::{ffi::c_int, ptr, slice};
 
-use super::{cells_mut, doupdate, screen, wadd_wch, waddch, wrefresh, CChar, Grid, Placement, Screen, Viewport, Window, ERR, OK};
+use super::{cells_mut, doupdate, screen, wadd_wch, waddch, wrefresh, CChar, Grid, Placement, Screen, Viewport, Window, ERR, OK, SCREEN};
 
 #[no_mangle]
 pub unsafe extern "C" fn newpad(rows: c_int, cols: c_int) -> *mut Window {
-    if rows <= 0 || cols <= 0 || unsafe { screen() }.is_none() {
+    let owner = unsafe { SCREEN };
+    if rows <= 0 || cols <= 0 || owner.is_null() {
         return ptr::null_mut();
     }
     Grid::new(rows as usize, cols as usize)
-        .map_or(ptr::null_mut(), |grid| Window::allocate(grid, Placement::Pad(None)))
+        .map_or(ptr::null_mut(), |grid| Window::allocate(grid, Placement::Pad(None), owner))
 }
 
 #[no_mangle]
@@ -49,7 +50,7 @@ pub unsafe extern "C" fn pnoutrefresh(
     let (Some(pad), Some(screen)) = (unsafe { pad.as_mut() }, unsafe { screen() }) else {
         return ERR;
     };
-    if !matches!(pad.placement, Placement::Pad(_)) {
+    if pad.owner != unsafe { SCREEN } || !matches!(pad.placement, Placement::Pad(_)) {
         return ERR;
     }
     let Some(view) = Viewport::new(pad.grid, screen.grid, [pad_row, pad_col, top, left, bottom, right]) else {
@@ -70,7 +71,8 @@ pub unsafe extern "C" fn prefresh(
 }
 
 unsafe fn echo(window: *mut Window, put: impl FnOnce() -> c_int) -> c_int {
-    let Some(placement) = unsafe { window.as_ref() }.map(|window| window.placement) else {
+    let Some(placement) = unsafe { window.as_ref() }
+        .filter(|window| window.owner == unsafe { SCREEN }).map(|window| window.placement) else {
         return ERR;
     };
     if matches!(placement, Placement::Pad(None)) || put() == ERR {

@@ -1,0 +1,142 @@
+//! Screen ownership, stream selection, and the process-wide Curses bindings.
+
+use core::{ffi::{c_char, CStr}, mem::size_of, ptr};
+
+use crate::ffi::{fflush, fileno, File};
+
+use super::{
+    allocate_cells, border, color, curscr, free, malloc, screen, stdscr, tcgetattr, tcgetwinsize,
+    Grid, Input, Placement, Screen, Terminal, Termios, Window, COLS, ECHO, ECHONL, ICANON, LINES,
+    SCREEN, VMIN, VTIME,
+};
+use super::super::terminfo::cur_term;
+
+unsafe fn select(next: *mut Screen) -> *mut Screen {
+    let previous = unsafe { ptr::replace(ptr::addr_of_mut!(SCREEN), next) };
+    unsafe {
+        if let Some(screen) = next.as_mut() {
+            stdscr = screen.standard;
+            curscr = screen.visible;
+            LINES = screen.grid.rows as i32;
+            COLS = screen.grid.cols as i32;
+            cur_term = ptr::addr_of_mut!(screen.terminal);
+            color::publish(screen);
+        } else {
+            stdscr = ptr::null_mut();
+            curscr = ptr::null_mut();
+            LINES = 0;
+            COLS = 0;
+            color::clear_globals();
+        }
+    }
+    previous
+}
+
+unsafe fn create(term: Option<&CStr>, input_fd: i32, output_fd: i32) -> Option<*mut Screen> {
+    let (shell, input_tty) = match tcgetattr(input_fd) {
+        Ok(attrs) => (attrs, true),
+        Err(crate::ENOTTY) => (Termios::INITIAL, false),
+        Err(_) => return None,
+    };
+    let terminal = unsafe { Terminal::load(term, output_fd) }.ok()?;
+    if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
+        || !terminal.validates_cursor(&mut [0; 256])
+    {
+        return None;
+    }
+    let size = tcgetwinsize(output_fd).ok();
+    let dimension = |measured: Option<u16>, capability: &[u8], default: u16| {
+        let reported = terminal.numeric_capability(capability).and_then(|n| u16::try_from(n).ok());
+        usize::from(measured.filter(|&value| value != 0).or(reported.filter(|&value| value != 0)).unwrap_or(default))
+    };
+    let rows = dimension(size.map(|size| size.ws_row), b"lines", 24);
+    let cols = dimension(size.map(|size| size.ws_col), b"cols", 80);
+    let grid = Grid::new(rows, cols)?;
+
+    let mut program = shell;
+    program.c_lflag &= !(ICANON | ECHO | ECHONL);
+    program.c_iflag &= !crate::termios::ICRNL;
+    program.c_cc[VMIN] = 1;
+    program.c_cc[VTIME] = 0;
+    let address = malloc(size_of::<Screen>()).cast::<Screen>();
+    let address = core::ptr::NonNull::new(address)?.as_ptr();
+    unsafe {
+        address.write(Screen {
+            key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
+            terminal, input_fd, input_tty, colors: None, grid, pending: allocate_cells(grid),
+            visible: ptr::null_mut(), standard: ptr::null_mut(), windows: ptr::null_mut(),
+            cursor: Some((0, 0)), cursor_visibility: None, shell, program, saved: None, applied: shell,
+            active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
+            input: Input::new(), clear: true, painted: None, inherited: false,
+        });
+        (*address).standard = Window::allocate(grid, Placement::Window(0, 0), address);
+        (*address).visible = Window::allocate(grid, Placement::Window(0, 0), address);
+        if (*address).pending.is_null() || (*address).standard.is_null() || (*address).visible.is_null()
+            || (*address).resume().is_err()
+        {
+            delscreen(address);
+            return None;
+        }
+        select(address);
+    }
+    Some(address)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn initscr() -> *mut Window {
+    if let Some(current) = unsafe { screen() } {
+        return if current.resume().is_ok() { current.standard } else { ptr::null_mut() };
+    }
+    if !matches!(crate::isatty(1), Ok(true)) {
+        return ptr::null_mut();
+    }
+    unsafe { create(None, 0, 1) }.map_or(ptr::null_mut(), |screen| unsafe { (*screen).standard })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn newterm(term: *const c_char, output: *mut File, input: *mut File) -> *mut Screen {
+    let (input_fd, output_fd) = unsafe { (fileno(input), fileno(output)) };
+    if input_fd < 0 || output_fd < 0 || unsafe { fflush(output) } != 0 {
+        return ptr::null_mut();
+    }
+    let term = (!term.is_null()).then(|| unsafe { CStr::from_ptr(term) });
+    unsafe { create(term, input_fd, output_fd) }.unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn set_term(next: *mut Screen) -> *mut Screen {
+    if next.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { select(next) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delscreen(old: *mut Screen) {
+    if old.is_null() {
+        return;
+    }
+    unsafe {
+        if old == SCREEN {
+            select(ptr::null_mut());
+        }
+        if cur_term == ptr::addr_of_mut!((*old).terminal) {
+            cur_term = screen().map_or(ptr::null_mut(), |current| ptr::addr_of_mut!(current.terminal));
+        }
+        let mut window = (*old).windows;
+        while !window.is_null() {
+            let child = (*window).first_child;
+            if !child.is_null() {
+                window = child;
+            } else {
+                let parent = (*window).parent;
+                let next = if parent.is_null() { (*window).next_sibling } else { parent };
+                Window::release(window);
+                window = next;
+            }
+        }
+        free((*old).pending.cast());
+        ptr::drop_in_place(old);
+        free(old.cast());
+    }
+}

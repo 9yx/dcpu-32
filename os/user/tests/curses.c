@@ -1,4 +1,5 @@
 #include <curses.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
@@ -17,6 +18,67 @@ static void check(int condition) {
         endwin();
         _Exit(1);
     }
+}
+
+static FILE *open_terminal(int *master, unsigned short rows, unsigned short cols) {
+    *master = posix_openpt(O_RDWR | O_NOCTTY);
+    check(*master >= 0 && grantpt(*master) == 0 && unlockpt(*master) == 0);
+    char path[32];
+    check(ptsname_r(*master, path, sizeof(path)) == 0);
+    int slave = open(path, O_RDWR | O_NOCTTY);
+    struct winsize size = { .ws_row = rows, .ws_col = cols };
+    check(slave >= 0 && tcsetwinsize(*master, &size) == 0);
+    FILE *stream = fdopen(slave, "r+");
+    check(stream != NULL);
+    return stream;
+}
+
+static void check_terminal_output(int master, const char *expected) {
+    char output[512];
+    ssize_t count = read(master, output, sizeof(output) - 1);
+    check(count > 0);
+    output[count] = 0;
+    check(strstr(output, expected) != NULL);
+}
+
+static void check_multiple_screens(void) {
+    int master_a, master_b;
+    FILE *a = open_terminal(&master_a, 9, 35);
+    FILE *b = open_terminal(&master_b, 6, 25);
+    check(newterm("v-invalid", a, a) == NULL && stdscr == NULL);
+    SCREEN *first = newterm("vt510-test", a, a);
+    check(first != NULL && LINES == 9 && COLS == 35 && cur_term != NULL);
+    TERMINAL *term_a = cur_term;
+    WINDOW *window_a = stdscr;
+    check(start_color() == OK && COLORS == 8);
+    check(addstr("FIRST-PTY") == OK && refresh() == OK);
+    check_terminal_output(master_a, "FIRST-PTY");
+    check(ungetch('A') == OK);
+    WINDOW *parent = newwin(2, 4, 7, 31);
+    check(parent != NULL && derwin(parent, 1, 2, 1, 1) != NULL);
+
+    SCREEN *second = newterm("vt510-test", b, b);
+    check(second != NULL && second != first && LINES == 6 && COLS == 25);
+    check(stdscr != window_a && cur_term != term_a && COLORS == 0);
+    WINDOW *window_b = stdscr;
+    check(wrefresh(window_a) == ERR && delwin(window_a) == ERR);
+    check(addstr("SECOND-PTY") == OK && refresh() == OK);
+    check_terminal_output(master_b, "SECOND-PTY");
+    check(nodelay(window_b, true) == OK && getch() == ERR);
+    check(write(master_b, "b", 1) == 1 && getch() == 'b');
+
+    check(set_term(first) == second && stdscr == window_a && cur_term == term_a);
+    check(LINES == 9 && COLS == 35 && COLORS == 8 && getch() == 'A');
+    check(write(master_a, "a", 1) == 1 && getch() == 'a');
+    check((mvwinch(window_a, 0, 0) & A_CHARTEXT) == 'F');
+    check(endwin() == OK && set_term(second) == first);
+    delscreen(first);
+    check(stdscr == window_b && (mvwinch(window_b, 0, 0) & A_CHARTEXT) == 'S');
+    check(write(fileno(a), "z", 1) == 1 && fclose(a) == 0 && close(master_a) == 0);
+    check(endwin() == OK);
+    delscreen(second);
+    check(stdscr == NULL && curscr == NULL && cur_term == NULL && LINES == 0 && COLS == 0);
+    check(write(fileno(b), "z", 1) == 1 && fclose(b) == 0 && close(master_b) == 0);
 }
 
 static char captured[32];
@@ -1352,6 +1414,7 @@ static void check_screen_inheritance(void) {
 }
 
 void _start(void) {
+    check_multiple_screens();
     check(curscr == NULL);
     check_key_names();
     check(def_prog_mode() == ERR && def_shell_mode() == ERR && savetty() == ERR);

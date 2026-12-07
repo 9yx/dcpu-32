@@ -1,7 +1,7 @@
 //! Shared storage and refresh state for Curses window hierarchies.
 use core::{ffi::c_int, ptr};
 
-use super::{screen, Placement, Window, ERR, OK};
+use super::{Placement, Window, ERR, OK};
 
 impl Window {
     pub(super) unsafe fn derive(
@@ -18,7 +18,7 @@ impl Window {
             Placement::Window(top, left) => Placement::Window(top + origin.0, left + origin.1),
             Placement::Pad(_) => Placement::Pad(None),
         };
-        let child = Self::with_cells(grid, placement, unsafe { window.cells.add(offset) }, parent, origin);
+        let child = Self::with_cells(grid, placement, unsafe { window.cells.add(offset) }, window.owner, parent, origin);
         if let Some(child_window) = unsafe { child.as_mut() } {
             child_window.next_sibling = window.first_child;
             window.first_child = child;
@@ -121,9 +121,10 @@ pub unsafe extern "C" fn mvderwin(window: *mut Window, row: c_int, col: c_int) -
 
 #[no_mangle]
 pub unsafe extern "C" fn mvwin(window: *mut Window, row: c_int, col: c_int) -> c_int {
-    let (Some(window), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
+    let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
+    let screen = unsafe { &*window.owner };
     if !matches!(window.placement, Placement::Window(..))
         || screen.grid.subgrid(window.grid.rows as c_int, window.grid.cols as c_int, row, col).is_none()
     {
@@ -139,7 +140,7 @@ pub unsafe extern "C" fn dupwin(window: *mut Window) -> *mut Window {
     let Some(source) = (unsafe { window.as_ref() }) else {
         return ptr::null_mut();
     };
-    let result = Window::allocate(source.grid.packed(), source.placement);
+    let result = Window::allocate(source.grid.packed(), source.placement, source.owner);
     let Some(target) = (unsafe { result.as_mut() }) else {
         return ptr::null_mut();
     };

@@ -179,11 +179,14 @@ unsafe fn read_line(
     let Some(window_ref) = (unsafe { window.as_ref() }) else { return ERR };
     unsafe { destination.terminate(0) };
     let Some(screen_ref) = (unsafe { screen() }) else { return ERR };
+    if window_ref.owner != unsafe { super::SCREEN } {
+        return ERR;
+    }
     let mut echo = screen_ref.echo.then(|| LineEcho::new(window_ref));
     if screen_ref.resume().is_err() {
         return ERR;
     }
-    let Ok(original) = tcgetattr(0) else { return ERR };
+    let Ok(original) = screen_ref.input_mode() else { return ERR };
     let canonical = original.c_lflag & ICANON != 0;
     let controls = original.c_cc;
     if canonical {
@@ -258,7 +261,8 @@ unsafe fn read_line(
 }
 
 fn edit_character(index: usize) -> Option<u8> {
-    let byte = tcgetattr(0).ok()?.c_cc[index];
+    let attrs = unsafe { screen() }.map_or_else(|| tcgetattr(0), |screen| screen.input_mode()).ok()?;
+    let byte = attrs.c_cc[index];
     (byte != 0).then_some(byte)
 }
 

@@ -1,7 +1,7 @@
 //! Indexed foreground/background pairs for the current terminfo screen.
 use core::{ffi::{c_int, c_short}, fmt, mem::size_of, slice};
 
-use super::{free, malloc, screen, Output, Terminal, COLOR_MASK, ERR, OK};
+use super::{free, malloc, screen, Output, Screen, Terminal, COLOR_MASK, ERR, OK};
 
 const PAIR_SHIFT: u32 = 16;
 const MAX_INDEX_COUNT: i32 = i16::MAX as i32 + 1;
@@ -10,6 +10,24 @@ const MAX_INDEX_COUNT: i32 = i16::MAX as i32 + 1;
 pub static mut COLORS: c_int = 0;
 #[no_mangle]
 pub static mut COLOR_PAIRS: c_int = 0;
+
+pub(super) fn clear_globals() {
+    unsafe {
+        COLORS = 0;
+        COLOR_PAIRS = 0;
+    }
+}
+
+pub(super) fn publish(screen: &Screen) {
+    if let Some((colors, pairs, _)) = screen.colors.as_ref().and_then(|_| capabilities(&screen.terminal)) {
+        unsafe {
+            COLORS = colors;
+            COLOR_PAIRS = pairs;
+        }
+    } else {
+        clear_globals();
+    }
+}
 
 pub(super) fn pair_number(cell: u32) -> c_short {
     ((cell & COLOR_MASK) >> PAIR_SHIFT) as c_short

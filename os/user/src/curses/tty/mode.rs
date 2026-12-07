@@ -15,9 +15,15 @@ impl Screen {
     }
 
     pub(super) fn install_mode(&mut self, attrs: Termios) -> Result<(), u32> {
-        tcsetattr(0, TCSANOW, &attrs)?;
+        if self.input_tty {
+            tcsetattr(self.input_fd, TCSANOW, &attrs)?;
+        }
         self.applied = attrs;
         Ok(())
+    }
+
+    pub(super) fn input_mode(&self) -> Result<Termios, u32> {
+        if self.input_tty { tcgetattr(self.input_fd) } else { Ok(self.applied) }
     }
 
     pub(super) fn apply_program(&mut self, program: Termios) -> c_int {
@@ -76,7 +82,7 @@ pub unsafe extern "C" fn meta(_window: *mut Window, enabled: bool) -> c_int {
 
 unsafe fn define_mode(select: impl FnOnce(&mut Screen) -> &mut Termios) -> c_int {
     let Some(screen) = (unsafe { screen() }) else { return ERR };
-    let Ok(attrs) = tcgetattr(0) else { return ERR };
+    let Ok(attrs) = screen.input_mode() else { return ERR };
     *select(screen) = attrs;
     screen.applied = attrs;
     OK

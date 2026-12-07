@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 typedef struct dcpu32_curses_window WINDOW;
+typedef struct dcpu32_curses_screen SCREEN;
 typedef uint32_t chtype;
 typedef uint32_t attr_t;
 typedef struct {
@@ -124,6 +125,9 @@ extern int COLORS;
 extern int COLOR_PAIRS;
 
 WINDOW *initscr(void);
+SCREEN *newterm(const char *type, FILE *outfile, FILE *infile);
+SCREEN *set_term(SCREEN *screen);
+void delscreen(SCREEN *screen);
 int endwin(void);
 bool isendwin(void);
 WINDOW *newwin(int rows, int cols, int row, int col);

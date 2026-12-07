@@ -27,6 +27,7 @@ mod mode;
 mod pad;
 mod read;
 mod rendition;
+mod session;
 mod storage;
 mod termattrs;
 mod wide;
@@ -44,6 +45,7 @@ pub use mode::*;
 pub use pad::*;
 pub use read::*;
 pub use rendition::*;
+pub use session::*;
 pub use storage::*;
 pub use termattrs::*;
 pub use wide::*;
@@ -67,6 +69,7 @@ pub struct Window {
     placement: Placement,
     cells: *mut u32,
     parent: *mut Self,
+    owner: *mut Screen,
     parent_origin: (usize, usize),
     first_child: *mut Self,
     next_sibling: *mut Self,
@@ -81,20 +84,25 @@ pub struct Window {
 }
 
 impl Window {
-    fn allocate(grid: Grid, placement: Placement) -> *mut Self {
+    fn allocate(grid: Grid, placement: Placement, owner: *mut Screen) -> *mut Self {
         let cells = allocate_cells(grid);
         if cells.is_null() {
             return ptr::null_mut();
         }
-        let window = Self::with_cells(grid, placement, cells, ptr::null_mut(), (0, 0));
+        let window = Self::with_cells(grid, placement, cells, owner, ptr::null_mut(), (0, 0));
         if window.is_null() {
             unsafe { free(cells.cast()) };
+        } else {
+            unsafe {
+                (*window).next_sibling = (*owner).windows;
+                (*owner).windows = window;
+            }
         }
         window
     }
 
     fn with_cells(
-        grid: Grid, placement: Placement, cells: *mut u32, parent: *mut Self,
+        grid: Grid, placement: Placement, cells: *mut u32, owner: *mut Screen, parent: *mut Self,
         parent_origin: (usize, usize),
     ) -> *mut Self {
         let Some(bytes) = size_of::<Self>().checked_add(grid.rows) else {
@@ -109,7 +117,7 @@ impl Window {
             let dirty = window.add(1).cast::<bool>();
             dirty.write_bytes(1, grid.rows);
             window.write(Self {
-                grid, placement, cells, parent, parent_origin, first_child: ptr::null_mut(),
+                grid, placement, cells, owner, parent, parent_origin, first_child: ptr::null_mut(),
                 next_sibling: ptr::null_mut(), attributes: 0,
                 timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
                 leave_cursor: false, sync_on_change: false, dirty,
@@ -135,15 +143,16 @@ impl Window {
 
     unsafe fn release(window: *mut Self) {
         unsafe {
-            if let Some(parent) = (*window).parent.as_mut() {
-                let mut link = &mut parent.first_child;
-                while *link != window {
-                    link = &mut (**link).next_sibling;
-                }
-                *link = (*window).next_sibling;
+            let mut link = if let Some(parent) = (*window).parent.as_mut() {
+                &mut parent.first_child
             } else {
                 free((*window).cells.cast());
+                &mut (*(*window).owner).windows
+            };
+            while *link != window {
+                link = &mut (**link).next_sibling;
             }
+            *link = (*window).next_sibling;
             free(window.cast());
         }
     }
@@ -194,14 +203,18 @@ unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
     unsafe { slice::from_raw_parts_mut(cells, grid.storage_len()) }
 }
 
-struct Screen {
+pub struct Screen {
     terminal: Terminal,
+    input_fd: c_int,
+    input_tty: bool,
     line_chars: border::LineChars,
     colors: Option<color::ColorState>,
     key_map: Option<KeyMap>,
     grid: Grid,
     pending: *mut u32,
     visible: *mut Window,
+    standard: *mut Window,
+    windows: *mut Window,
     cursor: Option<(usize, usize)>,
     cursor_visibility: Option<c_int>,
     shell: Termios,
@@ -219,9 +232,9 @@ struct Screen {
     inherited: bool,
 }
 
-// Curses has one process screen. Calls on that screen require external
-// serialization, including access to the exported C globals.
-static mut SCREEN: Option<Screen> = None;
+// Curses publishes the selected screen through process-wide C globals.
+// Applications serialize screen selection and calls using those globals.
+static mut SCREEN: *mut Screen = ptr::null_mut();
 
 #[no_mangle]
 pub static mut stdscr: *mut Window = ptr::null_mut();
@@ -233,7 +246,7 @@ pub static mut LINES: c_int = 0;
 pub static mut COLS: c_int = 0;
 
 unsafe fn screen() -> Option<&'static mut Screen> {
-    unsafe { (*ptr::addr_of_mut!(SCREEN)).as_mut() }
+    unsafe { SCREEN.as_mut() }
 }
 
 fn status(ok: bool) -> c_int {
@@ -249,69 +262,6 @@ fn write_all(fd: c_int, mut bytes: &[u8]) -> fmt::Result {
         bytes = &bytes[written..];
     }
     Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn initscr() -> *mut Window {
-    let current = unsafe { stdscr };
-    if !current.is_null() {
-        return if unsafe { screen() }.is_some_and(|screen| screen.resume().is_ok()) {
-            current
-        } else {
-            ptr::null_mut()
-        };
-    }
-
-    let (Ok(shell), Ok(size), Ok(true)) = (tcgetattr(0), tcgetwinsize(1), crate::isatty(1)) else {
-        return ptr::null_mut();
-    };
-    let Some(grid) = Grid::new(usize::from(size.ws_row), usize::from(size.ws_col)) else {
-        return ptr::null_mut();
-    };
-    let Ok(terminal) = (unsafe { Terminal::load(None, 1) }) else {
-        return ptr::null_mut();
-    };
-    if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
-        || !terminal.validates_cursor(&mut [0; 256])
-    {
-        return ptr::null_mut();
-    }
-    let mut program = shell;
-    program.c_lflag &= !(ICANON | ECHO | ECHONL);
-    program.c_iflag &= !crate::termios::ICRNL;
-    program.c_cc[VMIN] = 1;
-    program.c_cc[VTIME] = 0;
-    let window = Window::allocate(grid, Placement::Window(0, 0));
-    if window.is_null() {
-        return ptr::null_mut();
-    }
-    let pending = allocate_cells(grid);
-    let visible = Window::allocate(grid, Placement::Window(0, 0));
-    let mut screen = Screen {
-        key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
-        terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
-        cursor_visibility: None, shell, program, saved: None, applied: shell,
-        active: false, newline: true, meta_input: None, echo: true, application_keys: Some(false),
-        input: Input::new(), clear: true, painted: None, inherited: false,
-    };
-    if pending.is_null() || visible.is_null() || screen.resume().is_err() {
-        unsafe {
-            if !visible.is_null() {
-                Window::release(visible);
-            }
-            free(pending.cast());
-            Window::release(window);
-        }
-        return ptr::null_mut();
-    }
-    unsafe {
-        SCREEN = Some(screen);
-        stdscr = window;
-        curscr = visible;
-        LINES = c_int::from(size.ws_row);
-        COLS = c_int::from(size.ws_col);
-    }
-    window
 }
 
 impl Screen {
@@ -618,15 +568,14 @@ pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int
     if rows > available_rows || cols > available_cols {
         return ptr::null_mut();
     }
-    Window::allocate(Grid::new(rows, cols).unwrap(), Placement::Window(row, col))
+    Window::allocate(Grid::new(rows, cols).unwrap(), Placement::Window(row, col), unsafe { SCREEN })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn delwin(window: *mut Window) -> c_int {
-    if window.is_null() || window == unsafe { stdscr }
-        || unsafe { screen() }.is_some_and(|screen| window == screen.visible)
-        || unsafe { !(*window).first_child.is_null() }
-    {
+    let Some(win) = (unsafe { window.as_ref() }) else { return ERR };
+    let owner = unsafe { &*win.owner };
+    if window == owner.standard || window == owner.visible || !win.first_child.is_null() {
         return ERR;
     }
     unsafe { Window::release(window) };
@@ -810,6 +759,9 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
     };
+    if window.owner != unsafe { SCREEN } {
+        return ERR;
+    }
     let Placement::Window(row, col) = window.placement else {
         return ERR;
     };
@@ -911,24 +863,27 @@ pub unsafe extern "C" fn flushinp() -> c_int {
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
     };
-    let _ = tcflush(0, TCIFLUSH);
+    if screen.input_tty {
+        let _ = tcflush(screen.input_fd, TCIFLUSH);
+    }
     screen.input.discard();
     OK
 }
 
-fn read_byte(timeout: c_int) -> Option<u8> {
+fn read_byte(fd: c_int, timeout: c_int) -> Option<u8> {
     if timeout >= 0 {
-        let mut ready = [PollFd::new(0, POLLIN)];
+        let mut ready = [PollFd::new(fd, POLLIN)];
         if !matches!(poll(&mut ready, timeout), Ok(1)) || ready[0].revents & POLLIN == 0 {
             return None;
         }
     }
     let mut byte = [0];
-    (crate::read(0, &mut byte) == Ok(1)).then_some(byte[0])
+    (crate::read(fd, &mut byte) == Ok(1)).then_some(byte[0])
 }
 
 unsafe fn read_key(window: *mut Window) -> c_int {
     let Some((timeout, keypad, no_escape_timeout, is_pad)) = (unsafe { window.as_ref() })
+        .filter(|window| window.owner == unsafe { SCREEN })
         .map(|window| (window.timeout, window.keypad, window.no_escape_timeout, matches!(window.placement, Placement::Pad(_))))
     else {
         return ERR;
@@ -944,8 +899,9 @@ unsafe fn read_key(window: *mut Window) -> c_int {
     }
     let escape_timeout = if no_escape_timeout { -1 } else { 100 };
     let timeout = screen.input_timeout(timeout);
+    let fd = screen.input_fd;
     screen.input.read(
-        keypad, screen.key_map.as_ref(), timeout, escape_timeout, screen.newline, read_byte,
+        keypad, screen.key_map.as_ref(), timeout, escape_timeout, screen.newline, |wait| read_byte(fd, wait),
     ).unwrap_or(ERR)
 }
 

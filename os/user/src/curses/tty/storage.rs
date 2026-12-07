@@ -5,7 +5,7 @@ use core::{ffi::{c_char, c_int}, ptr, slice};
 use crate::client::TerminalOutputState;
 use crate::ffi::{fclose, flockfile, fopen, fread, funlockfile, fwrite, File};
 
-use super::{allocate_cells, cells_mut, display_cell, free, screen, status, Grid, Placement, Window, ERR, OK, RENDITION_MASK};
+use super::{allocate_cells, cells_mut, display_cell, free, screen, status, Grid, Placement, Screen, Window, ERR, OK, RENDITION_MASK, SCREEN};
 use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, KEYPAD, LEAVE_CURSOR, NO_ESCAPE_TIMEOUT, SYNC};
 
 const CELL_MASK: u32 = RENDITION_MASK | 0xff;
@@ -87,9 +87,9 @@ unsafe fn read_header(screen: Grid, stream: *mut File) -> Option<Snapshot> {
     Snapshot::decode(&header, screen, RENDITION_MASK)
 }
 
-unsafe fn read_window(screen: Grid, stream: *mut File) -> Option<*mut Window> {
+unsafe fn read_window(screen: Grid, stream: *mut File, owner: *mut Screen) -> Option<*mut Window> {
     let snapshot = unsafe { read_header(screen, stream) }?;
-    let result = Window::allocate(snapshot.grid, snapshot.placement);
+    let result = Window::allocate(snapshot.grid, snapshot.placement, owner);
     let window = unsafe { result.as_mut() }?;
     if !unsafe { read_cells(cells_mut(window.cells, window.grid), stream) } {
         unsafe { Window::release(result) };
@@ -124,7 +124,7 @@ pub unsafe extern "C" fn getwin(stream: *mut File) -> *mut Window {
         return ptr::null_mut();
     }
     unsafe { flockfile(stream) };
-    let result = unsafe { read_window(screen.grid, stream) };
+    let result = unsafe { read_window(screen.grid, stream, SCREEN) };
     unsafe { funlockfile(stream) };
     result.unwrap_or(ptr::null_mut())
 }
