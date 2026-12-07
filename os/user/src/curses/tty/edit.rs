@@ -1,9 +1,10 @@
 //! Cursor-relative edits through the Curses window API.
 use core::ffi::{c_char, c_int};
 
-use crate::ffi::{__dcpu_mb_cur_max, mbrtowc, MbState, Wchar};
+use crate::ffi::{__dcpu_mb_cur_max, mbrtowc, wcwidth, MbState, Wchar};
 
 use super::{cells_mut, edit_window, finish_edit, status, wmove, CChar, Cell, Window, RENDITION_MASK, ERR, OK};
+use super::wide::{combine, COMPLEX_CHARACTERS};
 
 unsafe fn write_cells<T>(
     window: *mut Window, input: *const T, count: c_int, decode: impl Fn(T) -> Result<Option<Cell>, ()>,
@@ -111,12 +112,25 @@ unsafe fn insert_string(
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     let attributes = window.styled(0);
     let mut dirty = 0..0;
+    let mut characters = core::iter::from_fn(|| next().transpose()).peekable();
     let ok = window.grid.insert_text(cells, &mut dirty, || {
-        let Some(character) = next()? else { return Ok(None) };
-        Ok(CChar::new(character, 0, 0).to_cell()?.map(|mut cell| {
-            cell.packed |= attributes;
-            cell
-        }))
+        let Some(character) = characters.next().transpose()? else { return Ok(None) };
+        let Some(mut cell) = CChar::new(character, 0, 0).to_cell()? else { return Ok(None) };
+        if wcwidth(character) > 0 {
+            let mut marks = [0; COMPLEX_CHARACTERS - 1];
+            let mut len = 0;
+            while let Some(&Ok(mark)) = characters.peek() {
+                if wcwidth(mark) != 0 { break; }
+                let _ = characters.next();
+                if let Some(slot) = marks.get_mut(len) {
+                    *slot = mark;
+                    len += 1;
+                }
+            }
+            cell = combine(cell, &marks[..len]);
+        }
+        cell.packed |= attributes;
+        Ok(Some(cell))
     });
     window.changed(dirty);
     unsafe { finish_edit(address, status(ok)) }
@@ -156,7 +170,7 @@ pub unsafe extern "C" fn wins_nwstr(window: *mut Window, text: *const Wchar, cou
     if text.is_null() {
         return ERR;
     }
-    let mut positions = 0..usize::try_from(count).unwrap_or(usize::MAX);
+    let mut positions = 0..if count > 0 { count as usize } else { usize::MAX };
     unsafe {
         insert_string(window, || {
             Ok(positions.next().map(|index| text.add(index).read()).filter(|&character| character != 0))

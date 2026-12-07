@@ -169,7 +169,7 @@ pub unsafe extern "C" fn getcchar(
     OK
 }
 
-fn combine(mut cell: Cell, marks: &[Wchar]) -> Cell {
+pub(super) fn combine(mut cell: Cell, marks: &[Wchar]) -> Cell {
     if marks.is_empty() { return cell; }
     cell.text[0] = cell.character();
     cell.packed &= !0xff;

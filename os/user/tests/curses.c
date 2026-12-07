@@ -1560,7 +1560,6 @@ static void check_string_insertion(void) {
     check(mvwinsnstr(window, 0, 2, "PQ", 0) == OK);
     check(getcury(window) == 0 && getcurx(window) == 2);
     check(mvwins_nwstr(window, 0, 4, L"xyz", 2) == OK);
-    check(wins_nwstr(window, L"no", 0) == OK);
     check(mvwins_wstr(window, 0, 10, L"123") == OK && getcurx(window) == 10);
     char row[13];
     check(wmove(window, 0, 0) == OK && winnstr(window, row, 12) == 12);
@@ -1583,6 +1582,16 @@ static void check_string_insertion(void) {
     check(winsnstr(window, prefix, sizeof(prefix)) == OK && winch(window) == 'K');
     check(winsstr(window, "\xff") == ERR && winch(window) == 'K');
     check(wins_wstr(window, L"\u0301") == ERR && winch(window) == 'K');
+    wchar_t wide[13];
+    check(werase(window) == OK && waddstr(window, "abc") == OK);
+    check(mvwins_nwstr(window, 0, 1, L"e\u0301Z", 2) == OK && getcurx(window) == 1);
+    check(mvwinnwstr(window, 0, 0, wide, 5) == 5 && wcscmp(wide, L"ae\u0301bc") == 0);
+    check(mvwins_nwstr(window, 0, 2, L"QR", 0) == OK && getcurx(window) == 2);
+    check(mvwinnwstr(window, 0, 0, wide, 7) == 7 && wcscmp(wide, L"ae\u0301QRbc") == 0);
+    check(mvwins_wstr(window, 1, 10, L"\u754c\u0302Z") == OK && getcurx(window) == 10);
+    check(winnwstr(window, wide, 3) == 2 && wcscmp(wide, L"\u754c\u0302") == 0);
+    check(mvwinsstr(window, 1, 0, "e\xcc\x81Q") == OK && getcurx(window) == 0);
+    check(winnwstr(window, wide, 3) == 3 && wcscmp(wide, L"e\u0301Q") == 0);
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }
