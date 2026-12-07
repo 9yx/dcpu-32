@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the guest's public C names with the Open Group Issue 8 HTML indices."""
+"""Compare guest C headers and optional archive exports with Issue 8 indices."""
 import argparse
 import json
 from pathlib import Path
@@ -12,6 +12,8 @@ def main():
     parser.add_argument("headers", type=Path, help="local copy of idx/head.html")
     parser.add_argument("interfaces", type=Path, help="local copy of idx/functions.html")
     parser.add_argument("--clang", default="clang")
+    parser.add_argument("--archive", type=Path, help="check external declarations against the guest libc archive")
+    parser.add_argument("--nm", default="llvm-nm", help="symbol reader for --archive")
     parser.add_argument("--missing", action="store_true", help="list missing names")
     args = parser.parse_args()
 
@@ -34,8 +36,9 @@ def main():
         return subprocess.check_output([*flags, *options, "-"], input=source, text=True)
 
     tree = json.loads(compile("-fsyntax-only", "-Xclang", "-ast-dump=json"))
-    names = {node["name"] for node in tree["inner"]
-             if node["kind"] in {"FunctionDecl", "VarDecl"} and not node.get("isImplicit")}
+    declarations = [node for node in tree["inner"]
+                    if node["kind"] in {"FunctionDecl", "VarDecl"} and not node.get("isImplicit")]
+    names = {node["name"] for node in declarations}
     names.update(re.findall(r"^#define (\w+)", compile("-E", "-dM"), re.MULTILINE))
 
     for label, required, provided in [("Headers", headers, present), ("Interface names", interfaces, names)]:
@@ -44,6 +47,19 @@ def main():
         if args.missing:
             print("Missing:", " ".join(sorted(required - provided)))
 
+    if args.archive is not None:
+        external = {node["name"]: node.get("mangledName", node["name"]) for node in declarations
+                    if node["name"] in interfaces and node.get("storageClass") != "static"}
+        table = subprocess.check_output([args.nm, "--format=posix", "--extern-only", "--defined-only",
+                                         str(args.archive.absolute())], text=True)
+        symbols = {fields[0] for line in table.splitlines()
+                   if len(fields := line.split()) >= 3 and len(fields[1]) == 1}
+        missing = [name for name, symbol in sorted(external.items()) if symbol not in symbols]
+        print(f"Archive exports: {len(external) - len(missing)}/{len(external)} external Issue 8 declarations")
+        if missing and args.missing:
+            print("Missing exports:", " ".join(missing))
+        return int(bool(missing))
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

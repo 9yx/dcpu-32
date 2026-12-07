@@ -351,9 +351,9 @@ PIO ディスクデバイスはコマンドを順次完了する。`FLUSH` で�
 
 プロジェクトの目標は POSIX.1-2024 および Single UNIX Specification Version 5 であり、C 言語と XSI インターフェース、プロセス環境、シェル、標準ユーティリティ、X/Open Curses を含む。互換性の完全性はこれまで部分的にしか検証されていない。
 
-ゲスト libc ディストリビューションには **86/86 ヘッダ（100%）** と **1 240/1 243 システムインターフェース名（99,8%）** が含まれる 問題 8。2 番目の数値は、C11 で XSI プロファイルとともにヘッダを一緒にインクルードしたときに可視となる関数宣言、オブジェクト、マクロを考慮している。互換性を確認するには、シグネチャとリンケージの検証、ゲスト OS での動作テスト、シェルとユーティリティの評価が別途必要である。欠落している 3 つの名前は POSIX の型付きメモリに関係する。サポートされるスレッドキャンセルポイントは [libc ドキュメント](user/README.ja.md#создание-процесса-и-ожидание)に記載されている。
+C11 の XSI プロファイルでヘッダーをまとめて読み込むと、ゲスト libc は Issue 8 の索引にある **86/86 ヘッダー**と **1,243/1,243 インターフェース名**を公開する。ゲスト libc のアーカイブには、この検査で検出した **1,181/1,181 外部宣言**に対応するシンボルがある。マクロと静的定義はヘッダーの検査に含まれる。シグネチャ、ゲストでの動作、シェルとユーティリティの適合性は個別に検証する必要がある。対応するスレッドのキャンセルポイントは [libc の文書](user/README.ja.md#создание-процесса-и-ожидание)を参照。
 
-数値を更新するには、[ヘッダーインデックス](https://pubs.opengroup.org/onlinepubs/9799919799/idx/head.html) と [インターフェースインデックス](https://pubs.opengroup.org/onlinepubs/9799919799/idx/functions.html) をダウンロードする。リポジトリのルートから `python3 scripts/posix-api-coverage.py head.html functions.html` を実行する。インデックスにはいくつかの歴史的な名前が残っている。例えば、[`asctime_r` は Issue 8 で削除された](https://pubs.opengroup.org/onlinepubs/9799919799/functions/asctime_r.html)。`--missing` パラメータはインデックスの欠落名をリストし、`--clang` は Clang へのパスを設定する。[評価スクリプト](../scripts/posix-api-coverage.py)
+数値を更新するには、[ヘッダーインデックス](https://pubs.opengroup.org/onlinepubs/9799919799/idx/head.html) と [インターフェースインデックス](https://pubs.opengroup.org/onlinepubs/9799919799/idx/functions.html) をダウンロードする。リポジトリのルートから `python3 scripts/posix-api-coverage.py head.html functions.html` を実行する。インデックスにはいくつかの歴史的な名前が残っている。例えば、[`asctime_r` は Issue 8 で削除された](https://pubs.opengroup.org/onlinepubs/9799919799/functions/asctime_r.html)。 `--clang` で Clang のパスを指定できる。 `--archive /path/to/libdcpu32c.a --nm /path/to/llvm-nm` を追加すると、アーカイブのエクスポートを検査できる。`--missing` は不足している名前とシンボルを表示する。アーカイブに必要なシンボルがなければ、終了ステータスは非ゼロになる。
 
 クライアントは `fork` を介して子プロセスを作成し、`execve` を介してそのプログラムを置き換え、`waitpid` を介してステータスを取得できる。カーネルは子のために別のアドレス空間を割り当てる。POSIX サーバーは実効 UID と GID によってファイルアクセスをチェックする。`execve` では、カーネルは新しい ELF を検証し、新しい空間を準備し、サーバーが確認するまで古い空間を保持する。制御を移す前に、新しいイメージの変換が更新される。[資格情報とファイル権限](user/README.ja.md#учётные-данные-и-права-файлов) · [イメージ置換テスト](tests/exec.py)
 

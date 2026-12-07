@@ -351,9 +351,9 @@ PIO 磁盘设备按顺序完成命令。在 `FLUSH` 上，镜像适配器将相�
 
 该项目的目标是 POSIX.1-2024 和 Single UNIX Specification 第 5 版，包括 C 语言和 XSI 接口、进程环境、shell、标准实用程序以及 X/Open Curses。兼容性的完整性迄今仅得到部分验证。
 
-客户机libc发行版包含**86个头文件中的86（100%）**和**1个243系统接口名称中的1 240（99,8%）** 问题8。第二个数字考虑了在C11和XSI配置文件下同时包含头文件时可见的函数声明、对象和宏。要确认兼容性，还需要分别进行签名和链接验证、客户机操作系统中的行为测试以及对shell和实用程序的评估。三个缺失的名称与POSIX类型化内存有关。支持的线程取消点在[libc文档](user/README.zh-Hans.md#создание-процесса-и-ожидание)中列出。
+在 C11 和 XSI 配置下同时包含头文件时，客户机 libc 提供 Issue 8 索引中的 **86 个头文件（共 86 个）**和 **1,243 个接口名称（共 1,243 个）**。在检查识别出的 **1,181 个外部声明**中，客户机 libc 归档为每个声明提供了符号。宏和静态定义计入头文件检查。函数签名、客户机行为以及 shell 和实用程序的兼容性需要单独验证。支持的线程取消点见[ libc 文档](user/README.zh-Hans.md#создание-процесса-и-ожидание)。
 
-要更新数字，请下载 [头文件索引](https://pubs.opengroup.org/onlinepubs/9799919799/idx/head.html) 和 [接口索引](https://pubs.opengroup.org/onlinepubs/9799919799/idx/functions.html)。从仓库根目录运行 `python3 scripts/posix-api-coverage.py head.html functions.html`。索引保留了一些历史名称：例如，[`asctime_r` 在问题 8 中被移除](https://pubs.opengroup.org/onlinepubs/9799919799/functions/asctime_r.html)。`--missing` 参数列出索引中缺失的名称，`--clang` 设置 Clang 的路径。[评估脚本](../scripts/posix-api-coverage.py)
+要更新数字，请下载 [头文件索引](https://pubs.opengroup.org/onlinepubs/9799919799/idx/head.html) 和 [接口索引](https://pubs.opengroup.org/onlinepubs/9799919799/idx/functions.html)。从仓库根目录运行 `python3 scripts/posix-api-coverage.py head.html functions.html`。索引保留了一些历史名称：例如，[`asctime_r` 在问题 8 中被移除](https://pubs.opengroup.org/onlinepubs/9799919799/functions/asctime_r.html)。 `--clang` 指定 Clang 的路径。 使用 `--archive /path/to/libdcpu32c.a --nm /path/to/llvm-nm` 检查归档中的导出符号。`--missing` 列出缺失的接口名称和符号。归档缺少符号时，脚本返回非零退出状态。
 
 客户端可以通过 `fork` 创建子进程，通过 `execve` 替换其程序，并通过 `waitpid` 获取状态。内核为子进程分配单独的地址空间。POSIX 服务器按有效 UID 和 GID 检查文件访问。在 `execve` 上，内核验证新的 ELF 并准备新空间，保留旧空间直到服务器确认。在转移控制之前，更新新映像的转换。[凭据和文件权限](user/README.zh-Hans.md#учётные-данные-и-права-файлов) · [映像替换测试](tests/exec.py)
 
