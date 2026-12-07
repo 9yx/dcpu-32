@@ -6,7 +6,7 @@ use crate::ffi::{wctob, Wchar};
 
 use super::{
     cells_mut, doupdate, screen, wattr_off, wattr_on, wattr_set, wattroff, wattron, wattrset,
-    wcolor_set, wnoutrefresh, Output, Terminal, Window, A_STANDOUT, BLANK, ERR, OK,
+    wcolor_set, wnoutrefresh, Output, Terminal, Window, A_STANDOUT, Cell, BLANK_CELL, ERR, OK,
 };
 
 const COUNT: usize = 8;
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn slk_label(number: c_int) -> *mut c_char {
         .map_or(ptr::null_mut(), |labels| labels.entries[index].text.as_mut_ptr().cast())
 }
 
-fn render_row(cells: &mut [u32], entries: [Label; COUNT], format: Format, attributes: u32) {
+fn render_row(cells: &mut [Cell], entries: [Label; COUNT], format: Format, attributes: u32) {
     let groups = match format {
         Format::ThreeTwoThree => [3, 5],
         Format::FourFour => [4, COUNT],
@@ -213,7 +213,7 @@ fn render_row(cells: &mut [u32], entries: [Label; COUNT], format: Format, attrib
         if start >= cells.len() { break; }
         let field = label.field(width);
         for (cell, byte) in cells[start..].iter_mut().zip(field[..width].iter().copied()) {
-            *cell = u32::from(byte) | attributes;
+            *cell = Cell::narrow(u32::from(byte) | attributes);
         }
         start += width;
         for (boundary, gap) in groups.into_iter().zip(gaps) {
@@ -245,7 +245,7 @@ pub unsafe extern "C" fn slk_noutrefresh() -> c_int {
             let window = *window;
             let line = unsafe { &mut *window };
             let cells = unsafe { cells_mut(line.cells, line.grid) };
-            cells.fill(BLANK);
+            cells.fill(BLANK_CELL);
             if labels.visible {
                 render_row(cells, labels.entries, *format, line.attributes);
             }

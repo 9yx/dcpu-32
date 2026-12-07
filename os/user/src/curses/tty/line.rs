@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     super::input::{KEY_BACKSPACE, KEY_ENTER, KEY_LEFT},
-    cells_mut, read_continuation, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
+    cells_mut, Cell, read_continuation, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
 };
 
 pub(super) enum InputValue {
@@ -167,7 +167,7 @@ impl LineEcho {
         let start = self.cells.end - visible;
         let cells = unsafe { cells_mut(window.cells, grid) };
         for index in start..self.cells.end {
-            cells[grid.offset(index / grid.cols, index % grid.cols)] = grid.background;
+            cells[grid.offset(index / grid.cols, index % grid.cols)] = Cell::narrow(grid.background);
         }
         window.changed(start / grid.cols..(self.cells.end - 1) / grid.cols + 1);
         window.grid.move_to(start / grid.cols, start % grid.cols);

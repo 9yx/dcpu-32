@@ -1,6 +1,5 @@
 //! Portable header for a Curses window snapshot. Cells follow in row order as
-//! little-endian u32 values. Pointers, sharing and process-local state stay out
-//! of the file.
+//! little-endian words. A flag adds a Unicode sequence to each cell record.
 
 use super::screen::{Grid, Placement, Viewport};
 
@@ -18,9 +17,11 @@ pub(super) const PHYSICAL: u32 = 1 << 8;
 pub(super) const IMMEDIATE: u32 = 1 << 9;
 pub(super) const LINE_EDITS: u32 = 1 << 10;
 pub(super) const NO_CHAR_EDITS: u32 = 1 << 11;
+pub(super) const WIDE_CELLS: u32 = 1 << 12;
 const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL
-    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS;
+    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS | WIDE_CELLS;
 
+#[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub grid: Grid,
     pub placement: Placement,

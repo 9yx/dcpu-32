@@ -1,12 +1,12 @@
 //! Cursor-relative edits through the Curses window API.
 use core::ffi::{c_char, c_int};
 
-use crate::ffi::{__dcpu_mb_cur_max, mbrtowc, wctob, MbState, Wchar, Wint};
+use crate::ffi::{__dcpu_mb_cur_max, mbrtowc, MbState, Wchar};
 
-use super::{cells_mut, finish_edit, status, wmove, CChar, Window, RENDITION_MASK, ERR, OK};
+use super::{cells_mut, edit_window, finish_edit, status, wmove, CChar, Cell, Window, RENDITION_MASK, ERR, OK};
 
 unsafe fn write_cells<T>(
-    window: *mut Window, input: *const T, count: c_int, decode: impl Fn(T) -> Result<Option<u32>, ()>,
+    window: *mut Window, input: *const T, count: c_int, decode: impl Fn(T) -> Result<Option<Cell>, ()>,
 ) -> c_int {
     let address = window;
     let Some(window) = (unsafe { window.as_mut() }) else {
@@ -39,7 +39,7 @@ unsafe fn write_cells<T>(
 
 #[no_mangle]
 pub unsafe extern "C" fn waddchnstr(window: *mut Window, input: *const u32, count: c_int) -> c_int {
-    unsafe { write_cells(window, input, count, |cell| Ok((cell != 0).then_some(cell & (RENDITION_MASK | 0xff)))) }
+    unsafe { write_cells(window, input, count, |cell| Ok((cell != 0).then_some(Cell::narrow(cell & (RENDITION_MASK | 0xff))))) }
 }
 
 #[no_mangle]
@@ -87,16 +87,7 @@ pub unsafe extern "C" fn mvwdelch(window: *mut Window, row: c_int, col: c_int) -
 
 #[no_mangle]
 pub unsafe extern "C" fn winsch(window: *mut Window, cell: u32) -> c_int {
-    let address = window;
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    let cells = unsafe { cells_mut(window.cells, window.grid) };
-    let mut dirty = 0..0;
-    let cell = window.styled(cell);
-    let ok = window.grid.insert_cell(cells, cell, &mut dirty);
-    window.changed(dirty);
-    unsafe { finish_edit(address, status(ok)) }
+    unsafe { edit_window(window, |win| win.insert_display(Cell::narrow(cell))) }
 }
 
 #[no_mangle]
@@ -119,8 +110,10 @@ unsafe fn insert_string(
     let mut dirty = 0..0;
     let ok = window.grid.insert_text(cells, &mut dirty, || {
         let Some(character) = next()? else { return Ok(None) };
-        let byte = u8::try_from(wctob(character as Wint)).map_err(|_| ())?;
-        Ok(Some(attributes | u32::from(byte)))
+        Ok(CChar::new(character, 0, 0).to_cell()?.map(|mut cell| {
+            cell.packed |= attributes;
+            cell
+        }))
     });
     window.changed(dirty);
     unsafe { finish_edit(address, status(ok)) }

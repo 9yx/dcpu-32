@@ -6,12 +6,12 @@ use crate::ffi::{iswcntrl, wcrtomb, wcwidth, wctob, MbState, Wchar, Wint};
 
 use super::{
     color::{pair_bits, pair_number, window_pair}, echo_input, line::{read_value, InputValue},
-    edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
-    winsch, wmove, Window, ATTRIBUTES, ERR, OK,
+    cells_mut, edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
+    Cell, wmove, Window, ATTRIBUTES, ERR, OK,
 };
 
 const KEY_CODE_YES: c_int = 0x100;
-pub(super) const COMPLEX_CHARACTERS: usize = 6;
+pub(super) use super::super::screen::COMPLEX_CHARACTERS;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -35,15 +35,31 @@ impl CChar {
         Self::new(Wchar::from(cell as u8), cell & ATTRIBUTES, pair_number(cell))
     }
 
-    pub(super) fn to_cell(self) -> Result<Option<u32>, ()> {
+    pub(super) fn from_display(cell: Cell) -> Self {
+        if cell.is_wide() {
+            Self { characters: cell.text.map(|code| code as Wchar),
+                attributes: cell.packed & ATTRIBUTES, pair: pair_number(cell.packed) }
+        } else {
+            Self::from_cell(cell.packed)
+        }
+    }
+
+    pub(super) fn to_cell(self) -> Result<Option<Cell>, ()> {
+        if !window_pair(self.pair) {
+            return Err(());
+        }
         if self.characters[0] == 0 {
             return Ok(None);
         }
+        let packed = (self.attributes & ATTRIBUTES) | pair_bits(self.pair);
         let byte = wctob(self.characters[0] as Wint);
-        if !window_pair(self.pair) || self.characters[1] != 0 || byte == -1 {
+        if self.characters[1] == 0 && (0..128).contains(&byte) {
+            return Ok(Some(Cell::narrow(packed | byte as u32)));
+        }
+        if wcwidth(self.characters[0]) != 1 || self.characters()[1..].iter().any(|&wc| wcwidth(wc) != 0) {
             return Err(());
         }
-        Ok(Some(byte as u32 | (self.attributes & ATTRIBUTES) | pair_bits(self.pair)))
+        Ok(Some(Cell { packed, text: self.characters.map(|wc| wc as u32) }))
     }
 
     fn background(self) -> Option<u32> {
@@ -135,15 +151,45 @@ pub unsafe extern "C" fn getcchar(
     OK
 }
 
-fn put(window: &mut Window, character: Wchar, attributes: u32) -> c_int {
-    let byte = wctob(character as Wint);
-    match byte {
-        8 | 9 | 10 | 13 | 32..=126 => window.put(byte as u32 | attributes),
-        0..=31 | 127 => {
+pub(super) fn put(window: &mut Window, value: CChar) -> c_int {
+    if value.characters[0] != 0 && wcwidth(value.characters[0]) == 0 {
+        let marks = value.characters();
+        if marks.iter().any(|&wc| wcwidth(wc) != 0) {
+            return ERR;
+        }
+        let grid = window.grid;
+        let cells = unsafe { cells_mut(window.cells, grid) };
+        let target = &mut cells[grid.offset(grid.row, grid.col.saturating_sub(1))];
+        let base = target.character();
+        if crate::ffi::wcwidth(base as Wchar) != 1 || target.packed & super::A_ALTCHARSET != 0 {
+            return ERR;
+        }
+        target.text[0] = base;
+        target.packed &= !0xff;
+        let next = target.text.iter().position(|&wc| wc == 0).unwrap_or(COMPLEX_CHARACTERS);
+        for (slot, &wc) in target.text[next..].iter_mut().zip(marks) {
+            *slot = wc as u32;
+        }
+        window.changed(grid.row..grid.row + 1);
+        return OK;
+    }
+    let cell = match value.to_cell() {
+        Ok(Some(cell)) => cell,
+        Ok(None) => return OK,
+        Err(()) => return ERR,
+    };
+    if cell.is_wide() {
+        return window.put_display(cell);
+    }
+    let packed = cell.packed;
+    match packed as u8 {
+        8 | 9 | 10 | 13 | 32..=126 => window.put(packed),
+        control @ (0..=31 | 127) => {
+            let attributes = packed & !0xff;
             if window.put(u32::from(b'^') | attributes) == ERR {
                 return ERR;
             }
-            window.put((byte as u32 ^ 0x40) | attributes)
+            window.put(u32::from(control ^ 0x40) | attributes)
         }
         _ => ERR,
     }
@@ -159,13 +205,7 @@ pub(super) unsafe fn put_complex(window: &mut Window, input: *const CChar) -> c_
         return ERR;
     }
     let value = unsafe { input.read() };
-    if !window_pair(value.pair) || value.characters[1] != 0 {
-        return ERR;
-    }
-    if value.characters[0] == 0 {
-        return OK;
-    }
-    put(window, value.characters[0], (value.attributes & ATTRIBUTES) | pair_bits(value.pair))
+    put(window, value)
 }
 
 #[no_mangle]
@@ -173,17 +213,11 @@ pub unsafe extern "C" fn wins_wch(window: *mut Window, input: *const CChar) -> c
     let Some(value) = (unsafe { input.as_ref() }) else {
         return ERR;
     };
-    if window.is_null() || !window_pair(value.pair) || value.characters[1] != 0 {
-        return ERR;
-    }
-    if value.characters[0] == 0 {
-        return OK;
-    }
-    let byte = wctob(value.characters[0] as Wint);
-    if byte == -1 {
-        return ERR;
-    }
-    unsafe { winsch(window, byte as u32 | (value.attributes & ATTRIBUTES) | pair_bits(value.pair)) }
+    unsafe { edit_window(window, |win| match value.to_cell() {
+        Ok(Some(cell)) => win.insert_display(cell),
+        Ok(None) => OK,
+        Err(()) => ERR,
+    }) }
 }
 
 #[no_mangle]
@@ -210,7 +244,7 @@ pub unsafe extern "C" fn waddnwstr(
                 if character == 0 {
                     break;
                 }
-                if put(win, character, 0) == ERR {
+                if put(win, CChar::new(character, 0, 0)) == ERR {
                     return ERR;
                 }
             }
@@ -227,7 +261,7 @@ pub unsafe extern "C" fn win_wch(window: *mut Window, output: *mut CChar) -> c_i
     if output.is_null() {
         return ERR;
     }
-    unsafe { output.write(CChar::from_cell(window.cursor_line(1)[0])) };
+    unsafe { output.write(CChar::from_display(window.cursor_line(1)[0])) };
     OK
 }
 

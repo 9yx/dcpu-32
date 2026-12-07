@@ -1,7 +1,7 @@
 //! Curses line drawing and the terminfo alternate character set.
 use core::{ffi::c_int, ptr};
 
-use super::{cells_mut, wmove, CChar, Terminal, Window, A_ALTCHARSET, ERR, OK};
+use super::{cells_mut, wmove, CChar, Cell, Terminal, Window, A_ALTCHARSET, ERR, OK};
 
 const SYMBOLS: [(u8, u8); 25] = [
     (b'l', b'+'), (b'm', b'+'), (b'k', b'+'), (b'j', b'+'), (b'u', b'+'),
@@ -72,11 +72,17 @@ impl LineChars {
     }
 }
 
-fn drawn(window: &Window, cell: u32, default: u8) -> u32 {
-    window.grid.render(window.styled(if cell == 0 { u32::from(default) | A_ALTCHARSET } else { cell }))
+fn narrow(cell: u32) -> Option<Cell> {
+    (cell != 0).then_some(Cell::narrow(cell))
 }
 
-fn draw_border(window: &mut Window, input: [u32; 8]) -> c_int {
+fn drawn(window: &Window, cell: Option<Cell>, default: u8) -> Cell {
+    let mut cell = cell.unwrap_or_else(|| Cell::narrow(u32::from(default) | A_ALTCHARSET));
+    cell.packed = window.styled(cell.packed);
+    window.grid.render_cell(cell)
+}
+
+fn draw_border(window: &mut Window, input: [Option<Cell>; 8]) -> c_int {
     let [left, right, top, bottom, tl, tr, bl, br] =
         core::array::from_fn(|index| drawn(window, input[index], b"xxqqlkmj"[index]));
     let grid = window.grid;
@@ -100,7 +106,7 @@ fn draw_border(window: &mut Window, input: [u32; 8]) -> c_int {
 pub unsafe extern "C" fn wborder(
     window: *mut Window, left: u32, right: u32, top: u32, bottom: u32, tl: u32, tr: u32, bl: u32, br: u32,
 ) -> c_int {
-    unsafe { super::edit_window(window, |win| draw_border(win, [left, right, top, bottom, tl, tr, bl, br])) }
+    unsafe { super::edit_window(window, |win| draw_border(win, [left, right, top, bottom, tl, tr, bl, br].map(narrow))) }
 }
 
 #[no_mangle]
@@ -110,7 +116,7 @@ pub unsafe extern "C" fn wborder_set(
 ) -> c_int {
     unsafe {
         super::edit_window(window, |win| {
-            let mut cells = [0; 8];
+            let mut cells = [None; 8];
             for (cell, input) in cells.iter_mut().zip([left, right, top, bottom, tl, tr, bl, br]) {
                 let Ok(value) = decode(input) else {
                     return ERR;
@@ -133,14 +139,14 @@ pub unsafe extern "C" fn box_set(window: *mut Window, vertical: *const CChar, ho
     unsafe { wborder_set(window, vertical, vertical, horizontal, horizontal, missing, missing, missing, missing) }
 }
 
-unsafe fn decode(cell: *const CChar) -> Result<u32, ()> {
+unsafe fn decode(cell: *const CChar) -> Result<Option<Cell>, ()> {
     match unsafe { cell.as_ref() } {
-        Some(cell) => Ok(cell.to_cell()?.unwrap_or(0)),
-        None => Ok(0),
+        Some(cell) => cell.to_cell(),
+        None => Ok(None),
     }
 }
 
-unsafe fn line(window: *mut Window, cell: u32, count: c_int, vertical: bool) -> c_int {
+unsafe fn line(window: *mut Window, cell: Option<Cell>, count: c_int, vertical: bool) -> c_int {
     let address = window;
     let (Some(window), Ok(count)) = (unsafe { window.as_mut() }, usize::try_from(count)) else {
         return ERR;
@@ -169,7 +175,7 @@ macro_rules! lines {
     ($base:ident, $wide:ident, $move_base:ident, $move_wide:ident, $vertical:expr) => {
         #[no_mangle]
         pub unsafe extern "C" fn $base(window: *mut Window, cell: u32, count: c_int) -> c_int {
-            unsafe { line(window, cell, count, $vertical) }
+            unsafe { line(window, narrow(cell), count, $vertical) }
         }
 
         #[no_mangle]

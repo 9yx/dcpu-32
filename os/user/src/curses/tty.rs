@@ -1,8 +1,8 @@
-//! C ABI and POSIX terminal adapter for the byte-cell model.
+//! C ABI and POSIX terminal adapter for the screen model.
 use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ops::Range, ptr, slice};
 
 use crate::{
-    ffi::{free, malloc},
+    ffi::{__dcpu_mb_cur_max, free, malloc, mbrtowc, MbState},
     poll::{poll, PollFd, POLLIN},
     termios::{Termios, ECHO, ECHONL, ICANON, TCIFLUSH, TCSANOW, VERASE, VMIN, VTIME},
     tcflush, tcgetattr, tcsetattr,
@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap, KEY_BACKSPACE, KEY_LEFT},
-    screen::{with_color_fallback, Grid, Placement, Viewport, BLANK, COLOR_MASK},
+    screen::{with_color_fallback, Cell, Grid, Placement, Viewport, BLANK, BLANK_CELL, COLOR_MASK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
@@ -69,7 +69,7 @@ const RENDITIONS: [(u32, &[u8]); 4] = [
 pub struct Window {
     grid: Grid,
     placement: Placement,
-    cells: *mut u32,
+    cells: *mut Cell,
     parent: *mut Self,
     owner: *mut Screen,
     physical: bool,
@@ -108,7 +108,7 @@ impl Window {
     }
 
     fn with_cells(
-        grid: Grid, placement: Placement, cells: *mut u32, owner: *mut Screen, parent: *mut Self,
+        grid: Grid, placement: Placement, cells: *mut Cell, owner: *mut Screen, parent: *mut Self,
         parent_origin: (usize, usize),
     ) -> *mut Self {
         let Some(bytes) = size_of::<Self>().checked_add(grid.rows) else {
@@ -172,6 +172,24 @@ impl Window {
         status(ok)
     }
 
+    fn put_display(&mut self, mut cell: Cell) -> c_int {
+        let cells = unsafe { cells_mut(self.cells, self.grid) };
+        let mut changed = 0..0;
+        cell.packed = self.styled(cell.packed);
+        let ok = self.grid.put_cell(cells, cell, &mut changed);
+        self.changed(changed);
+        status(ok)
+    }
+
+    fn insert_display(&mut self, mut cell: Cell) -> c_int {
+        let cells = unsafe { cells_mut(self.cells, self.grid) };
+        let mut changed = 0..0;
+        cell.packed = self.styled(cell.packed);
+        let ok = self.grid.insert_display_cell(cells, cell, &mut changed);
+        self.changed(changed);
+        status(ok)
+    }
+
     fn delete_at_cursor(&mut self) {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         self.grid.delete_cell(cells);
@@ -200,19 +218,19 @@ impl Window {
     }
 }
 
-fn allocate_cells(grid: Grid) -> *mut u32 {
+fn allocate_cells(grid: Grid) -> *mut Cell {
     let count = grid.storage_len();
-    let Some(bytes) = count.checked_mul(size_of::<u32>()) else {
+    let Some(bytes) = count.checked_mul(size_of::<Cell>()) else {
         return ptr::null_mut();
     };
-    let cells = if bytes <= isize::MAX as usize { malloc(bytes).cast::<u32>() } else { ptr::null_mut() };
+    let cells = if bytes <= isize::MAX as usize { malloc(bytes).cast::<Cell>() } else { ptr::null_mut() };
     if !cells.is_null() {
-        unsafe { cells_mut(cells, grid).fill(BLANK) };
+        unsafe { cells_mut(cells, grid).fill(BLANK_CELL) };
     }
     cells
 }
 
-unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
+unsafe fn cells_mut<'a>(cells: *mut Cell, grid: Grid) -> &'a mut [Cell] {
     unsafe { slice::from_raw_parts_mut(cells, grid.storage_len()) }
 }
 
@@ -228,7 +246,7 @@ pub struct Screen {
     grid: Grid,
     area: Grid,
     top: usize,
-    pending: *mut u32,
+    pending: *mut Cell,
     redraw: *mut bool,
     char_edits: *mut bool,
     line_edits: bool,
@@ -370,7 +388,7 @@ impl Screen {
         let redraw = unsafe { slice::from_raw_parts_mut(self.redraw, self.grid.storage_len()) };
         let char_edits = unsafe { slice::from_raw_parts_mut(self.char_edits, self.grid.rows) };
         if let Some(row) = self.labels.as_ref().and_then(slk::Labels::forced_row) {
-            visible[self.grid.row_range(row)].fill(u32::MAX);
+            visible[self.grid.row_range(row)].fill(Cell::narrow(u32::MAX));
         }
         let mut physical_cursor = (current.grid.row, current.grid.col);
         let mut output = Output::new(&self.terminal);
@@ -388,7 +406,7 @@ impl Screen {
                 if let Some(erase) = self.terminal.capability(b"el").filter(|bytes| !bytes.is_empty()) {
                     output.optional(&self.terminal, b"home", 1)?;
                     output.capability(erase, 1)?;
-                    visible.fill(BLANK);
+                    visible.fill(BLANK_CELL);
                     redraw.fill(false);
                 } else {
                     rewrite_line = true;
@@ -396,7 +414,7 @@ impl Screen {
             } else {
                 let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
                 output.capability(clear, self.grid.rows as u32)?;
-                visible.fill(BLANK);
+                visible.fill(BLANK_CELL);
                 redraw.fill(false);
             }
             physical_cursor = (0, 0);
@@ -451,7 +469,7 @@ impl Screen {
                     wanted.len()
                 } else {
                     wanted.iter().zip(shown.iter()).zip(damaged.iter())
-                        .rposition(|((&cell, &old), &damaged)| damaged || display_cell(cell) != old)
+                        .rposition(|((cell, old), &damaged)| damaged || !display_matches(cell, old))
                         .map_or(0, |col| col + 1)
                 };
                 let caret = self.cursor.map(|(_, col)| col);
@@ -467,7 +485,7 @@ impl Screen {
                 }
                 let mut end = 0;
                 while end < limit {
-                    if !filtered && !damaged[end] && display_cell(wanted[end]) == shown[end] {
+                    if !filtered && !damaged[end] && display_matches(&wanted[end], &shown[end]) {
                         end += 1;
                         continue;
                     }
@@ -475,11 +493,11 @@ impl Screen {
                         output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
                     }
                     while end < limit {
-                        let cell = display_cell(wanted[end]);
-                        if !filtered && !damaged[end] && cell == shown[end] {
+                        if !filtered && !damaged[end] && display_matches(&wanted[end], &shown[end]) {
                             break;
                         }
-                        let style = cell & (RENDITION_MASK & !A_ALTCHARSET);
+                        let cell = display_cell(wanted[end]);
+                        let style = cell.packed & (RENDITION_MASK & !A_ALTCHARSET);
                         if supports_attributes && attributes != Some(style) {
                             if alternate {
                                 output.optional(&self.terminal, b"rmacs", 1)?;
@@ -501,13 +519,23 @@ impl Screen {
                             };
                             attributes = Some(style);
                         }
-                        let (byte, new_alternate) = self.line_chars.encode(cell);
+                        let (byte, new_alternate) = if cell.is_wide() { (0, false) } else { self.line_chars.encode(cell.packed) };
                         if new_alternate != alternate {
                             let code: &[u8] = if new_alternate { b"smacs" } else { b"rmacs" };
                             output.optional(&self.terminal, code, 1)?;
                             alternate = new_alternate;
                         }
-                        output.write_byte(byte)?;
+                        if cell.is_wide() {
+                            for code in cell.text.into_iter().take_while(|&code| code != 0) {
+                                let mut utf8 = [0; 4];
+                                let character = char::from_u32(code).ok_or(fmt::Error)?;
+                                for &byte in character.encode_utf8(&mut utf8).as_bytes() {
+                                    output.write_byte(byte)?;
+                                }
+                            }
+                        } else {
+                            output.write_byte(byte)?;
+                        }
                         shown[end] = cell;
                         damaged[end] = false;
                         end += 1;
@@ -557,11 +585,11 @@ impl Screen {
 }
 
 fn shift_terminal_lines(
-    terminal: &mut Terminal, output: &mut Output, grid: Grid, pending: &[u32], visible: &mut [u32],
+    terminal: &mut Terminal, output: &mut Output, grid: Grid, pending: &[Cell], visible: &mut [Cell],
 ) -> Result<Option<usize>, fmt::Error> {
     let cols = grid.cols;
     let split = visible.len() - cols;
-    let equal = |wanted: &[u32], shown: &[u32]| wanted.iter().copied().map(display_cell).eq(shown.iter().copied());
+    let equal = |wanted: &[Cell], shown: &[Cell]| wanted.iter().zip(shown).all(|(cell, old)| display_matches(cell, old));
     let changed_rows = pending.chunks_exact(cols).zip(visible.chunks_exact(cols))
         .filter(|(wanted, shown)| !equal(wanted, shown)).take(2).count();
     if grid.rows < 3 || changed_rows < 2 {
@@ -618,7 +646,7 @@ fn shift_terminal_lines(
         visible.copy_within(..split, cols);
         0..cols
     };
-    visible[exposed].fill(BLANK);
+    visible[exposed].fill(BLANK_CELL);
     Ok(Some(exposed_row))
 }
 
@@ -629,18 +657,18 @@ fn terminal_geometry_matches(terminal: &Terminal, grid: Grid) -> bool {
 }
 
 fn shift_terminal_chars(
-    terminal: &mut Terminal, output: &mut Output, grid: Grid, row: usize, wanted: &[u32],
-    shown: &mut [u32], geometry_matches: &mut Option<bool>,
+    terminal: &mut Terminal, output: &mut Output, grid: Grid, row: usize, wanted: &[Cell],
+    shown: &mut [Cell], geometry_matches: &mut Option<bool>,
 ) -> Result<Option<usize>, fmt::Error> {
     let mut changes = wanted.iter().zip(shown.iter()).enumerate()
-        .filter(|(_, (&wanted, &shown))| display_cell(wanted) != shown);
+        .filter(|(_, (wanted, shown))| !display_matches(wanted, shown));
     let Some((start, _)) = changes.next() else { return Ok(None) };
     // The cursor, rendition resets and edit command can cost more than a short rewrite.
     if changes.nth(22).is_none() {
         return Ok(None);
     }
     let last = grid.cols - 1;
-    let equal = |wanted: &[u32], shown: &[u32]| wanted.iter().copied().map(display_cell).eq(shown.iter().copied());
+    let equal = |wanted: &[Cell], shown: &[Cell]| wanted.iter().zip(shown).all(|(cell, old)| display_matches(cell, old));
     let insert = equal(&wanted[start + 1..], &shown[start..last]);
     if !insert && !equal(&wanted[start..last], &shown[start + 1..]) {
         return Ok(None);
@@ -690,20 +718,32 @@ fn shift_terminal_chars(
         output.capability(cursor, 1)?;
         output.capability(erase, 1)?;
         shown.copy_within(start + 1.., start);
-        shown[last] = BLANK;
+        shown[last] = BLANK_CELL;
         Ok(Some(last))
     } else {
         shown.copy_within(start..last, start + 1);
-        shown[start] = BLANK;
+        shown[start] = BLANK_CELL;
         Ok(Some(start))
     }
 }
 
-fn display_cell(cell: u32) -> u32 {
-    if matches!(cell as u8, b' '..=b'~') {
+fn display_cell(cell: Cell) -> Cell {
+    if cell.is_wide() {
         cell
     } else {
-        (cell & RENDITION_MASK) | BLANK
+        Cell::narrow(display_narrow(cell.packed))
+    }
+}
+
+fn display_narrow(cell: u32) -> u32 {
+    if matches!(cell as u8, b' '..=b'~') { cell } else { (cell & RENDITION_MASK) | BLANK }
+}
+
+fn display_matches(wanted: &Cell, shown: &Cell) -> bool {
+    if wanted.is_wide() {
+        wanted == shown
+    } else {
+        !shown.is_wide() && display_narrow(wanted.packed) == shown.packed
     }
 }
 
@@ -897,14 +937,30 @@ pub unsafe extern "C" fn waddnstr(window: *mut Window, text: *const c_char, coun
     }
     unsafe {
         edit_window(window, |win| {
-            for index in 0..usize::try_from(count).unwrap_or(usize::MAX) {
+            let limit = usize::try_from(count).unwrap_or(usize::MAX);
+            let mut index = 0;
+            let mut state = MbState::default();
+            while index < limit {
                 let byte = text.add(index).read() as u8;
                 if byte == 0 {
                     break;
                 }
-                if win.put(u32::from(byte)) == ERR {
+                if byte.is_ascii() {
+                    if win.put(u32::from(byte)) == ERR {
+                        return ERR;
+                    }
+                    index += 1;
+                    continue;
+                }
+                let mut character = 0;
+                let length = mbrtowc(&mut character, text.add(index), (limit - index).min(__dcpu_mb_cur_max()), &mut state);
+                if length == usize::MAX - 1 {
+                    break;
+                }
+                if length == usize::MAX || wide::put(win, CChar::new(character, 0, 0)) == ERR {
                     return ERR;
                 }
+                index += length;
             }
             OK
         })
@@ -1277,11 +1333,12 @@ unsafe fn echo_input(window: *mut Window, input: &line::InputValue) {
         }
         win.grid.col -= 1;
         win.delete_at_cursor();
-    } else if let line::InputValue::Character { code, .. } = input {
-        if !(0..=255).contains(code) {
+    } else if let line::InputValue::Character { code, length, .. } = input {
+        if *length == 1 {
+            win.put(*code as u32);
+        } else if wide::put(win, CChar::new(*code, 0, 0)) == ERR {
             return;
         }
-        win.put(*code as u32);
     } else {
         return;
     }

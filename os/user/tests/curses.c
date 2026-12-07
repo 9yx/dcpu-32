@@ -556,7 +556,7 @@ static void check_erase_echo(void) {
 
     check(echo() == OK && setlocale(LC_CTYPE, "C.UTF-8") != NULL);
     check(wmove(window, 0, 1) == OK && unget_wch(L'\u0104') == OK);
-    check(wget_wch(window, &key) == OK && key == 0x0104 && getcurx(window) == 1);
+    check(wget_wch(window, &key) == OK && key == 0x0104 && getcurx(window) == 2);
     check((mvwinch(window, 0, 0) & A_CHARTEXT) == 'A');
 
     check(noecho() == OK);
@@ -571,6 +571,17 @@ static void check_erase_echo(void) {
     check(ungetch(KEY_UP) == OK && ungetch(0xd0) == OK);
     check(wget_wch(window, &key) == ERR && key == KEY_LEFT);
     check(wget_wch(window, &key) == KEY_CODE_YES && key == KEY_UP);
+    read_terminal_output(master, output, sizeof(output));
+    cchar_t glyph;
+    check(setcchar(&glyph, L"\u0416\u0301", WA_BOLD, 0, NULL) == OK);
+    check(mvwadd_wch(window, 0, 3, &glyph) == OK && getcurx(window) == 4);
+    check(wrefresh(window) == OK && read_terminal_output(master, output, sizeof(output)) > 0);
+    check(strstr(output, "\xd0\x96\xcc\x81") != NULL);
+    check(wmove(window, 0, 4) == OK && wrefresh(window) == OK);
+    read_terminal_output(master, output, sizeof(output));
+    check(wrefresh(window) == OK);
+    read_terminal_output(master, output, sizeof(output));
+    check(strstr(output, "\xd0\x96\xcc\x81") == NULL);
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(endwin() == OK);
     delscreen(active);
@@ -931,11 +942,28 @@ static void check_wide_characters(void) {
     check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, cluster) == 0);
     check(setcchar(&cell, L"X\u0301", WA_NORMAL, 0, NULL) == OK);
     check(wmove(window, 0, 0) == OK);
-    check(wadd_wch(window, &cell) == ERR && wins_wch(window, &cell) == ERR);
-    check(getcurx(window) == 0 && winch(window) == ('W' | A_BOLD));
+    check(wadd_wch(window, &cell) == OK && getcurx(window) == 1);
+    check(mvwin_wch(window, 0, 0, &read) == OK);
+    check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"X\u0301") == 0);
+    check(wmove(window, 0, 1) == OK && wins_wch(window, &cell) == OK && getcurx(window) == 1);
     check(wbkgrnd(window, &cell) == ERR && getbkgd(window) == ' ');
     check(setcchar(&cell, L"\u0301", WA_NORMAL, 0, NULL) == OK);
     check(getcchar(&cell, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0301") == 0);
+    check(wadd_wch(window, &cell) == OK && getcurx(window) == 1);
+    check(mvwinnwstr(window, 0, 0, result, 4) == 4 && wcscmp(result, L"X\u0301\u0301X") == 0);
+    check(mvwaddstr(window, 1, 0, "\xd0\x96\xcc\x81") == OK && getcurx(window) == 1);
+    char encoded[5];
+    check(mvwinnstr(window, 1, 0, encoded, 4) == 4 && strcmp(encoded, "\xd0\x96\xcc\x81") == 0);
+    FILE *snapshot = tmpfile();
+    check(snapshot != NULL && putwin(window, snapshot) == OK && fseek(snapshot, 0, SEEK_SET) == 0);
+    WINDOW *restored = getwin(snapshot);
+    check(restored != NULL && fclose(snapshot) == 0);
+    check(mvwin_wch(restored, 1, 0, &read) == OK);
+    check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0416\u0301") == 0);
+    check(copywin(restored, window, 1, 0, 0, 0, 0, 0, false) == OK);
+    check(mvwin_wch(window, 0, 0, &read) == OK);
+    check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u0416\u0301") == 0);
+    check(delwin(restored) == OK);
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }

@@ -42,11 +42,11 @@ pub unsafe extern "C" fn copywin(
         for col in 0..target_grid.cols {
             let col = order(col, target_grid.cols);
             let mut cell = unsafe { source_cells.add(source_grid.offset(row, col)).read() };
-            if overlay != 0 && cell as u8 == source_background {
+            if overlay != 0 && !cell.is_wide() && cell.packed as u8 == source_background {
                 continue;
             }
-            if cell as u8 == b' ' {
-                cell = (cell & !0xff) | u32::from(target_background);
+            if !cell.is_wide() && cell.packed as u8 == b' ' {
+                cell.packed = (cell.packed & !0xff) | u32::from(target_background);
             }
             let target = unsafe { target_cells.add(target_grid.offset(row, col)) };
             if unsafe { target.read() } != cell {

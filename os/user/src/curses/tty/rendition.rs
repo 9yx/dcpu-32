@@ -238,7 +238,7 @@ pub unsafe extern "C" fn wchgat(
     if !range.is_empty() {
         let cells = unsafe { cells_mut(window.cells, window.grid) };
         for cell in &mut cells[range] {
-            *cell = (*cell & 0xff) | (attributes & ATTRIBUTES) | pair_bits(pair);
+            cell.packed = (cell.packed & 0xff) | (attributes & ATTRIBUTES) | pair_bits(pair);
         }
         window.changed(window.grid.row..window.grid.row + 1);
         return unsafe { super::finish_edit(address, OK) };
