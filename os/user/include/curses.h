@@ -2,6 +2,7 @@
 #define _DCPU32_CURSES_H
 
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <wchar.h>
 
@@ -270,6 +271,16 @@ int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
 int flushinp(void);
 int wgetch(WINDOW *window);
+int printw(const char *format, ...);
+int wprintw(WINDOW *window, const char *format, ...);
+int mvprintw(int row, int col, const char *format, ...);
+int mvwprintw(WINDOW *window, int row, int col, const char *format, ...);
+int vw_printw(WINDOW *window, const char *format, va_list args);
+int scanw(const char *format, ...);
+int wscanw(WINDOW *window, const char *format, ...);
+int mvscanw(int row, int col, const char *format, ...);
+int mvwscanw(WINDOW *window, int row, int col, const char *format, ...);
+int vw_scanw(WINDOW *window, const char *format, va_list args);
 char erasechar(void);
 char killchar(void);
 int erasewchar(wchar_t *output);

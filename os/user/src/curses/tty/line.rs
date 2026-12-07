@@ -3,7 +3,7 @@
 use core::{ffi::{c_char, c_int}, ops::Range, ptr};
 
 use crate::{
-    ffi::{__dcpu_mb_cur_max, btowc, mbrtowc, MbState, Wchar, Wint, WEOF},
+    ffi::{__dcpu_mb_cur_max, btowc, free, grow_buffer, mbrtowc, MbState, Wchar, Wint, WEOF},
     termios::{ICANON, ICRNL, VEOF, VEOL, VERASE, VKILL, VMIN, VTIME},
     tcgetattr,
 };
@@ -38,35 +38,77 @@ pub(super) unsafe fn read_value(window: *mut Window) -> Option<InputValue> {
     None
 }
 
-enum Destination {
-    Bytes(*mut u8),
-    Wide(*mut Wint),
+pub(super) struct LineBuffer {
+    address: *mut u8,
+    capacity: usize,
 }
 
-impl Destination {
-    unsafe fn terminate(&self, length: usize) {
+impl LineBuffer {
+    pub(super) unsafe fn read(window: *mut Window) -> Option<Self> {
+        let (address, capacity) = unsafe { grow_buffer(ptr::null_mut(), 1) }.ok()?;
+        let mut buffer = Self { address, capacity };
+        (unsafe { read_line(window, Destination::Growing(&mut buffer), isize::MAX as usize - 1) } == OK)
+            .then_some(buffer)
+    }
+
+    pub(super) fn as_ptr(&self) -> *const c_char {
+        self.address.cast()
+    }
+
+    fn reserve(&mut self, needed: usize) -> Option<*mut u8> {
+        if needed > self.capacity {
+            (self.address, self.capacity) = unsafe { grow_buffer(self.address, needed) }.ok()?;
+        }
+        Some(self.address)
+    }
+}
+
+impl Drop for LineBuffer {
+    fn drop(&mut self) {
+        unsafe { free(self.address.cast()) };
+    }
+}
+
+enum Destination<'a> {
+    Bytes(*mut u8),
+    Wide(*mut Wint),
+    Growing(&'a mut LineBuffer),
+}
+
+impl Destination<'_> {
+    fn byte_output(&self) -> Option<*mut u8> {
         match *self {
-            Self::Bytes(output) => unsafe { output.add(length).write(0) },
-            Self::Wide(output) => unsafe { output.add(length).write(0) },
+            Self::Bytes(output) => Some(output),
+            Self::Growing(ref buffer) => Some(buffer.address),
+            Self::Wide(_) => None,
         }
     }
 
-    unsafe fn append(&self, at: usize, code: Wchar, bytes: &[u8]) -> usize {
-        match *self {
-            Self::Bytes(output) => {
-                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.add(at), bytes.len()) };
-                at + bytes.len()
-            }
-            Self::Wide(output) => {
-                unsafe { output.add(at).write(code as Wint) };
-                at + 1
-            }
+    unsafe fn terminate(&self, length: usize) {
+        if let Self::Wide(output) = *self {
+            unsafe { output.add(length).write(0) };
+        } else if let Some(output) = self.byte_output() {
+            unsafe { output.add(length).write(0) };
         }
+    }
+
+    unsafe fn append(&mut self, at: usize, code: Wchar, bytes: &[u8]) -> Option<usize> {
+        if let Self::Wide(output) = *self {
+            unsafe { output.add(at).write(code as Wint) };
+            return Some(at + 1);
+        }
+        let end = at + bytes.len();
+        let output = match self {
+            Self::Growing(buffer) => buffer.reserve(end + 1)?,
+            _ => self.byte_output()?,
+        };
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.add(at), bytes.len()) };
+        Some(end)
     }
 
     unsafe fn previous(&self, mut length: usize) -> usize {
         length = length.saturating_sub(1);
-        if let Self::Bytes(output) = *self {
+        if let Some(output) = self.byte_output() {
             // UTF-8 is the only supported charmap with multibyte characters.
             if __dcpu_mb_cur_max() > 1 {
                 while length > 0 && unsafe { output.add(length).read() } & 0xc0 == 0x80 {
@@ -132,7 +174,7 @@ impl LineEcho {
 }
 
 unsafe fn read_line(
-    window: *mut Window, destination: Destination, limit: usize,
+    window: *mut Window, mut destination: Destination<'_>, limit: usize,
 ) -> c_int {
     let Some(window_ref) = (unsafe { window.as_ref() }) else { return ERR };
     unsafe { destination.terminate(0) };
@@ -183,12 +225,13 @@ unsafe fn read_line(
                 echo.erase(unsafe { &mut *window }, usize::MAX);
             }
         } else if code != 0 {
-            let units = if matches!(destination, Destination::Bytes(_)) { size } else { 1 };
+            let units = if matches!(destination, Destination::Wide(_)) { 1 } else { size };
             if units > limit - length {
                 first_too_large |= length == 0;
                 continue;
             }
-            length = unsafe { destination.append(length, code, &bytes[..size]) };
+            let Some(end) = (unsafe { destination.append(length, code, &bytes[..size]) }) else { break ERR };
+            length = end;
             if let Some(echo) = &mut echo {
                 echo.append(unsafe { &mut *window }, code);
             }

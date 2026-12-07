@@ -1141,6 +1141,63 @@ static void check_line_input(void) {
     check(setlocale(LC_CTYPE, "C") != NULL);
 }
 
+static int print_arguments(WINDOW *window, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int result = vw_printw(window, format, args);
+    va_end(args);
+    return result;
+}
+
+static int scan_arguments(WINDOW *window, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int result = vw_scanw(window, format, args);
+    va_end(args);
+    return result;
+}
+
+static void push_line(const char *text) {
+    check(ungetch('\n') == OK);
+    for (size_t length = strlen(text); length > 0; length--)
+        check(ungetch((unsigned char)text[length - 1]) == OK);
+}
+
+static void check_formatted_io(void) {
+    WINDOW *window = newwin(4, 70, 18, 0);
+    WINDOW *pad = newpad(2, 8);
+    check(window != NULL && pad != NULL);
+    char text[24];
+    check(mvwprintw(window, 0, 0, "%2$04x:%1$s", "hex", 42) == OK);
+    check(mvwinnstr(window, 0, 0, text, 8) == 8 && strcmp(text, "002a:hex") == 0);
+    check(wmove(window, 1, 0) == OK && print_arguments(window, "%lld %.2f", 12345678901LL, 2.5) == OK);
+    check(mvwinnstr(window, 1, 0, text, 16) == 16 && strcmp(text, "12345678901 2.50") == 0);
+    check(wmove(window, 2, 0) == OK && wprintw(window, "%d", -17) == OK);
+    check(mvwinnstr(window, 2, 0, text, 3) == 3 && strcmp(text, "-17") == 0);
+    check(mvwprintw(window, -1, 0, "bad") == ERR);
+    check(mvprintw(19, 35, "%s", "fmt") == OK && printw(":%d", 3) == OK);
+    check(mvinnstr(19, 35, text, 5) == 5 && strcmp(text, "fmt:3") == 0);
+
+    int decimal = 0, consumed = 0;
+    unsigned int hex = 0;
+    check(write(1, "SCAN-LONG", 9) == 9);
+    check(scan_arguments(pad, "%d %x%n", &decimal, &hex, &consumed) == OK);
+    check(decimal == 99 && hex == 0x1234 && consumed == 2207);
+    push_line("13");
+    check(mvwscanw(window, -1, 0, "%d", &decimal) == ERR);
+    check(mvwscanw(window, 3, 5, "%d", &decimal) == OK && decimal == 13);
+    check(getcury(window) == 3 && getcurx(window) == 5);
+    push_line("25");
+    check(wscanw(pad, "%d", &decimal) == OK && decimal == 25);
+    push_line("37");
+    check(mvscanw(19, 48, "%d", &decimal) == OK && decimal == 37);
+    push_line("49");
+    check(scanw("%d", &decimal) == OK && decimal == 49);
+    push_line("");
+    check(wscanw(pad, "%d", &decimal) == ERR && decimal == 49);
+    check(delwin(pad) == OK && delwin(window) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(def_prog_mode() == ERR && def_shell_mode() == ERR && savetty() == ERR);
@@ -1215,6 +1272,7 @@ void _start(void) {
     check_input_modes(&before);
     check_input_flush();
     check_line_input();
+    check_formatted_io();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

@@ -107,7 +107,7 @@ for image in images:
     archive = Path(image).with_suffix(".ustar")
     create_archive(archive)
     with subprocess.Popen(
-        [emulator, "run", image, "60000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
+        [emulator, "run", image, "100000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
@@ -127,6 +127,12 @@ for image in images:
             process.stdin.write(b"abc\x18x\xc3\xa9\x08y\xc3\xa9\xe2\x82\xac\r")
             wait_for(process, output, b"LINE-WIDE")
             process.stdin.write(b"aa\x18Z\x08" + "Ж😀q\r".encode())
+            wait_for(process, output, b"SCAN-LONG")
+            # Pace the input so the emulator's 256-byte UART FIFO can drain.
+            for _ in range(55):
+                process.stdin.write(b" " * 40)
+                time.sleep(0.03)
+            process.stdin.write(b"99 1234\n")
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.

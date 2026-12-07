@@ -69,7 +69,7 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize,
 
 /// Reserve enough for an extending C buffer. A failed resize leaves it owned
 /// by the caller, and may be retried with the exact requirement.
-pub(super) unsafe fn grow_buffer(address: *mut u8, needed: usize) -> Result<(*mut u8, usize), u32> {
+pub(crate) unsafe fn grow_buffer(address: *mut u8, needed: usize) -> Result<(*mut u8, usize), u32> {
     let generous = needed.max(128).checked_next_power_of_two().unwrap_or(needed);
     let grown = unsafe { resize(address, generous, ALIGN) };
     if !grown.is_null() {
