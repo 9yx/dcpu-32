@@ -206,18 +206,23 @@ impl ColorState {
         &self, cell: u32, terminal: &mut Terminal, output: &mut Output, buffer: &mut [u8],
     ) -> Result<bool, fmt::Error> {
         let number = pair_number(cell);
-        let Some(pair) = self.pair(number).filter(|_| number != 0) else {
+        let Some(commands) = self.commands(number) else {
             return Ok(false);
         };
-        let (foreground, background): (&[u8], &[u8]) =
-            if self.legacy { (b"setf", b"setb") } else { (b"setaf", b"setab") };
-        for (code, index) in [(foreground, pair.foreground), (background, pair.background)] {
-            let index = self.terminal_index(i32::from(index));
+        for (code, index) in commands {
             let length = terminal.expand_capability(code, [index, 0, 0, 0, 0, 0, 0, 0, 0], buffer)
                 .filter(|&length| length != 0).ok_or(fmt::Error)?;
             output.capability(&buffer[..length], 1)?;
         }
         Ok(true)
+    }
+
+    pub(super) fn commands(&self, number: c_short) -> Option<[(&'static [u8], i32); 2]> {
+        let pair = self.pair(number).filter(|_| number != 0)?;
+        let (foreground, background): (&[u8], &[u8]) =
+            if self.legacy { (b"setf", b"setb") } else { (b"setaf", b"setab") };
+        Some([(foreground, self.terminal_index(i32::from(pair.foreground))),
+              (background, self.terminal_index(i32::from(pair.background)))])
     }
 }
 

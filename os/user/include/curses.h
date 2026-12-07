@@ -367,6 +367,10 @@ int mvwin_wch(WINDOW *window, int row, int col, cchar_t *cell);
 int mvwget_wch(WINDOW *window, int row, int col, wint_t *key);
 int wecho_wchar(WINDOW *window, const cchar_t *cell);
 int wechochar(WINDOW *window, chtype cell);
+int vidattr(chtype attributes);
+int vidputs(chtype attributes, int (*output)(int));
+int vid_attr(attr_t attributes, short pair, void *options);
+int vid_puts(attr_t attributes, short pair, void *options, int (*output)(int));
 
 #define __dcpu32_curses_coords(win, row, col, getrow, getcol) do { \
     const WINDOW *const __dcpu32_window = (win); \

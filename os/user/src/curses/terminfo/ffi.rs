@@ -703,7 +703,13 @@ pub unsafe extern "C" fn tputs(
         return -1;
     };
     let mut delay = Delay::new(unsafe { cur_term.as_ref() });
-    for part in padding::parts(bytes, lines.max(0) as u32) {
+    unsafe { emit_bytes(bytes, lines.max(0) as u32, &mut delay, output) }
+}
+
+pub(crate) unsafe fn emit_bytes(
+    bytes: &[u8], lines: u32, delay: &mut Delay, output: unsafe extern "C" fn(c_int) -> c_int,
+) -> c_int {
+    for part in padding::parts(bytes, lines) {
         match part {
             padding::Part::Bytes(bytes) => {
                 for &byte in bytes {

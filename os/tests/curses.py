@@ -96,7 +96,11 @@ def create_archive(path):
     offsets[5] = len(strings)
     invalid = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
-    wide_capabilities = {19: b"\x1b[A", 106: b"\x1b[%p1%dM", 110: b"\x1b[%p1%dL", 112: b"\x1b[%p1%dC"}
+    wide_capabilities = {
+        19: b"\x1b[A", 106: b"\x1b[%p1%dM", 110: b"\x1b[%p1%dL", 112: b"\x1b[%p1%dC",
+        131: b"\x1b[0;%?%p6%t1%e22%;;%?%p2%t4%e24%;m$<2/>",  # sgr
+        301: b"P(%p1%d)",  # scp, distinctive fixture for the callback
+    }
     wide_strings = bytearray()
     wide_offsets = [-1] * (max(wide_capabilities) + 1)
     for index, value in wide_capabilities.items():

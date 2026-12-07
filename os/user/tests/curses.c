@@ -211,7 +211,64 @@ static unsigned int received;
 static int capture(int byte) {
     check(received < sizeof(captured) - 1);
     captured[received++] = (char)byte;
+    captured[received] = 0;
     return -1; /* tputs() ignores the callback return value. */
+}
+
+static int capture_replacing_terminal(int byte) {
+    if (received == 0) {
+        int status;
+        check(del_curterm(cur_term) == OK);
+        check(setupterm("dumb", 1, &status) == OK && status == 1);
+    }
+    return capture(byte);
+}
+
+static void check_video_attributes(void) {
+    int status;
+    check(setupterm("vt510-test", 2, &status) == OK && status == 1);
+    received = 0;
+    check(vidputs(A_BOLD | A_UNDERLINE, capture) == OK);
+    check(strcmp(captured, "\033(B\033[00m\033[01m\033[04m\033[39;49m") == 0);
+    check(vid_puts(WA_BOLD, 0, (void *)1, capture) == ERR);
+    check(vid_puts(WA_BOLD, -1, NULL, capture) == ERR && vidputs(A_NORMAL, NULL) == ERR);
+    check(del_curterm(cur_term) == OK);
+
+    check(setupterm("term-wide", 2, &status) == OK && status == 1);
+    struct timespec begin, finish;
+    received = 0;
+    check(clock_gettime(CLOCK_MONOTONIC, &begin) == 0);
+    check(vid_puts(WA_BOLD | WA_UNDERLINE, 2, NULL, capture_replacing_terminal) == OK);
+    check(clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    check((finish.tv_sec - begin.tv_sec) * 1000000000L + finish.tv_nsec - begin.tv_nsec >= 2000000);
+    check(strcmp(captured, "\033[0;1;4mP(2)") == 0 && strcmp(termname(), "dumb") == 0);
+    check(del_curterm(cur_term) == OK);
+
+    int output[2], saved = dup(1);
+    check(saved >= 0 && pipe(output) == 0 && fflush(stdout) == 0 && dup2(output[1], 1) == 1);
+    check(close(output[1]) == 0 && setupterm("term-wide", 2, &status) == OK);
+    check(vidattr(A_BOLD) == OK && vid_attr(WA_UNDERLINE, 3, NULL) == OK);
+    check(fflush(stdout) == 0 && dup2(saved, 1) == 1 && close(saved) == 0);
+    char commands[64] = {0};
+    check(read(output[0], commands, sizeof(commands) - 1) > 0);
+    check(strcmp(commands, "\033[0;1;24m\033[0;22;4mP(3)") == 0);
+    check(close(output[0]) == 0 && del_curterm(cur_term) == OK);
+
+    int master;
+    FILE *terminal = open_terminal(&master, 9, 35);
+    SCREEN *active = newterm("vt510-test", terminal, terminal);
+    check(active != NULL && start_color() == OK && init_pair(1, COLOR_RED, COLOR_BLUE) == OK);
+    received = 0;
+    check(vidputs(A_BOLD | COLOR_PAIR(1), capture) == OK);
+    check(strcmp(captured, "\033(B\033[00m\033[01m\033[31m\033[44m") == 0);
+    unsigned int emitted = received;
+    check(vid_puts(WA_BOLD, 2, NULL, capture) == ERR && received == emitted);
+    attr_t attributes;
+    short pair;
+    check(wattr_get(stdscr, &attributes, &pair, NULL) == OK && attributes == WA_NORMAL && pair == 0);
+    check(endwin() == OK);
+    delscreen(active);
+    check(fclose(terminal) == 0 && close(master) == 0);
 }
 
 static void check_capability_output(void) {
@@ -1820,6 +1877,7 @@ void _start(void) {
     check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
+    check_video_attributes();
     check_screen_size();
     check_filter();
     check_typeahead();
