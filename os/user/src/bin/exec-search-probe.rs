@@ -137,6 +137,14 @@ fn parent() {
         args[..5].copy_from_slice(&[
             b"sh", b"-c",
             br#"n=0
+                set -- "$@"
+                verify() {
+                    test "$#" -eq 136 && test "${136}" = last || exit 17
+                    set -- local
+                    test "$#" -eq 1 && test "$1" = local
+                }
+                verify "$@" || exit 18
+                test "$#" -eq 136 && test "${136}" = last || exit 19
                 for item in "$@"; do n=$((n+1)); done
                 test "$n" -eq 136 || exit 16
                 /bin/exec-search-probe "$@" || exit 14

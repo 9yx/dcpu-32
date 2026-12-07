@@ -1,13 +1,15 @@
 //! Positional parameter storage and the environment for word expansion.
 use super::{syntax::{Error, Here}, variables::{Bindings, View}};
 #[cfg(any(target_arch = "dcpu32", test))]
-use super::syntax::{MAX_ARGS, MAX_LINE};
+extern crate alloc;
+#[cfg(any(target_arch = "dcpu32", test))]
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
 pub(super) enum Values<'a> {
     Initial(&'a [&'a [u8]]),
     #[cfg(any(target_arch = "dcpu32", test))]
-    Buffered { text: &'a [u8], bounds: &'a [(u16, u16)] },
+    Buffered { text: &'a [u8], bounds: &'a [(usize, usize)] },
 }
 
 impl<'a> Values<'a> {
@@ -33,7 +35,7 @@ impl<'a> Values<'a> {
             #[cfg(any(target_arch = "dcpu32", test))]
             Self::Buffered { text, bounds } => {
                 let &(start, end) = bounds.get(index)?;
-                Some(&text[usize::from(start)..usize::from(end)])
+                Some(&text[start..end])
             }
         }
     }
@@ -279,34 +281,30 @@ pub(super) fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(super) struct PositionBuffer {
-    text: [u8; MAX_LINE],
-    bounds: [(u16, u16); MAX_ARGS],
+    text: Vec<u8>,
+    bounds: Vec<(usize, usize)>,
     stored: bool,
     first: usize,
-    len: usize,
 }
 
 #[cfg(any(target_arch = "dcpu32", test))]
 impl PositionBuffer {
     pub(super) const fn new() -> Self {
-        Self { text: [0; MAX_LINE], bounds: [(0, 0); MAX_ARGS], stored: false, first: 0, len: 0 }
+        Self { text: Vec::new(), bounds: Vec::new(), stored: false, first: 0 }
     }
 
     pub(super) fn load<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> bool {
-        let mut used = 0;
-        let mut count = 0;
+        let mut text = Vec::new();
+        let mut bounds = Vec::new();
         for arg in args {
-            let end = used + arg.len();
-            let Some(output) = self.text.get_mut(used..end) else { return false; };
-            let Some(bound) = self.bounds.get_mut(count) else { return false; };
-            output.copy_from_slice(arg);
-            *bound = (used as u16, end as u16);
-            used = end;
-            count += 1;
+            if text.try_reserve(arg.len()).is_err() || bounds.try_reserve(1).is_err() {
+                return false;
+            }
+            let start = text.len();
+            text.extend_from_slice(arg);
+            bounds.push((start, text.len()));
         }
-        self.stored = true;
-        self.first = 0;
-        self.len = count;
+        *self = Self { text, bounds, stored: true, first: 0 };
         true
     }
 }
@@ -325,21 +323,21 @@ impl<'a> Positionals<'a> {
 
     pub(super) fn inherited(initial: Values<'a>) -> Self {
         Self {
-            initial, buffer: PositionBuffer { len: initial.len(), ..PositionBuffer::new() },
+            initial, buffer: PositionBuffer::new(),
         }
     }
 
     pub(super) fn view(&self) -> Values<'_> {
         let buffer = &self.buffer;
         if buffer.stored {
-            Values::Buffered { text: &buffer.text, bounds: &buffer.bounds[buffer.first..buffer.len] }
+            Values::Buffered { text: &buffer.text, bounds: &buffer.bounds[buffer.first..] }
         } else {
             self.initial.suffix(buffer.first)
         }
     }
 
     pub(super) fn shift(&mut self, count: usize) -> bool {
-        if count > self.buffer.len - self.buffer.first {
+        if count > self.view().len() {
             return false;
         }
         self.buffer.first += count;
@@ -347,12 +345,7 @@ impl<'a> Positionals<'a> {
     }
 
     pub(super) fn replace<'b>(&mut self, args: impl Iterator<Item = &'b [u8]>) -> bool {
-        let mut replacement = PositionBuffer::new();
-        if !replacement.load(args) {
-            return false;
-        }
-        self.buffer = replacement;
-        true
+        self.buffer.load(args)
     }
 
     #[inline(never)]
@@ -377,7 +370,13 @@ mod tests {
         parameters.swap_buffer(&mut frame);
         assert_eq!(parameters.view().get(0), Some(b"caller".as_slice()));
 
-        assert!(parameters.replace([b"owned".as_slice()].into_iter()));
+        let large = alloc::vec![b'x'; 65_536];
+        let arguments = core::iter::once(large.as_slice())
+            .chain(core::iter::repeat_n(b"".as_slice(), 134))
+            .chain(core::iter::once(b"owned".as_slice()));
+        assert!(parameters.replace(arguments));
+        assert_eq!(parameters.view().len(), 136);
+        assert!(parameters.shift(135));
         assert!(frame.load(core::iter::empty()));
         parameters.swap_buffer(&mut frame);
         assert_eq!(parameters.view().len(), 0);

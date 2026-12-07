@@ -1346,7 +1346,7 @@ impl Shell<'_> {
             applied_option = true;
         };
         if replace && !self.parameters.replace(args) {
-            diagnostic(NAME, b"set", b"too many positional parameter bytes or values");
+            diagnostic(NAME, b"set", b"cannot allocate positional parameters");
             return 2;
         }
         self.variables.allexport = short.allexport;

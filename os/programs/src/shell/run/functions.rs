@@ -138,6 +138,7 @@ impl Shell<'_> {
         self.function_depth -= 1;
         self.terminal = original_terminal;
         self.parameters.swap_buffer(parameters);
+        *parameters = PositionBuffer::new();
         match result {
             Ok(Flow::Return) => Flow::Continue,
             Ok(flow) => flow,
