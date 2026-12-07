@@ -112,6 +112,18 @@ fn parent() {
     replace(71, || {
         let _ = execve(b"/bin/sh", &[b"sh", b"-c", b"check 'hello world'"], ENV);
     });
+    replace(77, || {
+        let mut args = [b"".as_slice(); LIMIT_ARGC];
+        args[..5].copy_from_slice(&[
+            b"sh", b"-c",
+            br#"test "$#" -eq 136 && test "$0" = entry && test "$1" = first && test "${136}" = last || exit 13
+                shift 135 && test "$#" -eq 1 && test "$1" = last && exit 77
+                exit 13"#,
+            b"entry", b"first",
+        ]);
+        args[LIMIT_ARGC - 1] = b"last";
+        let _ = execve(b"/bin/sh", &args, ENV);
+    });
     let large_args: &[&[u8]] = &[b"probe", b"large"];
     assert_eq!(execve(b"/bin/oversized", large_args, &[]), Err(ENOMEM));
     let oversized = os::open(b"/bin/oversized", O_EXEC).unwrap();

@@ -10,6 +10,9 @@ mod read;
 pub(super) mod traps;
 mod wordexp;
 mod trace;
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::{cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
 use super::{directory, pathname};
 use super::foreground::{self, Launch, Terminal};
@@ -25,7 +28,6 @@ use dcpu32_user::{
     CWD_MAX, EINTR,
 };
 
-const MAX_ENTRY_ARGS: usize = 128;
 pub const DEFAULT_PATH: &[u8] = b"PATH=/bin";
 const NAME: &[u8] = b"sh";
 // A function or sourced input can reopen grammar nesting in a live frame.
@@ -290,13 +292,13 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         diagnostic(NAME, b"", b"cannot prepare standard input");
         return 1;
     }
-    // Shell positional parameters have a separate count limit.
-    let mut initial = [&[][..]; MAX_ENTRY_ARGS];
-    let mut count = 0;
+    let mut initial = Vec::new();
     for arg in args {
-        let Some(slot) = initial.get_mut(count) else { return usage(); };
-        *slot = arg;
-        count += 1;
+        if initial.try_reserve(1).is_err() {
+            diagnostic(NAME, b"", b"cannot allocate positional parameters");
+            return 126;
+        }
+        initial.push(arg);
     }
     let mut edits = Edits::new();
     let mut variables = Variables::new(environment, &mut edits);
@@ -337,7 +339,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         name,
         pid,
         interactive,
-        parameters: Positionals::new(&initial[..count]),
+        parameters: Positionals::new(&initial),
         command_depth: 0,
         source_depth: 0,
         function_depth: 0,
