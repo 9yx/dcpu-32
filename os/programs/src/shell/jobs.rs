@@ -1,5 +1,7 @@
 //! Pipeline state and bounded retention of asynchronous exit statuses.
-use super::{syntax::MAX_STAGES, MAX_LINE};
+use super::syntax::MAX_STAGES;
+extern crate alloc;
+use alloc::vec::Vec;
 use dcpu32_user::termios::Termios;
 
 pub(super) const MAX_JOBS: usize = 8;
@@ -39,27 +41,25 @@ pub(super) struct Job {
     stages: [Stage; MAX_STAGES],
     len: usize,
     pipeline_status: PipelineStatus,
-    command: [u8; MAX_LINE],
-    command_len: usize,
+    command: Vec<u8>,
     order: u64,
     known_since: u64,
 }
 
 impl Job {
-    pub(super) fn new(group: Option<i32>, pids: &[i32], command: &[u8], pipeline_status: PipelineStatus) -> Self {
+    pub(super) fn new(group: Option<i32>, pids: &[i32], command: Vec<u8>, pipeline_status: PipelineStatus) -> Self {
         let mut job = Self {
             group, id: 0, modes: None, notice: false, known: true, pids: [0; MAX_STAGES],
             stages: [Stage::Running; MAX_STAGES], len: pids.len(),
             pipeline_status,
-            command: [0; MAX_LINE], command_len: command.len(), order: 0, known_since: 0,
+            command, order: 0, known_since: 0,
         };
         job.pids[..pids.len()].copy_from_slice(pids);
-        job.command[..command.len()].copy_from_slice(command);
         job
     }
 
     pub(super) fn command(&self) -> &[u8] {
-        &self.command[..self.command_len]
+        &self.command
     }
 
     pub(super) fn record(&mut self, pid: i32, status: i32) -> bool {
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn consuming_last_pid_hides_the_job_but_keeps_its_other_stage_tracked() {
         let mut jobs = Jobs::new();
-        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
+        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37".to_vec(), PipelineStatus::default()));
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending(Some(3)));
         jobs.record(3, 37 << 8);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending(None));
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn job_wait_consumes_the_last_stage_status_only_after_all_stages_exit() {
         let mut jobs = Jobs::new();
-        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37", PipelineStatus::default()));
+        let id = jobs.retain(Job::new(Some(3), &[4, 3], b"cat | exit 37".to_vec(), PipelineStatus::default()));
         jobs.record(3, 37 << 8);
         jobs.record(4, (19 << 8) | 0x7f);
         assert_eq!(jobs.collect(WaitTarget::Job(id)), WaitStatus::Pending(None));
@@ -420,7 +420,7 @@ mod tests {
     fn pipefail_waits_for_preceding_stages_and_uses_pipeline_order() {
         let mut jobs = Jobs::new();
         let policy = PipelineStatus { pipefail: true, negated: false };
-        let id = jobs.retain(Job::new(Some(3), &[5, 4, 3], b"a | b | c", policy));
+        let id = jobs.retain(Job::new(Some(3), &[5, 4, 3], b"a | b | c".to_vec(), policy));
         jobs.record(3, 0);
         jobs.record(4, 37 << 8);
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Pending(None));
@@ -432,7 +432,7 @@ mod tests {
     fn reported_pipeline_saves_its_negated_status_for_wait() {
         let mut jobs = Jobs::new();
         let policy = PipelineStatus { pipefail: true, negated: true };
-        jobs.retain(Job::new(None, &[4, 3], b"! a | b", policy));
+        jobs.retain(Job::new(None, &[4, 3], b"! a | b".to_vec(), policy));
         jobs.record(3, 0);
         jobs.record(4, 37 << 8);
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Complete(0));
@@ -441,14 +441,14 @@ mod tests {
     #[test]
     fn retention_is_by_launch_order_even_if_the_oldest_process_finishes_last() {
         let mut jobs = Jobs::new();
-        jobs.retain(Job::new(None, &[3], b"old", PipelineStatus::default()));
+        jobs.retain(Job::new(None, &[3], b"old".to_vec(), PipelineStatus::default()));
         for pid in 100..125 {
-            jobs.retain(Job::new(None, &[pid], b"child", PipelineStatus::default()));
+            jobs.retain(Job::new(None, &[pid], b"child".to_vec(), PipelineStatus::default()));
             jobs.record(pid, 37 << 8);
         }
         jobs.record(3, 0);
         assert_eq!(jobs.collect(WaitTarget::Process(3)), WaitStatus::Unknown);
-        jobs.retain(Job::new(None, &[125], b"newest", PipelineStatus::default()));
+        jobs.retain(Job::new(None, &[125], b"newest".to_vec(), PipelineStatus::default()));
         jobs.record(125, 42 << 8);
         assert_eq!(jobs.collect(WaitTarget::Process(100)), WaitStatus::Unknown);
         assert_eq!(jobs.collect(WaitTarget::Process(101)), WaitStatus::Complete(37));

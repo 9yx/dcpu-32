@@ -1,4 +1,5 @@
 """Exercise foreground and background jobs through a live terminal."""
+from io import BytesIO
 import os
 from pathlib import Path
 import pty
@@ -13,6 +14,7 @@ import time
 
 emulator, direct, ninep, binaries = sys.argv[1:]
 group_report = re.compile(rb"G=([1-9][0-9]*)\r?\n")
+long_command = b"job-probe self-stop " + b" " * 2048 + b"long-job-tail"
 
 
 def receive(master, predicate):
@@ -168,6 +170,23 @@ def background_jobs(master):
     prompt(master)
     status = command_at_prompt(master, b"job-probe $?")
     assert b"status=37" in status, status
+
+
+def long_jobs(master):
+    command_at_prompt(master, b". /long-job")
+    command_at_prompt(master, br'eval "$LONG_JOB &"')
+    wait_for_job(master, b"Stopped (SIGSTOP) " + long_command)
+    selected = command_at_prompt(master, b"jobs '%?long-job-tail'")
+    assert b"Stopped (SIGSTOP) " + long_command in selected, selected
+    resumed = command_at_prompt(master, b"fg '%?long-job-tail'")
+    assert long_command + b"\r\n" in resumed, resumed
+    assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
+
+    stopped = command_at_prompt(master, br'eval "$LONG_JOB"')
+    assert b"Stopped (SIGSTOP) " + long_command in stopped, stopped
+    resumed = command_at_prompt(master, b"fg '%?long-job-tail'")
+    assert long_command + b"\r\n" in resumed, resumed
+    assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
 
 
 def wait_for_background(master):
@@ -457,6 +476,7 @@ def run(image, archive, check_fork_failure):
                 status = prompt(master)
                 assert b"status=130" in status, status
                 stop_and_resume(master)
+                long_jobs(master)
                 suspend_terminal_reader(master)
                 time_foreground_job(master)
                 background_jobs(master)
@@ -560,6 +580,11 @@ with tempfile.TemporaryDirectory() as tmp:
             entry.mode = 0o755
             with binary.open("rb") as source:
                 disk.addfile(entry, source)
+        script = b"LONG_JOB='" + long_command + b"'\n"
+        entry = tarfile.TarInfo("long-job")
+        entry.mode = 0o644
+        entry.size = len(script)
+        disk.addfile(entry, BytesIO(script))
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)

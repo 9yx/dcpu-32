@@ -1401,6 +1401,15 @@ impl Shell<'_> {
             ),
             Work::AndOr(_) | Work::Utility { .. } => (1, PipelineStatus::default()),
         };
+        let mut job_command = Vec::new();
+        if self.terminal.is_some() {
+            let command = line.trim_ascii();
+            if job_command.try_reserve_exact(command.len()).is_err() {
+                diagnostic(NAME, b"", b"cannot allocate job command");
+                return (1, false);
+            }
+            job_command.extend_from_slice(command);
+        }
         let mut endpoints = [(0, 0); MAX_STAGES - 1];
         for i in 0..n - 1 {
             match pipe() {
@@ -1498,7 +1507,7 @@ impl Shell<'_> {
                 let pid = pids[n - 1];
                 self.last_background = Some(pid);
                 let group = self.terminal.map(|_| launch.as_ref().unwrap().group());
-                let job = Job::new(group, &pids[..n], line.trim_ascii(), policy);
+                let job = Job::new(group, &pids[..n], job_command, policy);
                 if group.is_some() {
                     foreground::announce(&mut self.jobs, job);
                 } else {
@@ -1512,11 +1521,11 @@ impl Shell<'_> {
                 return (0, false);
             }
             if let (Some((terminal, modes)), Some(launch)) = (foreground, &launch) {
-                let job = Job::new(Some(launch.group()), &pids[..n], line.trim_ascii(), policy);
+                let job = Job::new(Some(launch.group()), &pids[..n], job_command, policy);
                 return foreground::wait(&mut self.jobs, job, terminal, modes, false);
             }
             if self.job_subshell {
-                let job = Job::new(None, &pids[..n], line, policy);
+                let job = Job::new(None, &pids[..n], Vec::new(), policy);
                 return (foreground::wait_in_subshell(&mut self.jobs, job), false);
             }
         }
