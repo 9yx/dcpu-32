@@ -62,6 +62,21 @@ def monitor_option(master):
     assert b"flags=<im>\r\n" in flags, flags
 
 
+def ignore_eof(master, explicit_exit):
+    command_at_prompt(master, b"set -o ignoreeof")
+    for _ in range(2):
+        os.write(master, b"\x04")
+        response = prompt(master)
+        assert b"use 'exit' to leave the shell" in response, response
+    response = command_at_prompt(master, b"pwd")
+    assert b"\r\n/\r\n" in response, response
+    if explicit_exit:
+        os.write(master, b"exit 0\n")
+    else:
+        command_at_prompt(master, b"set +o ignoreeof")
+        os.write(master, b"\x04")
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -563,7 +578,7 @@ def run(image, archive, check_fork_failure):
                 read_input(master)
                 background_script_input(master)
                 monitor_option(master)
-                os.write(master, b"exit 0\n")
+                ignore_eof(master, explicit_exit=check_fork_failure)
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             finally:
                 if guest.poll() is None:

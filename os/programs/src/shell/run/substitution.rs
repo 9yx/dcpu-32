@@ -73,6 +73,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         noglob: context.noglob,
         noexec: false,
         monitor: context.monitor,
+        ignore_eof: context.ignore_eof,
         pipefail: context.pipefail,
         errexit: context.errexit,
         nounset: context.nounset,

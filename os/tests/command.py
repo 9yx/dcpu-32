@@ -163,6 +163,8 @@ sh -s 0<&-
 printf 'input-error=%s\n' "$?"
 sh -i -s 0<&-
 printf 'interactive-input-error=%s\n' "$?"
+sh -i -o ignoreeof </dev/null >/dev/null 2>/dev/null
+printf 'ignoreeof:redirected=%s\n' "$?"
 printf '%s\n' 'trap '\''printf "exit-trap=%s\n" "$?"'\'' EXIT' 'exec 0<&-' 'printf unreachable' | sh -s
 printf 'trapped-input-error=%s\n' "$?"
 sh -i </prompt-input >/tmp/prompt-out 2>/tmp/prompts
@@ -266,6 +268,7 @@ set -o pipefail
 set +o errexit
 set +o nounset
 set +o monitor
+set +o ignoreeof
 set +o allexport
 set +o verbose
 set +o xtrace
@@ -342,6 +345,7 @@ sh: cannot read commands
 input-error=128
 $ sh: cannot read commands
 interactive-input-error=128
+ignoreeof:redirected=0
 sh: cannot read commands
 exit-trap=128
 trapped-input-error=128

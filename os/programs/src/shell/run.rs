@@ -133,6 +133,16 @@ impl CommandInput<'_> {
             Self::File(file) | Self::Dot { file, .. } => file.byte(),
         }
     }
+
+    fn terminal_eof(&self) -> bool {
+        use dcpu32_user::poll::{poll, PollFd};
+        use dcpu32_user::termios::ICANON;
+        let Self::Descriptor(fd) = *self else { return false };
+        // A canonical terminal can return zero for VEOF while still connected.
+        // Other inputs, including a disconnected terminal, have reached EOF.
+        dcpu32_user::tcgetattr(fd).is_ok_and(|modes| modes.c_lflag & ICANON != 0)
+            && poll(&mut [PollFd::new(fd, 0)], 0) == Ok(0)
+    }
 }
 
 fn input_byte(fd: i32, interruptible: bool) -> Result<Option<u8>, u32> {
@@ -159,6 +169,7 @@ enum Invocation<'a> {
 #[derive(Default)]
 struct ShortOptions {
     allexport: bool,
+    ignore_eof: bool,
     noclobber: bool,
     errexit: bool,
     noglob: bool,
@@ -203,6 +214,10 @@ impl ShortOptions {
     }
 
     fn set_named(&mut self, name: &[u8], enabled: bool) -> bool {
+        if name == b"ignoreeof" {
+            self.ignore_eof = enabled;
+            return true;
+        }
         let flag = match name {
             b"allexport" => b'a',
             b"noclobber" => b'C',
@@ -338,6 +353,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         noglob: short.noglob,
         noexec: short.noexec && !interactive,
         monitor: short.monitor.unwrap_or(interactive),
+        ignore_eof: short.ignore_eof,
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -405,6 +421,7 @@ struct Shell<'a> {
     noglob: bool,
     noexec: bool,
     monitor: bool,
+    ignore_eof: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -476,6 +493,7 @@ impl Shell<'_> {
             name: self.name, pid: self.pid, values: self.parameters.view(),
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, monitor: self.monitor,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
+            ignore_eof: self.ignore_eof,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
@@ -657,6 +675,10 @@ impl Shell<'_> {
                     }
                 }
                 if eof {
+                    if prompt && self.ignore_eof && input.terminal_eof() {
+                        diagnostic(NAME, b"", b"use 'exit' to leave the shell");
+                        continue 'command;
+                    }
                     return if executed { Flow::Continue } else { Flow::Empty };
                 }
                 break;
@@ -1326,6 +1348,7 @@ impl Shell<'_> {
             errexit: self.errexit, noglob: self.noglob, nounset: self.nounset,
             verbose: self.verbose, xtrace: self.xtrace, noexec: self.noexec,
             monitor: Some(self.monitor),
+            ignore_eof: self.ignore_eof,
         };
         let mut pipefail = self.pipefail;
         let mut applied_option = false;
@@ -1367,6 +1390,7 @@ impl Shell<'_> {
         self.noglob = short.noglob;
         self.noexec = short.noexec && !self.interactive;
         self.monitor = short.monitor.unwrap_or(self.monitor);
+        self.ignore_eof = short.ignore_eof;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
         self.nounset = short.nounset;
@@ -1376,7 +1400,7 @@ impl Shell<'_> {
             for (name, enabled) in [
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
                 (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
-                (b"monitor\n", self.monitor),
+                (b"monitor\n", self.monitor), (b"ignoreeof\n", self.ignore_eof),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {
                 let prefix = if enabled { b"set -o " } else { b"set +o " };
