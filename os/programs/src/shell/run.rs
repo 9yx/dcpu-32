@@ -20,7 +20,7 @@ use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
-use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
+use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -518,12 +518,8 @@ impl Shell<'_> {
             emit(default);
             return;
         };
-        let mut output = [0; MAX_LINE];
-        let text = match syntax::expand_here(template, &mut expansion, &mut syntax::Output::Fixed(&mut output)) {
-            Ok(len) => &output[..len],
-            Err(_) => template,
-        };
-        emit(text);
+        let output = syntax::expand_here(template, &mut expansion);
+        emit(output.as_deref().unwrap_or(template));
     }
 
     fn read_commands(&mut self, input: CommandInput<'_>, prompt: bool, interactive: bool) -> Flow {
@@ -929,11 +925,10 @@ impl Shell<'_> {
 
     #[inline(never)]
     fn install_expanded_document(&mut self, fd: i32, source: &[u8]) -> Result<Option<u8>, Failure> {
-        let mut output = Vec::new();
         let documents = Documents::new(source);
         let mut expansion = self.expansion(true, None, Some(documents.root()));
-        let len = syntax::expand_here(source, &mut expansion, &mut syntax::Output::Growing(&mut output)).map_err(Failure::Expansion)?;
-        redirection::document(fd, &output[..len])?;
+        let output = syntax::expand_here(source, &mut expansion).map_err(Failure::Expansion)?;
+        redirection::document(fd, &output)?;
         Ok(expansion.capture_status)
     }
 

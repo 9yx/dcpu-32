@@ -4,7 +4,7 @@ use dcpu32_user::{
     F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
-use super::{diagnostic, exit_status, syntax, CommandInput, Flow, Shell, Terminal, DEFAULT_PATH, MAX_LINE, NAME, REDIRECT_FDS};
+use super::{diagnostic, exit_status, syntax, CommandInput, Flow, Shell, Terminal, DEFAULT_PATH, NAME, Vec, REDIRECT_FDS};
 use super::MAX_NESTED_EXECUTION_DEPTH;
 
 const MAX_SOURCE_DEPTH: u8 = 4;
@@ -96,29 +96,27 @@ impl Shell<'_> {
         {
             return Flow::Continue;
         }
-        let mut template = [0; MAX_LINE];
-        let Some(template) = template.get_mut(..value.len()) else {
-            diagnostic(NAME, b"ENV", b"startup pathname exceeds shell limits");
+        let mut template = Vec::new();
+        if template.try_reserve_exact(value.len()).is_err() {
+            diagnostic(NAME, b"ENV", b"cannot allocate startup pathname template");
             return Flow::Continue;
-        };
-        template.copy_from_slice(value);
-        let mut path = [0; PATH_MAX - 1];
-        let len = match syntax::expand_here(template, &mut self.expansion(true, None, None), &mut syntax::Output::Fixed(&mut path)) {
-            Ok(len) => len,
-            Err(_) => {
+        }
+        template.extend_from_slice(value);
+        let path = match syntax::expand_here(&template, &mut self.expansion(true, None, None)) {
+            Ok(path) if path.len() < PATH_MAX => path,
+            Ok(_) | Err(_) => {
                 diagnostic(NAME, b"ENV", b"cannot expand startup pathname");
                 return Flow::Continue;
             }
         };
-        let path = &path[..len];
         if !path.starts_with(b"/") {
             return Flow::Continue;
         }
-        match open_script(path) {
+        match open_script(&path) {
             Ok(input) => self.run_source(CommandInput::File(input), self.terminal, true),
             Err(ENOENT | ENOTDIR) => Flow::Continue,
             Err(_) => {
-                diagnostic(NAME, path, b"cannot open ENV startup file");
+                diagnostic(NAME, &path, b"cannot open ENV startup file");
                 Flow::Continue
             }
         }

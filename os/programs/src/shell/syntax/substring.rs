@@ -61,28 +61,19 @@ impl Lexer<'_, '_, '_> {
                 self.at += usize::from(longest);
                 let output_start = self.used;
                 // Keep temporary pattern bytes out of the expanded word.
-                let mut scratch;
-                let mut pattern_data = match data {
-                    Output::Fixed(bytes) => Output::Fixed(bytes),
-                    Output::Growing(_) => {
-                        scratch = super::Vec::new();
-                        self.used = 0;
-                        Output::Growing(&mut scratch)
-                    }
-                };
-                let start = self.used;
+                let mut pattern_data = super::Vec::new();
+                self.used = 0;
                 let mut pattern_bits = super::Vec::new();
 
                 if self.expansion.nounset {
                     self.expansion.required_scalar(key, &mut value_buffer)?;
                 }
-                // Expand at the end of the output area, then reclaim that space.
-                self.word_until(&mut pattern_data, Some(&mut Output::Growing(&mut pattern_bits)), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
+                self.word_until(&mut Output(&mut pattern_data), Some(&mut Output(&mut pattern_bits)), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
                 if self.peek() != Some(b'}') {
                     return Err(Error::Incomplete);
                 }
                 self.at += 1;
-                let pattern = pattern::Pattern::new(&pattern_data.bytes()[..self.used], &pattern_bits).slice(start, self.used);
+                let pattern = pattern::Pattern::new(&pattern_data[..self.used], &pattern_bits);
                 let value = self.expansion.required_scalar(key, &mut value_buffer)?.unwrap_or_default();
                 let locale = if pattern.might_expand() {
                     self.expansion.pattern_locale()

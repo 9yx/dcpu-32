@@ -161,8 +161,10 @@ printf '\n'
 sh -i </read-script >/tmp/read-out 2>/tmp/read-prompts
 cat /tmp/read-out /tmp/read-prompts
 printf '\n'
+sh -i </long-prompt 2>|/tmp/prompts
+wc -c </tmp/prompts
 ENV='/env files/session rc' sh -i </env-basic 2>/dev/null
-STARTUP_DIR='/env files' ENV='${STARTUP_DIR}/session rc' sh -i -s argument </env-input 2>/dev/null
+STARTUP_DIR='/env files' ENV_CASE_SKIP= ENV='${ENV_CASE_SKIP:+""" + b"x" * 2048 + br"""}${STARTUP_DIR}/session rc' sh -i -s argument </env-input 2>/dev/null
 ENV='/env files/session rc' sh -s -i </env-basic 2>/dev/null
 ENV='/env files/session rc' sh -ic 'printf "env:command=<%s>\n" "$ENV_MARK"' 2>/dev/null
 ENV='/env files/session rc' sh -c -i 'printf "env:after-c=<%s>\n" "$ENV_MARK"' 2>/dev/null
@@ -323,6 +325,7 @@ input\\
 tail
 inputtail outer
 $ more-local>\x20
+10253
 env:init
 env:input=<ready>
 env:init
@@ -458,6 +461,16 @@ PS1=''
 unset PS1
 exit
 """, 0o644),
+                                     ("long-prompt", b"WIDE='" + b"x" * 2048 + b"'\n" + br"""PS1='$WIDE' PS2='$WIDE'
+: '
+'
+PS1=''
+PS4='$WIDE'
+set -x
+:
+set +x
+exit
+""", 0o644),
                                      ("read-script", br"""PS1=''
 LABEL=outer
 LABEL=local PS2='more-$LABEL> ' read LINE </dev/tty
@@ -491,8 +504,8 @@ exit 0
             archive.addfile(entry, BytesIO(contents))
     for image in images:
         events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
-        result = run([emulator, "run", image, "1400000000", "--ram-mib", "16",
-                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=60)
+        result = run([emulator, "run", image, "1600000000", "--ram-mib", "16",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=75)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
         events.write_text("".join(f"0 rx {byte}\n" for byte in b". /dot-error\n"))

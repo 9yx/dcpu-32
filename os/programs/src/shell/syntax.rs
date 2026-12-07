@@ -418,7 +418,7 @@ impl Pipeline {
             );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
             let token = if let Some(name_len) = assignment {
-                lexer.declaration_assignment(&mut Output::Growing(&mut self.text), &mut Output::Growing(&mut self.quoted), name_len)?
+                lexer.declaration_assignment(&mut Output(&mut self.text), &mut Output(&mut self.quoted), name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
                 || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
@@ -426,9 +426,9 @@ impl Pipeline {
                 // The enclosing list validates and consumes the delimiter.
                 Token::Boundary(Link::End, lexer.at)
             } else {
-                let mut bits = Output::Growing(&mut self.quoted);
+                let mut bits = Output(&mut self.quoted);
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob).then_some(&mut bits);
-                lexer.next_token(&mut Output::Growing(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
+                lexer.next_token(&mut Output(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
             match token {
                 Token::Words | Token::Absent if compound => return Err(Error::Syntax),
@@ -447,11 +447,11 @@ impl Pipeline {
                     let (operand, document) = if matches!(kind, RedirectKind::HereDocument | RedirectKind::HereDocumentTabs) {
                         let here = lexer.expansion.here.ok_or(Error::Unsupported)?;
                         let at = lexer.at;
-                        let (delimiter, literal) = lexer.here_delimiter(&mut Output::Growing(&mut self.text))?;
+                        let (delimiter, literal) = lexer.here_delimiter(&mut Output(&mut self.text))?;
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
-                        let Token::Word(operand) = lexer.next_token(&mut Output::Growing(&mut self.text), None, None, stage.function.1 != 0)? else {
+                        let Token::Word(operand) = lexer.next_token(&mut Output(&mut self.text), None, None, stage.function.1 != 0)? else {
                             return Err(Error::Syntax);
                         };
                         (operand, None)
@@ -525,7 +525,7 @@ impl Pipeline {
     ) -> Result<(), Error> {
         let mut text = Vec::new();
         let mut words = Vec::new();
-        let mut output = path_arguments::Output::new(Output::Growing(&mut text), &mut words);
+        let mut output = path_arguments::Output::new(Output(&mut text), &mut words);
         for stage in &mut self.stages[..self.len] {
             let previous = stage.first..stage.end;
             stage.first = output.len();
@@ -734,31 +734,20 @@ fn function_header(line: &[u8], start: usize) -> Result<Option<(usize, usize)>, 
 }
 
 /// Expansion can rewind its write position after evaluating a temporary operand.
-pub(super) enum Output<'a> {
-    Fixed(&'a mut [u8]),
-    Growing(&'a mut Vec<u8>),
-}
+pub(super) struct Output<'a>(pub(super) &'a mut Vec<u8>);
 
 impl Output<'_> {
     fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Fixed(bytes) => bytes,
-            Self::Growing(bytes) => bytes,
-        }
+        self.0
     }
 
     pub(super) fn slot(&mut self, start: usize, len: usize) -> Result<&mut [u8], Error> {
         let end = start.checked_add(len).ok_or(Error::Limit)?;
-        match self {
-            Self::Fixed(bytes) => bytes.get_mut(start..end).ok_or(Error::Limit),
-            Self::Growing(bytes) => {
-                if end > bytes.len() {
-                    bytes.try_reserve(end - bytes.len()).map_err(|_| Error::Limit)?;
-                    bytes.resize(end, 0);
-                }
-                Ok(&mut bytes[start..end])
-            }
+        if end > self.0.len() {
+            self.0.try_reserve(end - self.0.len()).map_err(|_| Error::Limit)?;
+            self.0.resize(end, 0);
         }
+        Ok(&mut self.0[start..end])
     }
 
     pub(super) fn write(&mut self, start: usize, value: &[u8]) -> Result<(), Error> {
@@ -770,9 +759,12 @@ impl Output<'_> {
 #[inline(never)]
 #[cfg(target_arch = "dcpu32")]
 pub(super) fn expand_here(
-    body: &[u8], expansion: &mut Expansion<'_>, output: &mut Output<'_>,
-) -> Result<usize, Error> {
-    Lexer::new(body, 0, expansion, 0).here_body(output)
+    body: &[u8], expansion: &mut Expansion<'_>,
+) -> Result<Vec<u8>, Error> {
+    let mut output = Vec::new();
+    let len = Lexer::new(body, 0, expansion, 0).here_body(&mut Output(&mut output))?;
+    output.truncate(len);
+    Ok(output)
 }
 
 #[inline(never)]
@@ -787,7 +779,7 @@ pub(super) fn assignment<'a, 'b>(
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     output.clear();
     let mut lexer = Lexer::new(source, end + 1, expansion, 0);
-    lexer.word_until(&mut Output::Growing(output), None, None, WordMode::ASSIGNMENT)?;
+    lexer.word_until(&mut Output(output), None, None, WordMode::ASSIGNMENT)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
 

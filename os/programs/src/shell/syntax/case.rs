@@ -131,8 +131,8 @@ fn decode(
         return Err(Error::Syntax);
     }
     let mut lexer = Lexer::new(line, at, expansion, 0);
-    let mut quotes = quoted.map(Output::Growing);
-    lexer.word(&mut Output::Growing(output), quotes.as_mut(), None)?;
+    let mut quotes = quoted.map(Output);
+    lexer.word(&mut Output(output), quotes.as_mut(), None)?;
     output.truncate(lexer.used);
     Ok(lexer.at)
 }

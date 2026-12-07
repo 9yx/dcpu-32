@@ -1,5 +1,5 @@
 //! Command substitution syntax and insertion of captured word bytes.
-use super::{conditional, Error, Output, Fields, Lexer, MAX_LINE, Vec};
+use super::{conditional, Error, Output, Fields, Lexer, Vec};
 
 pub(super) const MAX_GRAMMAR_DEPTH: u8 = 6;
 
@@ -36,13 +36,8 @@ impl<'line> Lexer<'line, '_, '_> {
         if self.expansion.capture.is_none() {
             return Err(Error::Parameter);
         }
-        if matches!(data, Output::Growing(_)) {
-            let mut source = Vec::new();
-            let len = self.backquote_source(Some(&mut Output::Growing(&mut source)), quoted)?;
-            return self.capture_word(&source[..len], data, fields, quoted);
-        }
-        let mut source = [0; MAX_LINE];
-        let len = self.backquote_source(Some(&mut Output::Fixed(&mut source)), quoted)?;
+        let mut source = Vec::new();
+        let len = self.backquote_source(Some(&mut Output(&mut source)), quoted)?;
         self.capture_word(&source[..len], data, fields, quoted)
     }
 
@@ -86,18 +81,10 @@ impl<'line> Lexer<'line, '_, '_> {
         if self.expansion.checking {
             return Self::push(data, &mut self.used, b'1');
         }
-        let mut fixed;
-        let mut growing;
-        let mut output = if matches!(data, Output::Growing(_)) {
-            growing = Vec::new();
-            Output::Growing(&mut growing)
-        } else {
-            fixed = [0; MAX_LINE];
-            Output::Fixed(&mut fixed)
-        };
-        let (len, status) = self.expansion.capture(source, &mut output)?;
+        let mut output = Vec::new();
+        let (len, status) = self.expansion.capture(source, &mut Output(&mut output))?;
         self.expansion.capture_status = Some(status);
         let split = !quoted && fields.arguments.is_some();
-        Self::value(data, &mut self.used, fields, &output.bytes()[..len], self.expansion.ifs(split))
+        Self::value(data, &mut self.used, fields, &output[..len], self.expansion.ifs(split))
     }
 }

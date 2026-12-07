@@ -57,7 +57,7 @@ fn checked_word(line: &[u8], at: usize, depth: u8, here: Option<Here<'_>>) -> Re
     let mut output = Vec::new();
     let mut expansion = Expansion::syntax_at(depth, here);
     let mut lexer = Lexer::new(line, at, &mut expansion, 0);
-    lexer.word(&mut Output::Growing(&mut output), None, None)?;
+    lexer.word(&mut Output(&mut output), None, None)?;
     Ok(lexer.at)
 }
 
@@ -109,9 +109,9 @@ impl ForItems {
                     break;
                 }
                 let start = lexer.at;
-                let mut quote_output = Output::Growing(&mut quoted);
+                let mut quote_output = Output(&mut quoted);
                 let bits = lookup.map(|_| &mut quote_output);
-                lexer.word(&mut Output::Growing(&mut self.text), bits, Some(&mut self.fields))?;
+                lexer.word(&mut Output(&mut self.text), bits, Some(&mut self.fields))?;
                 if lexer.at == start {
                     return Err(Error::Syntax);
                 }
@@ -140,7 +140,7 @@ impl ForItems {
     ) -> Result<(), Error> {
         let mut text = Vec::new();
         let mut fields = Vec::new();
-        let mut output = path_arguments::Output::new(Output::Growing(&mut text), &mut fields);
+        let mut output = path_arguments::Output::new(Output(&mut text), &mut fields);
         output.extend(&self.text, quotes, &self.fields, lookup, locale)?;
         self.text = text;
         self.fields = fields;
