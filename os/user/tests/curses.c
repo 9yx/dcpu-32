@@ -985,7 +985,8 @@ static void check_wide_characters(void) {
     check(attributes == WA_BOLD);
     check(mvwinnwstr(window, 0, 0, result, 3) == 3 && wcscmp(result, L"\u754c\u0301z") == 0);
     snapshot = tmpfile();
-    check(snapshot != NULL && putwin(window, snapshot) == OK && fseek(snapshot, 0, SEEK_SET) == 0);
+    check(snapshot != NULL && putwin(window, snapshot) == OK && ftell(snapshot) == 72 + 28 * 4 + 24);
+    check(fseek(snapshot, 0, SEEK_SET) == 0);
     restored = getwin(snapshot);
     check(restored != NULL && fclose(snapshot) == 0);
     check(mvwin_wch(restored, 0, 1, &read) == OK);
@@ -1001,6 +1002,27 @@ static void check_wide_characters(void) {
     check(child != NULL && mvwinch(child, 0, 0) == ' ');
     check(mvwaddch(child, 0, 0, 'r') == OK && mvwinch(window, 1, 0) == ' ');
     check(delwin(child) == OK);
+
+    const uint32_t previous_header[16] = {1, 2, 0, 0, ' ', 0, 0, 0, UINT32_MAX, 1U << 12};
+    const uint32_t previous_cells[14] = {1U << 13, 0x754c, 0x0301, 0, 0, 0, 0, 1U << 14};
+    snapshot = tmpfile();
+    check(snapshot != NULL && fwrite("DC32WIN1", 1, 8, snapshot) == 8);
+    check(fwrite(previous_header, sizeof(previous_header), 1, snapshot) == 1);
+    check(fwrite(previous_cells, sizeof(previous_cells), 1, snapshot) == 1 && fseek(snapshot, 0, SEEK_SET) == 0);
+    restored = getwin(snapshot);
+    check(restored != NULL && fclose(snapshot) == 0 && mvwin_wch(restored, 0, 1, &read) == OK);
+    check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u754c\u0301") == 0);
+    check(delwin(restored) == OK);
+
+    WINDOW *payloads = newpad(1, 131);
+    check(payloads != NULL);
+    for (int i = 0; i < 65; i++) check(wadd_wch(payloads, &cell) == OK);
+    snapshot = tmpfile();
+    check(snapshot != NULL && putwin(payloads, snapshot) == OK && fseek(snapshot, 0, SEEK_SET) == 0);
+    restored = getwin(snapshot);
+    check(restored != NULL && fclose(snapshot) == 0 && mvwin_wch(restored, 0, 129, &read) == OK);
+    check(getcchar(&read, result, &attributes, &pair, NULL) == OK && wcscmp(result, L"\u754c\u0301") == 0);
+    check(delwin(restored) == OK && delwin(payloads) == OK);
     check(setlocale(LC_CTYPE, "C") != NULL);
     check(delwin(window) == OK);
 }
@@ -1886,10 +1908,45 @@ static void check_line_input(void) {
     check(mvgetnstr(19, 20, bytes, 5) == OK);
     check(strcmp(bytes, "xy\xc3\xa9") == 0 && bytes[5] == '!');
     check(getcury(stdscr) == 20 && getcurx(stdscr) == 0);
-    check(mvinch(19, 20) == 'x' && mvinch(19, 21) == 'y' && mvinch(19, 22) == '?');
+    check(mvinch(19, 20) == 'x' && mvinch(19, 21) == 'y');
+    cchar_t echoed;
+    wchar_t text[4];
+    attr_t attributes;
+    short pair;
+    check(mvwin_wch(stdscr, 19, 22, &echoed) == OK);
+    check(getcchar(&echoed, text, &attributes, &pair, NULL) == OK && wcscmp(text, L"\u00e9") == 0);
     check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag && after.c_iflag == before.c_iflag);
     check(after.c_cc[VMIN] == before.c_cc[VMIN] && after.c_cc[VTIME] == before.c_cc[VTIME]);
     check(after.c_cc[VERASE] == 8 && after.c_cc[VKILL] == 24);
+
+    WINDOW *pad = newpad(3, 4);
+    wint_t echoed_line[5];
+    check(pad != NULL && nodelay(pad, true) == OK);
+    check(ungetch('Q') == OK && ungetch(8) == OK && ungetch('x') == OK);
+    check(unget_wch(0x0302) == OK && ungetch(8) == OK && unget_wch(0x0301) == OK && unget_wch(0x754c) == OK);
+    check(mvwgetn_wstr(pad, 0, 3, echoed_line, 4) == ERR);
+    check(echoed_line[0] == 0x754c && echoed_line[1] == 0x0302 && echoed_line[2] == 'Q' && echoed_line[3] == 0);
+    check(getcury(pad) == 1 && getcurx(pad) == 3 && mvwinch(pad, 0, 3) == ' ');
+    check(mvwinnwstr(pad, 1, 0, text, 3) == 3 && wcscmp(text, L"\u754c\u0302Q") == 0);
+
+    check(werase(pad) == OK && scrollok(pad, true) == OK && wsetscrreg(pad, 0, 1) == OK);
+    check(ungetch('R') == OK && ungetch(8) == OK && ungetch('Q') == OK && unget_wch(0x754c) == OK && ungetch('a') == OK);
+    check(mvwgetn_wstr(pad, 1, 2, echoed_line, 4) == ERR);
+    check(echoed_line[0] == 'a' && echoed_line[1] == 0x754c && echoed_line[2] == 'R' && echoed_line[3] == 0);
+    check(getcury(pad) == 1 && getcurx(pad) == 3);
+    check(mvwinch(pad, 0, 2) == 'a');
+    check(mvwinnwstr(pad, 1, 0, text, 2) == 2 && wcscmp(text, L"\u754cR") == 0);
+
+    check(werase(pad) == OK && scrollok(pad, false) == OK);
+    check(ungetch('z') == OK && ungetch(24) == OK && unget_wch(0x754c) == OK);
+    check(mvwgetn_wstr(pad, 0, 1, echoed_line, 4) == ERR);
+    check(echoed_line[0] == 'z' && echoed_line[1] == 0 && getcurx(pad) == 2);
+    check(mvwinch(pad, 0, 0) == ' ' && mvwinch(pad, 0, 1) == 'z' && mvwinch(pad, 0, 2) == ' ');
+    check(ungetch('q') == OK && ungetch(8) == OK && unget_wch(0x754c) == OK);
+    check(mvwgetn_wstr(pad, 1, 0, echoed_line, 4) == ERR);
+    check(echoed_line[0] == 'q' && echoed_line[1] == 0 && getcurx(pad) == 1);
+    check(mvwinch(pad, 1, 0) == 'q' && mvwinch(pad, 1, 1) == ' ');
+    check(delwin(pad) == OK);
 
     check(noecho() == OK && cbreak() == OK && nl() == OK && keypad(stdscr, true) == OK);
     wint_t wide[4] = { [3] = 1234 };

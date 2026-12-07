@@ -1,16 +1,17 @@
 //! Curses line editing over the keypad decoder and POSIX character conversions.
 
-use core::{ffi::{c_char, c_int}, ops::Range, ptr};
+use core::{ffi::{c_char, c_int}, ptr};
 
 use crate::{
-    ffi::{__dcpu_mb_cur_max, btowc, free, grow_buffer, mbrtowc, MbState, Wchar, Wint, WEOF},
+    allocator::Buffer,
+    ffi::{__dcpu_mb_cur_max, btowc, free, grow_buffer, mbrtowc, wcwidth, MbState, Wchar, Wint, WEOF},
     termios::{ICANON, ICRNL, VEOF, VEOL, VERASE, VKILL, VMIN, VTIME},
     tcgetattr,
 };
 
 use super::{
     super::input::{KEY_BACKSPACE, KEY_ENTER, KEY_LEFT},
-    cells_mut, Cell, read_continuation, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
+    cells_mut, Cell, CChar, Grid, read_continuation, read_key, screen, wmove, wrefresh, Placement, Window, ERR, OK,
 };
 
 pub(super) enum InputValue {
@@ -122,56 +123,96 @@ impl Destination<'_> {
     }
 }
 
-// Each accepted character occupies one cell in the current screen model.
-// Track only the portion still visible after scrolling or reaching the last cell.
+#[derive(Clone, Copy)]
+struct EchoEdit {
+    input: usize,
+    before: (usize, usize),
+    cell: (usize, usize),
+    // A non-spacing character changes an existing glyph. Undo only that change.
+    previous: Option<Cell>,
+}
+
 struct LineEcho {
-    cells: Range<usize>,
-    hidden: usize,
+    edits: Buffer<EchoEdit>,
+    blocked: Option<usize>,
+}
+
+fn scroll_position(grid: Grid, (row, col): (usize, usize), lines: usize) -> Option<(usize, usize)> {
+    let top = grid.scroll_top();
+    let bottom = grid.scroll_bottom();
+    if (top..=bottom).contains(&row) {
+        (row - top >= lines).then(|| (row - lines, col))
+    } else {
+        Some((row, col))
+    }
 }
 
 impl LineEcho {
-    fn new(window: &Window) -> Self {
-        let position = window.grid.row * window.grid.cols + window.grid.col;
-        Self { cells: position..position, hidden: 0 }
+    fn new() -> Self {
+        Self { edits: Buffer::new(), blocked: None }
     }
 
-    fn append(&mut self, window: &mut Window, character: Wchar) {
-        let cols = window.grid.cols;
-        let before = window.grid.row * cols + window.grid.col;
-        if before < self.cells.end {
-            self.hidden += 1;
+    fn scroll(&mut self, grid: Grid, lines: usize) {
+        if lines == 0 {
             return;
         }
-        let cell = match character {
-            32..=126 => character as u32,
-            _ => u32::from(b'?'),
-        };
-        self.cells.end = before + 1;
-        if window.put(cell) == OK {
-            let after = window.grid.row * cols + window.grid.col;
-            if after < self.cells.end {
-                let top = window.grid.scroll_top() * cols;
-                self.cells.start = self.cells.start.saturating_sub(cols).max(top);
-                self.cells.end = after;
+        let mut kept = 0;
+        for index in 0..self.edits.len() {
+            let mut edit = self.edits[index];
+            if let Some(position) = scroll_position(grid, edit.cell, lines) {
+                edit.cell = position;
+                edit.before = scroll_position(grid, edit.before, lines).unwrap_or((grid.scroll_top(), 0));
+                self.edits[kept] = edit;
+                kept += 1;
             }
         }
+        self.edits.truncate(kept);
     }
 
-    fn erase(&mut self, window: &mut Window, count: usize) {
-        let visible = count.saturating_sub(self.hidden).min(self.cells.len());
-        self.hidden = self.hidden.saturating_sub(count);
-        if visible == 0 {
-            return;
+    fn append(&mut self, window: &mut Window, character: Wchar, input: usize) -> bool {
+        if self.blocked.is_some() {
+            return true;
         }
         let grid = window.grid;
-        let start = self.cells.end - visible;
-        let cells = unsafe { cells_mut(window.cells, grid) };
-        for index in start..self.cells.end {
-            cells[grid.offset(index / grid.cols, index % grid.cols)] = Cell::narrow(grid.background);
+        let before = (grid.row, grid.col);
+        if wcwidth(character) == 0 {
+            if let Some((row, col)) = self.edits.last().map(|edit| edit.cell) {
+                if let Ok(Some(previous)) = super::wide::append_marks(window, row, col, &[character]) {
+                    return self.edits.extend(&[EchoEdit { input, before, cell: (row, col), previous: Some(previous) }]).is_ok();
+                }
+            }
+            return true;
         }
-        window.changed(start / grid.cols..(self.cells.end - 1) / grid.cols + 1);
-        window.grid.move_to(start / grid.cols, start % grid.cols);
-        self.cells.end = start;
+        let cell = match wcwidth(character) {
+            1 | 2 => CChar::new(character, 0, 0).to_cell().ok().flatten(),
+            _ => None,
+        }.filter(|cell| cell.columns() <= grid.cols).unwrap_or(Cell::narrow(u32::from(b'?')));
+        let written = window.place_display(cell);
+        self.scroll(grid, written.scrolled);
+        if !written.completed {
+            self.blocked = Some(input);
+        }
+        if let Some(cell) = written.position {
+            let before = scroll_position(grid, before, written.scrolled).unwrap_or((grid.scroll_top(), 0));
+            self.edits.extend(&[EchoEdit { input, before, cell, previous: None }]).is_ok()
+        } else {
+            true
+        }
+    }
+
+    fn erase(&mut self, window: &mut Window, length: usize) {
+        if self.blocked.is_some_and(|input| input >= length) {
+            self.blocked = None;
+        }
+        while let Some(edit) = self.edits.last().copied().filter(|edit| edit.input >= length) {
+            let grid = window.grid;
+            let cells = unsafe { cells_mut(window.cells, grid) };
+            let (row, col) = edit.cell;
+            grid.write_cell(cells, row, col, edit.previous.unwrap_or(Cell::narrow(grid.background)));
+            window.changed(row..row + 1);
+            window.grid.move_to(edit.before.0, edit.before.1);
+            self.edits.truncate(self.edits.len() - 1);
+        }
     }
 }
 
@@ -184,7 +225,7 @@ unsafe fn read_line(
     if window_ref.owner != unsafe { super::SCREEN } {
         return ERR;
     }
-    let mut echo = screen_ref.echo.then(|| LineEcho::new(window_ref));
+    let mut echo = screen_ref.echo.then(LineEcho::new);
     if screen_ref.resume().is_err() {
         return ERR;
     }
@@ -222,12 +263,12 @@ unsafe fn read_line(
         if size == 0 || control == Some(controls[VERASE]) {
             length = unsafe { destination.previous(length) };
             if let Some(echo) = &mut echo {
-                echo.erase(unsafe { &mut *window }, 1);
+                echo.erase(unsafe { &mut *window }, length);
             }
         } else if control == Some(controls[VKILL]) {
             length = 0;
             if let Some(echo) = &mut echo {
-                echo.erase(unsafe { &mut *window }, usize::MAX);
+                echo.erase(unsafe { &mut *window }, 0);
             }
         } else if code != 0 {
             let units = if matches!(destination, Destination::Wide(_)) { 1 } else { size };
@@ -236,10 +277,13 @@ unsafe fn read_line(
                 continue;
             }
             let Some(end) = (unsafe { destination.append(length, code, &bytes[..size]) }) else { break ERR };
+            let at = length;
             length = end;
+            unsafe { destination.terminate(length) };
             if let Some(echo) = &mut echo {
-                echo.append(unsafe { &mut *window }, code);
+                if !echo.append(unsafe { &mut *window }, code, at) { break ERR; }
             }
+            continue;
         }
         unsafe { destination.terminate(length) };
     };

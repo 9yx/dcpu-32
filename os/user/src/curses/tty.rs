@@ -172,13 +172,17 @@ impl Window {
         status(ok)
     }
 
-    fn put_display(&mut self, mut cell: Cell) -> c_int {
+    fn put_display(&mut self, cell: Cell) -> c_int {
+        status(self.place_display(cell).completed)
+    }
+
+    fn place_display(&mut self, mut cell: Cell) -> super::screen::CellWrite {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         let mut changed = 0..0;
         cell.packed = self.styled(cell.packed) | (cell.packed & WIDTH_MASK);
-        let ok = self.grid.put_cell(cells, cell, &mut changed);
+        let result = self.grid.place_cell(cells, cell, &mut changed);
         self.changed(changed);
-        status(ok)
+        result
     }
 
     fn insert_display(&mut self, mut cell: Cell) -> c_int {

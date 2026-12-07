@@ -1,5 +1,5 @@
 //! Portable header for a Curses window snapshot. Cells follow in row order as
-//! little-endian words. A flag adds a Unicode sequence to each cell record.
+//! little-endian words. Format flags distinguish fixed and sparse Unicode data.
 
 use super::screen::{Grid, Placement, Viewport};
 
@@ -18,8 +18,9 @@ pub(super) const IMMEDIATE: u32 = 1 << 9;
 pub(super) const LINE_EDITS: u32 = 1 << 10;
 pub(super) const NO_CHAR_EDITS: u32 = 1 << 11;
 pub(super) const WIDE_CELLS: u32 = 1 << 12;
+pub(super) const SPARSE_WIDE_CELLS: u32 = 1 << 13;
 const OPTIONS: u32 = KEYPAD | NO_ESCAPE_TIMEOUT | CLEAR | LEAVE_CURSOR | SYNC | PHYSICAL
-    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS | WIDE_CELLS;
+    | IMMEDIATE | LINE_EDITS | NO_CHAR_EDITS | WIDE_CELLS | SPARSE_WIDE_CELLS;
 
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
@@ -66,6 +67,7 @@ impl Snapshot {
             || attributes & !rendition_mask != 0
             || flags & !(PAD | VIEW | SCROLL | OPTIONS) != 0
             || flags & (PAD | PHYSICAL) == (PAD | PHYSICAL)
+            || flags & (WIDE_CELLS | SPARSE_WIDE_CELLS) == (WIDE_CELLS | SPARSE_WIDE_CELLS)
         {
             return None;
         }

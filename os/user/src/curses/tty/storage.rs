@@ -6,15 +6,17 @@ use crate::client::TerminalOutputState;
 use crate::ffi::{fclose, flockfile, fopen, fread, funlockfile, fwrite, File};
 
 use super::{allocate_cells, cells_mut, display_cell, free, screen, status, Cell, Grid, Placement, Screen, Window, ERR, OK, RENDITION_MASK, SCREEN};
-use super::super::screen::{logical_cell, COMPLEX_CHARACTERS, WIDTH_MASK, WIDE_TRAIL};
+use super::super::screen::{logical_cell, COMPLEX_CHARACTERS, WIDTH_MASK, WIDE_LEAD, WIDE_TRAIL};
 use super::super::snapshot::{
     Snapshot, CLEAR, HEADER_SIZE, IMMEDIATE, KEYPAD, LEAVE_CURSOR, LINE_EDITS, NO_CHAR_EDITS, NO_ESCAPE_TIMEOUT,
-    PHYSICAL, SYNC, WIDE_CELLS,
+    PHYSICAL, SPARSE_WIDE_CELLS, SYNC, WIDE_CELLS,
 };
 
 const CELL_MASK: u32 = RENDITION_MASK | 0xff;
 const BLOCK_CELLS: usize = 64;
-const WIDE_SIZE: usize = (1 + COMPLEX_CHARACTERS) * 4;
+const TEXT_SIZE: usize = COMPLEX_CHARACTERS * 4;
+const WIDE_SIZE: usize = 4 + TEXT_SIZE;
+const HAS_TEXT: u32 = 1 << 31;
 const OUTPUT_TRAILER: &[u8; 8] = b"DC32TTY1";
 
 fn encode_output(state: TerminalOutputState) -> [u8; 20] {
@@ -53,33 +55,56 @@ unsafe fn write_snapshot(snapshot: &Snapshot, cells: &[Cell], stream: *mut File)
         cells[snapshot.grid.row_range(row)].iter().any(|cell| cell.is_wide() || cell.is_trail())
     });
     let snapshot = Snapshot {
-        options: snapshot.options | if wide { WIDE_CELLS } else { 0 },
+        options: snapshot.options | if wide { SPARSE_WIDE_CELLS } else { 0 },
         ..*snapshot
     };
     if !unsafe { write(stream, &snapshot.encode()) } {
         return false;
     }
 
-    let size = if wide { WIDE_SIZE } else { 4 };
-    let mut buffer = [0; BLOCK_CELLS * WIDE_SIZE];
+    let mut buffer = [0; BLOCK_CELLS * 4];
     let background = Cell::narrow(snapshot.grid.background);
     for row in 0..snapshot.grid.rows {
         let line = &cells[snapshot.grid.row_range(row)];
         for (index, chunk) in line.chunks(BLOCK_CELLS).enumerate() {
-            let bytes = &mut buffer[..chunk.len() * size];
-            for (offset, output) in bytes.chunks_exact_mut(size).enumerate() {
-                let cell = logical_cell(line, index * BLOCK_CELLS + offset, background);
-                output[..4].copy_from_slice(&cell.packed.to_le_bytes());
-                for (word, code) in output[4..].chunks_exact_mut(4).zip(cell.text) {
-                    word.copy_from_slice(&code.to_le_bytes());
-                }
+            let bytes = &mut buffer[..chunk.len() * 4];
+            for (offset, (output, cell)) in bytes.chunks_exact_mut(4).zip(chunk).enumerate() {
+                let cell = if cell.packed & WIDTH_MASK != 0 {
+                    logical_cell(line, index * BLOCK_CELLS + offset, background)
+                } else {
+                    *cell
+                };
+                let packed = cell.packed | if cell.is_wide() { HAS_TEXT } else { 0 };
+                output.copy_from_slice(&packed.to_le_bytes());
             }
             if !unsafe { write(stream, bytes) } {
                 return false;
             }
         }
     }
-    true
+    !wide || unsafe { write_wide_text(snapshot.grid, cells, stream) }
+}
+
+unsafe fn write_wide_text(grid: Grid, cells: &[Cell], stream: *mut File) -> bool {
+    let mut buffer = [0; BLOCK_CELLS * TEXT_SIZE];
+    let mut used = 0;
+    for row in 0..grid.rows {
+        let line = &cells[grid.row_range(row)];
+        for (col, cell) in line.iter().enumerate() {
+            if !cell.is_wide() || !logical_cell(line, col, Cell::narrow(grid.background)).is_wide() {
+                continue;
+            }
+            for (word, code) in buffer[used..used + TEXT_SIZE].chunks_exact_mut(4).zip(cell.text) {
+                word.copy_from_slice(&code.to_le_bytes());
+            }
+            used += TEXT_SIZE;
+            if used == buffer.len() {
+                if !unsafe { write(stream, &buffer) } { return false; }
+                used = 0;
+            }
+        }
+    }
+    used == 0 || unsafe { write(stream, &buffer[..used]) }
 }
 
 fn valid_wide_cell(cell: Cell) -> bool {
@@ -103,9 +128,10 @@ fn valid_wide_cell(cell: Cell) -> bool {
 }
 
 unsafe fn read_cells(cells: &mut [Cell], stream: *mut File, options: u32, cols: usize) -> bool {
-    let wide = options & WIDE_CELLS != 0;
-    let size = if wide { WIDE_SIZE } else { 4 };
-    let mask = CELL_MASK | if wide { WIDTH_MASK } else { 0 };
+    let fixed = options & WIDE_CELLS != 0;
+    let sparse = options & SPARSE_WIDE_CELLS != 0;
+    let size = if fixed { WIDE_SIZE } else { 4 };
+    let mask = CELL_MASK | if fixed || sparse { WIDTH_MASK } else { 0 } | if sparse { HAS_TEXT } else { 0 };
     let mut buffer = [0; BLOCK_CELLS * WIDE_SIZE];
     for chunk in cells.chunks_mut(BLOCK_CELLS) {
         let bytes = &mut buffer[..chunk.len() * size];
@@ -114,18 +140,44 @@ unsafe fn read_cells(cells: &mut [Cell], stream: *mut File, options: u32, cols: 
         }
         for (cell, input) in chunk.iter_mut().zip(bytes.chunks_exact(size)) {
             let mut value = Cell::narrow(u32::from_le_bytes(input[..4].try_into().unwrap()));
-            for (code, word) in value.text.iter_mut().zip(input[4..].chunks_exact(4)) {
-                *code = u32::from_le_bytes(word.try_into().unwrap());
-            }
-            if value.packed & !mask != 0 || (wide && !valid_wide_cell(value)) {
+            decode_text(&mut value, &input[4..]);
+            if value.packed & !mask != 0 || fixed && !valid_wide_cell(value)
+                || sparse && value.packed & (WIDTH_MASK | HAS_TEXT) == WIDE_LEAD
+                || sparse && value.packed & WIDE_TRAIL != 0 && value != Cell::narrow(WIDE_TRAIL)
+            {
                 return false;
             }
             *cell = value;
         }
     }
-    !wide || cells.chunks_exact(cols).all(|row| row.iter().enumerate().all(|(col, &cell)| {
-        cell == logical_cell(row, col, super::BLANK_CELL)
+    if sparse && !unsafe { read_wide_text(cells, stream) } { return false; }
+    !(fixed || sparse) || cells.chunks_exact(cols).all(|row| row.iter().enumerate().all(|(col, &cell)| {
+        cell.packed & WIDTH_MASK == 0 || cell == logical_cell(row, col, super::BLANK_CELL)
     }))
+}
+
+fn decode_text(cell: &mut Cell, input: &[u8]) {
+    for (code, word) in cell.text.iter_mut().zip(input.chunks_exact(4)) {
+        *code = u32::from_le_bytes(word.try_into().unwrap());
+    }
+}
+
+unsafe fn read_wide_text(cells: &mut [Cell], stream: *mut File) -> bool {
+    let mut remaining = cells.iter().filter(|cell| cell.packed & HAS_TEXT != 0).count();
+    let mut marked = cells.iter_mut().filter(|cell| cell.packed & HAS_TEXT != 0);
+    let mut buffer = [0; BLOCK_CELLS * TEXT_SIZE];
+    while remaining != 0 {
+        let count = remaining.min(BLOCK_CELLS);
+        let bytes = &mut buffer[..count * TEXT_SIZE];
+        if !unsafe { read(stream, bytes) } { return false; }
+        for (text, cell) in bytes.chunks_exact(TEXT_SIZE).zip(marked.by_ref()) {
+            cell.packed &= !HAS_TEXT;
+            decode_text(cell, text);
+            if !cell.is_wide() || !valid_wide_cell(*cell) { return false; }
+        }
+        remaining -= count;
+    }
+    true
 }
 
 unsafe fn read_header(screen: Grid, area: Grid, stream: *mut File) -> Option<Snapshot> {

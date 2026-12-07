@@ -154,32 +154,38 @@ pub unsafe extern "C" fn getcchar(
     OK
 }
 
+pub(super) fn append_marks(window: &mut Window, row: usize, col: usize, marks: &[Wchar]) -> Result<Option<Cell>, ()> {
+    let grid = window.grid;
+    let cells = unsafe { cells_mut(window.cells, grid) };
+    let line = &cells[grid.row_range(row)];
+    let background = Cell::narrow(grid.background);
+    let col = col - usize::from(logical_cell(line, col, background).is_trail());
+    let previous = logical_cell(line, col, background);
+    let base = previous.character();
+    if !matches!(wcwidth(base as Wchar), 1 | 2) || previous.packed & super::A_ALTCHARSET != 0
+        || marks.iter().any(|&wc| wcwidth(wc) != 0)
+    {
+        return Err(());
+    }
+    let mut target = previous;
+    target.text[0] = base;
+    target.packed &= !0xff;
+    let next = target.text.iter().position(|&wc| wc == 0).unwrap_or(COMPLEX_CHARACTERS);
+    if next == COMPLEX_CHARACTERS || marks.is_empty() {
+        return Ok(None);
+    }
+    for (slot, &wc) in target.text[next..].iter_mut().zip(marks) {
+        *slot = wc as u32;
+    }
+    grid.write_cell(cells, row, col, target);
+    window.changed(row..row + 1);
+    Ok(Some(previous))
+}
+
 pub(super) fn put(window: &mut Window, value: CChar) -> c_int {
     if value.characters[0] != 0 && wcwidth(value.characters[0]) == 0 {
-        let marks = value.characters();
-        if marks.iter().any(|&wc| wcwidth(wc) != 0) {
-            return ERR;
-        }
         let grid = window.grid;
-        let cells = unsafe { cells_mut(window.cells, grid) };
-        let row = &mut cells[grid.row_range(grid.row)];
-        let mut col = grid.col.saturating_sub(1);
-        let background = Cell::narrow(grid.background);
-        if logical_cell(row, col, background).is_trail() { col -= 1; }
-        let mut target = logical_cell(row, col, background);
-        let base = target.character();
-        if !matches!(wcwidth(base as Wchar), 1 | 2) || target.packed & super::A_ALTCHARSET != 0 {
-            return ERR;
-        }
-        target.text[0] = base;
-        target.packed &= !0xff;
-        let next = target.text.iter().position(|&wc| wc == 0).unwrap_or(COMPLEX_CHARACTERS);
-        for (slot, &wc) in target.text[next..].iter_mut().zip(marks) {
-            *slot = wc as u32;
-        }
-        grid.write_cell(cells, grid.row, col, target);
-        window.changed(grid.row..grid.row + 1);
-        return OK;
+        return status(append_marks(window, grid.row, grid.col.saturating_sub(1), value.characters()).is_ok());
     }
     let cell = match value.to_cell() {
         Ok(Some(cell)) => cell,

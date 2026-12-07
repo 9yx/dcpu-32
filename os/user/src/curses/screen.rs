@@ -48,6 +48,12 @@ impl Cell {
 pub(super) const BLANK_CELL: Cell = Cell::narrow(BLANK);
 const TRAIL_CELL: Cell = Cell::narrow(WIDE_TRAIL);
 
+pub(super) struct CellWrite {
+    pub completed: bool,
+    pub position: Option<(usize, usize)>,
+    pub scrolled: usize,
+}
+
 pub(super) fn logical_cell(row: &[Cell], col: usize, background: Cell) -> Cell {
     let cell = row[col];
     if cell.is_trail() {
@@ -328,17 +334,35 @@ impl Grid {
     }
 
     pub fn put_cell(&mut self, cells: &mut [Cell], cell: Cell, dirty: &mut Range<usize>) -> bool {
+        self.place_cell(cells, cell, dirty).completed
+    }
+
+    pub fn place_cell(&mut self, cells: &mut [Cell], cell: Cell, dirty: &mut Range<usize>) -> CellWrite {
+        let mut result = CellWrite { completed: false, position: None, scrolled: 0 };
         let width = cell.columns();
         if width > self.cols {
-            return false;
+            return result;
         }
         if self.col + width > self.cols {
             self.clear_from_cursor(cells, false, dirty);
-            if !self.advance_line(cells, dirty) { return false; }
+            let row = self.row;
+            if !self.advance_line(cells, dirty) { return result; }
+            result.scrolled += usize::from(self.row == row);
         }
         self.write_cell(cells, self.row, self.col, self.render_cell(cell));
         mark_dirty(dirty, self.row..self.row + 1);
-        self.move_to(self.row, self.col + width) || self.advance_line(cells, dirty)
+        let (row, col) = (self.row, self.col);
+        result.position = Some((row, col));
+        if self.move_to(row, col + width) {
+            result.completed = true;
+        } else if self.advance_line(cells, dirty) {
+            result.completed = true;
+            if self.row == row {
+                result.scrolled += 1;
+                result.position = (row > self.scroll_top).then(|| (row - 1, col));
+            }
+        }
+        result
     }
 
     pub fn write_cell(&self, cells: &mut [Cell], row: usize, col: usize, cell: Cell) {
