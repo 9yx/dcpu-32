@@ -1,10 +1,10 @@
 //! Stdio adapter for portable Curses window snapshots.
 
-use core::{ffi::c_int, ptr, slice};
+use core::{ffi::{c_char, c_int}, ptr, slice};
 
-use crate::ffi::{flockfile, fread, funlockfile, fwrite, File};
+use crate::ffi::{fclose, flockfile, fopen, fread, funlockfile, fwrite, File};
 
-use super::{cells_mut, screen, status, Grid, Window, ERR, RENDITION_MASK};
+use super::{allocate_cells, cells_mut, free, screen, status, Grid, Placement, Window, ERR, OK, RENDITION_MASK};
 use super::super::snapshot::{Snapshot, CLEAR, HEADER_SIZE, KEYPAD, LEAVE_CURSOR, NO_ESCAPE_TIMEOUT, SYNC};
 
 const CELL_MASK: u32 = RENDITION_MASK | 0xff;
@@ -24,17 +24,21 @@ unsafe fn write_window(window: &Window, stream: *mut File) -> bool {
         (window.clear_on_refresh, CLEAR), (window.leave_cursor, LEAVE_CURSOR),
         (window.sync_on_change, SYNC),
     ].into_iter().filter(|(enabled, _)| *enabled).fold(0, |flags, (_, bit)| flags | bit);
-    let header = Snapshot {
+    let snapshot = Snapshot {
         grid: window.grid, placement: window.placement, attributes: window.attributes, timeout: window.timeout, options,
-    }.encode();
-    if !unsafe { write(stream, &header) } {
+    };
+    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.storage_len()) };
+    unsafe { write_snapshot(&snapshot, cells, stream) }
+}
+
+unsafe fn write_snapshot(snapshot: &Snapshot, cells: &[u32], stream: *mut File) -> bool {
+    if !unsafe { write(stream, &snapshot.encode()) } {
         return false;
     }
 
-    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.storage_len()) };
     let mut buffer = [0; BLOCK_CELLS * 4];
-    for row in 0..window.grid.rows {
-        for chunk in cells[window.grid.row_range(row)].chunks(BLOCK_CELLS) {
+    for row in 0..snapshot.grid.rows {
+        for chunk in cells[snapshot.grid.row_range(row)].chunks(BLOCK_CELLS) {
             let bytes = &mut buffer[..chunk.len() * 4];
             for (output, cell) in bytes.chunks_exact_mut(4).zip(chunk) {
                 output.copy_from_slice(&cell.to_le_bytes());
@@ -47,8 +51,7 @@ unsafe fn write_window(window: &Window, stream: *mut File) -> bool {
     true
 }
 
-unsafe fn read_cells(window: &mut Window, stream: *mut File) -> bool {
-    let cells = unsafe { cells_mut(window.cells, window.grid) };
+unsafe fn read_cells(cells: &mut [u32], stream: *mut File) -> bool {
     let mut buffer = [0; BLOCK_CELLS * 4];
     for chunk in cells.chunks_mut(BLOCK_CELLS) {
         let bytes = &mut buffer[..chunk.len() * 4];
@@ -66,15 +69,19 @@ unsafe fn read_cells(window: &mut Window, stream: *mut File) -> bool {
     true
 }
 
-unsafe fn read_window(screen: Grid, stream: *mut File) -> Option<*mut Window> {
+unsafe fn read_header(screen: Grid, stream: *mut File) -> Option<Snapshot> {
     let mut header = [0; HEADER_SIZE];
     if !unsafe { read(stream, &mut header) } {
         return None;
     }
-    let snapshot = Snapshot::decode(&header, screen, RENDITION_MASK)?;
+    Snapshot::decode(&header, screen, RENDITION_MASK)
+}
+
+unsafe fn read_window(screen: Grid, stream: *mut File) -> Option<*mut Window> {
+    let snapshot = unsafe { read_header(screen, stream) }?;
     let result = Window::allocate(snapshot.grid, snapshot.placement);
     let window = unsafe { result.as_mut() }?;
-    if !unsafe { read_cells(window, stream) } {
+    if !unsafe { read_cells(cells_mut(window.cells, window.grid), stream) } {
         unsafe { Window::release(result) };
         return None;
     }
@@ -110,4 +117,56 @@ pub unsafe extern "C" fn getwin(stream: *mut File) -> *mut Window {
     let result = unsafe { read_window(screen.grid, stream) };
     unsafe { funlockfile(stream) };
     result.unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scr_dump(filename: *const c_char) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    let stream = unsafe { fopen(filename, c"wb".as_ptr()) };
+    if stream.is_null() {
+        return ERR;
+    }
+
+    let mut grid = screen.grid;
+    let options = if let Some((row, col)) = screen.cursor {
+        grid.move_to(row, col);
+        0
+    } else {
+        LEAVE_CURSOR
+    };
+    let snapshot = Snapshot { grid, placement: Placement::Window(0, 0), attributes: 0, timeout: -1, options };
+    let cells = unsafe { slice::from_raw_parts(screen.pending, grid.storage_len()) };
+    let written = unsafe { write_snapshot(&snapshot, cells, stream) };
+    let closed = unsafe { fclose(stream) } == 0;
+    status(written && closed)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scr_restore(filename: *const c_char) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    let stream = unsafe { fopen(filename, c"rb".as_ptr()) };
+    if stream.is_null() {
+        return ERR;
+    }
+
+    let header = unsafe { read_header(screen.grid, stream) }.filter(|snapshot| {
+        matches!(snapshot.placement, Placement::Window(0, 0))
+            && (snapshot.grid.rows, snapshot.grid.cols) == (screen.grid.rows, screen.grid.cols)
+    });
+    let Some(snapshot) = header else {
+        unsafe { fclose(stream) };
+        return ERR;
+    };
+    let cells = allocate_cells(screen.grid);
+    let read = !cells.is_null() && unsafe { read_cells(cells_mut(cells, screen.grid), stream) };
+    let closed = unsafe { fclose(stream) } == 0;
+    if !read || !closed {
+        unsafe { free(cells.cast()) };
+        return ERR;
+    }
+
+    let old = core::mem::replace(&mut screen.pending, cells);
+    unsafe { free(old.cast()) };
+    screen.cursor = (snapshot.options & LEAVE_CURSOR == 0).then_some((snapshot.grid.row, snapshot.grid.col));
+    OK
 }

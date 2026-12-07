@@ -1292,6 +1292,35 @@ static void check_window_storage(void) {
     check(fclose(stream) == 0);
 }
 
+static void check_screen_dump(void) {
+    char path[] = "/tmp/curses-screen-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0 && close(fd) == 0);
+    WINDOW *window = newwin(1, 8, 21, 60);
+    check(window != NULL && waddstr(window, "OLD") == OK);
+    check(wrefresh(window) == OK);
+
+    check(wmove(window, 0, 0) == OK && waddstr(window, "DUMP") == OK);
+    check(wnoutrefresh(window) == OK && scr_dump(path) == OK);
+    check((mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'O');
+
+    check(wmove(window, 0, 0) == OK && waddstr(window, "LIVE") == OK);
+    check(wrefresh(window) == OK);
+    check(scr_restore(path) == OK);
+    check((mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'L');
+    check(doupdate() == OK);
+    check(getcury(curscr) == 21 && getcurx(curscr) == 64);
+    check((mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'D');
+    check((mvwinch(window, 0, 0) & A_CHARTEXT) == 'L');
+
+    check(truncate(path, 80) == 0);
+    check(wmove(window, 0, 0) == OK && waddstr(window, "KEEP") == OK);
+    check(wnoutrefresh(window) == OK && scr_restore(path) == ERR);
+    check(doupdate() == OK && (mvwinch(curscr, 21, 60) & A_CHARTEXT) == 'K');
+    check(delwin(window) == OK && unlink(path) == 0);
+    check(scr_restore(path) == ERR);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check_key_names();
@@ -1369,6 +1398,7 @@ void _start(void) {
     check_line_input();
     check_formatted_io();
     check_window_storage();
+    check_screen_dump();
     check_meta_input();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
