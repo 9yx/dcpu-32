@@ -92,6 +92,13 @@ impl Grid {
         start..start + self.cols
     }
 
+    pub fn cursor_range(&self, count: i32) -> Range<usize> {
+        let start = self.offset(self.row, self.col);
+        let remaining = self.cols - self.col;
+        let count = usize::try_from(count).unwrap_or(remaining).min(remaining);
+        start..start + count
+    }
+
     pub fn move_to(&mut self, row: usize, col: usize) -> bool {
         if row >= self.rows || col >= self.cols {
             return false;

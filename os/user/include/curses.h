@@ -100,6 +100,8 @@ int winsdelln(WINDOW *window, int lines);
 int wdeleteln(WINDOW *window);
 int winsertln(WINDOW *window);
 int waddch(WINDOW *window, chtype cell);
+int waddchnstr(WINDOW *window, const chtype *cells, int count);
+int mvwaddchnstr(WINDOW *window, int row, int col, const chtype *cells, int count);
 int waddnstr(WINDOW *window, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
 void wbkgdset(WINDOW *window, chtype background);
@@ -150,6 +152,8 @@ int setcchar(cchar_t *cell, const wchar_t *characters, attr_t attributes, short 
 int getcchar(const cchar_t *cell, wchar_t *characters, attr_t *attributes, short *pair,
              void *options);
 int wadd_wch(WINDOW *window, const cchar_t *cell);
+int wadd_wchnstr(WINDOW *window, const cchar_t *cells, int count);
+int mvwadd_wchnstr(WINDOW *window, int row, int col, const cchar_t *cells, int count);
 int wins_wch(WINDOW *window, const cchar_t *cell);
 int mvwins_wch(WINDOW *window, int row, int col, const cchar_t *cell);
 int waddnwstr(WINDOW *window, const wchar_t *text, int count);
@@ -183,6 +187,12 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define deleteln() wdeleteln(stdscr)
 #define insertln() winsertln(stdscr)
 #define addch(cell) waddch(stdscr, (cell))
+#define waddchstr(win, cells) waddchnstr((win), (cells), -1)
+#define mvwaddchstr(win, row, col, cells) mvwaddchnstr((win), (row), (col), (cells), -1)
+#define addchstr(cells) waddchstr(stdscr, (cells))
+#define addchnstr(cells, count) waddchnstr(stdscr, (cells), (count))
+#define mvaddchstr(row, col, cells) mvwaddchstr(stdscr, (row), (col), (cells))
+#define mvaddchnstr(row, col, cells, count) mvwaddchnstr(stdscr, (row), (col), (cells), (count))
 #define waddstr(window, text) waddnstr((window), (text), -1)
 #define addstr(text) waddstr(stdscr, (text))
 #define addnstr(text, count) waddnstr(stdscr, (text), (count))
@@ -220,6 +230,12 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define inwstr(output) winwstr(stdscr, (output))
 #define mvinwstr(row, col, output) mvwinwstr(stdscr, (row), (col), (output))
 #define add_wch(cell) wadd_wch(stdscr, (cell))
+#define wadd_wchstr(win, cells) wadd_wchnstr((win), (cells), -1)
+#define mvwadd_wchstr(win, row, col, cells) mvwadd_wchnstr((win), (row), (col), (cells), -1)
+#define add_wchstr(cells) wadd_wchstr(stdscr, (cells))
+#define add_wchnstr(cells, count) wadd_wchnstr(stdscr, (cells), (count))
+#define mvadd_wchstr(row, col, cells) mvwadd_wchstr(stdscr, (row), (col), (cells))
+#define mvadd_wchnstr(row, col, cells, count) mvwadd_wchnstr(stdscr, (row), (col), (cells), (count))
 #define mvadd_wch(row, col, cell) mvwadd_wch(stdscr, (row), (col), (cell))
 #define waddwstr(window, text) waddnwstr((window), (text), -1)
 #define addnwstr(text, count) waddnwstr(stdscr, (text), (count))

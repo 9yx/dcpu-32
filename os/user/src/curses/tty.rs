@@ -350,13 +350,16 @@ impl Screen {
         {
             let mut end = 0;
             while end < wanted.len() {
-                if wanted[end] == shown[end] {
+                if display_cell(wanted[end]) == shown[end] {
                     end += 1;
                     continue;
                 }
                 output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
-                while end < wanted.len() && wanted[end] != shown[end] {
-                    let cell = wanted[end];
+                while end < wanted.len() {
+                    let cell = display_cell(wanted[end]);
+                    if cell == shown[end] {
+                        break;
+                    }
                     let style = cell & ATTRIBUTES;
                     if supports_attributes && attributes != Some(style) {
                         output.optional(&self.terminal, b"sgr0", 1)?;
@@ -387,6 +390,14 @@ impl Screen {
         current.clear_on_refresh = false;
         self.clear = false;
         Ok(())
+    }
+}
+
+fn display_cell(cell: u32) -> u32 {
+    if matches!(cell as u8, b' '..=b'~') {
+        cell
+    } else {
+        (cell & ATTRIBUTES) | BLANK
     }
 }
 

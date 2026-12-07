@@ -25,6 +25,17 @@ impl CChar {
         Self::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)
     }
 
+    pub(super) fn to_cell(self) -> Result<Option<u32>, ()> {
+        if self.characters[0] == 0 {
+            return Ok(None);
+        }
+        let byte = wctob(self.characters[0] as Wint);
+        if self.pair != 0 || self.characters[1] != 0 || byte == -1 {
+            return Err(());
+        }
+        Ok(Some(byte as u32 | (self.attributes & ATTRIBUTES)))
+    }
+
     fn background(self) -> Option<u32> {
         let byte = wctob(self.characters[0] as Wint);
         (self.pair == 0 && matches!(byte, 0 | 32..=126)).then_some(byte as u32 | (self.attributes & ATTRIBUTES))

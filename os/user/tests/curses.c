@@ -702,6 +702,49 @@ static void check_window_extraction(void) {
     check(delwin(window) == OK && delwin(parent) == OK);
 }
 
+static void check_window_cell_arrays(void) {
+    WINDOW *parent = newwin(2, 6, 6, 60);
+    check(parent != NULL && waddstr(parent, "L1234R") == OK);
+    check(waddstr(parent, "Labcd") == OK && waddch(parent, 'R') == ERR);
+    WINDOW *child = derwin(parent, 2, 4, 0, 1);
+    check(child != NULL && wrefresh(parent) == OK && untouchwin(child) == OK);
+    check(syncok(child, true) == OK);
+    wbkgdset(child, '.' | A_REVERSE);
+    check(wattrset(child, A_BOLD) == OK && scrollok(child, true) == OK);
+    const chtype input[] = {' ' | A_UNDERLINE, 27, 'C' | A_REVERSE, 'D', 0};
+    check(mvwaddchnstr(child, 0, 2, input, 0) == OK && !is_wintouched(child));
+    check(mvwaddchstr(child, 0, 2, input) == OK && is_wintouched(parent));
+    check(winch(child) == (' ' | A_UNDERLINE));
+    check(mvwinch(child, 0, 3) == 27);
+    check_cell(parent, 0, 5, L'R', WA_NORMAL);
+    check_cell(parent, 1, 1, L'a', WA_NORMAL);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 6, 63, L' ', WA_UNDERLINE);
+    check_cell(curscr, 6, 64, L' ', WA_NORMAL);
+    check_cell(curscr, 6, 65, L'R', WA_NORMAL);
+
+    cchar_t cells[4];
+    check(setcchar(&cells[0], L"W", WA_REVERSE, 0, NULL) == OK);
+    check(setcchar(&cells[1], L"X", WA_UNDERLINE, 0, NULL) == OK);
+    check(setcchar(&cells[2], L"", WA_NORMAL, 0, NULL) == OK);
+    check(setcchar(&cells[3], L"Y", WA_NORMAL, 0, NULL) == OK);
+    check(mvwadd_wchnstr(child, 1, 0, cells, 1) == OK);
+    check_current_cell(child, L'W', WA_REVERSE);
+    check_cell(child, 1, 1, L'b', WA_NORMAL);
+    check(mvwadd_wchstr(child, 1, 0, cells) == OK);
+    check_current_cell(child, L'W', WA_REVERSE);
+    check_cell(child, 1, 1, L'X', WA_UNDERLINE);
+    check_cell(child, 1, 2, L'c', WA_NORMAL);
+    check(mvwin_wchnstr(child, 1, 0, cells, 2) == OK);
+    check(mvwadd_wchnstr(child, 1, 2, cells, 2) == OK);
+    check_current_cell(child, L'W', WA_REVERSE);
+    check_cell(parent, 1, 4, L'X', WA_UNDERLINE);
+    check_cell(parent, 1, 5, L'R', WA_NORMAL);
+    check(mvwaddchnstr(child, 1, 4, input, 2) == ERR);
+    check(waddchnstr(child, NULL, 1) == ERR);
+    check(delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -753,6 +796,7 @@ void _start(void) {
     check_window_movement();
     check_window_editing();
     check_window_extraction();
+    check_window_cell_arrays();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

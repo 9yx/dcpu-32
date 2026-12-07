@@ -7,10 +7,8 @@ use super::{wmove, CChar, Window, ERR, OK};
 
 impl Window {
     pub(super) fn cursor_line(&self, count: c_int) -> &[u32] {
-        let grid = self.grid;
-        let remaining = grid.cols - grid.col;
-        let count = usize::try_from(count).unwrap_or(remaining).min(remaining);
-        unsafe { slice::from_raw_parts(self.cells.add(grid.offset(grid.row, grid.col)), count) }
+        let line = self.grid.cursor_range(count);
+        unsafe { slice::from_raw_parts(self.cells.add(line.start), line.len()) }
     }
 }
 
