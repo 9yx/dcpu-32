@@ -434,9 +434,7 @@ impl Copier {
         let create = |at: Pair<'_>| -> CopyResult<CopyResult<()>> {
             symlinkat(&self.buffer[..count], at.target_dir, at.target)?;
             let metadata = if self.options.preserve {
-                let owner = fchownat(at.target_dir, at.target, src.st_uid, src.st_gid, AT_SYMLINK_NOFOLLOW);
-                let times = utimensat(at.target_dir, at.target, Some([src.st_atim, src.st_mtim]), AT_SYMLINK_NOFOLLOW);
-                self.metadata(pair.target, times.and(if self.moving { owner } else { Ok(()) }).map_err(Into::into))
+                self.metadata(pair.target, preserve_entry(at, src, self.moving))
             } else {
                 Ok(())
             };
@@ -518,16 +516,7 @@ impl Copier {
             kind => mknodat(pair.target_dir, pair.target, kind | mode, src.st_rdev)?,
         }
         if self.options.preserve {
-            let flags = AT_SYMLINK_NOFOLLOW;
-            let mut mode = src.st_mode & 0o7777;
-            let owner = fchownat(pair.target_dir, pair.target, src.st_uid, src.st_gid, flags);
-            if owner.is_err() {
-                mode &= !(S_ISUID | S_ISGID);
-            }
-            let permissions = fchmodat(pair.target_dir, pair.target, mode, flags);
-            let times = utimensat(pair.target_dir, pair.target, Some([src.st_atim, src.st_mtim]), flags);
-            self.metadata(pair.target, permissions.and(times)
-                .and(if self.moving { owner } else { Ok(()) }).map_err(Into::into))?;
+            self.metadata(pair.target, preserve_entry(pair, src, self.moving))?;
         }
         Ok(())
     }
@@ -643,6 +632,18 @@ fn preserve(fd: i32, src: Stat, moving: bool) -> CopyResult<()> {
     let modified = fchmod(fd, mode);
     let times = futimens(fd, Some([src.st_atim, src.st_mtim]));
     modified.and(times).and(if moving { owner } else { Ok(()) }).map_err(Into::into)
+}
+
+fn preserve_entry(pair: Pair<'_>, src: Stat, moving: bool) -> CopyResult<()> {
+    let flags = AT_SYMLINK_NOFOLLOW;
+    let mut mode = src.st_mode & 0o7777;
+    let owner = fchownat(pair.target_dir, pair.target, src.st_uid, src.st_gid, flags);
+    if owner.is_err() {
+        mode &= !(S_ISUID | S_ISGID);
+    }
+    let permissions = fchmodat(pair.target_dir, pair.target, mode, flags);
+    let times = utimensat(pair.target_dir, pair.target, Some([src.st_atim, src.st_mtim]), flags);
+    permissions.and(times).and(if moving { owner } else { Ok(()) }).map_err(Into::into)
 }
 
 pub fn report(path: &[u8], error: Error) -> i32 {

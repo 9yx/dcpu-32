@@ -2484,6 +2484,9 @@ rm -R deep-src deep-dst
 check-cwd --copy-socket
 check-cwd --arguments "$?"
 rm -R socket-src socket-dst
+check-cwd --copy-symlink
+check-cwd --arguments "$?"
+rm mode-link mode-copy
 check-cwd --copy-device
 check-cwd --arguments "$?"
 rm character-copy block-device block-copy
@@ -2586,7 +2589,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
             })
             commands = b"sh /copy-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /copy-main\n[0]\n[0]\n[0]\n/tmp\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
+            expected = (b"$ sh /copy-main\n[0]\n[0]\n[0]\n[0]\n/tmp\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
                         b"cp: regular: source and destination are the same file\n[1]\n/tmp\n"
                         b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
                         b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n"
@@ -2595,7 +2598,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
                         b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"
                         b"cp: back: directory cycle\n[1]\n/tmp\n$ exit\n")
             for image in shell_images:
-                expect(run(image, copy_volume, 580_000_000, "--events", events), expected)
+                expect(run(image, copy_volume, 1_000_000_000, "--events", events), expected)
             print("POSIX cp passed with streaming, metadata, safe overwrites, deep trees, sockets, device nodes, and logical links")
             printf_main = br"""
 printf '%3$s:%1$03d:%%\n' 7 unused three 2

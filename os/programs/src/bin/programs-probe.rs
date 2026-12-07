@@ -174,6 +174,29 @@ fn check_socket_copy() -> i32 {
     0
 }
 
+fn check_symlink_copy() -> i32 {
+    use dcpu32_user::{fchmodat, lstat, readlink, symlink, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+
+    let source = b"mode-link";
+    let target = b"mode-copy";
+    let contents = b"missing-referent";
+    symlink(contents, source).unwrap();
+    fchmodat(AT_FDCWD, source, 0o641, AT_SYMLINK_NOFOLLOW).unwrap();
+    for _ in 0..2 {
+        let child = fork().unwrap();
+        if child == 0 {
+            let _ = execve(b"/bin/cp", &[b"cp", b"-pP", source, target], &[]);
+            exit(126);
+        }
+        assert_eq!(waitpid(child, 0).unwrap().1, 0);
+        assert_eq!(lstat(target).unwrap().st_mode, lstat(source).unwrap().st_mode);
+        let mut path = [0; 32];
+        assert_eq!(readlink(target, &mut path), Ok(contents.len()));
+        assert_eq!(&path[..contents.len()], contents);
+    }
+    0
+}
+
 fn check_deep_copy() -> i32 {
     use dcpu32_user::{
         close, dup2, mkdirat, openat, seteuid, AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
@@ -567,6 +590,9 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if option == Some(b"--copy-socket") {
         return check_socket_copy();
+    }
+    if option == Some(b"--copy-symlink") {
+        return check_symlink_copy();
     }
     if option == Some(b"--copy-device") {
         return check_device_copy();
