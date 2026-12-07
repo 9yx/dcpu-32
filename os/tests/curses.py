@@ -31,6 +31,7 @@ def create_archive(path):
         20: b"\x1b[?025h\x1b[1 q",          # cvvis
         27: b"\x1b[01m",                     # bold
         34: b"\x1b[07m",                     # rev
+        35: b"\x1b[01;07m",                  # smso
         36: b"\x1b[04m",                     # smul
         39: b"\x1b[00m",                     # sgr0
         61: b"\x1bOZ!",                      # kcud1
@@ -89,6 +90,7 @@ for image in images:
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
+            assert b"\x1b[01;07mS" in output, output
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
             before_erase, erase = output.split(b"ERASE-BEGIN", 1)
             assert before_erase.count(b"\x1b[02J") == 1 and before_erase.count(b"DCPU-32") == 1, output

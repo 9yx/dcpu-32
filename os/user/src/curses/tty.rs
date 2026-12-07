@@ -18,12 +18,14 @@ mod copy;
 mod edit;
 mod pad;
 mod read;
+mod rendition;
 mod wide;
 mod window;
 pub use copy::*;
 pub use edit::*;
 pub use pad::*;
 pub use read::*;
+pub use rendition::*;
 pub use wide::*;
 pub use window::*;
 
@@ -32,7 +34,11 @@ const OK: c_int = 0;
 const A_BOLD: u32 = 1 << 8;
 const A_REVERSE: u32 = 1 << 9;
 const A_UNDERLINE: u32 = 1 << 10;
-const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE;
+const A_STANDOUT: u32 = 1 << 11;
+const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE | A_STANDOUT;
+const RENDITIONS: [(u32, &[u8]); 4] = [
+    (A_BOLD, b"bold"), (A_UNDERLINE, b"smul"), (A_REVERSE, b"rev"), (A_STANDOUT, b"smso"),
+];
 
 pub struct Window {
     grid: Grid,
@@ -363,7 +369,7 @@ impl Screen {
                     let style = cell & ATTRIBUTES;
                     if supports_attributes && attributes != Some(style) {
                         output.optional(&self.terminal, b"sgr0", 1)?;
-                        for (flag, code) in [(A_BOLD, b"bold".as_slice()), (A_UNDERLINE, b"smul"), (A_REVERSE, b"rev")] {
+                        for (flag, code) in RENDITIONS {
                             if style & flag != 0 {
                                 output.optional(&self.terminal, code, 1)?;
                             }
@@ -551,15 +557,6 @@ pub unsafe extern "C" fn waddnstr(window: *mut Window, text: *const c_char, coun
         }
         length += 1;
     }
-    OK
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wattrset(window: *mut Window, attributes: c_int) -> c_int {
-    let Some(window) = (unsafe { window.as_mut() }) else {
-        return ERR;
-    };
-    window.attributes = attributes as u32 & ATTRIBUTES;
     OK
 }
 

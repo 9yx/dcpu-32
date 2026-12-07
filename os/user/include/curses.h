@@ -24,10 +24,12 @@ typedef struct {
 #define A_BOLD (1U << 8)
 #define A_REVERSE (1U << 9)
 #define A_UNDERLINE (1U << 10)
+#define A_STANDOUT (1U << 11)
 #define WA_NORMAL A_NORMAL
 #define WA_BOLD A_BOLD
 #define WA_REVERSE A_REVERSE
 #define WA_UNDERLINE A_UNDERLINE
+#define WA_STANDOUT A_STANDOUT
 
 #define KEY_CODE_YES 0x100
 #define KEY_DOWN 0x102
@@ -104,6 +106,20 @@ int waddchnstr(WINDOW *window, const chtype *cells, int count);
 int mvwaddchnstr(WINDOW *window, int row, int col, const chtype *cells, int count);
 int waddnstr(WINDOW *window, const char *text, int count);
 int wattrset(WINDOW *window, int attributes);
+int wattron(WINDOW *window, int attributes);
+int wattroff(WINDOW *window, int attributes);
+int wattr_set(WINDOW *window, attr_t attributes, short pair, void *options);
+int wattr_get(WINDOW *window, attr_t *attributes, short *pair, void *options);
+int wattr_on(WINDOW *window, attr_t attributes, void *options);
+int wattr_off(WINDOW *window, attr_t attributes, void *options);
+int wcolor_set(WINDOW *window, short pair, void *options);
+int wstandout(WINDOW *window);
+int wstandend(WINDOW *window);
+int wchgat(WINDOW *window, int count, attr_t attributes, short pair, const void *options);
+int mvwchgat(WINDOW *window, int row, int col, int count, attr_t attributes, short pair,
+             const void *options);
+chtype termattrs(void);
+attr_t term_attrs(void);
 void wbkgdset(WINDOW *window, chtype background);
 int wbkgd(WINDOW *window, chtype background);
 chtype getbkgd(WINDOW *window);
@@ -197,6 +213,18 @@ int wecho_wchar(WINDOW *window, const cchar_t *cell);
 #define addstr(text) waddstr(stdscr, (text))
 #define addnstr(text, count) waddnstr(stdscr, (text), (count))
 #define attrset(attributes) wattrset(stdscr, (attributes))
+#define attron(attributes) wattron(stdscr, (attributes))
+#define attroff(attributes) wattroff(stdscr, (attributes))
+#define attr_set(attributes, pair, options) wattr_set(stdscr, (attributes), (pair), (options))
+#define attr_get(attributes, pair, options) wattr_get(stdscr, (attributes), (pair), (options))
+#define attr_on(attributes, options) wattr_on(stdscr, (attributes), (options))
+#define attr_off(attributes, options) wattr_off(stdscr, (attributes), (options))
+#define color_set(pair, options) wcolor_set(stdscr, (pair), (options))
+#define standout() wstandout(stdscr)
+#define standend() wstandend(stdscr)
+#define chgat(count, attributes, pair, options) wchgat(stdscr, (count), (attributes), (pair), (options))
+#define mvchgat(row, col, count, attributes, pair, options) \
+    mvwchgat(stdscr, (row), (col), (count), (attributes), (pair), (options))
 #define bkgdset(background) wbkgdset(stdscr, (background))
 #define bkgd(background) wbkgd(stdscr, (background))
 #define bkgrndset(background) wbkgrndset(stdscr, (background))

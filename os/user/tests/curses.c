@@ -745,6 +745,39 @@ static void check_window_cell_arrays(void) {
     check(delwin(child) == OK && delwin(parent) == OK);
 }
 
+static void check_window_rendition(void) {
+    check(termattrs() == (A_BOLD | A_REVERSE | A_STANDOUT | A_UNDERLINE));
+    check(term_attrs() == (WA_BOLD | WA_REVERSE | WA_STANDOUT | WA_UNDERLINE));
+    WINDOW *parent = newwin(2, 6, 11, 60);
+    check(parent != NULL && waddstr(parent, "L1234R") == OK);
+    WINDOW *child = derwin(parent, 2, 4, 0, 1);
+    check(child != NULL && wrefresh(parent) == OK && untouchwin(child) == OK);
+    check(syncok(child, true) == OK);
+    check(wattr_set(child, WA_BOLD, 0, NULL) == OK);
+    check(wattr_on(child, WA_REVERSE, NULL) == OK && wattroff(child, A_BOLD) == OK);
+    check(wattron(child, A_UNDERLINE) == OK && wattr_off(child, WA_REVERSE, NULL) == OK);
+    attr_t attributes;
+    short pair = -1;
+    check(wcolor_set(child, 0, NULL) == OK && wcolor_set(child, 1, NULL) == ERR);
+    check(wattr_get(child, &attributes, &pair, NULL) == OK && attributes == WA_UNDERLINE && pair == 0);
+    check(wattr_get(child, NULL, NULL, NULL) == OK && !is_wintouched(child));
+    check(mvwchgat(child, 0, 1, 0, WA_REVERSE, 0, NULL) == OK && !is_wintouched(child));
+    check(wchgat(child, INT_MAX, WA_REVERSE, 0, NULL) == OK && is_wintouched(parent));
+    check_current_cell(child, L'2', WA_REVERSE);
+    check_cell(parent, 0, 1, L'1', WA_NORMAL);
+    check_cell(parent, 0, 4, L'4', WA_REVERSE);
+    check_cell(parent, 0, 5, L'R', WA_NORMAL);
+    check(wattr_get(child, &attributes, NULL, NULL) == OK && attributes == WA_UNDERLINE);
+    check(wmove(child, 1, 0) == OK && wstandout(child) == 1 && waddch(child, 'S') == OK);
+    check(wstandend(child) == 1 && waddch(child, 'Z') == OK);
+    check_cell(child, 1, 0, L'S', WA_STANDOUT | WA_UNDERLINE);
+    check_cell(child, 1, 1, L'Z', WA_NORMAL);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 11, 62, L'2', WA_REVERSE);
+    check_cell(curscr, 12, 61, L'S', WA_STANDOUT | WA_UNDERLINE);
+    check(delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -797,6 +830,7 @@ void _start(void) {
     check_window_editing();
     check_window_extraction();
     check_window_cell_arrays();
+    check_window_rendition();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
