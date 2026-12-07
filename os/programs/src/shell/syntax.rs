@@ -38,7 +38,6 @@ pub(super) use conditional::Compound;
 pub(super) use conditional::LoopLists;
 
 pub const MAX_LINE: usize = 1024;
-pub const MAX_STAGES: usize = 6;
 pub(super) const REDIRECT_FDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,8 +266,7 @@ pub struct Pipeline {
     words: Vec<Word>,
     redirects: Vec<RedirectWord>,
     assignments: Vec<(usize, usize)>,
-    stages: [Stage; MAX_STAGES],
-    len: usize,
+    stages: Vec<Stage>,
     background_end: Option<usize>,
     negated: bool,
 }
@@ -281,8 +279,7 @@ impl Pipeline {
             words: Vec::new(),
             redirects: Vec::new(),
             assignments: Vec::new(),
-            stages: [Stage::EMPTY; MAX_STAGES],
-            len: 0,
+            stages: Vec::new(),
             background_end: None,
             negated: false,
         }
@@ -340,7 +337,7 @@ impl Pipeline {
     fn parse_prefix_depth(
         &mut self, line: &[u8], expansion: &mut Expansion<'_>, depth: u8,
     ) -> Result<Boundary, Error> {
-        self.len = 0;
+        self.stages.clear();
         self.words.clear();
         self.redirects.clear();
         self.assignments.clear();
@@ -357,7 +354,7 @@ impl Pipeline {
         }
         let mut present = false;
         let boundary = loop {
-            lexer.at = if present || (self.negated && self.len == 0) {
+            lexer.at = if present || (self.negated && self.stages.is_empty()) {
                 skip_layout(line, lexer.at, false)
             } else {
                 here::layout(lexer.expansion.here, line, lexer.at)?
@@ -459,10 +456,10 @@ impl Pipeline {
                     if present {
                         stage.source.1 = end;
                         stage.capture_status = lexer.expansion.capture_status.take();
-                        *self.stages.get_mut(self.len).ok_or(Error::Limit)? = stage;
-                        self.len += 1;
+                        self.stages.try_reserve(1).map_err(|_| Error::Limit)?;
+                        self.stages.push(stage);
                     } else if matches!(token, Token::Boundary(Link::End, _)) {
-                        if self.len != 0 {
+                        if !self.stages.is_empty() {
                             return Err(Error::Incomplete);
                         }
                         if self.negated {
@@ -474,7 +471,7 @@ impl Pipeline {
                     match token {
                         Token::Boundary(link, end) => {
                             self.background_end = (link == Link::Background).then_some(end);
-                            break Boundary { end, next: lexer.at, link, present: self.len != 0 };
+                            break Boundary { end, next: lexer.at, link, present: !self.stages.is_empty() };
                         }
                         _ => {
                             stage = Stage {
@@ -505,7 +502,7 @@ impl Pipeline {
     pub(super) fn expand_paths(
         &mut self, lookup: PathLookup, variables: super::variables::View<'_>, locale: LocaleLookup,
     ) -> Result<(), Error> {
-        let end = self.stages[..self.len].last().map_or(0, |stage| stage.end);
+        let end = self.stages.last().map_or(0, |stage| stage.end);
         if !path_arguments::has_patterns(&self.text, &self.quoted, &self.words[..end]) {
             return Ok(());
         }
@@ -520,7 +517,7 @@ impl Pipeline {
         let mut text = Vec::new();
         let mut words = Vec::new();
         let mut output = path_arguments::Output::new(Output(&mut text), &mut words);
-        for stage in &mut self.stages[..self.len] {
+        for stage in &mut self.stages {
             let previous = stage.first..stage.end;
             stage.first = output.len();
             output.extend(&self.text, &self.quoted, &self.words[previous], lookup, locale)?;
@@ -535,11 +532,11 @@ impl Pipeline {
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.stages.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.stages.is_empty()
     }
 
     pub fn is_background(&self) -> bool {
@@ -1212,7 +1209,7 @@ mod tests {
         for line in [b"|a".as_slice(), b"a|", b"a| |b", b"a<", b"a> |b", b"a 'b", b"a\\", b"a\0b"] {
             assert_eq!(Pipeline::parse(line, 0).err(), Some(Error::Syntax));
         }
-        assert_eq!(Pipeline::parse(b"a|b|c|d|e|f|g", 0).err(), Some(Error::Limit));
+        assert_eq!(Pipeline::parse(b"a|b|c|d|e|f|g", 0).unwrap().len(), 7);
         assert_eq!(Pipeline::parse(b"a||b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a << b", 0).err(), Some(Error::Unsupported));
         assert_eq!(Pipeline::parse(b"a 10>file", 0).err(), Some(Error::Limit));

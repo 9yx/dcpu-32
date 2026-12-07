@@ -189,6 +189,27 @@ def long_jobs(master):
     assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
 
 
+def wide_pipelines(master):
+    transferred = command_at_prompt(master, b"pwd" + b" | cat" * 7)
+    assert b"\r\n/\r\n$ " in transferred, transferred
+
+    command_at_prompt(master, b"set -o pipefail")
+    command_at_prompt(master, b"exit 37" + b" | :" * 7)
+    assert b"status=37\r\n" in command_at_prompt(master, b"job-probe $?")
+    command_at_prompt(master, b"set +o pipefail")
+
+    command = b"job-probe self-stop" + b" | :" * 7
+    command_at_prompt(master, command + b" &")
+    wait_for_job(master, b"Stopped (SIGSTOP) " + command)
+    resumed = command_at_prompt(master, b"fg")
+    assert command + b"\r\n" in resumed, resumed
+    assert b"status=0\r\n" in command_at_prompt(master, b"job-probe $?")
+
+    failure = command_at_prompt(master, b": >/tmp/too-wide-pipeline" + b" | :" * 32)
+    assert b"pipeline exceeds the system task limit" in failure, failure
+    assert b"cat: /tmp/too-wide-pipeline:" in command_at_prompt(master, b"cat /tmp/too-wide-pipeline")
+
+
 def wait_for_background(master):
     started = command_at_prompt(master, b"exit 37 &")
     if b"Done(37)" not in started:
@@ -441,10 +462,9 @@ def time_foreground_job(master):
 
 def run(image, archive, check_fork_failure):
     master, slave = pty.openpty()
-    # Fork must reach the per-UID process limit before guest RAM runs out.
-    ram_mib = "32" if check_fork_failure else "16"
+    # Keep enough RAM for eight concurrent stages and for the process-limit probe.
     command = [
-        emulator, "run", image, "350000000", "--ram-mib", ram_mib,
+        emulator, "run", image, "350000000", "--ram-mib", "32",
         "--console", "--disk-ro", str(archive),
     ]
     try:
@@ -479,6 +499,7 @@ def run(image, archive, check_fork_failure):
                 assert b"status=130" in status, status
                 stop_and_resume(master)
                 long_jobs(master)
+                wide_pipelines(master)
                 suspend_terminal_reader(master)
                 time_foreground_job(master)
                 background_jobs(master)

@@ -1,5 +1,5 @@
 //! Coordinate foreground ownership with pipeline start in the shell adapter.
-use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::{MAX_STAGES, REDIRECT_FDS}};
+use super::{jobs::{Job, Jobs, MAX_JOBS}, syntax::REDIRECT_FDS};
 use crate::io::{diagnostic, number, write_all};
 use dcpu32_user::signal::{
     kill, raise, sigpending, sigprocmask, signal_bit, SigSet, SIGCONT, SIGHUP, SIGINT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
@@ -9,6 +9,7 @@ use dcpu32_user::{
     close, fcntl, getpgid, getpgrp, pipe2, read, setpgid, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp, waitpid,
     EINTR, F_DUPFD_CLOEXEC, O_CLOEXEC, WCONTINUED, WNOHANG, WUNTRACED,
 };
+use dcpu32_user::process::MAX_TASKS;
 use dcpu32_user::termios::{Termios, TCSADRAIN};
 
 pub(super) const WAIT_CHANGES: u32 = WUNTRACED | WCONTINUED;
@@ -111,7 +112,7 @@ impl Launch {
         }
         // One atomic write releases every child. Keep our reader until then
         // so loss of all children cannot raise SIGPIPE in the shell.
-        write_all(self.writer, &[1; MAX_STAGES][..stages])
+        write_all(self.writer, &[1; MAX_TASKS][..stages])
     }
 
     pub(super) fn close_gate(&self) {

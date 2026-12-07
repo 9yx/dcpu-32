@@ -20,7 +20,7 @@ use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
-use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline};
+use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
 use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
@@ -1401,6 +1401,10 @@ impl Shell<'_> {
             ),
             Work::AndOr(_) | Work::Utility { .. } => (1, PipelineStatus::default()),
         };
+        if n > dcpu32_user::process::MAX_TASKS {
+            diagnostic(NAME, b"", b"pipeline exceeds the system task limit");
+            return (1, false);
+        }
         let mut job_command = Vec::new();
         if self.terminal.is_some() {
             let command = line.trim_ascii();
@@ -1410,7 +1414,7 @@ impl Shell<'_> {
             }
             job_command.extend_from_slice(command);
         }
-        let mut endpoints = [(0, 0); MAX_STAGES - 1];
+        let mut endpoints = [(0, 0); dcpu32_user::process::MAX_TASKS - 1];
         for i in 0..n - 1 {
             match pipe() {
                 Ok(pair) => endpoints[i] = pair,
@@ -1432,7 +1436,7 @@ impl Shell<'_> {
                 return (1, false);
             }
         };
-        let mut pids = [0; MAX_STAGES];
+        let mut pids = [0; dcpu32_user::process::MAX_TASKS];
         let mut failed = false;
         // Start consumers first. If a later fork fails, closing the parent's
         // descriptors lets an already-started reader see EOF.

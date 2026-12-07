@@ -1,5 +1,5 @@
 //! Pipeline state and bounded retention of asynchronous exit statuses.
-use super::syntax::MAX_STAGES;
+use dcpu32_user::process::MAX_TASKS;
 extern crate alloc;
 use alloc::vec::Vec;
 use dcpu32_user::termios::Termios;
@@ -37,8 +37,8 @@ pub(super) struct Job {
     pub modes: Option<Termios>,
     pub notice: bool,
     known: bool,
-    pids: [i32; MAX_STAGES],
-    stages: [Stage; MAX_STAGES],
+    pids: [i32; MAX_TASKS],
+    stages: [Stage; MAX_TASKS],
     len: usize,
     pipeline_status: PipelineStatus,
     command: Vec<u8>,
@@ -49,8 +49,8 @@ pub(super) struct Job {
 impl Job {
     pub(super) fn new(group: Option<i32>, pids: &[i32], command: Vec<u8>, pipeline_status: PipelineStatus) -> Self {
         let mut job = Self {
-            group, id: 0, modes: None, notice: false, known: true, pids: [0; MAX_STAGES],
-            stages: [Stage::Running; MAX_STAGES], len: pids.len(),
+            group, id: 0, modes: None, notice: false, known: true, pids: [0; MAX_TASKS],
+            stages: [Stage::Running; MAX_TASKS], len: pids.len(),
             pipeline_status,
             command, order: 0, known_since: 0,
         };
