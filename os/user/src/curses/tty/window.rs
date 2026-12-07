@@ -1,0 +1,123 @@
+//! Shared storage and refresh state for Curses window hierarchies.
+use core::{ffi::c_int, ptr};
+
+use super::{Placement, Window, ERR, OK};
+
+impl Window {
+    pub(super) unsafe fn derive(
+        parent: *mut Self, rows: c_int, cols: c_int, row: c_int, col: c_int,
+    ) -> *mut Self {
+        let Some(window) = (unsafe { parent.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        let Some((grid, offset)) = window.grid.subgrid(rows, cols, row, col) else {
+            return ptr::null_mut();
+        };
+        let origin = (row as usize, col as usize);
+        let placement = match window.placement {
+            Placement::Window(top, left) => Placement::Window(top + origin.0, left + origin.1),
+            Placement::Pad(_) => Placement::Pad(None),
+        };
+        let child = Self::with_cells(grid, placement, unsafe { window.cells.add(offset) }, parent, origin);
+        if !child.is_null() {
+            window.children += 1;
+        }
+        child
+    }
+
+    fn touch(&mut self) {
+        self.dirty = 0..self.grid.rows;
+    }
+
+    fn sync_up(&self) {
+        let mut ancestor = self.parent;
+        while let Some(window) = unsafe { ancestor.as_mut() } {
+            window.touch();
+            ancestor = window.parent;
+        }
+    }
+
+    pub(super) fn sync_change(&self) {
+        if self.sync_on_change {
+            self.sync_up();
+        }
+    }
+
+    pub(super) fn sync_down(&mut self) {
+        let mut ancestor = self.parent;
+        while let Some(window) = unsafe { ancestor.as_ref() } {
+            if !window.dirty.is_empty() {
+                self.touch();
+                return;
+            }
+            ancestor = window.parent;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn derwin(
+    parent: *mut Window, rows: c_int, cols: c_int, row: c_int, col: c_int,
+) -> *mut Window {
+    unsafe { Window::derive(parent, rows, cols, row, col) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn subwin(
+    parent: *mut Window, rows: c_int, cols: c_int, row: c_int, col: c_int,
+) -> *mut Window {
+    let Some(Placement::Window(top, left)) = (unsafe { parent.as_ref() }).map(|window| window.placement) else {
+        return ptr::null_mut();
+    };
+    if row < top as c_int || col < left as c_int {
+        return ptr::null_mut();
+    }
+    unsafe { derwin(parent, rows, cols, row - top as c_int, col - left as c_int) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn touchwin(window: *mut Window) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.touch();
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn syncok(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.sync_on_change = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wsyncup(window: *mut Window) {
+    if let Some(window) = unsafe { window.as_ref() } {
+        window.sync_up();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wsyncdown(window: *mut Window) {
+    if let Some(window) = unsafe { window.as_mut() } {
+        window.sync_down();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wcursyncup(window: *mut Window) {
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        return;
+    };
+    let (mut row, mut col) = (window.grid.row, window.grid.col);
+    let (mut ancestor, mut origin) = (window.parent, window.parent_origin);
+    while let Some(window) = unsafe { ancestor.as_mut() } {
+        row += origin.0;
+        col += origin.1;
+        window.grid.move_to(row, col);
+        (ancestor, origin) = (window.parent, window.parent_origin);
+    }
+}

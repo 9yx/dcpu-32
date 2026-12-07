@@ -16,24 +16,18 @@ pub unsafe extern "C" fn newpad(rows: c_int, cols: c_int) -> *mut Window {
 pub unsafe extern "C" fn subpad(
     parent: *mut Window, rows: c_int, cols: c_int, row: c_int, col: c_int,
 ) -> *mut Window {
-    let Some(pad) = (unsafe { parent.as_mut() }) else {
+    let Some(pad) = (unsafe { parent.as_ref() }) else {
         return ptr::null_mut();
     };
     if !matches!(pad.placement, Placement::Pad(_)) {
         return ptr::null_mut();
     }
-    let Some((grid, offset)) = pad.grid.subgrid(rows, cols, row, col) else {
-        return ptr::null_mut();
-    };
-    let child = Window::with_cells(grid, Placement::Pad(None), unsafe { pad.cells.add(offset) }, parent);
-    if !child.is_null() {
-        pad.children += 1;
-    }
-    child
+    unsafe { Window::derive(parent, rows, cols, row, col) }
 }
 
 impl Screen {
     fn stage_pad(&mut self, pad: &mut Window, view: Viewport) {
+        pad.sync_down();
         let pending = unsafe { cells_mut(self.pending, self.grid) };
         let cells = unsafe { slice::from_raw_parts(pad.cells, pad.grid.storage_len()) };
         for offset in 0..view.rows {

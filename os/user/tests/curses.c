@@ -365,6 +365,49 @@ static void check_subpads(void) {
     check(delwin(child) == OK && delwin(pad) == OK);
 }
 
+static void check_subwindows(void) {
+    WINDOW *parent = newwin(4, 8, 14, 40);
+    check(parent != NULL);
+    check(subwin(parent, 1, 1, 13, 40) == NULL);
+    check(subwin(parent, 2, 1, 17, 40) == NULL);
+    check(derwin(parent, 1, 1, 1, INT_MAX) == NULL);
+    WINDOW *child = subwin(parent, 2, 4, 15, 42);
+    check(child != NULL && delwin(parent) == ERR);
+    WINDOW *leaf = derwin(child, 0, 0, 1, 1);
+    check(leaf != NULL && delwin(child) == ERR);
+    check(wmove(leaf, 0, 3) == ERR);
+    check(touchwin(parent) == OK && wrefresh(parent) == OK);
+    check(wrefresh(child) == OK && wrefresh(leaf) == OK);
+
+    check(wmove(leaf, 0, 0) == OK && waddch(leaf, 'N') == OK);
+    check(wmove(leaf, 0, 0) == OK);
+    wcursyncup(leaf);
+    check_current_cell(child, L'N', WA_NORMAL);
+    check_current_cell(parent, L'N', WA_NORMAL);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 16, 43, L' ', WA_NORMAL);
+    wsyncup(leaf);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 16, 43, L'N', WA_NORMAL);
+
+    check(syncok(leaf, true) == OK && waddch(leaf, 'S') == OK);
+    check(wrefresh(parent) == OK);
+    check_cell(curscr, 16, 43, L'S', WA_NORMAL);
+    check(wrefresh(child) == OK && wrefresh(leaf) == OK);
+    check(wmove(parent, 2, 3) == OK && waddch(parent, 'D') == OK);
+    check(wnoutrefresh(leaf) == OK && doupdate() == OK);
+    check_cell(curscr, 16, 43, L'D', WA_NORMAL);
+    wsyncdown(leaf);
+    check(wrefresh(parent) == OK);
+    WINDOW *cover = newwin(1, 1, 16, 43);
+    check(cover != NULL && wrefresh(cover) == OK);
+    check_cell(curscr, 16, 43, L' ', WA_NORMAL);
+    check(wrefresh(leaf) == OK);
+    check_cell(curscr, 16, 43, L'D', WA_NORMAL);
+    check(delwin(cover) == OK);
+    check(delwin(leaf) == OK && delwin(child) == OK && delwin(parent) == OK);
+}
+
 void _start(void) {
     check(curscr == NULL);
     check(curs_set(1) == ERR);
@@ -409,6 +452,7 @@ void _start(void) {
     check_cursor_options();
     check_pads();
     check_subpads();
+    check_subwindows();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

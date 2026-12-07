@@ -10,14 +10,16 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap},
-    screen::{Grid, Viewport, BLANK},
+    screen::{mark_dirty, Grid, Viewport, BLANK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
 mod pad;
 mod wide;
+mod window;
 pub use pad::*;
 pub use wide::*;
+pub use window::*;
 
 const ERR: c_int = -1;
 const OK: c_int = 0;
@@ -31,6 +33,7 @@ pub struct Window {
     placement: Placement,
     cells: *mut u32,
     parent: *mut Self,
+    parent_origin: (usize, usize),
     children: usize,
     attributes: u32,
     timeout: c_int,
@@ -38,6 +41,7 @@ pub struct Window {
     no_escape_timeout: bool,
     clear_on_refresh: bool,
     leave_cursor: bool,
+    sync_on_change: bool,
     dirty: core::ops::Range<usize>,
 }
 
@@ -53,22 +57,26 @@ impl Window {
         if cells.is_null() {
             return ptr::null_mut();
         }
-        let window = Self::with_cells(grid, placement, cells, ptr::null_mut());
+        let window = Self::with_cells(grid, placement, cells, ptr::null_mut(), (0, 0));
         if window.is_null() {
             unsafe { free(cells.cast()) };
         }
         window
     }
 
-    fn with_cells(grid: Grid, placement: Placement, cells: *mut u32, parent: *mut Self) -> *mut Self {
+    fn with_cells(
+        grid: Grid, placement: Placement, cells: *mut u32, parent: *mut Self,
+        parent_origin: (usize, usize),
+    ) -> *mut Self {
         let window = malloc(size_of::<Self>()).cast::<Self>();
         if window.is_null() {
             return window;
         }
         unsafe {
             window.write(Self {
-                grid, placement, cells, parent, children: 0, attributes: 0, timeout: -1, keypad: false,
-                no_escape_timeout: false, clear_on_refresh: false, leave_cursor: false, dirty: 0..grid.rows,
+                grid, placement, cells, parent, parent_origin, children: 0, attributes: 0,
+                timeout: -1, keypad: false, no_escape_timeout: false, clear_on_refresh: false,
+                leave_cursor: false, sync_on_change: false, dirty: 0..grid.rows,
             });
         }
         window
@@ -87,7 +95,13 @@ impl Window {
 
     fn put(&mut self, cell: u32) -> c_int {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
-        status(self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut self.dirty))
+        let mut changed = 0..0;
+        let ok = self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut changed);
+        if !changed.is_empty() {
+            mark_dirty(&mut self.dirty, changed);
+            self.sync_change();
+        }
+        status(ok)
     }
 
     fn set_background(&mut self, cell: u32, apply: bool) {
@@ -102,6 +116,7 @@ impl Window {
         if apply {
             let cells = unsafe { cells_mut(self.cells, self.grid) };
             self.grid.apply_background(cells, old, &mut self.dirty);
+            self.sync_change();
         }
     }
 }
@@ -540,6 +555,7 @@ fn clear_from_cursor(window: Option<&mut Window>, to_bottom: bool) -> c_int {
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
     window.grid.clear_from_cursor(cells, to_bottom, &mut window.dirty);
+    window.sync_change();
     OK
 }
 
@@ -605,7 +621,11 @@ pub unsafe extern "C" fn wscrl(window: *mut Window, lines: c_int) -> c_int {
         return ERR;
     };
     let cells = unsafe { cells_mut(window.cells, window.grid) };
-    status(window.grid.scroll(cells, lines, &mut window.dirty))
+    let ok = window.grid.scroll(cells, lines, &mut window.dirty);
+    if ok && lines != 0 {
+        window.sync_change();
+    }
+    status(ok)
 }
 
 #[no_mangle]
@@ -639,6 +659,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
     let Placement::Window(row, col) = window.placement else {
         return ERR;
     };
+    window.sync_down();
     let pending = unsafe { cells_mut(screen.pending, screen.grid) };
     let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.storage_len()) };
     for offset in core::mem::take(&mut window.dirty) {
