@@ -63,7 +63,9 @@ impl<'a> Output<'a> {
                     sort(self.text, paths, codeset, order)?;
                 } else {
                     sort_paths(self.text, paths, |left, right| {
-                        locale.collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right))
+                        locale.collation.map_or_else(|| left.cmp(right), |record| {
+                            record.compare_bytes(left, right).then_with(|| left.cmp(right))
+                        })
                     });
                 }
             }
@@ -72,7 +74,7 @@ impl<'a> Output<'a> {
     }
 }
 
-// Each group fits the shell's fixed argument table. Equal paths keep their input order.
+// Each group fits the shell's fixed argument table.
 fn sort_paths(
     text: &[u8], paths: &mut [Word], mut compare: impl FnMut(&[u8], &[u8]) -> Ordering,
 ) {

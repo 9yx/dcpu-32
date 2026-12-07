@@ -115,8 +115,10 @@ fn pathname_order<'a>(paths: impl Iterator<Item = &'a [u8]>, codeset: LocaleCode
     }
     let collator = collation::unicode_collator(order);
     indices[..count].sort_unstable_by(|&left, &right| {
-        collator.compare(codeset.collation_utf8(names[usize::from(left)], &mut String::new()),
-                        codeset.collation_utf8(names[usize::from(right)], &mut String::new())).then(left.cmp(&right))
+        let left = names[usize::from(left)];
+        let right = names[usize::from(right)];
+        collator.compare(codeset.collation_utf8(left, &mut String::new()),
+                        codeset.collation_utf8(right, &mut String::new())).then_with(|| left.cmp(right))
     });
     if write_all(1, &indices[..count]).is_ok() { 0 } else { 2 }
 }

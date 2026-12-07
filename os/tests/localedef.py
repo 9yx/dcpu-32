@@ -12,6 +12,19 @@ bins = Path(binaries)
 
 script = b"""set -e
 localedef -i /join-collation /tmp/join-test
+(
+    cd /glob-ties/installed
+    LOCPATH=/tmp
+    LC_COLLATE=join-test
+    set -- *
+    echo "installed pathname order: $*"
+)
+(
+    cd /glob-ties/unicode
+    LC_ALL=ru_RU.UTF-8
+    set -- *
+    echo "Unicode pathname order: $*"
+)
 LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-left >/tmp/join-left
 LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-right >/tmp/join-right
 LOCPATH=/tmp LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
@@ -306,6 +319,8 @@ echo localedef-ok
 """
 expected = b"""$ sh /checks
 LC_COLLATE
+installed pathname order: b A a
+Unicode pathname order: \xd0\xb5\xcc\x88\xd0\xb6 \xd1\x91\xd0\xb6 \xd0\xb6\xd1\x83\xd0\xba
 b L0 R0
 a L1 R1
 a L1 R2
@@ -712,7 +727,8 @@ with TemporaryDirectory() as temporary:
 
         for folder in ("bin", "i18n", "i18n/locales", "i18n/charmaps", "usr", "usr/lib", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
                        "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
-                       "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes", "encoded-russian"):
+                       "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes", "encoded-russian",
+                       "glob-ties", "glob-ties/installed", "glob-ties/unicode"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -725,6 +741,8 @@ with TemporaryDirectory() as temporary:
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("join-collation", b"LC_COLLATE\norder_start forward\n<b>\n<a>\n<A> <a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n")
+        for name in ("installed/a", "installed/A", "installed/b", "unicode/ёж", "unicode/жук", "unicode/е\u0308ж"):
+            add(f"glob-ties/{name}", b"")
         add("join-left", b"a L1\nb L0\nA L2\n")
         add("join-right", b"a R2\nb R0\nA R1\n")
         add("comm-order", b"b\na\nA\n")
@@ -1096,8 +1114,9 @@ echo ifs-characters-ok
         add("fixtures/bad-case/LC_CTYPE", b"DCPU32-LOCALE\x02KUTF-8\0\0\0\x08\0" + pack("<II", 0x0411, 0x0431) + b"\0\0")
 
     for image in (direct, ninep):
+        ram = "32" if image == ninep else "16"
         result = subprocess.run(
-            [emulator, "run", image, "3000000000", "--ram-mib", "16",
+            [emulator, "run", image, "3000000000", "--ram-mib", ram,
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=120,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
