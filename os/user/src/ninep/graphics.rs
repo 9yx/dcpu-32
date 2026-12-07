@@ -1661,6 +1661,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Self::decode_pm_placement(&extended)
     }
 
+    #[inline(never)]
+    fn invalidate_pm_rect_with_scope(
+        &mut self, queue: u32, window: u32, bounds: Option<[i32; 4]>, children: bool,
+    ) -> Result<(), u32> {
+        let region = bounds.map(|[left, bottom, right, top]| {
+            dcpu32_gdi::Region::rectangle(dcpu32_gdi::Rect::new(left, bottom, right, top))
+        });
+        self.invalidate_pm_region(queue, window, region.as_ref(), children)
+    }
+
     fn invalidate_pm_region(
         &mut self, queue: u32, window: u32, region: Option<&dcpu32_gdi::Region>, children: bool,
     ) -> Result<(), u32> {
@@ -1983,7 +1993,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             let hwnd = u32::from_le_bytes(hwnd);
             let mode = u32::from_le_bytes(mode);
             let operation = u32::from_le_bytes(op);
-            if !matches!(operation, pm_queue::INVALIDATE_WINDOW | pm_queue::VALIDATE_WINDOW) || mode > 3 {
+            if !matches!(operation, pm_queue::INVALIDATE_WINDOW | pm_queue::VALIDATE_WINDOW)
+                || mode > (3 | pm_queue::INVALIDATE_RECT_PAINT_SCOPE)
+                || (operation == pm_queue::VALIDATE_WINDOW && mode > 3)
+            {
                 return Err(EINVAL);
             }
             self.pm_queues.owner_for_window_request(queue)?;
@@ -1992,10 +2005,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             }
             let bounds = (mode & 1 != 0).then(|| [left, bottom, right, top].map(i32::from_le_bytes));
             match operation {
-                pm_queue::INVALIDATE_WINDOW if hwnd == 1 => {
-                    self.windows.invalidate_pm_desktop_rect(bounds, mode & 2 != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32])?;
+                pm_queue::INVALIDATE_WINDOW => {
+                    let children = mode & 2 != 0;
+                    let want_scope = mode & pm_queue::INVALIDATE_RECT_PAINT_SCOPE != 0;
+                    if want_scope && self.windows.pm_has_synchronous_damage_target(hwnd, children) {
+                        self.invalidate_pm_rect_with_scope(queue, hwnd, bounds, children)?;
+                    } else {
+                        if hwnd == 1 {
+                            self.windows.invalidate_pm_desktop_rect(bounds, children, [HGC_WIDTH as i32, HGC_HEIGHT as i32])?;
+                        } else {
+                            self.windows.invalidate_pm(hwnd, bounds, children)?;
+                        }
+                        if want_scope {
+                            self.pm_queues.save_paint_scope(queue, None, core::iter::empty());
+                            self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::SyncPaintScope);
+                        }
+                    }
                 }
-                pm_queue::INVALIDATE_WINDOW => self.windows.invalidate_pm(hwnd, bounds, mode & 2 != 0)?,
                 pm_queue::VALIDATE_WINDOW if bounds.is_some() => self.windows.validate_pm_rect(hwnd, bounds, mode & 2 != 0)?,
                 _ => return Err(EINVAL),
             }
@@ -4599,7 +4625,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                         if offset != 0 { return Err(EINVAL); }
                         match (message, root) {
                             (8 | 9 | 0x51 | pm_queue::APPLY_WINDOW_POSITION | pm_queue::PREPARE_WINDOW_POSITION
-                                | pm_queue::COLLECT_WINDOW_POSITIONS, 0) if source != 0 => (),
+                                | pm_queue::COLLECT_WINDOW_POSITIONS | pm_queue::PAINT_PLACED_WINDOW, 0) if source != 0 => (),
                             (8 | 9 | 0x51 | 0x52, root) if self.windows.pm_queue(root) == Some(source)
                                 && self.windows.pm_owned_by(window, root) => (),
                             _ => return Err(EPERM),
@@ -9485,6 +9511,31 @@ mod tests {
         assert_eq!(export.read(owner, 0, &mut reply), Ok(pm_queue::WINDOW_SCOPE_BYTES));
         assert_eq!(&reply[..4], &1u32.to_le_bytes());
         assert_eq!(&reply[4..8], &window.to_le_bytes());
+    }
+
+    #[test]
+    fn pm_rect_invalidation_reports_the_synchronous_paint_scope() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(owner, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(owner, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let window = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        export.windows.position_pm(window, [0, 0, 20, 20], true, false, 0).unwrap();
+        export.windows.set_pm_data(40, window, -2, 4, 0x8200_0000).unwrap();
+        let mut request = pm_queue::invalidate(window, Some([4, 6, 8, 10]), false);
+        request[0] |= pm_queue::INVALIDATE_RECT_PAINT_SCOPE as u8;
+        assert_eq!(export.write(owner, 0, &request), Ok(request.len()));
+        let mut reply = [0; pm_queue::WINDOW_SCOPE_BYTES];
+        assert_eq!(export.read(owner, 0, &mut reply), Ok(reply.len()));
+        let [count, first] = reply[..8].as_chunks::<4>().0 else { unreachable!() };
+        assert_eq!((u32::from_le_bytes(*count), u32::from_le_bytes(*first)), (1, window));
+        assert_eq!(export.windows.pm_damage(window), Ok(Some([4, 6, 8, 10])));
     }
 
     #[test]

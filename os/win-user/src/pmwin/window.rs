@@ -1,3 +1,6 @@
+extern crate alloc;
+
+use alloc::vec::Vec;
 use super::Thread;
 use core::ffi::c_void;
 
@@ -175,11 +178,12 @@ pub(super) enum Resolver {
 // Matches the shared session registry's limit per graphical session.
 pub const WINDOW_CAPACITY: usize = 128;
 
-pub(super) struct Windows([Option<Window>; WINDOW_CAPACITY]);
+// Allocate slots as windows are created so each PM thread can use a small stack.
+pub(super) struct Windows(Vec<Option<Window>>);
 
 impl Windows {
     pub const fn new() -> Self {
-        Self([None; WINDOW_CAPACITY])
+        Self(Vec::new())
     }
 
     fn find(&self, handle: u32) -> Option<&Window> {
@@ -216,15 +220,23 @@ impl Thread<'_> {
     }
 
     fn add_window(&mut self, handle: u32, state: WindowState) -> bool {
-        let slot = self.windows.0.iter().position(Option::is_none).or_else(|| {
-            let Some(Resolver::State(resolve)) = self.window_resolver else { return None; };
-            self.windows.0.iter().position(|entry| {
-                entry.is_some_and(|entry| entry.destroying == 0 && resolve(self.queue, entry.handle, None).is_none())
-            })
-        });
-        let Some(slot) = slot else { return false; };
+        let slots = &mut self.windows.0;
         let WindowState { parent, proc, position, class_style } = state;
-        self.windows.0[slot] = Some(Window { handle, parent, proc, position, class_style, destroying: 0 });
+        let window = Some(Window { handle, parent, proc, position, class_style, destroying: 0 });
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+            *slot = window;
+            return true;
+        }
+        if slots.len() < WINDOW_CAPACITY {
+            if slots.try_reserve(1).is_err() { return false; }
+            slots.push(window);
+            return true;
+        }
+        let Some(Resolver::State(resolve)) = self.window_resolver else { return false; };
+        let Some(slot) = slots.iter_mut().find(|slot| {
+            slot.is_some_and(|entry| entry.destroying == 0 && resolve(self.queue, entry.handle, None).is_none())
+        }) else { return false; };
+        *slot = window;
         true
     }
 

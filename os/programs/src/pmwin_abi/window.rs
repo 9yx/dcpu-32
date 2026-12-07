@@ -1556,7 +1556,10 @@ fn create_named_window(
     }
     if position.flags & SWP_SHOW != 0 {
         let previous = WindowPos { flags: SWP_HIDE, ..position };
+        let outer = thread.begin_placement_paints();
+        thread.defer_placement_paint(hwnd);
         notify_position(thread, position, previous, SWP_SHOW, class.style, PositionScope::Local);
+        flush_placement_paints(thread, outer);
     }
     if thread.window_proc(hwnd).is_some() { hwnd } else { 0 }
 }
@@ -1814,8 +1817,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         _ => write_final_positions(thread, queue, core::slice::from_ref(&change)) && change.sync_committed(thread),
     };
     if !committed { return 0; }
-    notify_position(thread, change.position, previous, change.changed, change.style, PositionScope::Local);
-    finish_position_activation(thread, &change)
+    notify_committed_positions(thread, core::slice::from_ref(&change))
 }
 
 pub(super) fn deactivate_shutdown_window(thread: &mut Thread<'_>, window: u32) {
@@ -1912,12 +1914,44 @@ fn apply_prepared_positions(thread: &mut Thread<'_>, queue: (u32, i32), changes:
     for change in changes.iter_mut() {
         if !change.sync_committed(thread) { return 0; }
     }
+    notify_committed_positions(thread, changes)
+}
+
+fn notify_committed_positions(thread: &mut Thread<'_>, changes: &[PreparedPosition]) -> u32 {
+    let outer = thread.begin_placement_paints();
     for change in changes.iter().filter(|change| change.changed != 0) {
+        if change.redraw {
+            let hwnd = change.position.window;
+            thread.defer_placement_paint(query_window(thread, hwnd, QW_PARENT, 0));
+            thread.defer_placement_paint(hwnd);
+        }
         notify_position(thread, change.position, change.previous, change.changed, change.style, change.scope);
     }
     let mut result = 1;
     for change in changes { result &= finish_position_activation(thread, change); }
+    flush_placement_paints(thread, outer);
     result
+}
+
+#[inline(never)]
+fn flush_placement_paints(thread: &mut Thread<'_>, outer: bool) {
+    if !outer { return; }
+    for hwnd in thread.take_placement_paints() {
+        if thread.window_proc(hwnd).is_some() {
+            paint_if_synchronous(thread, hwnd);
+        } else if registered_process_window(None, hwnd, None).is_some() {
+            let mut records = [WindowPos::default(); 2];
+            let _ = frame::owner::transport::call(thread, 0, hwnd, wire::PAINT_PLACED_WINDOW, &mut records);
+        }
+    }
+}
+
+pub(in crate::pmwin_abi) fn paint_if_synchronous(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+    let Some((_, fd)) = queue_descriptor(thread) else { return false; };
+    let request = wire::window_request(0, 0, wire::SYNC_PAINT_READY, hwnd);
+    if queue_reply(fd, &request) != Some(1) { return false; }
+    super::send_window(thread, hwnd, wire::WM_PAINT, 0, 0);
+    true
 }
 
 fn finish_position_activation(thread: &mut Thread<'_>, change: &PreparedPosition) -> u32 {
@@ -2317,6 +2351,18 @@ pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds:
     u32::from(write_record(fd, &wire::invalidate(session_window(hwnd), rect, children != 0)).is_ok())
 }
 
+pub(super) extern "C" fn invalidate_rect_with_paint(
+    thread: &mut Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32,
+) -> u32 {
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let bounds = bounds.map(|rect| [rect.left, rect.bottom, rect.right, rect.top]);
+    let mut request = wire::invalidate(session_window(hwnd), bounds, children != 0);
+    let mode = u32::from_le_bytes(request[..4].try_into().unwrap()) | wire::INVALIDATE_RECT_PAINT_SCOPE;
+    request[..4].copy_from_slice(&mode.to_le_bytes());
+    if write_record(queue.1, &request).is_err() { return 0; }
+    u32::from(paint_pending_scope(thread, queue))
+}
+
 pub(super) extern "C" fn invalidate_region(
     thread: &mut Thread<'_>, hwnd: u32, source: Option<&dcpu32_gpi::region::RegionHandle>, children: u32,
 ) -> u32 {
@@ -2339,10 +2385,7 @@ fn paint_pending_scope(thread: &mut Thread<'_>, queue: (u32, i32)) -> bool {
     let Some((windows, count)) = read_window_scope(queue.1) else { return false; };
     for &window in &windows[..count] {
         if queue_descriptor(thread) != Some(queue) { break; }
-        let request = wire::window_request(0, 0, wire::SYNC_PAINT_READY, window);
-        if queue_reply(queue.1, &request) == Some(1) {
-            super::send_window(thread, window, wire::WM_PAINT, 0, 0);
-        }
+        if !thread.defer_placement_paint(window) { paint_if_synchronous(thread, window); }
     }
     true
 }

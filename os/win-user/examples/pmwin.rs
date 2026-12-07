@@ -545,7 +545,7 @@ pub extern "C" fn WINENDPAINT(thread: &Thread<'_>, paint: &mut Paint<'_, '_>) ->
 
 #[link_section = ".text.os2.47"]
 #[no_mangle]
-pub extern "C" fn WININVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option<&RectL>, children: u32) -> u32 {
+pub extern "C" fn WININVALIDATERECT(thread: &mut Thread<'_>, hwnd: u32, rect: Option<&RectL>, children: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.invalidate_rect)(thread, hwnd, rect, children) }
 }
 

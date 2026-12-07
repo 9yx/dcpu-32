@@ -262,6 +262,7 @@ pub struct Thread<'a> {
     clipboard_render: Option<(u32, u16)>,
     windows: window::Windows,
     frame_position_save: Option<frame_position::FramePositionSave>,
+    placement_paints: Option<frame_position::PlacementPaints>,
     window_resolver: Option<window::Resolver>,
 }
 
@@ -279,7 +280,7 @@ impl<'a> Thread<'a> {
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
-            windows: window::Windows::new(), frame_position_save: None, window_resolver: None,
+            windows: window::Windows::new(), frame_position_save: None, placement_paints: None, window_resolver: None,
         }
     }
 
@@ -555,7 +556,7 @@ pub struct QueueApi {
     pub show_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub is_window_visible: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub query_window_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
-    pub invalidate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
+    pub invalidate_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     pub invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32,
     pub scroll_window: unsafe extern "C" fn(&mut Thread<'_>, &ScrollWindow) -> i16,
     pub validate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,

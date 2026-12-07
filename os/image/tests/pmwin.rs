@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use dcpu32_adapters::board::{Board, FileDisk};
 use dcpu32_application::runtime::Machine;
 
@@ -11,6 +13,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
     board.attach_disk(Box::new(FileDisk::open(archive, true).unwrap())).unwrap();
     let mut machine = Machine::new(board, true);
     let mut output = Vec::new();
+    let mut lines = HashSet::new();
+    let mut line_start = 0;
     let mut idle = 0;
     let mut painted = false;
     let mut child_painted = false;
@@ -25,51 +29,59 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut flash_initial = None;
     let mut flashed = false;
     let mut track_phase = 0;
+    let mut resize_warp_at = None;
+    let mut previous_right = None;
+    let mut track_pixels = None;
     let mut hit_test = false;
     let mut sizing_pointer = false;
     let mut sizing_client = false;
     let mut desktop_motion = false;
     // Include the software pointer overlay during the control and painting round trips.
-    for _ in 0..2_000_000 {
+    for chunk in 0..5_000_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
+        while let Some(end) = output[line_start..].iter().position(|&byte| byte == b'\n') {
+            let end = line_start + end + 1;
+            lines.insert(output[line_start..end].to_vec());
+            line_start = end;
+        }
         let sizing = b"native PMWIN sizing border\n";
-        if !sizing_pointer && output.windows(sizing.len()).any(|line| line == sizing) {
+        if !sizing_pointer && lines.contains(&sizing[..]) {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(434, height - 1 - 190, 0, 0));
             sizing_pointer = true;
         }
         let client = b"native PMWIN sizing client\n";
-        if !sizing_client && output.windows(client.len()).any(|line| line == client) {
+        if !sizing_client && lines.contains(&client[..]) {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(370, height - 1 - 185, 0, 0));
             sizing_client = true;
         }
         let desktop = b"native PMWIN desktop motion\n";
-        if !desktop_motion && output.windows(desktop.len()).any(|line| line == desktop) {
+        if !desktop_motion && lines.contains(&desktop[..]) {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(700, height - 1 - 330, 0, 0));
             desktop_motion = true;
         }
         let static_pointer = b"native PMWIN static pointer\n";
-        if !hit_test && output.windows(static_pointer.len()).any(|line| line == static_pointer) {
+        if !hit_test && lines.contains(&static_pointer[..]) {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(102, height - 1 - 85, 1, 1));
             hit_test = true;
         }
         let press = b"native PMWIN press key\n";
-        if !pressed && output.windows(press.len()).any(|line| line == press) {
+        if !pressed && lines.contains(&press[..]) {
             assert!(machine.bus.receive_key(b'A', 0x1e, 0));
             pressed = true;
         }
         let release = b"native PMWIN release key\n";
-        if !released && output.windows(release.len()).any(|line| line == release) {
+        if !released && lines.contains(&release[..]) {
             assert!(pressed);
             assert!(machine.bus.receive_key(b'A', 0x9e, 0));
             released = true;
         }
         let disabled = b"native PMWIN disabled hardware input\n";
-        if !disabled_input && output.windows(disabled.len()).any(|line| line == disabled) {
+        if !disabled_input && lines.contains(&disabled[..]) {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_key(b'B', 0x30, 0));
             assert!(machine.bus.receive_key(b'B', 0xb0, 0));
@@ -78,13 +90,13 @@ fn loads_presentation_manager_queue_api_over_9p() {
             disabled_input = true;
         }
         let menu = b"native PMWIN menu down key\n";
-        if !menu_key && output.windows(menu.len()).any(|line| line == menu) {
+        if !menu_key && lines.contains(&menu[..]) {
             assert!(machine.bus.receive_key(0x28, 0x50, 0));
             assert!(machine.bus.receive_key(0x28, 0xd0, 0));
             menu_key = true;
         }
         let help = b"native PMWIN menu help key\n";
-        if !menu_help && output.windows(help.len()).any(|line| line == help) {
+        if !menu_help && lines.contains(&help[..]) {
             assert!(machine.bus.receive_key(0x70, 0x3b, 0));
             assert!(machine.bus.receive_key(0x70, 0xbb, 0));
             menu_help = true;
@@ -94,14 +106,14 @@ fn loads_presentation_manager_queue_api_over_9p() {
             (&b"native PMWIN accelerator y\n"[..], b'Y', 0x15, 2),
             (&b"native PMWIN accelerator z\n"[..], b'Z', 0x2c, 0),
         ].get(accelerator_keys).copied() {
-            if output.windows(marker.len()).any(|line| line == marker) {
+            if lines.contains(&marker[..]) {
                 assert!(machine.bus.receive_key(key, scan, modifiers));
                 assert!(machine.bus.receive_key(key, scan | 0x80, modifiers));
                 accelerator_keys += 1;
             }
         }
         let surface = b"native PMWIN surface visible\n";
-        if !painted && output.windows(surface.len()).any(|line| line == surface) {
+        if !painted && lines.contains(&surface[..]) {
             let hgc = machine.bus.hgc().unwrap();
             assert!(hgc.video_enabled());
             let frame = hgc.frame();
@@ -112,7 +124,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             painted = true;
         }
         let child = b"native PMWIN child surface visible\n";
-        if !child_painted && output.windows(child.len()).any(|line| line == child) {
+        if !child_painted && lines.contains(&child[..]) {
             assert!(painted);
             let frame = machine.bus.hgc().unwrap().frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;
@@ -127,7 +139,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             &b"native PMWIN cursor painting\n"[..],
             &b"native PMWIN cursor restored\n"[..],
         ].get(cursor_samples.len()) {
-            if output.windows(marker.len()).any(|line| line == *marker) {
+            if lines.contains(&marker[..]) {
                 let frame = machine.bus.hgc().unwrap().frame();
                 let index = (frame.height - 1 - 8) * frame.width + 8;
                 let samples = (frame.pixels[index], frame.pixels[index + 3]);
@@ -143,8 +155,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
         }
         let flashing = b"native PMWIN cursor flashing\n";
         let flash_done = b"native PMWIN cursor flash complete\n";
-        if !flashed && output.windows(flashing.len()).any(|line| line == flashing)
-            && !output.windows(flash_done.len()).any(|line| line == flash_done)
+        if !flashed && lines.contains(&flashing[..])
+            && !lines.contains(&flash_done[..])
         {
             let frame = machine.bus.hgc().unwrap().frame();
             let index = (frame.height - 1 - 8) * frame.width + 8;
@@ -160,7 +172,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             &b"native PMWIN engine pointer cleared\n"[..],
             &b"native PMWIN pointer restored\n"[..],
         ].get(pointer_samples.len()) {
-            if output.windows(marker.len()).any(|line| line == *marker) {
+            if lines.contains(&marker[..]) {
                 assert!(machine.bus.pointer_managed());
                 let frame = machine.bus.hgc().unwrap().frame();
                 let samples = [576, 626].map(|x| {
@@ -171,12 +183,18 @@ fn loads_presentation_manager_queue_api_over_9p() {
                 pointer_samples.push(samples);
             }
         }
+        let warp = machine.bus.take_pointer_warp();
+        if track_phase == 2 && warp.is_some_and(|(x, _)| x == 564) {
+            resize_warp_at = Some(chunk);
+        }
         let track_ready = if track_phase < 2 { &b"native PMWIN track ready\n"[..] }
             else { &b"native PMWIN track mouse\n"[..] };
-        if track_phase < 4 && output.windows(track_ready.len()).any(|line| line == track_ready) {
+        if track_phase < 4 && lines.contains(&track_ready[..]) {
             let frame = machine.bus.hgc().unwrap().frame();
             let at = |x, y| frame.pixels[(frame.height - 1 - y) * frame.width + x];
             let y = (frame.height - 1 - 132) as u16;
+            track_pixels = Some([at(540usize, 120usize), at(542, 122), at(545, 120),
+                at(563, 123), at(570, 123), at(575, 123)]);
             // Confirm the visible response to each input before submitting the next.
             match track_phase {
                 0 if at(540usize, 120usize) != at(542, 122) => {
@@ -185,10 +203,14 @@ fn loads_presentation_manager_queue_api_over_9p() {
                     track_phase = 1;
                 }
                 1 if at(540, 120) == at(575, 120) && at(545, 120) != at(575, 120) => {
+                    previous_right = Some(at(563, 123));
                     assert!(machine.bus.receive_key(0x0d, 0x1c, 0));
                     track_phase = 2;
                 }
-                2 if at(540, 120) != at(542, 122) => {
+                // Let the guest record its initial pointer position after the warp.
+                2 if resize_warp_at.is_some_and(|when| chunk >= when + 256)
+                    && previous_right.is_some_and(|pixel| at(563, 123) != pixel) =>
+                {
                     assert!(machine.bus.receive_pointer(571, y, 0, 0));
                     track_phase = 3;
                 }
@@ -200,10 +222,10 @@ fn loads_presentation_manager_queue_api_over_9p() {
                 _ => {}
             }
         }
-        if output.windows(success.len()).any(|line| line == success) {
+        if lines.contains(&success[..]) {
             assert!(released && child_painted && hit_test && sizing_pointer && sizing_client && desktop_motion);
             let child = b"native PMWIN sync child exited\n";
-            assert!(output.windows(child.len()).any(|line| line == child));
+            assert!(lines.contains(&child[..]));
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);
@@ -225,7 +247,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert!(flashed);
             assert_eq!(track_phase, 4);
             let complete = b"native PMWIN track complete\n";
-            assert!(output.windows(complete.len()).any(|line| line == complete));
+            assert!(lines.contains(&complete[..]));
             let frame = machine.bus.hgc().unwrap().frame();
             let at = |x, y| frame.pixels[(frame.height - 1 - y) * frame.width + x];
             assert_eq!(at(540usize, 120usize), at(542, 122));
@@ -243,5 +265,5 @@ fn loads_presentation_manager_queue_api_over_9p() {
             idle = 0;
         }
     }
-    panic!("guest idle polls: {idle}. Output: {}", String::from_utf8_lossy(&output));
+    panic!("guest idle polls: {idle}, track phase: {track_phase}, track pixels: {track_pixels:?}. Output: {}", String::from_utf8_lossy(&output));
 }

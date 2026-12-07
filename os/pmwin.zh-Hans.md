@@ -66,7 +66,7 @@ WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程�
 
 如果窗口属于同一进程的另一个队列，WinSetWindowPos 会在拥有该队列的线程中执行。窗口过程通过常规消息调整位置变更。WinSetWindowPos 和 WinShowWindow 将几何形状、顺序和可见性存储在图形服务注册表中。WinIsWindowVisible 考虑祖先可见性。具有无效区域的可见窗口在已发布消息和定时器之后接收 WM_PAINT。WinInvalidateRect 将区域裁剪到窗口边界，WinQueryUpdateRect 返回其边界矩形。使用子窗口标志时，WinInvalidateRect 将区域转换为每个可见后代的坐标。WinValidateRect 支持验证整个窗口区域，并在使用相同标志时验证整个子树。
 
-WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。 SWP_ACTIVATE 和 SWP_DEACTIVATE 使用现有的标准框架焦点切换。所属框架保持在属主框架之上，显式 SWP_ZORDER 优先于默认的 Z 序变更。 同一批次可以包含同一进程的多个队列。各窗口在自己的线程中调整位置，图形服务在应用批次前检查每个窗口的进程和父窗口。 调整未设置 CS_SIZEREDRAW 的窗口大小时，WM_CALCVALIDRECTS 可用对齐标志或两个矩形指定要保留的像素。图形服务复制有效像素，并将新露出的区域和移位后的无效区域标记为需要重绘。CVR_REDRAW 请求完整重绘。
+WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。 SWP_ACTIVATE 和 SWP_DEACTIVATE 使用现有的标准框架焦点切换。所属框架保持在属主框架之上，显式 SWP_ZORDER 优先于默认的 Z 序变更。 同一批次可以包含同一进程的多个队列。各窗口在自己的线程中调整位置，图形服务在应用批次前检查每个窗口的进程和父窗口。 调整未设置 CS_SIZEREDRAW 的窗口大小时，WM_CALCVALIDRECTS 可用对齐标志或两个矩形指定要保留的像素。图形服务复制有效像素，并将新露出的区域和移位后的无效区域标记为需要重绘。CVR_REDRAW 请求完整重绘。 对于设置了 WS_SYNCPAINT 的窗口，WinSetWindowPos 和 WinSetMultWindowPos 在位置通知之后发送待处理的绘制消息。WinInvalidateRect 在返回前向可绘制窗口发送同步绘制消息。
 
 WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包括窗口本身。WinMapWindowPoints 从服务器树获取偏移量，并根据 OS/2 4.99 的有符号低字规则转换坐标。WinWindowFromPoint 考虑可见性和窗口顺序，在直接子窗口或所有后代中搜索，并可锁定找到的 HWND。这些查询在创建 HMQ 之前即可工作。搜索后代窗口时，WinWindowFromPoint 向 CS_HITTEST 类窗口发送 WM_HITTEST，返回 HT_TRANSPARENT 时继续搜索其下方。搜索直接子窗口时使用几何区域。
 

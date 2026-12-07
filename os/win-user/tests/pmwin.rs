@@ -131,6 +131,27 @@ fn archive_export_names_match() {
 }
 
 #[test]
+fn window_slots_keep_their_limit_and_reuse_a_destroyed_slot() {
+    use dcpu32_win_user::pmwin::{WindowPos, HWND_OBJECT, WINDOW_CAPACITY};
+
+    extern "C" fn procedure(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize { 0 }
+
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let first = HWND_OBJECT + 1;
+    let replacement = first + WINDOW_CAPACITY as u32;
+    for hwnd in first..replacement {
+        assert!(thread.remember_window(hwnd, HWND_OBJECT, procedure, WindowPos::default(), 0));
+    }
+    assert!(!thread.remember_window(replacement, HWND_OBJECT, procedure, WindowPos::default(), 0));
+    assert!(thread.begin_window_destruction(first));
+    thread.end_window_destruction(first, true);
+    assert!(thread.remember_window(replacement, HWND_OBJECT, procedure, WindowPos::default(), 0));
+    assert!(thread.window_proc(first).is_none());
+    assert!(thread.window_proc(replacement).is_some());
+}
+
+#[test]
 fn nested_remote_send_restores_the_receiving_context() {
     use dcpu32_win_user::pmwin::{WindowPos, HWND_OBJECT};
 

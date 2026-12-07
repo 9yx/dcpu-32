@@ -2143,6 +2143,17 @@ impl SessionWindows {
         true
     }
 
+    pub(crate) fn pm_has_synchronous_damage_target(&self, hwnd: u32, children: bool) -> bool {
+        let eligible = |window| self.pm_window(window).is_some_and(|pm| pm.style & PM_SYNC_PAINT != 0)
+            && self.pm_visible(window);
+        if eligible(hwnd) { return true; }
+        children && self.pm_visible(hwnd) && self.windows.iter().flatten().any(|entry| {
+            let window = entry.id | PM_HWND;
+            entry.pm.is_some_and(|pm| pm.style & PM_SYNC_PAINT != 0)
+                && self.pm_in_subtree(hwnd, window) && eligible(window)
+        })
+    }
+
     pub(crate) fn pm_sync_paint_ready(&self, hwnd: u32, desktop: [i32; 2]) -> bool {
         self.pm_window(hwnd).is_some_and(|window| window.style & PM_SYNC_PAINT != 0)
             && self.pm_ready_for_update(hwnd, desktop)

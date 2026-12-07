@@ -49,6 +49,7 @@ pub(in crate::pmwin_abi) fn receive(thread: &mut Thread<'_>, hwnd: u32, queue: (
     let result = match message {
         wire::PREPARE_WINDOW_POSITION | wire::COLLECT_WINDOW_POSITIONS =>
             crate::pmwin_abi::window::position_call::dispatch(thread, hwnd, message, positions[0], positions[1].window),
+        wire::PAINT_PLACED_WINDOW => crate::pmwin_abi::window::paint_if_synchronous(thread, hwnd) as usize,
         wire::APPLY_WINDOW_POSITION if thread.window_proc(hwnd).is_some() => {
             positions[0].window = hwnd;
             thread.call_sent_proc(apply_position, hwnd, 0, core::ptr::from_ref(&positions[0]) as usize, 0)

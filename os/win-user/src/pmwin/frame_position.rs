@@ -4,6 +4,26 @@ extern crate alloc;
 use alloc::vec::Vec;
 use super::{Thread, WindowPos};
 
+pub(super) type PlacementPaints = Vec<u32>;
+
+impl Thread<'_> {
+    pub fn begin_placement_paints(&mut self) -> bool {
+        if self.placement_paints.is_some() { return false; }
+        self.placement_paints = Some(Vec::new());
+        true
+    }
+
+    pub fn defer_placement_paint(&mut self, hwnd: u32) -> bool {
+        let Some(pending) = self.placement_paints.as_mut() else { return false; };
+        if hwnd != 0 && !pending.contains(&hwnd) && pending.try_reserve(1).is_ok() { pending.push(hwnd); }
+        true
+    }
+
+    pub fn take_placement_paints(&mut self) -> Vec<u32> {
+        self.placement_paints.take().unwrap_or_default()
+    }
+}
+
 pub(super) struct FramePositionSave {
     handle: u32,
     saved: Option<Vec<WindowPos>>,

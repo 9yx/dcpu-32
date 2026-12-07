@@ -721,6 +721,19 @@ fn check_atoms(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<
     Ok(())
 }
 
+#[inline(never)]
+fn register_probe_class(
+    initialize: Initialize,
+    register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32,
+    class: *const u8,
+) -> bool {
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let anchor = initialize(&mut thread, 0);
+    unsafe { register(&thread, anchor, class, Some(window_proc), 0x2000_0004, 8) == 1 }
+}
+
+#[inline(never)]
 fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let entry = |ordinal, name: &[u8]| {
         let address = dll.entry_by_ordinal(ordinal).ok_or(u32::from(ordinal))?;
@@ -845,12 +858,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let object = object_window(desktop);
     expect!(object != 0 && object_window(HWND_DESKTOP) == object && object_window(0) == 0);
     let class = c"ProbeWindow".as_ptr().cast();
-    {
-        let mut unused = [];
-        let mut registrar = Thread::new(&mut unused);
-        let registration_anchor = initialize(&mut registrar, 0);
-        expect!(unsafe { register_class(&registrar, registration_anchor, class, Some(window_proc), 0x2000_0004, 8) } == 1);
-    }
+    expect!(register_probe_class(initialize, register_class, class));
     expect!(unsafe { register_class(&thread, anchor, class, Some(window_proc), 0, 0) } == 0);
     expect!(unsafe { register_class(&thread, anchor, c"probewindow".as_ptr().cast(), None, 0, 0) } == 1);
     let mut definition = ClassInfo::default();
@@ -2217,7 +2225,7 @@ fn check_control_bitmap(
     let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
         unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
     let mut position = WindowPos::default();
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     if window == 0 || query(thread, window, Some(&mut position)) != 1 { return Err(line!()); }
     if invalidate(thread, window, None, 0) != 1 { return Err(line!()); }
@@ -3253,7 +3261,7 @@ fn check_menu_paint(
     let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
         unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
         unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
@@ -3311,7 +3319,7 @@ fn check_owner_menu_paint(
         unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
         unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
@@ -4394,7 +4402,7 @@ fn check_desktop_procedure(
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let query_position: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
         unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let query_damage: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
@@ -4820,7 +4828,9 @@ fn check_minimized_paint(
         }
         Ok(samples)
     };
-    if update(thread, frame) != 1 || update(thread, caption.window) != 1 { return Err(line!()); }
+    // Placement may already have painted controls with WS_SYNCPAINT.
+    update(thread, frame);
+    update(thread, caption.window);
     let before = pixels()?;
     if before[1] == before[2] || flash(thread, frame, 1) != 1 || update(thread, caption.window) != 1 {
         return Err(line!());
@@ -6976,7 +6986,7 @@ fn check_window_state(
         unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
     let query_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(26, b"WINQUERYWINDOWRECT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
@@ -7933,7 +7943,7 @@ extern "C" fn update_probe_proc(
 fn check_update_window(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     root: u32, child: u32, grandchild: u32,
-    invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
+    invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
 ) -> Result<(), u32> {
     let invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32 =
@@ -8368,7 +8378,7 @@ fn check_window_surface(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
@@ -8814,7 +8824,7 @@ fn check_raster_paint(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
@@ -8952,7 +8962,7 @@ fn check_resize_valid_pixels(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
@@ -9008,12 +9018,85 @@ fn check_resize_valid_pixels(
         || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != RectL::new(0, 0, 22, 18)
         || destroy(thread, hwnd) != 1
     { return Err(line!()); }
+    check_position_sync_paint(entry, thread)
+}
+
+#[inline(never)]
+fn check_position_sync_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    type Invalidate = extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32;
+    type Validate = extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32;
+    static PAINT_TRACE: AtomicU32 = AtomicU32::new(0);
+    static INVALIDATE: AtomicUsize = AtomicUsize::new(0);
+    static VALIDATE: AtomicUsize = AtomicUsize::new(0);
+
+    fn record(message: u32) {
+        PAINT_TRACE.store((PAINT_TRACE.load(Relaxed) << 4) | message, Relaxed);
+    }
+
+    extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, id: u32, _: usize, _: usize) -> usize {
+        match id {
+            dcpu32_win_user::pmwin::WM_SIZE => {
+                let invalidate: Invalidate = unsafe { core::mem::transmute(INVALIDATE.load(Relaxed)) };
+                record(1);
+                invalidate(thread, hwnd, Some(&RectL::new(1, 1, 2, 2)), 0);
+                record(3);
+            }
+            dcpu32_win_user::pmwin::WM_PAINT => {
+                let validate: Validate = unsafe { core::mem::transmute(VALIDATE.load(Relaxed)) };
+                record(2);
+                validate(thread, hwnd, None, 0);
+            }
+            _ => {}
+        }
+        0
+    }
+
+    let register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(3, b"WINREGISTERCLASS")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let multi: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let invalidate: Invalidate = unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: Validate = unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    INVALIDATE.store(invalidate as usize, Relaxed);
+    VALIDATE.store(validate as usize, Relaxed);
+    let anchor = thread.anchor();
+    let class = c"PositionPaintProbe".as_ptr().cast();
+    if unsafe { register(thread, anchor, class, Some(procedure), 4, 0) } != 1 { return Err(line!()); }
+    let spec = CreateWindow {
+        parent: HWND_DESKTOP, class, text: core::ptr::null(), style: 0x8200_0000, x: 250, y: 20,
+        width: 10, height: 10, owner: 0, behind: dcpu32_win_user::pmwin::HWND_TOP, id: 0,
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    };
+    let first = unsafe { create(thread, &spec) };
+    let second = unsafe { create(thread, &CreateWindow { x: 280, ..spec }) };
+    if first == 0 || second == 0 { return Err(line!()); }
+    let resize = WindowPos { flags: SWP_SIZE, window: first, width: 12, height: 12, ..WindowPos::default() };
+    PAINT_TRACE.store(0, Relaxed);
+    if set(thread, &resize) != 1 || PAINT_TRACE.load(Relaxed) != 0x132 { return Err(line!()); }
+    PAINT_TRACE.store(0, Relaxed);
+    let sizes = [
+        WindowPos { width: 14, ..resize },
+        WindowPos { window: second, width: 14, ..resize },
+    ];
+    if unsafe { multi(thread, anchor, sizes.as_ptr(), 2) } != 1 || PAINT_TRACE.load(Relaxed) != 0x131322 {
+        return Err(line!());
+    }
+    PAINT_TRACE.store(0, Relaxed);
+    if invalidate(thread, first, None, 0) != 1 || PAINT_TRACE.load(Relaxed) != 2
+        || destroy(thread, second) != 1 || destroy(thread, first) != 1
+    { return Err(line!()); }
     Ok(())
 }
 
 #[inline(never)]
 fn check_text_cursor(
-    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
 ) -> Result<(), u32> {
     use dcpu32_user::time::{nanosleep, Timespec};
     use dcpu32_win_user::{pmwin::{CursorInfo, CURSOR_FLASH, CURSOR_SETPOS}, Point};
@@ -9034,7 +9117,7 @@ fn check_text_cursor(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
 
     let mut info = CursorInfo::default();
@@ -9102,7 +9185,7 @@ fn check_root_and_hidden_paint(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
@@ -10057,7 +10140,7 @@ fn check_locked_window_paint(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
@@ -10108,7 +10191,7 @@ fn check_window_update_region(
         unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
     let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
-    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+    let invalidate: extern "C" fn(&mut Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
     let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
