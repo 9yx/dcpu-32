@@ -76,6 +76,22 @@ void _start(void)
     CHECK(strcmp(result.we_wordv[2], "/home/guest") == 0);
     wordfree(&result);
 
+    CHECK(wordexp("\"$WE_\\\nVALUE\" \"$\\\n{WE_VAL\\\nUE}\" \"${#WE_VAL\\\nUE}\" "
+                  "${WE_UN\\\nSET:\\\n-fallback} \"${WE_\\\nVALUE#\\\n#a\\ }\" "
+                  "\"${WE_VALUE\\\n:-$\\\n{WE_UNSET:-unused}}\" "
+                  "\"${WE_UNSET:-tw\\\no}\" '$WE_\\\nVALUE'",
+                  &result, WRDE_NOCMD | WRDE_UNDEF) == 0);
+    CHECK(result.we_wordc == 8);
+    CHECK(strcmp(result.we_wordv[0], "a b") == 0);
+    CHECK(strcmp(result.we_wordv[1], "a b") == 0);
+    CHECK(strcmp(result.we_wordv[2], "3") == 0);
+    CHECK(strcmp(result.we_wordv[3], "fallback") == 0);
+    CHECK(strcmp(result.we_wordv[4], "b") == 0);
+    CHECK(strcmp(result.we_wordv[5], "a b") == 0);
+    CHECK(strcmp(result.we_wordv[6], "two") == 0);
+    CHECK(strcmp(result.we_wordv[7], "$WE_\\\nVALUE") == 0);
+    wordfree(&result);
+
     error("$WE_UNSET", WRDE_UNDEF, WRDE_BADVAL);
     error("${#WE_UNSET}", WRDE_UNDEF, WRDE_BADVAL);
     error("${WE_UNSET:?bad}", WRDE_UNDEF, WRDE_BADVAL);

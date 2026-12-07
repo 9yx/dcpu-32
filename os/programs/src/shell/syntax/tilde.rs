@@ -1,5 +1,5 @@
 //! Tilde-prefix recognition and insertion of a quoted home pathname.
-use super::{word_break, Error, Output, Lexer, Vec, WordMode, MAX_LINE};
+use super::{continued_prefix, joined_name, word_break, Error, Output, Lexer, WordMode, MAX_LINE};
 
 impl Lexer<'_, '_, '_> {
     #[inline(never)]
@@ -8,18 +8,9 @@ impl Lexer<'_, '_, '_> {
             return Ok(false);
         }
         let tail = &self.line[self.at..];
-        let mut end = 0;
-        let mut continued = false;
-        while let Some(&byte) = tail.get(end) {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-                end += 1;
-            } else if byte == b'\\' && tail.get(end + 1) == Some(&b'\n') {
-                end += 2;
-                continued = true;
-            } else {
-                break;
-            }
-        }
+        let end = continued_prefix(tail, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+        });
         let next = tail.get(end).copied();
         let ends_prefix = match next {
             None | Some(b'/') => true,
@@ -31,22 +22,13 @@ impl Lexer<'_, '_, '_> {
             return Ok(false);
         }
 
-        let raw_login = &tail[..end];
-        let mut joined_login = Vec::new();
-        let login = if continued {
-            joined_login.try_reserve_exact(raw_login.len()).map_err(|_| Error::Limit)?;
-            // The scan admits backslashes and newlines only as continuation pairs.
-            joined_login.extend(raw_login.iter().copied().filter(|byte| !matches!(byte, b'\\' | b'\n')));
-            joined_login.as_slice()
-        } else {
-            raw_login
-        };
+        let login = joined_name(&tail[..end])?;
         let mut named;
         let home = if login.is_empty() {
             self.expansion.variables.view().value(b"HOME")
         } else if let Some(lookup) = self.expansion.user_home {
             named = [0; MAX_LINE];
-            lookup(login, &mut named)?.map(|len| &named[..len])
+            lookup(&login, &mut named)?.map(|len| &named[..len])
         } else {
             None
         };

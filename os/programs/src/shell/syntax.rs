@@ -1,6 +1,6 @@
 //! The shell parser is independent of process and file descriptor operations.
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 
 mod arithmetic;
 #[cfg(target_arch = "dcpu32")]
@@ -830,6 +830,31 @@ fn word_break(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
 }
 
+fn continued_prefix(bytes: &[u8], accepts: impl Fn(u8) -> bool) -> usize {
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if byte == b'\\' && bytes.get(at + 1) == Some(&b'\n') {
+            at += 2;
+        } else if accepts(byte) {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+fn joined_name(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+    if !raw.contains(&b'\\') {
+        return Ok(Cow::Borrowed(raw));
+    }
+    // Name scanners admit backslashes and newlines only as continuation pairs.
+    let mut joined = Vec::new();
+    joined.try_reserve_exact(raw.len()).map_err(|_| Error::Limit)?;
+    joined.extend(raw.iter().copied().filter(|byte| !matches!(byte, b'\\' | b'\n')));
+    Ok(Cow::Owned(joined))
+}
+
 fn bang_at(line: &[u8], at: usize) -> bool {
     line.get(at) == Some(&b'!') && line.get(at + 1).is_none_or(|&byte| word_break(byte))
 }
@@ -1101,6 +1126,10 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         self.line.get(self.at).copied()
     }
 
+    fn skip_line_continuations(&mut self) {
+        self.at += continued_prefix(&self.line[self.at..], |_| false);
+    }
+
     fn push(data: &mut Output<'_>, used: &mut usize, byte: u8) -> Result<(), Error> {
         data.write(*used, &[byte])?;
         *used += 1;
@@ -1112,6 +1141,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
+        self.skip_line_continuations();
         if self.line[self.at..] == *b"\\" {
             return Err(Error::EscapedNewline);
         }
@@ -1133,7 +1163,8 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             return Ok(false);
         }
         self.at += len;
-        self.parameter_value(&self.line[start..self.at], data, fields, quoted)
+        let key = joined_name(&self.line[start..self.at])?;
+        self.parameter_value(&key, data, fields, quoted)
     }
 
     fn parameter_value(

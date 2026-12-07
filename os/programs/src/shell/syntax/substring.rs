@@ -1,17 +1,21 @@
 //! Braced parameter references, length and POSIX pattern removal.
 use super::{
-    name_byte, pattern, Error, Output, Fields, Lexer, WordMode, SCALAR_BYTES,
+    continued_prefix, joined_name, name_byte, pattern, Error, Output, Fields, Lexer, WordMode, SCALAR_BYTES,
 };
 use crate::shell::parameters::decimal;
 
 pub(super) const MAX_NESTING: u8 = 16;
 
 pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
+    let start = continued_prefix(bytes, |_| false);
+    let bytes = &bytes[start..];
     match bytes.first().copied() {
-        Some(b'0'..=b'9') if braced => bytes.iter().take_while(|byte| byte.is_ascii_digit()).count(),
-        Some(b'0'..=b'9' | b'?' | b'!' | b'@' | b'*' | b'#' | b'$' | b'-') => 1,
+        Some(b'0'..=b'9') if braced => start + continued_prefix(bytes, |byte| byte.is_ascii_digit()),
+        Some(b'0'..=b'9' | b'?' | b'!' | b'@' | b'*' | b'#' | b'$' | b'-') => {
+            start + 1 + continued_prefix(&bytes[1..], |_| false)
+        }
         Some(byte) if name_byte(byte, true) => {
-            1 + bytes[1..].iter().take_while(|&&byte| name_byte(byte, false)).count()
+            start + 1 + continued_prefix(&bytes[1..], |byte| name_byte(byte, false))
         }
         _ => 0,
     }
@@ -23,6 +27,7 @@ impl Lexer<'_, '_, '_> {
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         self.at += 1; // The opening brace.
+        self.skip_line_continuations();
         let tail = &self.line[self.at..];
         let split = !quoted && fields.arguments.is_some();
         let mut value_buffer = [0; SCALAR_BYTES];
@@ -30,7 +35,8 @@ impl Lexer<'_, '_, '_> {
             let len = parameter_len(rest, true);
             if len != 0 && rest.get(len) == Some(&b'}') {
                 self.at += len + 2;
-                let key = &rest[..len];
+                let key = joined_name(&rest[..len])?;
+                let key = key.as_ref();
                 let length = match key {
                     b"@" | b"*" => self.expansion.values.len(),
                     _ => self.expansion.required_scalar(key, &mut value_buffer)?.map_or(0, |value| self.expansion.character_count(value)),
@@ -42,7 +48,8 @@ impl Lexer<'_, '_, '_> {
         }
 
         let len = parameter_len(tail, true);
-        let key = &tail[..len];
+        let key = joined_name(&tail[..len])?;
+        let key = key.as_ref();
         self.at += len;
         match self.peek() {
             Some(b'}') if len != 0 => {
@@ -57,6 +64,7 @@ impl Lexer<'_, '_, '_> {
                     return Err(Error::Unsupported);
                 }
                 self.at += 1;
+                self.skip_line_continuations();
                 let longest = self.peek() == Some(operator);
                 self.at += usize::from(longest);
                 let output_start = self.used;

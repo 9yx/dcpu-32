@@ -16,6 +16,7 @@ impl Lexer<'_, '_, '_> {
         }
         let test_empty = self.peek() == Some(b':');
         self.at += usize::from(test_empty);
+        self.skip_line_continuations();
         let operator = match self.peek() {
             Some(operator @ (b'-' | b'+' | b'?' | b'=')) => operator,
             _ if !self.line[self.at..].contains(&b'}') => return Err(Error::Incomplete),
@@ -113,20 +114,23 @@ impl Lexer<'_, '_, '_> {
                     }
                     self.at += 1;
                 }
-                b'$' if quote != b'\'' => match self.peek() {
-                    Some(b'\'') if quote == 0 && !inherited_quote => self.dollar_quote(None)?,
-                    Some(b'{') => {
-                        self.at += 1;
-                        let tail = &self.line[self.at..];
-                        let trim = matches!(tail.get(parameter_len(tail, true)), Some(b'#' | b'%'));
-                        self.skip_replacement(b'}', !trim && (quote != 0 || inherited_quote), depth + 1)?;
+                b'$' if quote != b'\'' => {
+                    self.skip_line_continuations();
+                    match self.peek() {
+                        Some(b'\'') if quote == 0 && !inherited_quote => self.dollar_quote(None)?,
+                        Some(b'{') => {
+                            self.at += 1;
+                            let tail = &self.line[self.at..];
+                            let trim = matches!(tail.get(parameter_len(tail, true)), Some(b'#' | b'%'));
+                            self.skip_replacement(b'}', !trim && (quote != 0 || inherited_quote), depth + 1)?;
+                        }
+                        Some(b'(') if self.line[self.at..].starts_with(b"((") => {
+                            self.arithmetic_body(None, depth + 1)?;
+                        }
+                        Some(b'(') => { self.command_source()?; }
+                        _ => (),
                     }
-                    Some(b'(') if self.line[self.at..].starts_with(b"((") => {
-                        self.arithmetic_body(None, depth + 1)?;
-                    }
-                    Some(b'(') => { self.command_source()?; }
-                    _ => (),
-                },
+                }
                 b'`' if quote != b'\'' => {
                     self.backquote_source(None, quote != 0 || inherited_quote)?;
                 }
