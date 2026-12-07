@@ -1,4 +1,7 @@
-//! Shell variables backed by the borrowed startup environment and bounded edits.
+//! Shell variables backed by the borrowed startup environment and owned edits.
+extern crate alloc;
+
+use alloc::vec::Vec;
 pub(super) use dcpu32_user::options::Cursor as OptionCursor;
 
 pub(super) const DEFAULT_IFS: &[u8] = b" \t\n";
@@ -17,8 +20,6 @@ pub(super) fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
     valid_name(name).then(|| (name, &word[index + 1..]))
 }
 
-const BYTES: usize = 4096;
-const ENTRIES: usize = 48;
 const DEFINED: u8 = 1;
 const EXPORTED: u8 = 2;
 const READONLY: u8 = 4;
@@ -41,9 +42,9 @@ impl WriteError {
 
 #[derive(Clone, Copy)]
 struct Entry {
-    start: u16,
-    key_end: u16,
-    end: u16,
+    start: usize,
+    key_end: usize,
+    end: usize,
     flags: u8,
 }
 
@@ -66,10 +67,8 @@ impl<'a> Variable<'a> {
 }
 
 pub(super) struct Edits {
-    text: [u8; BYTES],
-    entries: [Entry; ENTRIES],
-    count: usize,
-    used: usize,
+    text: Vec<u8>,
+    entries: Vec<Entry>,
     restore_entries: usize,
     restore_bytes: usize,
     option_cursor: OptionCursor,
@@ -79,10 +78,8 @@ pub(super) struct Edits {
 impl Edits {
     pub(super) const fn new() -> Self {
         Self {
-            text: [0; BYTES],
-            entries: [Entry { start: 0, key_end: 0, end: 0, flags: 0 }; ENTRIES],
-            count: 0,
-            used: 0,
+            text: Vec::new(),
+            entries: Vec::new(),
             restore_entries: 0,
             restore_bytes: 0,
             option_cursor: OptionCursor::Next,
@@ -92,14 +89,14 @@ impl Edits {
 
     fn record(&self, entry: Entry) -> Variable<'_> {
         Variable {
-            encoded: &self.text[usize::from(entry.start)..usize::from(entry.end)],
-            name_len: usize::from(entry.key_end - entry.start),
+            encoded: &self.text[entry.start..entry.end],
+            name_len: entry.key_end - entry.start,
             flags: entry.flags,
         }
     }
 
     fn index(&self, name: &[u8]) -> Option<usize> {
-        self.entries[..self.count].iter().position(|&entry| self.record(entry).name() == name)
+        self.entries.iter().position(|&entry| self.record(entry).name() == name)
     }
 
     fn get(&self, name: &[u8]) -> Option<Variable<'_>> {
@@ -107,22 +104,29 @@ impl Edits {
     }
 
     fn entries(&self) -> impl Iterator<Item = Variable<'_>> + '_ {
-        self.entries[..self.count].iter().map(|&entry| self.record(entry))
+        self.entries.iter().map(|&entry| self.record(entry))
     }
 
     #[inline(never)]
-    fn available(&self, sizes: &[(&[u8], usize)]) -> bool {
-        let mut used = self.used;
-        let mut count = self.count;
+    fn reserve_writes(&mut self, sizes: &[(&[u8], usize)]) -> Result<(), WriteError> {
+        let mut used = self.text.len();
+        let mut count = self.entries.len();
         for &(name, size) in sizes {
             if let Some(old) = self.get(name) {
                 used -= old.encoded.len();
             } else {
                 count += 1;
             }
-            used += size;
+            used = used.checked_add(size).ok_or(WriteError::Limit)?;
         }
-        used + self.restore_bytes <= BYTES && count + self.restore_entries <= ENTRIES
+        self.reserve(used, count)
+    }
+
+    fn reserve(&mut self, bytes: usize, entries: usize) -> Result<(), WriteError> {
+        let bytes = bytes.checked_add(self.restore_bytes).ok_or(WriteError::Limit)?;
+        let entries = entries.checked_add(self.restore_entries).ok_or(WriteError::Limit)?;
+        self.text.try_reserve(bytes.saturating_sub(self.text.len())).map_err(|_| WriteError::Limit)?;
+        self.entries.try_reserve(entries.saturating_sub(self.entries.len())).map_err(|_| WriteError::Limit)
     }
 
     #[inline(never)]
@@ -132,11 +136,10 @@ impl Edits {
             self.path_revision = self.path_revision.wrapping_add(1);
         }
         let bytes = old.end - old.start;
-        self.text.copy_within(usize::from(old.end)..self.used, usize::from(old.start));
-        self.used -= usize::from(bytes);
-        self.count -= 1;
-        self.entries.copy_within(index + 1..self.count + 1, index);
-        for entry in &mut self.entries[index..self.count] {
+        self.text.copy_within(old.end.., old.start);
+        self.text.truncate(self.text.len() - bytes);
+        self.entries.remove(index);
+        for entry in &mut self.entries[index..] {
             entry.start -= bytes;
             entry.key_end -= bytes;
             entry.end -= bytes;
@@ -146,27 +149,20 @@ impl Edits {
     #[inline(never)]
     fn store(&mut self, name: &[u8], value: Option<&[u8]>, attributes: u8) -> Result<(), WriteError> {
         let size = name.len() + value.map_or(0, |value| 1 + value.len());
-        if !self.available(&[(name, size)]) {
-            return Err(WriteError::Limit);
-        }
+        self.reserve_writes(&[(name, size)])?;
         if let Some(index) = self.index(name) {
             self.remove(index);
         }
-        let start = self.used;
+        let start = self.text.len();
         let key_end = start + name.len();
-        let end = start + size;
-        self.text[start..key_end].copy_from_slice(name);
+        self.text.extend_from_slice(name);
         let mut flags = attributes & !DEFINED;
         if let Some(value) = value {
             flags |= DEFINED;
-            self.text[key_end] = b'=';
-            self.text[key_end + 1..end].copy_from_slice(value);
+            self.text.push(b'=');
+            self.text.extend_from_slice(value);
         }
-        self.entries[self.count] = Entry {
-            start: start as u16, key_end: key_end as u16, end: end as u16, flags,
-        };
-        self.count += 1;
-        self.used = end;
+        self.entries.push(Entry { start, key_end, end: self.text.len(), flags });
         if name == b"OPTIND" {
             self.option_cursor = OptionCursor::Next;
         }
@@ -343,13 +339,8 @@ impl<'a> Variables<'a> {
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn enter_temporary(&mut self, overlay: &Edits, saved: &mut Edits) -> Result<(), WriteError> {
         let edits = &mut *self.edited;
-        // Keep enough space to restore shadowed entries even if commands
-        // in this scope fill the table with new bindings.
-        if edits.used + edits.restore_bytes + overlay.used > BYTES
-            || edits.count + edits.restore_entries + overlay.count > ENTRIES
-        {
-            return Err(WriteError::Limit);
-        }
+        // Reserve room for both the overlay and the shadowed entries.
+        edits.reserve(edits.text.len() + overlay.text.len(), edits.entries.len() + overlay.entries.len())?;
         for variable in overlay.entries() {
             if let Some(old) = edits.get(variable.name()) {
                 saved.store(old.name(), old.value(), old.flags)?;
@@ -361,8 +352,8 @@ impl<'a> Variables<'a> {
                 edits.remove(index);
             }
         }
-        edits.restore_bytes += saved.used;
-        edits.restore_entries += saved.count;
+        edits.restore_bytes += saved.text.len();
+        edits.restore_entries += saved.entries.len();
         for variable in overlay.entries() {
             edits.store(variable.name(), variable.value(), variable.flags).expect("temporary space checked");
         }
@@ -377,8 +368,8 @@ impl<'a> Variables<'a> {
                 edits.remove(index);
             }
         }
-        edits.restore_bytes -= saved.used;
-        edits.restore_entries -= saved.count;
+        edits.restore_bytes -= saved.text.len();
+        edits.restore_entries -= saved.entries.len();
         for variable in saved.entries() {
             edits.store(variable.name(), variable.value(), variable.flags).expect("restore space reserved");
         }
@@ -480,9 +471,7 @@ impl<'a> Variables<'a> {
             }
             sizes[i] = (name, name.len() + value.map_or(0, |value| 1 + value.len()));
         }
-        if !self.edited.available(&sizes[..count]) {
-            return Err((name, WriteError::Limit));
-        }
+        self.edited.reserve_writes(&sizes[..count]).map_err(|error| (name, error))?;
         // Clear the old entries first so shrinking writes release their space.
         for &(name, _) in &writes[..count] {
             if let Some(i) = self.edited.index(name) {
@@ -499,25 +488,18 @@ impl<'a> Variables<'a> {
     }
 
     #[cfg(target_arch = "dcpu32")]
-    pub(super) fn directory_space(&self, max_path: usize) -> bool {
-        self.edited.available(&[(b"PWD", 4 + max_path), (b"OLDPWD", 7 + max_path)])
+    pub(super) fn reserve_directory_space(&mut self, max_path: usize) -> bool {
+        let edits = &mut *self.edited;
+        edits.reserve(edits.text.len() + 11 + 2 * max_path, edits.entries.len() + 2).is_ok()
     }
 
     #[cfg(target_arch = "dcpu32")]
     pub(super) fn update_directories(&mut self, old: &[u8], current: Option<&[u8]>) {
-        let update_current = |this: &mut Self| {
-            if let Some(path) = current {
-                let _ = this.assign(b"PWD", path, false);
-            } else {
-                let _ = this.unset(b"PWD");
-            }
-        };
-        if self.edited.available(&[(b"OLDPWD", 7 + old.len())]) {
-            let _ = self.assign(b"OLDPWD", old, false);
-            update_current(self);
+        let _ = self.assign(b"OLDPWD", old, false);
+        if let Some(path) = current {
+            let _ = self.assign(b"PWD", path, false);
         } else {
-            update_current(self);
-            let _ = self.assign(b"OLDPWD", old, false);
+            let _ = self.unset(b"PWD");
         }
     }
 }
@@ -527,10 +509,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temporary_script_assignments_can_restore_after_filling_the_table() {
+    fn temporary_script_assignments_restore_without_allocating_after_growth() {
         let mut edits = Edits::new();
         let mut variables = Variables::new(&[], &mut edits);
-        variables.assign(b"VALUE", b"outer", false).unwrap();
+        let outer = alloc::vec![b'x'; 65_536];
+        variables.assign(b"VALUE", &outer, false).unwrap();
         variables.edited.option_cursor = OptionCursor::Within(2);
         let mut overlay = Edits::new();
         overlay.store(b"VALUE", Some(b"inner"), EXPORTED).unwrap();
@@ -541,13 +524,15 @@ mod tests {
         assert!(variables.view().environment().any(|entry| entry == b"VALUE=inner"));
 
         variables.unset(b"VALUE").unwrap();
-        let space = BYTES - variables.edited.used - variables.edited.restore_bytes - b"FILL=".len();
-        let data = [b'x'; BYTES];
-        assert_eq!(variables.assign(b"FILL", &data[..space + 1], false), Err(WriteError::Limit));
-        variables.assign(b"FILL", &data[..space], false).unwrap();
+        for index in 0..50 {
+            let name = alloc::format!("FILL_{index}");
+            variables.assign(name.as_bytes(), &outer[..2048], false).unwrap();
+        }
+        let capacities = (variables.edited.text.capacity(), variables.edited.entries.capacity());
         variables.leave_temporary(&overlay, &saved);
-        assert_eq!(variables.view().value(b"VALUE"), Some(b"outer".as_slice()));
-        assert_eq!(variables.view().value(b"FILL"), Some(&data[..space]));
+        assert_eq!((variables.edited.text.capacity(), variables.edited.entries.capacity()), capacities);
+        assert_eq!(variables.view().value(b"VALUE"), Some(outer.as_slice()));
+        assert_eq!(variables.view().value(b"FILL_49"), Some(&outer[..2048]));
         assert_eq!(variables.view().value(b"OPTIND"), Some(b"1".as_slice()));
         assert_eq!(variables.view().option_cursor(), OptionCursor::Within(2));
     }

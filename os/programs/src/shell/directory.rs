@@ -12,6 +12,10 @@ pub(super) fn cd<'a>(
         diagnostic(b"cd", b"", b"usage: cd [-L|-P] [directory]");
         return 2;
     };
+    if !variables.reserve_directory_space(CWD_MAX) {
+        diagnostic(b"cd", b"", b"no space for directory variables");
+        return 1;
+    }
     let view = variables.view();
     let view = if let Some(edits) = temporary { view.with(edits) } else { view };
     let path = match operand {
@@ -25,10 +29,6 @@ pub(super) fn cd<'a>(
     };
     if let Some(name) = [b"PWD".as_slice(), b"OLDPWD"].into_iter().find(|name| view.is_readonly(name)) {
         diagnostic(b"cd", name, b"readonly variable");
-        return 1;
-    }
-    if !variables.directory_space(CWD_MAX) {
-        diagnostic(b"cd", b"", b"no space for directory variables");
         return 1;
     }
     let mut old = [0; CWD_MAX];
@@ -71,8 +71,7 @@ pub(super) fn cd<'a>(
             return 1;
         }
     };
-    // Capacity for both writes was checked before changing directories.
-    // Store a shrinking update first so it frees any space the other needs.
+    // Capacity for both writes was reserved before changing directories.
     let current = match logical_len {
         Some(len) => Some(&current[..len]),
         None => getcwd(&mut current).ok(),
