@@ -150,9 +150,11 @@ unsafe fn read_line(
         editing.c_iflag &= !ICRNL;
         editing.c_cc[VMIN] = 1;
         editing.c_cc[VTIME] = 0;
-        if screen_ref.apply_program(editing) == ERR {
+        if screen_ref.install_mode(editing).is_err() {
             return ERR;
         }
+    } else {
+        screen_ref.applied = original;
     }
     let mut length = 0;
     let mut first_too_large = false;
@@ -194,7 +196,7 @@ unsafe fn read_line(
         unsafe { destination.terminate(length) };
     };
 
-    if canonical && unsafe { screen() }.map_or(ERR, |screen| screen.apply_program(original)) == ERR {
+    if canonical && !unsafe { screen() }.is_some_and(|screen| screen.install_mode(original).is_ok()) {
         return ERR;
     }
     if echo.is_some() {

@@ -1014,6 +1014,46 @@ static void check_input_modes(const struct termios *shell) {
     check(cbreak() == OK);
 }
 
+static int tty_matches(const struct termios *expected) {
+    struct termios actual;
+    return tcgetattr(0, &actual) == 0 &&
+           actual.c_iflag == expected->c_iflag && actual.c_oflag == expected->c_oflag &&
+           actual.c_cflag == expected->c_cflag && actual.c_lflag == expected->c_lflag &&
+           memcmp(actual.c_cc, expected->c_cc, NCCS) == 0;
+}
+
+static void check_saved_modes(const struct termios *shell) {
+    struct termios initial, saved, program, updated_shell;
+    check(resetty() == ERR);
+    check(tcgetattr(0, &initial) == 0);
+    check(reset_shell_mode() == OK && tty_matches(shell) && !isendwin());
+    check(reset_prog_mode() == OK && tty_matches(&initial));
+
+    saved = initial;
+    saved.c_cc[VERASE] = 8;
+    check(tcsetattr(0, TCSANOW, &saved) == 0 && def_prog_mode() == OK);
+    /* A program save made while in shell mode still snapshots program settings. */
+    check(reset_shell_mode() == OK && savetty() == OK);
+    updated_shell = *shell;
+    updated_shell.c_cc[VKILL] = 24;
+    check(tcsetattr(0, TCSANOW, &updated_shell) == 0 && def_shell_mode() == OK);
+
+    program = initial;
+    program.c_cc[VMIN] = 0;
+    program.c_cc[VTIME] = 1;
+    check(tcsetattr(0, TCSANOW, &program) == 0 && def_prog_mode() == OK);
+    check(resetty() == OK && tty_matches(&saved));
+    check(write(1, "MODE-SAVED", 10) == 10);
+    check(getch() == 'm');
+    check(reset_prog_mode() == OK && tty_matches(&program));
+
+    check(endwin() == OK && isendwin() && tty_matches(&updated_shell));
+    check(doupdate() == OK && !isendwin() && tty_matches(&program));
+    check(tcsetattr(0, TCSANOW, shell) == 0 && def_shell_mode() == OK);
+    check(tcsetattr(0, TCSANOW, &initial) == 0 && def_prog_mode() == OK);
+    check(write(1, "MODE-RESTORED", 13) == 13);
+}
+
 static void check_input_flush(void) {
     check(keypad(stdscr, true) == OK);
     check(write(1, "INPUT-FLUSH", 11) == 11);
@@ -1103,6 +1143,8 @@ static void check_line_input(void) {
 
 void _start(void) {
     check(curscr == NULL);
+    check(def_prog_mode() == ERR && def_shell_mode() == ERR && savetty() == ERR);
+    check(reset_prog_mode() == ERR && reset_shell_mode() == ERR && resetty() == ERR);
     check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
@@ -1133,6 +1175,7 @@ void _start(void) {
     check(tcsetattr(1, TCSANOW, &during) == 0);
     check(cbreak() == OK && noecho() == OK);
     check(tcgetattr(0, &during) == 0 && !(during.c_lflag & (ICANON | ECHO)));
+    check_saved_modes(&before);
     check(move(-1, 0) == ERR);
     check(addstr("Curses on DCPU-32") == OK);
     check(wnoutrefresh(stdscr) == OK);

@@ -215,6 +215,8 @@ struct Screen {
     cursor_visibility: Option<c_int>,
     shell: Termios,
     program: Termios,
+    saved: Option<Termios>,
+    applied: Termios,
     active: bool,
     newline: bool,
     echo: bool,
@@ -294,7 +296,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let mut screen = Screen {
         key_map: terminal.key_map(), line_chars: border::LineChars::new(&terminal),
         terminal, colors: None, grid, pending, visible, cursor: Some((0, 0)),
-        cursor_visibility: None, shell, program,
+        cursor_visibility: None, shell, program, saved: None, applied: shell,
         active: false, newline: true, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
@@ -320,10 +322,10 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
 impl Screen {
     fn resume(&mut self) -> Result<(), u32> {
         if !self.active {
-            tcsetattr(0, TCSANOW, &self.program)?;
+            self.install_mode(self.program)?;
             if let Some(visibility) = self.cursor_visibility {
                 if self.emit_cursor_visibility(visibility).is_err() {
-                    let _ = tcsetattr(0, TCSANOW, &self.shell);
+                    let _ = self.install_mode(self.shell);
                     return Err(crate::EIO);
                 }
             }
@@ -331,7 +333,7 @@ impl Screen {
                 if colors.restore_palette(&mut self.terminal).is_err() {
                     let mut output = Output::new(&self.terminal);
                     let _ = colors.restore_defaults(&self.terminal, &mut output).and_then(|_| output.flush());
-                    let _ = tcsetattr(0, TCSANOW, &self.shell);
+                    let _ = self.install_mode(self.shell);
                     return Err(crate::EIO);
                 }
             }
@@ -535,7 +537,7 @@ pub unsafe extern "C" fn endwin() -> c_int {
     let Some(screen) = (unsafe { screen() }).filter(|screen| screen.active) else {
         return ERR;
     };
-    if tcsetattr(0, TCSANOW, &screen.shell).is_err() {
+    if screen.install_mode(screen.shell).is_err() {
         return ERR;
     }
     screen.active = false;

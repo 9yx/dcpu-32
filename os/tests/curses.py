@@ -112,6 +112,9 @@ for image in images:
     ) as process:
         try:
             output = bytearray()
+            wait_for(process, output, b"MODE-SAVED")
+            time.sleep(0.25)  # The restored mode must outlast the other snapshot's 100 ms timeout.
+            process.stdin.write(b"m")
             wait_for(process, output, b"INPUT-RAW")
             process.stdin.write(b"\x03\x13\r")
             wait_for(process, output, b"INPUT-NL")
@@ -151,7 +154,10 @@ for image in images:
             assert resumed.count(definition) == 1, output
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
             before_erase, erase = output.split(b"ERASE-BEGIN", 1)
-            assert before_erase.count(b"\x1b[02J") == 1 and before_erase.count(b"DCPU-32") == 1, output
+            mode = before_erase.split(b"MODE-SAVED", 1)[1]
+            restored, staged = mode.split(b"MODE-RESTORED", 1)
+            assert restored.count(b"\x1b[02J") == 2, restored
+            assert b"\x1b[02J" not in staged and staged.count(b"DCPU-32") == 1, staged
             assert b"\x1b[03;4H\x1b[00m\x1b[07mPress r" in output, output
             assert b"\x1b[03;10H\x1b[00m\x1b[07mq\x1b[00m" in output, output
             assert before_erase.count(b"\x1b[03;4H") == 1, output

@@ -3,17 +3,27 @@ use core::ffi::c_int;
 
 use crate::termios::{ICANON, ICRNL, IEXTEN, IGNCR, INLCR, INPCK, ISIG, ISTRIP, IXANY, IXOFF, IXON, NOFLSH};
 
-use super::{screen, tcsetattr, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
+use super::{screen, status, tcgetattr, tcsetattr, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
 
 const RAW_INPUT: u32 = IGNCR | INLCR | INPCK | ISTRIP | IXANY | IXOFF;
 
 impl Screen {
+    pub(super) fn install_mode(&mut self, attrs: Termios) -> Result<(), u32> {
+        tcsetattr(0, TCSANOW, &attrs)?;
+        self.applied = attrs;
+        Ok(())
+    }
+
     pub(super) fn apply_program(&mut self, program: Termios) -> c_int {
-        if self.active && tcsetattr(0, TCSANOW, &program).is_err() {
+        if self.active && self.install_mode(program).is_err() {
             return ERR;
         }
         self.program = program;
         OK
+    }
+
+    fn mode_for_update(&self) -> Termios {
+        if self.active { self.applied } else { self.program }
     }
 
     fn newline_flags(program: &mut Termios, enabled: bool) {
@@ -24,14 +34,55 @@ impl Screen {
     }
 
     pub(super) fn input_timeout(&self, timeout: c_int) -> c_int {
-        let tenths = self.program.c_cc[VTIME];
-        if self.program.c_lflag & ICANON == 0 && self.program.c_cc[VMIN] == 0 && tenths != 0 {
+        let tenths = self.applied.c_cc[VTIME];
+        if self.applied.c_lflag & ICANON == 0 && self.applied.c_cc[VMIN] == 0 && tenths != 0 {
             let halfdelay = i32::from(tenths) * 100;
             if timeout < 0 { halfdelay } else { timeout.min(halfdelay) }
         } else {
             timeout
         }
     }
+}
+
+unsafe fn define_mode(select: impl FnOnce(&mut Screen) -> &mut Termios) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    let Ok(attrs) = tcgetattr(0) else { return ERR };
+    *select(screen) = attrs;
+    screen.applied = attrs;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn def_prog_mode() -> c_int {
+    unsafe { define_mode(|screen| &mut screen.program) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn def_shell_mode() -> c_int {
+    unsafe { define_mode(|screen| &mut screen.shell) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn reset_prog_mode() -> c_int {
+    status(unsafe { screen() }.is_some_and(|screen| screen.install_mode(screen.program).is_ok()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn reset_shell_mode() -> c_int {
+    status(unsafe { screen() }.is_some_and(|screen| screen.install_mode(screen.shell).is_ok()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn savetty() -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    screen.saved = Some(screen.program);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn resetty() -> c_int {
+    let Some(screen) = (unsafe { screen() }) else { return ERR };
+    status(screen.saved.is_some_and(|attrs| screen.install_mode(attrs).is_ok()))
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +98,7 @@ unsafe fn set_mode(mode: Mode) -> c_int {
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
     };
-    let mut program = screen.program;
+    let mut program = screen.mode_for_update();
     if matches!(mode, Mode::Raw) {
         program.c_iflag &= !(RAW_INPUT | IXON);
         program.c_lflag &= !(ISIG | IEXTEN);
@@ -111,7 +162,7 @@ unsafe fn set_newline(enabled: bool) -> c_int {
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
     };
-    let mut program = screen.program;
+    let mut program = screen.mode_for_update();
     Screen::newline_flags(&mut program, enabled);
     if screen.apply_program(program) == ERR {
         return ERR;
@@ -135,7 +186,7 @@ pub unsafe extern "C" fn intrflush(_window: *mut Window, enabled: bool) -> c_int
     let Some(screen) = (unsafe { screen() }) else {
         return ERR;
     };
-    let mut program = screen.program;
+    let mut program = screen.mode_for_update();
     if enabled {
         program.c_lflag &= !NOFLSH;
     } else {
