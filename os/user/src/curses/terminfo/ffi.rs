@@ -80,6 +80,8 @@ impl Terminal {
                 b"cup" => b"\x1b[%i%p1%d;%p2%dH\0",
                 b"el" => b"\x1b[K\0",
                 b"home" => b"\x1b[H\0",
+                b"civis" => b"\x1b[?25l\0",
+                b"cnorm" => b"\x1b[?25h\0",
                 b"smkx" => b"\x1b[?1h\x1b=\0",
                 b"rmkx" => b"\x1b[?1l\x1b>\0",
                 b"sgr0" => b"\x1b[0m\0",

@@ -265,8 +265,34 @@ static void check_physical_screen(void) {
     check(delwin(window) == OK);
 }
 
+static void check_cursor_options(void) {
+    WINDOW *window = newwin(1, 8, 2, 35);
+    check(window != NULL && leaveok(NULL, true) == ERR);
+    check(waddstr(window, "abc") == OK && wmove(window, 0, 0) == OK);
+    check(leaveok(window, true) == OK);
+    check(write(1, "CURSOR-LEAVE", 12) == 12);
+    check(wrefresh(window) == OK);
+    check_current_cell(curscr, L' ', WA_NORMAL);
+    check(write(1, "CURSOR-MOVE", 11) == 11);
+    check(leaveok(window, false) == OK && wrefresh(window) == OK);
+    check_current_cell(curscr, L'a', WA_NORMAL);
+    check(delwin(window) == OK);
+
+    check(write(1, "CURSOR-MODE", 11) == 11);
+    check(curs_set(-1) == ERR && curs_set(3) == ERR);
+    check(curs_set(1) == 1 && curs_set(0) == 1 && curs_set(0) == 0);
+    check(curs_set(2) == 0 && curs_set(0) == 2);
+    check(endwin() == OK && isendwin());
+    check(write(1, "CURSOR-PARKED", 13) == 13);
+    check(initscr() == stdscr);
+    check(write(1, "CURSOR-RESUMED", 14) == 14);
+    check(curs_set(1) == 0);
+    check(write(1, "CURSOR-END", 10) == 10);
+}
+
 void _start(void) {
     check(curscr == NULL);
+    check(curs_set(1) == ERR);
     check_terminfo();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
@@ -280,6 +306,8 @@ void _start(void) {
     check(main_window != NULL && main_window == stdscr && LINES == 24 && COLS == 80);
     int status;
     check(setupterm("vt510", 1, &status) == OK && status == 1);
+    check(strcmp(tigetstr("civis"), "\033[?25l") == 0 && strcmp(tigetstr("cnorm"), "\033[?25h") == 0);
+    check(tigetstr("cvvis") == NULL);
     check(del_curterm(cur_term) == OK);
     check(cbreak() == OK && noecho() == OK);
     check(tcgetattr(0, &during) == 0 && !(during.c_lflag & (ICANON | ECHO)));
@@ -303,6 +331,7 @@ void _start(void) {
     check_window_erasure();
     check_background();
     check_physical_screen();
+    check_cursor_options();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);

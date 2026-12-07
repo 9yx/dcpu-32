@@ -26,6 +26,9 @@ def create_archive(path):
     capabilities = {
         5: b"\x1b[H\x1b[02J",                 # clear
         10: b"\x1b[%i%p1%02d;%p2%dH$<1/>",     # cup
+        13: b"\x1b[?025l",                  # civis
+        16: b"\x1b[?025h\x1b[3 q",          # cnorm
+        20: b"\x1b[?025h\x1b[1 q",          # cvvis
         27: b"\x1b[01m",                     # bold
         34: b"\x1b[07m",                     # rev
         36: b"\x1b[04m",                     # smul
@@ -111,9 +114,22 @@ for image in images:
             forced, physical = physical.split(b"PHYSICAL-FLAG", 1)
             requested, physical = physical.split(b"PHYSICAL-ONCE", 1)
             once, rest = physical.split(b"PHYSICAL-END", 1)
+            rest, cursor = rest.split(b"CURSOR-LEAVE", 1)
             assert forced.count(b"\x1b[02J") == 1 and b"NEXT" in forced and b"PREV" not in forced, output
             assert requested.count(b"\x1b[02J") == 1 and b"NEXT" in requested, output
             assert b"\x1b[02J" not in once + rest and b"NEXT" not in once, output
+            left, cursor = cursor.split(b"CURSOR-MOVE", 1)
+            moved, cursor = cursor.split(b"CURSOR-MODE", 1)
+            modes, cursor = cursor.split(b"CURSOR-PARKED", 1)
+            resumed, cursor = cursor.split(b"CURSOR-RESUMED", 1)
+            normal, _ = cursor.split(b"CURSOR-END", 1)
+            assert left.count(b"\x1b[03;36H") == 1 and b"abc" in left, output
+            assert moved == b"\x1b[03;36H", output
+            hidden = b"\x1b[?025l"
+            ordinary = b"\x1b[?025h\x1b[3 q"
+            prominent = b"\x1b[?025h\x1b[1 q"
+            assert modes.startswith(ordinary + hidden + prominent + hidden + ordinary), output
+            assert modes.count(hidden) == 2 and resumed == hidden and normal == ordinary, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

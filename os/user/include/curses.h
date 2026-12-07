@@ -71,6 +71,8 @@ int wclear(WINDOW *window);
 int wclrtoeol(WINDOW *window);
 int wclrtobot(WINDOW *window);
 int clearok(WINDOW *window, bool enabled);
+int leaveok(WINDOW *window, bool enabled);
+int curs_set(int visibility);
 int scrollok(WINDOW *window, bool enabled);
 int wsetscrreg(WINDOW *window, int top, int bottom);
 int setscrreg(int top, int bottom);

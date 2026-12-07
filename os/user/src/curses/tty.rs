@@ -33,6 +33,7 @@ pub struct Window {
     keypad: bool,
     no_escape_timeout: bool,
     clear_on_refresh: bool,
+    leave_cursor: bool,
     dirty: core::ops::Range<usize>,
 }
 
@@ -50,7 +51,7 @@ impl Window {
         unsafe {
             window.write(Self {
                 grid, origin, cells, attributes: 0, timeout: -1, keypad: false,
-                no_escape_timeout: false, clear_on_refresh: false, dirty: 0..grid.rows,
+                no_escape_timeout: false, clear_on_refresh: false, leave_cursor: false, dirty: 0..grid.rows,
             });
         }
         window
@@ -106,7 +107,8 @@ struct Screen {
     grid: Grid,
     pending: *mut u32,
     visible: *mut Window,
-    cursor: (usize, usize),
+    cursor: Option<(usize, usize)>,
+    cursor_visibility: Option<c_int>,
     shell: Termios,
     program: Termios,
     active: bool,
@@ -182,7 +184,8 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let pending = allocate_cells(grid);
     let visible = Window::allocate(grid, (0, 0));
     let mut screen = Screen {
-        key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: (0, 0), shell, program,
+        key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: Some((0, 0)),
+        cursor_visibility: None, shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
@@ -209,10 +212,28 @@ impl Screen {
     fn resume(&mut self) -> Result<(), u32> {
         if !self.active {
             tcsetattr(0, TCSANOW, &self.program)?;
+            if let Some(visibility) = self.cursor_visibility {
+                if self.emit_cursor_visibility(visibility).is_err() {
+                    let _ = tcsetattr(0, TCSANOW, &self.shell);
+                    return Err(crate::EIO);
+                }
+            }
             self.clear = true;
             self.active = true;
         }
         Ok(())
+    }
+
+    fn cursor_capability(&self, visibility: c_int) -> Option<&[u8]> {
+        let name = [b"civis", b"cnorm", b"cvvis"].get(visibility as usize)?;
+        self.terminal.capability(*name).filter(|bytes| !bytes.is_empty())
+    }
+
+    fn emit_cursor_visibility(&self, visibility: c_int) -> fmt::Result {
+        let capability = self.cursor_capability(visibility).ok_or(fmt::Error)?;
+        let mut output = Output::new(&self.terminal);
+        output.capability(capability, 1)?;
+        output.flush()
     }
 
     fn set_application_keys(&mut self, enabled: bool) -> fmt::Result {
@@ -236,6 +257,7 @@ impl Screen {
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let current = unsafe { &mut *self.visible };
         let visible = unsafe { cells_mut(current.cells, current.grid) };
+        let mut physical_cursor = (current.grid.row, current.grid.col);
         let mut output = Output::new(&self.terminal);
         let mut sequence = [0; 256];
         if self.clear || current.clear_on_refresh {
@@ -243,6 +265,7 @@ impl Screen {
             let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
             output.capability(clear, self.grid.rows as u32)?;
             visible.fill(BLANK);
+            physical_cursor = (0, 0);
         }
         let mut attributes = None;
         let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
@@ -272,14 +295,18 @@ impl Screen {
                     shown[end] = cell;
                     end += 1;
                 }
+                physical_cursor = (row, end.min(self.grid.cols - 1));
             }
         }
         if attributes.is_some() {
             output.optional(&self.terminal, b"sgr0", 1)?;
         }
-        output.cursor(&mut self.terminal, self.cursor, &mut sequence)?;
+        if let Some(cursor) = self.cursor {
+            output.cursor(&mut self.terminal, cursor, &mut sequence)?;
+            physical_cursor = cursor;
+        }
         output.flush()?;
-        current.grid.move_to(self.cursor.0, self.cursor.1);
+        current.grid.move_to(physical_cursor.0, physical_cursor.1);
         current.clear_on_refresh = false;
         self.clear = false;
         Ok(())
@@ -354,6 +381,11 @@ pub unsafe extern "C" fn endwin() -> c_int {
     screen.active = false;
     let rows = screen.grid.rows;
     let keys = screen.set_application_keys(false);
+    let visibility = if matches!(screen.cursor_visibility, Some(0 | 2)) && screen.cursor_capability(1).is_some() {
+        screen.emit_cursor_visibility(1)
+    } else {
+        Ok(())
+    };
     let mut output = Output::new(&screen.terminal);
     let cursor = (|| {
         output.optional(&screen.terminal, b"sgr0", 1)?;
@@ -362,7 +394,7 @@ pub unsafe extern "C" fn endwin() -> c_int {
         output.write_byte(b'\n')?;
         output.flush()
     })();
-    status(keys.and(cursor).is_ok())
+    status(keys.and(visibility).and(cursor).is_ok())
 }
 
 #[no_mangle]
@@ -511,6 +543,28 @@ pub unsafe extern "C" fn clearok(window: *mut Window, enabled: bool) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn leaveok(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.leave_cursor = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn curs_set(visibility: c_int) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    if screen.cursor_capability(visibility).is_none()
+        || (screen.active && Some(visibility) != screen.cursor_visibility && screen.emit_cursor_visibility(visibility).is_err())
+    {
+        return ERR;
+    }
+    screen.cursor_visibility.replace(visibility).unwrap_or(1)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn scrollok(window: *mut Window, enabled: bool) -> c_int {
     let Some(window) = (unsafe { window.as_mut() }) else {
         return ERR;
@@ -571,7 +625,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         let start = (row + offset) * screen.grid.cols + col;
         pending[start..start + line.len()].copy_from_slice(line);
     }
-    screen.cursor = (row + window.grid.row, col + window.grid.col);
+    screen.cursor = (!window.leave_cursor).then_some((row + window.grid.row, col + window.grid.col));
     screen.clear |= core::mem::take(&mut window.clear_on_refresh);
     OK
 }
