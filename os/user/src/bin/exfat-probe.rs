@@ -1745,10 +1745,12 @@ fn check_deep_metadata(parent: i32, name: &[u8], writable: bool) {
 }
 
 fn check_deep_cwd(parent: i32, source: &[u8], writable: bool) {
-    use dcpu32_user::{chdir, fchmodat, fstatat, ENAMETOOLONG};
+    use dcpu32_user::{chdir, fchmodat, fstatat, ERANGE};
 
     let saved = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
     fchdir(parent).unwrap();
+    let mut parent_path = [0; CWD_MAX];
+    let parent_path = getcwd(&mut parent_path).unwrap();
     let name = [b'n'; 220];
     if writable {
         fchmodat(parent, &name, 0o700, 0).unwrap();
@@ -1762,13 +1764,20 @@ fn check_deep_cwd(parent: i32, source: &[u8], writable: bool) {
     if writable {
         seteuid(0).unwrap();
     }
-    assert_eq!(getcwd(&mut [0; CWD_MAX]), Err(ENAMETOOLONG));
+    assert_eq!(getcwd(&mut [0; CWD_MAX]), Err(ERANGE));
+    let mut path = [0; CWD_MAX + 221];
+    let current = getcwd(&mut path).unwrap();
+    assert_eq!(current.strip_prefix(parent_path).and_then(|tail| tail.strip_prefix(b"/")),
+               Some(name.as_slice()));
     let inode = fstatat(parent, source, 0).unwrap().st_ino;
     assert_eq!(stat(b"./via").unwrap().st_ino, inode);
     let renamed = [b'm'; 220];
     if writable {
         renameat(parent, &name, parent, &renamed).unwrap();
         assert_eq!(stat(b"./via").unwrap().st_ino, inode);
+        let current = getcwd(&mut path).unwrap();
+        assert_eq!(current.strip_prefix(parent_path).and_then(|tail| tail.strip_prefix(b"/")),
+                   Some(renamed.as_slice()));
     }
     chdir(b"..").unwrap();
     assert_eq!(stat(b".").unwrap().st_ino, fstat(parent).unwrap().st_ino);

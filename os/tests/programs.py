@@ -2366,25 +2366,34 @@ check-cwd --arguments "$?"
             for image in shell_images:
                 expect(run(image, directories_volume, 350_000_000, "--events", events), expected)
             print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
-            deep_cwd_main = b"component=" + b"x" * 220 + br"""
+            deep_cwd_main = b"component=" + b"x" * 220 + b"\nalias=" + b"a" * 220 + br"""
 cd /tmp || exit 1
-for depth in 1 2 3 4; do
+mkdir "$component" && ln -s "$component" "$alias" && cd "$alias" || exit 2
+physical=/tmp/$component
+logical=/tmp/$alias
+for depth in 2 3 4; do
     mkdir "$component" && cd "$component" || exit 2
+    physical=$physical/$component
+    logical=$logical/$component
 done
 mkdir "./$component" && : > "./$component/marker" || exit 3
-cd "./$component" && test -f marker && test -z "$PWD" || exit 4
-cd .. && test -f "./$component/marker" && test -z "$OLDPWD" || exit 5
+cd "./$component" && test -f marker && test "$PWD" = "$logical/$component" || exit 4
+test "$(pwd -L)" = "$logical/$component" && test "$(/bin/pwd -PL)" = "$logical/$component" || exit 5
+test "$(pwd -P)" = "$physical/$component" && test "$(/bin/pwd -LP)" = "$physical/$component" || exit 6
+cd .. && test -f "./$component/marker" && test "$OLDPWD" = "$logical/$component" || exit 7
 cat /deep-cwd-ok
 """
             deep_cwd_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test")}
             deep_cwd_programs["bin/mkdir"] = directory_programs["bin/mkdir"]
+            for name in ("ln", "pwd"):
+                deep_cwd_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
             deep_cwd_volume = temp / "deep-cwd.ustar"
             disk(deep_cwd_volume, deep_cwd_programs, {
                 "deep-cwd-main": deep_cwd_main, "deep-cwd-ok": b"deep cd ok\n",
             })
             events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /deep-cwd-main\nexit\n"))
             for image in shell_images:
-                expect(run(image, deep_cwd_volume, 100_000_000, "--events", events),
+                expect(run(image, deep_cwd_volume, 180_000_000, "--events", events, ram_mib=32),
                        b"$ sh /deep-cwd-main\ndeep cd ok\n$ exit\n")
             link_main = br"""
 cd /tmp

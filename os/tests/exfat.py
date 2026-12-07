@@ -692,10 +692,10 @@ with TemporaryDirectory() as directory:
     text = b"isolated exFAT POSIX read\n"
     programs = [("cat", Path(cat).read_bytes()), ("exfat-probe", Path(probe).read_bytes())]
     fixture(disk, programs, text)
-    def boot(commands, mode, image_path=image, steps=55_000_000):
+    def boot(commands, mode, image_path=image, steps=55_000_000, ram_mib=16):
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
         return run(
-            [emulator, "run", image_path, str(steps), "--ram-mib", "16",
+            [emulator, "run", image_path, str(steps), "--ram-mib", str(ram_mib),
              "--rtc-us", "1700000000000000", mode, str(disk),
              "--events", str(events)], capture_output=True, check=True,
         )
@@ -739,7 +739,9 @@ with TemporaryDirectory() as directory:
     disk = regular_disk
     disk = directory / "deep-create.img"
     disk.write_bytes(regular_disk.read_bytes())
-    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=95_000_000)
+    deep_steps = 160_000_000
+    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk",
+                  steps=deep_steps, ram_mib=32)
     assert result.stdout == (b"$ : > /deep-create-probe\n$ /bin/exfat-probe\n"
                              b"exFAT deep create ok\n$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
@@ -748,10 +750,10 @@ with TemporaryDirectory() as directory:
     else:
         prefix, profile = b"", image
     command = prefix + b"/bin/exfat-probe"
-    result = boot(command + b"\nexit $?\n", "--disk-ro", profile)
+    result = boot(command + b"\nexit $?\n", "--disk-ro", profile, steps=deep_steps, ram_mib=32)
     assert result.stdout == (b"$ " + command + b"\nexFAT deep create ok\n"
                              b"$ exit $?\nconsole: stopped\n"), result
-    result = boot(command + b"\nexit $?\n", "--disk", profile, steps=65_000_000)
+    result = boot(command + b"\nexit $?\n", "--disk", profile, steps=deep_steps, ram_mib=32)
     assert result.stdout == (b"$ " + command + b"\nexFAT deep unlink ok\n"
                              b"$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
