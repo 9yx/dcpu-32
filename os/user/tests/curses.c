@@ -2318,6 +2318,46 @@ static void check_screen_inheritance(void) {
     check(delwin(window) == OK && unlink(path) == 0);
 }
 
+static void check_terminfo_modes(void) {
+    int master_a, master_b, status;
+    FILE *a = open_terminal(&master_a, 8, 24);
+    FILE *b = open_terminal(&master_b, 8, 24);
+    int fd_a = fileno(a), fd_b = fileno(b);
+    struct termios shell, program, attrs;
+    check(tcgetattr(fd_a, &shell) == 0);
+    check(setupterm("vt510-test", fd_a, &status) == OK && status == 1 && stdscr == NULL);
+    TERMINAL *first = cur_term;
+    program = shell;
+    program.c_lflag ^= ECHO;
+    check(tcsetattr(fd_a, TCSANOW, &program) == 0);
+    check(reset_prog_mode() == OK && tcgetattr(fd_a, &attrs) == 0 && attrs.c_lflag == shell.c_lflag);
+    check(tcsetattr(fd_a, TCSANOW, &program) == 0 && def_prog_mode() == OK);
+    check(reset_shell_mode() == OK && tcgetattr(fd_a, &attrs) == 0 && attrs.c_lflag == shell.c_lflag);
+    shell.c_cc[VERASE] = 8;
+    check(tcsetattr(fd_a, TCSANOW, &shell) == 0 && def_shell_mode() == OK);
+
+    check(setupterm("vt510-test", fd_b, &status) == OK && status == 1);
+    TERMINAL *second = cur_term;
+    check(tcgetattr(fd_b, &attrs) == 0);
+    attrs.c_cc[VERASE] = 127;
+    check(tcsetattr(fd_b, TCSANOW, &attrs) == 0 && def_shell_mode() == OK);
+    check(set_curterm(first) == second);
+    check(reset_prog_mode() == OK && tcgetattr(fd_a, &attrs) == 0 && attrs.c_lflag == program.c_lflag);
+    check(reset_shell_mode() == OK && tcgetattr(fd_a, &attrs) == 0 && attrs.c_cc[VERASE] == 8);
+    check(set_curterm(second) == first && del_curterm(first) == OK);
+    attrs.c_cc[VERASE] = 9;
+    check(tcsetattr(fd_b, TCSANOW, &attrs) == 0);
+    check(reset_shell_mode() == OK && tcgetattr(fd_b, &attrs) == 0 && attrs.c_cc[VERASE] == 127);
+    check(tcgetattr(fd_a, &attrs) == 0 && attrs.c_cc[VERASE] == 8);
+    check(del_curterm(second) == OK && cur_term == NULL);
+    check(fclose(a) == 0 && close(master_a) == 0 && fclose(b) == 0 && close(master_b) == 0);
+
+    int ends[2];
+    check(pipe(ends) == 0 && setupterm("vt510-test", ends[1], &status) == OK);
+    check(def_shell_mode() == ERR && reset_prog_mode() == ERR);
+    check(del_curterm(cur_term) == OK && close(ends[0]) == 0 && close(ends[1]) == 0);
+}
+
 void _start(void) {
     check_multiple_screens();
     check_soft_labels();
@@ -2328,6 +2368,7 @@ void _start(void) {
     check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
+    check_terminfo_modes();
     check_video_attributes();
     check_screen_size();
     check_filter();

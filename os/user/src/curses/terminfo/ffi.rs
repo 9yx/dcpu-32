@@ -7,6 +7,7 @@ use crate::{
     client::read_uncancellable,
     ffi::{calloc, free, malloc, secure_getenv},
     stat::{S_IFMT, S_IFREG},
+    termios::{Termios, TCSANOW},
     EINTR, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
@@ -41,6 +42,12 @@ enum Description {
     Dumb,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SavedMode {
+    Program,
+    Shell,
+}
+
 pub struct Terminal {
     description: Description,
     name: [u8; TERMINAL_NAME_CAPACITY],
@@ -48,6 +55,7 @@ pub struct Terminal {
     output_fd: c_int,
     dimensions: Option<(u16, u16)>,
     filtered: bool,
+    modes: [Option<Termios>; 2],
     next_loaded: *mut Terminal,
 }
 
@@ -57,7 +65,7 @@ impl Terminal {
         stored_name[..name.len()].copy_from_slice(name);
         Self {
             description, name: stored_name, parameters: [0; 26], output_fd,
-            dimensions: None, filtered: false, next_loaded: ptr::null_mut(),
+            dimensions: None, filtered: false, modes: [None; 2], next_loaded: ptr::null_mut(),
         }
     }
 
@@ -82,6 +90,17 @@ impl Terminal {
 
     pub(crate) fn output_fd(&self) -> c_int {
         self.output_fd
+    }
+
+    pub(crate) fn save_mode(&mut self, mode: SavedMode) -> bool {
+        let Ok(attrs) = crate::tcgetattr(self.output_fd) else { return false };
+        self.modes[mode as usize] = Some(attrs);
+        true
+    }
+
+    pub(crate) fn restore_mode(&self, mode: SavedMode) -> bool {
+        self.modes[mode as usize]
+            .is_some_and(|attrs| crate::tcsetattr(self.output_fd, TCSANOW, &attrs).is_ok())
     }
 
     fn flag(&self, code: &[u8], index: usize) -> bool {
@@ -439,6 +458,7 @@ pub unsafe extern "C" fn setupterm(term: *const c_char, filedes: c_int, errret: 
         if address.is_null() {
             return Err(-1);
         }
+        terminal.modes = [crate::tcgetattr(filedes).ok(); 2];
         unsafe {
             terminal.next_loaded = LOADED_TERMINALS;
             address.write(terminal);

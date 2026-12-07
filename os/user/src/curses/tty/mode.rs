@@ -4,6 +4,7 @@ use core::{ffi::c_int, fmt};
 use crate::termios::{ICANON, ICRNL, IEXTEN, IGNCR, INLCR, INPCK, ISIG, ISTRIP, IXANY, IXOFF, IXON, NOFLSH};
 
 use super::{screen, status, tcgetattr, tcsetattr, Output, Screen, Termios, ERR, OK, TCSANOW, VMIN, VTIME, Window};
+use super::super::terminfo::{cur_term, SavedMode};
 
 const RAW_INPUT: u32 = IGNCR | INLCR | INPCK | ISTRIP | IXANY | IXOFF;
 
@@ -80,32 +81,48 @@ pub unsafe extern "C" fn meta(_window: *mut Window, enabled: bool) -> c_int {
     OK
 }
 
-unsafe fn define_mode(select: impl FnOnce(&mut Screen) -> &mut Termios) -> c_int {
-    let Some(screen) = (unsafe { screen() }) else { return ERR };
+unsafe fn define_mode(mode: SavedMode) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return status(unsafe { cur_term.as_mut() }.is_some_and(|terminal| terminal.save_mode(mode)));
+    };
     let Ok(attrs) = screen.input_mode() else { return ERR };
-    *select(screen) = attrs;
+    match mode {
+        SavedMode::Program => screen.program = attrs,
+        SavedMode::Shell => screen.shell = attrs,
+    }
     screen.applied = attrs;
     OK
 }
 
+unsafe fn restore_mode(mode: SavedMode) -> c_int {
+    if let Some(screen) = unsafe { screen() } {
+        let attrs = match mode {
+            SavedMode::Program => screen.program,
+            SavedMode::Shell => screen.shell,
+        };
+        return status(screen.install_mode(attrs).is_ok());
+    }
+    status(unsafe { cur_term.as_ref() }.is_some_and(|terminal| terminal.restore_mode(mode)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn def_prog_mode() -> c_int {
-    unsafe { define_mode(|screen| &mut screen.program) }
+    unsafe { define_mode(SavedMode::Program) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn def_shell_mode() -> c_int {
-    unsafe { define_mode(|screen| &mut screen.shell) }
+    unsafe { define_mode(SavedMode::Shell) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn reset_prog_mode() -> c_int {
-    status(unsafe { screen() }.is_some_and(|screen| screen.install_mode(screen.program).is_ok()))
+    unsafe { restore_mode(SavedMode::Program) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn reset_shell_mode() -> c_int {
-    status(unsafe { screen() }.is_some_and(|screen| screen.install_mode(screen.shell).is_ok()))
+    unsafe { restore_mode(SavedMode::Shell) }
 }
 
 #[no_mangle]
