@@ -677,7 +677,25 @@ impl Shell<'_> {
                 let used_editor = edited.is_some();
                 let eof = loop {
                     let byte = match edited.take() {
-                        Some(Ok(Some(line))) => {
+                        Some(Ok(Some(vi::EditedLine::External(mut line)))) => {
+                            if !line.ends_with(b"\n") {
+                                if line.try_reserve(1).is_err() {
+                                    let flow = self.eval_limit(interactive);
+                                    if flow != Flow::Continue {
+                                        return flow;
+                                    }
+                                    continue 'command;
+                                }
+                                line.push(b'\n');
+                            }
+                            match self.edit_vi_command(&line, interactive) {
+                                Flow::Continue | Flow::Validate | Flow::StoppedJob => executed = true,
+                                Flow::Empty | Flow::NextLine => (),
+                                flow => return flow,
+                            }
+                            continue 'command;
+                        }
+                        Some(Ok(Some(vi::EditedLine::Input(line)))) => {
                             if let Some(trace) = &mut input_trace {
                                 for &byte in &line { trace.push(byte); }
                             }

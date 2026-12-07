@@ -76,6 +76,11 @@ enum Input {
     Eof,
 }
 
+pub(super) enum EditedLine {
+    Input(Vec<u8>),
+    External(Vec<u8>),
+}
+
 fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool, previous: &[u8]) -> Result<Input, u32> {
     let byte = key[0];
     let matches_control = |index: usize| byte != 0 && byte == controls[index];
@@ -129,7 +134,7 @@ impl Key {
 }
 
 impl Shell<'_> {
-    pub(super) fn vi_line(&mut self, fd: i32, name: &[u8], default: &[u8]) -> Option<Result<Option<Vec<u8>>, u32>> {
+    pub(super) fn vi_line(&mut self, fd: i32, name: &[u8], default: &[u8]) -> Option<Result<Option<EditedLine>, u32>> {
         if !isatty(2).unwrap_or(false) {
             return None;
         }
@@ -137,7 +142,7 @@ impl Shell<'_> {
         Some(self.read_vi_line(fd, original, name, default))
     }
 
-    fn read_vi_line(&mut self, fd: i32, original: Termios, name: &[u8], default: &[u8]) -> Result<Option<Vec<u8>>, u32> {
+    fn read_vi_line(&mut self, fd: i32, original: Termios, name: &[u8], default: &[u8]) -> Result<Option<EditedLine>, u32> {
         let mut prompt = Vec::new();
         let mut reserve = Ok(());
         self.with_prompt(name, default, None, |value| {
@@ -163,7 +168,7 @@ impl Shell<'_> {
         result
     }
 
-    fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>) -> Result<Option<Vec<u8>>, u32> {
+    fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>) -> Result<Option<EditedLine>, u32> {
         let history_end = self.history.len();
         let mut history_at = history_end;
         let mut draft = Vec::new();
@@ -172,7 +177,7 @@ impl Shell<'_> {
         loop {
             let Some(key) = modes.read_key(self, &mut pending, line.case.is_utf8(), quoted)? else {
                 line.accept()?;
-                return Ok((!line.text.is_empty()).then_some(line.text));
+                return Ok((!line.text.is_empty()).then_some(EditedLine::Input(line.text)));
             };
             let previous = history_end.checked_sub(1).and_then(|index| self.history.command(index)).unwrap_or_default();
             let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted), previous)? {
@@ -186,7 +191,20 @@ impl Shell<'_> {
             let selected = match action {
                 Action::Accept => {
                     write_all(2, b"\n")?;
-                    return Ok(Some(line.text));
+                    return Ok(Some(EditedLine::Input(line.text)));
+                }
+                Action::ExternalEditor(number) => {
+                    if let Some(number) = number {
+                        let Some(command) = self.history.command_index(number).and_then(|index| self.history.command(index)) else {
+                            write_all(2, b"\x07")?;
+                            continue;
+                        };
+                        line.text.clear();
+                        line.text.try_reserve_exact(command.len()).map_err(|_| ENOMEM)?;
+                        line.text.extend_from_slice(command);
+                    }
+                    write_all(2, b"\n")?;
+                    return Ok(Some(EditedLine::External(line.text)));
                 }
                 Action::Alert => {
                     write_all(2, b"\x07")?;

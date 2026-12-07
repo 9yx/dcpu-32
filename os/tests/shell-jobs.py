@@ -338,6 +338,61 @@ def vi_previous_word(master):
             assert b"\x07" in outcome, outcome
 
 
+def vi_editor_fixture(disk):
+    source = br"""#!/bin/sh
+test -t 0 || exit 20
+IFS= read -r line < "$1" || exit 21
+case "$line" in
+    *vi-current*)
+        printf 'vi-tty-ready\n'
+        IFS= read -r answer || exit 23
+        test "$answer" = ok || exit 24
+        side=current ;;
+    *vi-numbered*) side=numbered ;;
+    *) exit 22 ;;
+esac
+printf '%s\n' "printf 'vi-external-$side\n'" \
+    "test ! -e '$1' && printf 'vi-external-end\n'" >| "$1"
+"""
+    entry = tarfile.TarInfo("bin/vi")
+    entry.mode = 0o755
+    entry.size = len(source)
+    disk.addfile(entry, BytesIO(source))
+
+
+def vi_external_editor(master):
+    os.write(master, b"unset VISUAL EDITOR\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b": vi-current\x1bv")
+    receive(master, lambda data: b"\r\nvi-tty-ready\r\n" in data)
+    os.write(master, b"oX\x7fk\n")
+    receive(master, lambda data: b"\r\nvi-external-current\r\nvi-external-end\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"fc -ln -1\n")
+    listed = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    assert b"\r\n\tprintf 'vi-external-current\\n'\r\n\ttest ! -e '/tmp/fc." in listed, listed
+
+    os.write(master, b": vi-numbered\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"fc -l -1\n")
+    numbered = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    line = re.search(rb"\r\n([1-9][0-9]*)\t: vi-numbered\r\n", numbered)
+    assert line, numbered
+    os.write(master, b": ignored\x1b99999v")
+    receive(master, lambda data: data.endswith(b"\x07"))
+    os.write(master, line[1] + b"v")
+    receive(master, lambda data: b"\r\nvi-external-numbered\r\nvi-external-end\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"EDITOR=/fc-reject\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"printf 'vi-should-not-run\\n'\x1bv")
+    stopped = receive(master, lambda data: data.endswith(b"\r\n$ "))
+    assert b"\r\nvi-should-not-run\r\n" not in stopped, stopped
+    os.write(master, b"job-probe $?\n")
+    receive(master, lambda data: b"\r\nstatus=19\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"unset EDITOR\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -374,6 +429,7 @@ def vi_editing(master):
     vi_repeat_edit(master)
     vi_case_toggle(master)
     vi_previous_word(master)
+    vi_external_editor(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))
@@ -1020,6 +1076,7 @@ with tempfile.TemporaryDirectory() as tmp:
             disk.addfile(entry, BytesIO(script))
         vi_completion_fixture(disk)
         vi_locale_fixture(disk)
+        vi_editor_fixture(disk)
     interrupt_during_launch(direct, archive, Path(tmp) / "uart.events")
     run(direct, archive, False)
     run(ninep, archive, True)

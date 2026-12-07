@@ -302,27 +302,55 @@ impl Shell<'_> {
                 return self.fc_error(b"cannot substitute history text", 1);
             }
         }
-        if !options.repeat {
-            let file = match EditFile::create(&source) {
-                Ok(file) => file,
-                Err(_) => return self.fc_error(b"cannot create editor file", 1),
-            };
+        if options.repeat {
+            self.run_history_source(&source, interactive)
+        } else {
             let editor = options.editor.or_else(|| self.variables.view().value(b"FCEDIT"))
                 .filter(|editor| !editor.is_empty()).unwrap_or(b"ed");
-            let Ok(editor) = copy(editor) else { return self.fc_error(b"cannot allocate editor name", 1) };
-            let arguments = [file.0.as_slice()];
-            let work = Work::Utility { name: &editor, args: &arguments, standard_path: false, temporary: None };
-            let flow = self.launch_pipeline(work, &editor, false, interactive, None);
-            if flow != Flow::Continue || self.status != 0 {
-                return flow;
-            }
-            source = match file.read() {
-                Ok(source) => source,
-                Err(_) => return self.fc_error(b"cannot read editor file", 1),
-            };
+            let editor = copy(editor);
+            self.edit_history_source(&source, editor, interactive, b"fc")
         }
-        self.history.record(&source);
-        self.eval_source(&source, interactive, false)
+    }
+
+    pub(super) fn edit_vi_command(&mut self, source: &[u8], interactive: bool) -> Flow {
+        let view = self.variables.view();
+        let editor = [b"VISUAL".as_slice(), b"EDITOR"].into_iter()
+            .find_map(|name| view.value(name).filter(|value| !value.is_empty()))
+            .unwrap_or(b"vi");
+        let editor = copy(editor);
+        self.edit_history_source(source, editor, interactive, super::NAME)
+    }
+
+    fn edit_history_source(
+        &mut self, source: &[u8], editor: Result<Vec<u8>, u32>, interactive: bool, caller: &[u8],
+    ) -> Flow {
+        let file = match EditFile::create(source) {
+            Ok(file) => file,
+            Err(_) => return self.editor_error(caller, b"cannot create editor file"),
+        };
+        let Ok(editor) = editor else { return self.editor_error(caller, b"cannot allocate editor name") };
+        let arguments = [file.0.as_slice()];
+        let work = Work::Utility { name: &editor, args: &arguments, standard_path: false, temporary: None };
+        let flow = self.launch_pipeline(work, &editor, false, interactive, None);
+        if flow != Flow::Continue || self.status != 0 {
+            return flow;
+        }
+        let edited = file.read();
+        drop(file);
+        match edited {
+            Ok(source) => self.run_history_source(&source, interactive),
+            Err(_) => self.editor_error(caller, b"cannot read editor file"),
+        }
+    }
+
+    fn run_history_source(&mut self, source: &[u8], interactive: bool) -> Flow {
+        self.history.record(source);
+        self.eval_source(source, interactive, false)
+    }
+
+    fn editor_error(&mut self, caller: &[u8], message: &[u8]) -> Flow {
+        diagnostic(caller, b"", message);
+        self.builtin_result(1, false)
     }
 
     fn fc_error(&mut self, message: &[u8], status: u8) -> Flow {

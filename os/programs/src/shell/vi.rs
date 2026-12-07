@@ -76,6 +76,7 @@ pub(super) enum Action {
     Search(Direction),
     RepeatSearch(bool),
     Complete(Completion),
+    ExternalEditor(Option<usize>),
 }
 
 pub(super) struct Line<'a> {
@@ -266,6 +267,7 @@ impl<'a> Line<'a> {
             b'k' | b'-' => return Ok(Action::Older(times)),
             b'j' | b'+' => return Ok(Action::Newer(times)),
             b'G' => return Ok(Action::History(count)),
+            b'v' => return Ok(Action::ExternalEditor(count)),
             b'/' => return Ok(Action::Search(Direction::Older)),
             b'?' => return Ok(Action::Search(Direction::Newer)),
             b'n' | b'N' => return Ok(Action::RepeatSearch(key == b'N')),
