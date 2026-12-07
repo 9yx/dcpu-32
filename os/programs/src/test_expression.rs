@@ -18,6 +18,7 @@ pub fn evaluate(
     args: &[&[u8]],
     bracket: bool,
     files: &impl FileQueries,
+    collate: &impl Fn(&[u8], &[u8]) -> Ordering,
 ) -> Result<bool, InvalidExpression> {
     let args = if bracket {
         args.strip_suffix(&[b"]".as_slice()]).ok_or(InvalidExpression)?
@@ -29,12 +30,12 @@ pub fn evaluate(
         [word] => Ok(!word.is_empty()),
         [b"!", word] => Ok(word.is_empty()),
         [op, word] => unary(op, word, files).ok_or(InvalidExpression),
-        [left, op, right] => match binary(left, op, right, files) {
+        [left, op, right] => match binary(left, op, right, files, collate) {
             Some(result) => result,
-            None if *left == b"!" => evaluate(&args[1..], false, files).map(|value| !value),
+            None if *left == b"!" => evaluate(&args[1..], false, files, collate).map(|value| !value),
             None => Err(InvalidExpression),
         },
-        [b"!", _, _, _] => evaluate(&args[1..], false, files).map(|value| !value),
+        [b"!", _, _, _] => evaluate(&args[1..], false, files, collate).map(|value| !value),
         _ => Err(InvalidExpression),
     }
 }
@@ -68,12 +69,13 @@ fn unary(op: &[u8], word: &[u8], files: &impl FileQueries) -> Option<bool> {
 
 fn binary(
     left: &[u8], op: &[u8], right: &[u8], files: &impl FileQueries,
+    collate: &impl Fn(&[u8], &[u8]) -> Ordering,
 ) -> Option<Result<bool, InvalidExpression>> {
     let result = match op {
         b"=" => left == right,
         b"!=" => left != right,
-        b"<" => left < right,
-        b">" => left > right,
+        b"<" => collate(left, right) == Less,
+        b">" => collate(left, right) == Greater,
         b"-ef" | b"-nt" | b"-ot" => {
             let left = files.metadata(left, true);
             let right = files.metadata(right, true);
@@ -148,6 +150,10 @@ fn descriptor(word: &[u8]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn evaluate(args: &[&[u8]], bracket: bool, files: &Files) -> Result<bool, InvalidExpression> {
+        super::evaluate(args, bracket, files, &<[u8]>::cmp)
+    }
 
     struct Files;
     impl FileQueries for Files {

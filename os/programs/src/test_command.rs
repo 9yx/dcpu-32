@@ -1,9 +1,18 @@
 //! Guest adapter shared by the shell builtin and the native ELF utility.
+use core::cmp::Ordering;
+
 use crate::{
     io::diagnostic,
+    startup::Startup,
     test_expression::{evaluate, FileQueries},
 };
-use dcpu32_user::{faccessat, isatty, lstat, stat, stat::Stat, AT_EACCESS, AT_FDCWD};
+use dcpu32_user::{
+    faccessat, isatty, lstat, stat, stat::Stat, AT_EACCESS, AT_FDCWD,
+    ffi::{named_collation_at, CollationProfile},
+};
+
+#[path = "bin/common/collation.rs"]
+mod collation;
 
 struct ProcessFiles;
 
@@ -21,7 +30,23 @@ impl FileQueries for ProcessFiles {
     }
 }
 
-pub fn run<'a>(name: &[u8], mut operands: impl Iterator<Item = &'a [u8]>) -> u8 {
+pub fn run_external(name: &[u8], start: &Startup<'_>) -> u8 {
+    evaluate_command(name, start.operands(), |left, right| collation::from_environment(start)(left, right))
+}
+
+pub fn run<'a>(
+    name: &[u8], operands: impl Iterator<Item = &'a [u8]>, locale: &[u8], search: &[u8],
+) -> u8 {
+    evaluate_command(name, operands, |left, right| {
+        let profile = named_collation_at(locale, search).unwrap_or(&CollationProfile::Byte);
+        collation::comparator(profile)(left, right)
+    })
+}
+
+fn evaluate_command<'a>(
+    name: &[u8], mut operands: impl Iterator<Item = &'a [u8]>,
+    collate: impl Fn(&[u8], &[u8]) -> Ordering,
+) -> u8 {
     // POSIX defines expressions of up to four operands, plus a closing bracket.
     let mut args = [&[][..]; 5];
     let mut len = 0;
@@ -30,7 +55,7 @@ pub fn run<'a>(name: &[u8], mut operands: impl Iterator<Item = &'a [u8]>) -> u8 
         len += 1;
     }
     if operands.next().is_none() {
-        if let Ok(value) = evaluate(&args[..len], name == b"[", &ProcessFiles) {
+        if let Ok(value) = evaluate(&args[..len], name == b"[", &ProcessFiles, &collate) {
             return u8::from(!value);
         }
     }

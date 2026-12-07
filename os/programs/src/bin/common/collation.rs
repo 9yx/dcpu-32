@@ -1,9 +1,11 @@
 //! Locale selection and comparison shared by the sorted-file utilities.
 
-use alloc::string::String;
+extern crate alloc;
+
+use self::alloc::string::String;
 use core::cmp::Ordering;
 use dcpu32_collation::UnicodeCollator;
-use dcpu32_programs::startup::Startup;
+use super::Startup;
 use dcpu32_user::{
     ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
     locale_data::collation::UnicodeOrder,

@@ -506,22 +506,23 @@ struct Shell<'a> {
     aliases_expanded: bool,
 }
 
+#[inline(never)]
+fn locale_name<'a>(variables: super::variables::View<'a>, category: &[u8]) -> &'a [u8] {
+    [b"LC_ALL".as_slice(), category, b"LANG"].into_iter()
+        .find_map(|variable| variables.value(variable).filter(|value| !value.is_empty()))
+        .unwrap_or(b"C")
+}
+
 fn lookup_pattern_locale(
     variables: super::variables::View<'_>, purpose: super::parameters::LocaleUse,
 ) -> super::syntax::PatternLocale<'static> {
     use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile}, pattern::PatternCtype};
 
-    #[inline(never)]
-    fn name<'a>(variables: super::variables::View<'a>, category: &[u8]) -> &'a [u8] {
-        [b"LC_ALL".as_slice(), category, b"LANG"].into_iter()
-            .find_map(|variable| variables.value(variable).filter(|value| !value.is_empty()))
-            .unwrap_or(b"C")
-    }
     let path = variables.value(b"LOCPATH").unwrap_or_default();
-    let ctype = named_pattern_ctype_at(name(variables, b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
+    let ctype = named_pattern_ctype_at(locale_name(variables, b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
     let mut locale = super::syntax::PatternLocale { ctype, ..super::syntax::PatternLocale::PORTABLE };
     if matches!(purpose, super::parameters::LocaleUse::Pattern) {
-        match named_collation_at(name(variables, b"LC_COLLATE"), path) {
+        match named_collation_at(locale_name(variables, b"LC_COLLATE"), path) {
             Ok(profile) => {
                 locale.collation = profile.pattern_record();
                 if let CollationProfile::Unicode(order, codeset) = profile {
@@ -1345,7 +1346,13 @@ impl Shell<'_> {
             b"trap" => self.trap_builtin(args),
             b"umask" => super::umask::run(args),
             b"ulimit" => super::ulimit::run(args),
-            b"test" | b"[" => crate::test_command::run(name, args),
+            b"test" | b"[" => {
+                let view = self.variables.view();
+                let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+                crate::test_command::run(
+                    name, args, locale_name(view, b"LC_COLLATE"), view.value(b"LOCPATH").unwrap_or_default(),
+                )
+            }
             b"exit" => exit_status(b"exit", args, self.status),
             b"break" | b"continue" => return self.loop_control(name, args),
             b"set" => self.set_option(args, temporary),

@@ -745,6 +745,13 @@ test -- && pwd
 test -000 -eq +0 && pwd
 /bin/test -10000000000000000000000000000 -gt -10000000000000000000000000001 && pwd
 test aa '<' ab && pwd
+LC_COLLATE=ru_RU.UTF-8 test '\xd1\x91' '<' '\xd0\xb6' && pwd
+LC_COLLATE=ru_RU.UTF-8 [ '\xd0\xb6' '>' '\xd1\x91' ] && pwd
+LC_COLLATE=ru_RU.UTF-8 /bin/test '\xd1\x91' '<' '\xd0\xb6' && pwd
+LC_COLLATE=ru_RU.UTF-8 /bin/[ '\xd0\xb6' '>' '\xd1\x91' ] && pwd
+LC_ALL=C LC_COLLATE=ru_RU.UTF-8 test '\xd0\xb6' '<' '\xd1\x91' && pwd
+LC_ALL=C LC_COLLATE=ru_RU.UTF-8 /bin/test '\xd0\xb6' '<' '\xd1\x91' && pwd
+LC_ALL=ru_RU.CP1251 test '\xe5' '<' '\xb8' && pwd
 test -d / && test -h /dangling && test ! -e /dangling && pwd
 test -f /sample-link && test /sample -ef /sample-link && pwd
 test /sample -nt /missing && test /missing -ot /sample && pwd
@@ -1704,7 +1711,7 @@ exit 0
             print("POSIX ulimit passed with soft and hard limits, shell inheritance and file growth")
             commands = b"sh /predicates\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /predicates\n" + b"/\n" * 13 + b"[: invalid expression\n/\n"
+            expected = (b"$ sh /predicates\n" + b"/\n" * 20 + b"[: invalid expression\n/\n"
                         + b"test: invalid expression\n/\n$ exit\n")
             for image in shell_images:
                 expect(run(image, volume, 45_000_000, "--events", events), expected)

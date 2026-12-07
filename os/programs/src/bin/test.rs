@@ -10,5 +10,5 @@ fn run(start: &Startup<'_>) -> i32 {
         Some(b"[") => b"[".as_slice(),
         _ => b"test",
     };
-    i32::from(test_command::run(name, start.operands()))
+    i32::from(test_command::run_external(name, start))
 }
