@@ -28,6 +28,12 @@ xargs -I '{}' /bin/printf '%s\n' 'prefix={}!' </replace
 xargs -s 15 echo </sized
 xargs -xs 15 echo </sized
 printf 'limit=%s\n' "$?"
+xargs -s 9 echo </size-boundary
+xargs -s 10 echo </size-boundary
+xargs -xs 9 echo </size-boundary
+printf 'exact-limit=%s\n' "$?"
+xargs -s 9 -I '{}' echo '{}' </insert-boundary
+printf 'insert-limit=%s\n' "$?"
 xargs -r echo skipped </empty
 xargs echo empty </empty
 xargs -n1 /result </codes
@@ -75,6 +81,13 @@ prefix=third line!
 67890
 xargs: echo: command line is too large
 limit=1
+a
+b
+a b
+xargs: echo: command line is too large
+exact-limit=1
+xargs: echo: replacement is too large
+insert-limit=1
 empty
 seen=127
 seen=0
@@ -176,6 +189,7 @@ with TemporaryDirectory() as temporary:
             ("replace", b"  two words\n 'third line'\n"), ("empty", b""),
             ("codes", b"127 0\n"), ("fatal", b"255 0\n"), ("unmatched", b"'never closed\n"),
             ("sized", b"12345 67890\n"), ("big", (b"X" * 100 + b"\n") * 80),
+            ("size-boundary", b"a b\n"), ("insert-boundary", b"abc\n"),
             ("blocked", b"exit 0\n"),
         ):
             add(archive, name, data)

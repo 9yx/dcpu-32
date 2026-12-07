@@ -106,7 +106,8 @@ fn run(start: &Startup<'_>) -> i32 {
     let environment_bytes = environment.iter().map(|arg| arg.len() + 1 + POINTER).sum::<usize>();
     let max = sysconf(SC_ARG_MAX).ok().flatten().unwrap_or(0) as usize;
     let limits = Limits {
-        command: options.size.unwrap_or(max),
+        // POSIX requires the command line to be strictly smaller than -s.
+        command: options.size.map_or(max, |size| size - 1),
         combined: max.saturating_sub(HEADROOM + environment_bytes + 2 * POINTER),
     };
     let confirmation = if options.prompt {
