@@ -2,7 +2,7 @@
 use dcpu32_user::{execvp_iter, ENOENT, ENOTDIR};
 use dcpu32_user::config::{CS_PATH, confstr};
 use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
-use super::{diagnostic, traps, Edits, Flow, Shell, Vec, DEFAULT_PATH, NAME};
+use super::{diagnostic, traps, Edits, Flow, Shell, Vec, DEFAULT_PATH, LINE_ENTRY_BYTES, NAME};
 
 const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
 const SAVED_SIGNALS: usize = traps::INTERACTIVE_IGNORES.len() + TERMINAL_SIGNALS.len();
@@ -25,8 +25,10 @@ impl Shell<'_> {
             }
             argv.push(argument);
         }
+        let mut line = [0; LINE_ENTRY_BYTES];
         let view = self.variables.view();
         let view = if let Some(edits) = temporary { view.with(edits) } else { view };
+        let view = view.at_line(self.line_number, &mut line);
         let path = command_path(view.value(b"PATH"), standard_path);
         if !standard_path {
             if let Some(remembered) = self.remembered_command(utility, temporary) {

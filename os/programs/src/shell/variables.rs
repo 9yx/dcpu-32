@@ -23,6 +23,10 @@ pub(super) fn split_assignment(word: &[u8]) -> Option<(&[u8], &[u8])> {
 const DEFINED: u8 = 1;
 const EXPORTED: u8 = 2;
 const READONLY: u8 = 4;
+const LINENO_UNSET: u8 = 8;
+const LINENO: &[u8] = b"LINENO";
+#[cfg(target_arch = "dcpu32")]
+pub(super) const LINE_ENTRY_BYTES: usize = b"LINENO=".len() + 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteError {
@@ -183,13 +187,35 @@ pub(super) struct View<'a> {
     inherited: &'a [&'a [u8]],
     edited: Option<&'a Edits>,
     temporary: Option<&'a Edits>,
+    #[cfg(target_arch = "dcpu32")]
+    line: Option<Variable<'a>>,
 }
 
 impl<'a> View<'a> {
-    pub(super) const EMPTY: Self = Self { inherited: &[], edited: None, temporary: None };
+    pub(super) const EMPTY: Self = Self { inherited: &[], edited: None, temporary: None,
+        #[cfg(target_arch = "dcpu32")] line: None };
 
     pub(super) fn with(self, temporary: &'a Edits) -> Self {
         Self { temporary: Some(temporary), ..self }
+    }
+
+    pub(super) fn tracks_line_number(self) -> bool {
+        self.edit(LINENO).is_none_or(|entry| entry.flags & (DEFINED | LINENO_UNSET) == 0)
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn at_line(mut self, number: Option<u32>, storage: &'a mut [u8; LINE_ENTRY_BYTES]) -> Self {
+        if let Some(number) = number.filter(|_| self.tracks_line_number()) {
+            let mut digits = [0; 10];
+            let value = super::parameters::decimal(number, &mut digits);
+            let prefix = b"LINENO=";
+            storage[..prefix.len()].copy_from_slice(prefix);
+            let end = prefix.len() + value.len();
+            storage[prefix.len()..end].copy_from_slice(value);
+            let flags = self.get(LINENO).map_or(0, |entry| entry.flags) | DEFINED;
+            self.line = Some(Variable { encoded: &storage[..end], name_len: LINENO.len(), flags });
+        }
+        self
     }
 
     #[inline(never)]
@@ -207,6 +233,10 @@ impl<'a> View<'a> {
 
     #[inline(never)]
     fn get(self, name: &[u8]) -> Option<Variable<'a>> {
+        #[cfg(target_arch = "dcpu32")]
+        if let Some(line) = self.line.filter(|_| name == LINENO) {
+            return Some(line);
+        }
         self.edit(name).or_else(|| self.inherited_value(name))
     }
 
@@ -259,7 +289,10 @@ impl<'a> View<'a> {
         });
         let temporary = self.temporary.into_iter().flat_map(Edits::entries)
             .filter(move |var| self.inherited_value(var.name()).is_none());
-        inherited.chain(edited).chain(temporary)
+        let records = inherited.chain(edited).chain(temporary);
+        #[cfg(target_arch = "dcpu32")]
+        let records = records.filter(move |entry| self.line.is_none() || entry.name() != LINENO).chain(self.line);
+        records
     }
 }
 
@@ -333,7 +366,7 @@ impl<'a> Variables<'a> {
     }
 
     pub(super) fn view(&self) -> View<'_> {
-        View { inherited: self.inherited, edited: Some(&*self.edited), temporary: None }
+        View { inherited: self.inherited, edited: Some(&*self.edited), ..View::EMPTY }
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
@@ -415,6 +448,10 @@ impl<'a> Variables<'a> {
             return Ok(());
         }
         let inherited = (View { inherited: self.inherited, ..View::EMPTY }).inherited_value(name);
+        if name == LINENO {
+            let flags = inherited.map_or(0, |variable| variable.flags);
+            return self.edited.store(name, None, flags | attribute);
+        }
         if let Some(variable) = inherited {
             if variable.flags & attribute != 0 {
                 return Ok(());
@@ -427,6 +464,9 @@ impl<'a> Variables<'a> {
     pub(super) fn unset(&mut self, name: &[u8]) -> Result<(), WriteError> {
         if self.view().is_readonly(name) {
             return Err(WriteError::Readonly);
+        }
+        if name == LINENO {
+            return self.edited.store(name, None, LINENO_UNSET);
         }
         if self.inherited.iter().any(|entry| entry.strip_prefix(name).is_some_and(|tail| tail.starts_with(b"="))) {
             self.edited.store(name, None, 0)

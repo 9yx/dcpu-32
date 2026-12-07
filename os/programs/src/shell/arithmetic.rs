@@ -221,7 +221,9 @@ impl<'text> Parser<'text, '_, '_> {
     fn number(&self, value: Value<'text>) -> Result<i32, Error> {
         match value {
             Value::Integer(n) => Ok(n),
-            Value::Variable(b"LINENO") if self.line_number.is_some() => Ok(self.line_number.unwrap() as i32),
+            Value::Variable(b"LINENO") if self.line_number.is_some() && self.variables.view().tracks_line_number() => {
+                Ok(self.line_number.unwrap() as i32)
+            }
             Value::Variable(name) => {
                 let view = self.variables.view();
                 let value = view.value(name);

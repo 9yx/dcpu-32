@@ -22,7 +22,7 @@ use super::foreground::{self, Event as JobEvent, Launch, Terminal};
 use super::jobs::{Job, Jobs, PipelineStatus};
 use super::parameters::{Expansion, Positionals};
 use super::redirection::{self, Failure, SavedDescriptors};
-use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
+use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError, LINE_ENTRY_BYTES};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
 use super::syntax::{alias::{Aliases, Expanded}, SourceLines};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
@@ -1552,7 +1552,8 @@ impl Shell<'_> {
                 diagnostic(command, b"-p", b"unexpected operand");
                 return self.builtin_result(2, readonly && !interactive);
             }
-            let view = self.variables.view();
+            let mut line = [0; LINE_ENTRY_BYTES];
+            let view = self.variables.view().at_line(self.line_number, &mut line);
             let failed = if readonly {
                 view.readonly_names().any(|(name, value)| write_declaration(b"readonly ", name, value).is_err())
             } else {
@@ -1616,9 +1617,10 @@ impl Shell<'_> {
     fn set_option<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, temporary: Option<&Edits>) -> u8 {
         let mut args = args.peekable();
         if args.peek().is_none() {
+            let mut line = [0; LINE_ENTRY_BYTES];
             let view = self.variables.view();
             let view = temporary.map_or(view, |edits| view.with(edits));
-            return list_variables(view, self.line_number);
+            return list_variables(view.at_line(self.line_number, &mut line));
         }
         let mut short = ShortOptions {
             allexport: self.variables.allexport, noclobber: self.noclobber,
@@ -2075,16 +2077,9 @@ impl Shell<'_> {
     }
 }
 
-fn list_variables(view: super::variables::View<'_>, line_number: Option<u32>) -> u8 {
-    let mut digits = [0; 10];
+fn list_variables(view: super::variables::View<'_>) -> u8 {
     let mut variables = dcpu32_user::allocator::Buffer::new();
-    let line = if let Some(line) = line_number {
-        Some((b"LINENO".as_slice(), super::parameters::decimal(line, &mut digits)))
-    } else {
-        None
-    };
-    let entries = view.defined_names().filter(|&(name, _)| line.is_none() || name != b"LINENO").chain(line);
-    for entry in entries {
+    for entry in view.defined_names() {
         if variables.extend(core::slice::from_ref(&entry)).is_err() {
             diagnostic(b"set", b"", b"cannot allocate variable list");
             return 1;

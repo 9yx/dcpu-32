@@ -321,6 +321,42 @@ printf 'sourced=%s\n' "$LINENO"
         expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_shell_lineno_binding(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "printf", "env")}
+    script = br"""set -eu
+export LINENO
+env | while IFS= read -r entry; do
+    case "$entry" in LINENO=*) printf 'exported=%s\n' "$entry"; break ;; esac
+done
+LINENO=temporary command eval 'printf "temporary=%s\n" "$LINENO"'
+printf 'restored=%s\n' "$LINENO"
+LINENO=41
+printf 'assigned=%s:%s\n' "$LINENO" "$((LINENO + 1))"
+env | while IFS= read -r entry; do
+    case "$entry" in LINENO=*) printf 'manual-export=%s\n' "$entry"; break ;; esac
+done
+(unset LINENO; printf 'subshell=%s\n' "${LINENO-unset}")
+printf 'parent=%s\n' "$LINENO"
+unset LINENO
+export LINENO
+printf 'unset=%s\n' "${LINENO-unset}"
+read -r LINENO <<END
+72
+END
+printf 'ordinary=%s\n' "$LINENO"
+sh -c 'readonly LINENO
+readonly -p
+printf "fresh=%s\n" "$LINENO"'
+"""
+    disk(volume, programs, {"lineno-binding": script})
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /lineno-binding\nexit 0\n"))
+    expected = (b"$ sh /lineno-binding\nexported=LINENO=3\ntemporary=temporary\nrestored=7\n"
+                b"assigned=41:42\nmanual-export=LINENO=41\nsubshell=unset\nparent=41\n"
+                b"unset=unset\nordinary=72\nreadonly LINENO='2'\nfresh=3\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -691,6 +727,7 @@ exit $?
             check_alias_continuations(shell_images, volume, temp / "alias-continuations.events", args.bins)
             check_adjacent_field_splitting(shell_images, volume, temp / "field-splitting.events", args.bins)
             check_shell_lineno(shell_images, volume, temp / "lineno.events", args.bins)
+            check_shell_lineno_binding(shell_images, volume, temp / "lineno-binding.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

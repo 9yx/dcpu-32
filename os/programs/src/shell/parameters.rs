@@ -289,7 +289,7 @@ impl<'a> Expansion<'a> {
             b"?" => u32::from(self.status),
             b"!" => self.last_background? as u32,
             b"$" => self.pid,
-            b"LINENO" if self.line_number.is_some() => self.line_number.unwrap(),
+            b"LINENO" if self.line_number.is_some() && self.variables.view().tracks_line_number() => self.line_number.unwrap(),
             b"#" => self.values.len() as u32,
             b"-" => {
                 let mut used = 0;
