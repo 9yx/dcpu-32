@@ -10,6 +10,10 @@ mod database;
 pub(crate) use database::Cursor;
 pub use group::Group;
 #[cfg(target_arch = "dcpu32")]
+mod trusted;
+#[cfg(target_arch = "dcpu32")]
+pub use trusted::{numeric_gid, TrustedAccounts};
+#[cfg(target_arch = "dcpu32")]
 pub use group::{getgrgid, getgrnam};
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use group::{group_at, lookup_group};

@@ -24,7 +24,7 @@ TEXT_EXTRAS := bc compress uncompress zcat
 SHELL_C_TOOLS := awk m4 yacc lex
 SHELL_TOOLS := sh cat dd $(SHELL_C_TOOLS) gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp make sccs
-SHELL_TOOLS += $(if $(wildcard programs/src/bin/bpfprof.rs),bpfprof)
+SHELL_TOOLS += newgrp $(if $(wildcard programs/src/bin/bpfprof.rs),bpfprof)
 SHELL_EXES := $(addprefix $(BINS)/,$(SHELL_TOOLS))
 SCCS_COMMANDS := admin delta get prs rmdel sact unget val
 AWK_SRC := programs/third-party/one-true-awk
@@ -185,6 +185,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"; \
 	install -d -m 700 "$(SHELL_ROOT)/root"; \
 	install -m 755 $(foreach exe,$(SHELL_EXES),"$(exe)") "$(SHELL_ROOT)/bin"; \
+	chmod 4755 "$(SHELL_ROOT)/bin/newgrp"; \
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
 	for command in $(SCCS_COMMANDS); do ln -sfn sccs "$(SHELL_ROOT)/bin/$$command"; done; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \

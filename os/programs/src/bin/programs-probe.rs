@@ -421,6 +421,21 @@ fn run(start: &Startup<'_>) -> i32 {
         let _ = execve(b"/bin/sh", &[b"sh", b"/id-live"], &[b"PATH=/bin"]);
         return 126;
     }
+    if option == Some(b"--newgrp-user") {
+        dcpu32_user::setgid(7).unwrap();
+        let groups: &[u32] = if start.operands().nth(1) == Some(b"listed") { &[7, 8, 30] } else { &[8, 30] };
+        dcpu32_user::setgroups(groups).unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        dcpu32_user::umask(0o027).unwrap();
+        chdir(b"/tmp").unwrap();
+        let _ = execve(b"/bin/sh", &[b"sh", b"/newgrp-main"], &[b"PATH=/bin", b"HOME=/wrong"]);
+        return 126;
+    }
+    if option == Some(b"--newgrp-check-uid") {
+        assert_eq!(dcpu32_user::getresuid(), Ok([1000; 3]));
+        assert_eq!(dcpu32_user::seteuid(0), Err(dcpu32_user::EPERM));
+        return 0;
+    }
     if option == Some(b"--timeout-wait-status") {
         let child = fork().unwrap();
         if child == 0 {

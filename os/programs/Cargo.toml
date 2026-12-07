@@ -491,6 +491,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "newgrp"
+test = false
+bench = false
+
+[[bin]]
 name = "ps"
 test = false
 bench = false

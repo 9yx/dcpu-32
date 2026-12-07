@@ -393,6 +393,53 @@ CDPATH=/ cd tools
         expect(run(image, volume, 140_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_newgrp(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("sh", "id", "printf")}
+    programs["bin/check-cwd"] = (bins / "programs-probe").read_bytes()
+    default_group = b"old:x:7:\nextra:x:8:\nusers:x:10:\nstaff:x:30:alice\n30:x:35:alice\nprivate:*:99:\n"
+    account = b"alice:x:1000:10::/home/alice:/bin/sh\n"
+    binary = (bins / "newgrp").read_bytes()
+
+    def fixture(group_mode, script):
+        disk(volume, programs, {"newgrp-main": script, "etc/passwd": account},
+             directories=("etc", "home", "home/alice"))
+        with tarfile.open(volume, "a", format=tarfile.USTAR_FORMAT) as archive:
+            add_file(archive, "etc/group", default_group, group_mode)
+            add_file(archive, "bin/newgrp", binary, 0o4755)
+
+    command = b"check-cwd --newgrp-user"
+    events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\nexit 0\n"))
+    fixture(0o644, br"""
+printf '%s\n' 'check-cwd --newgrp-check-uid || exit 9; id -G; pwd; umask; printf "%s\n" "$MARK"; exit 17' |
+    MARK=retained newgrp staff
+check-cwd --arguments "$?"
+printf '%s\n' 'id -G' | newgrp 30
+printf '%s\n' 'id -G' | newgrp
+printf '%s\n' 'check-cwd --newgrp-check-uid; id -G' | newgrp private
+printf '%s\n' 'pwd; printf "login=%s/%s/%s\n" "$HOME" "$USER" "${MARK-unset}"; id -G' |
+    MARK=old newgrp -l staff
+id -G
+""")
+    expected = (b"$ " + command + b"\n30 8 7\n/tmp\n0027\nretained\n[17]\n"
+                b"35 8 30 7\n10 30 35\nnewgrp: private: not authorized to change group\n7 8 30\n"
+                b"/home/alice\nlogin=/home/alice/alice/unset\n30 8 7\n7 8 30\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 230_000_000, "--events", events, ram_mib=32), expected)
+
+    fixture(0o644, b"""printf '%s\n' 'check-cwd --newgrp-check-uid; id -G' | newgrp 30\n""")
+    listed = command + b" listed"
+    events.write_text("".join(f"0 rx {byte}\n" for byte in listed + b"\nexit 0\n"))
+    expected = b"$ " + listed + b"\n35 7 8 30\n$ exit 0\n"
+    for image in shell_images:
+        expect(run(image, volume, 115_000_000, "--events", events, ram_mib=32), expected)
+
+    fixture(0o666, b"""printf '%s\n' 'check-cwd --newgrp-check-uid; id -G' | newgrp staff\n""")
+    events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\nexit 0\n"))
+    expected = (b"$ " + command + b"\nnewgrp: staff: cannot change group\n7 8 30\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 115_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -871,6 +918,8 @@ cat /id-success
             for image in shell_images:
                 expect(run(image, volume, 180_000_000, "--events", id_events, ram_mib=32), expected)
             print("POSIX id passed with real and effective identities, account membership and distinct groups")
+            check_newgrp(shell_images, volume, id_events, args.bins)
+            print("POSIX newgrp passed with group selection, login environment and permanent UID drop")
             ps_script = b"""
 test "$(ps -p "$$" -o comm=)" = sh || exit 1
 test "$(ps -p "$$" -o pid=)" = "$$" || exit 2
