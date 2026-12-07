@@ -194,6 +194,7 @@ struct ShortOptions {
     allexport: bool,
     notify: bool,
     ignore_eof: bool,
+    nolog: bool,
     noclobber: bool,
     errexit: bool,
     noglob: bool,
@@ -239,11 +240,15 @@ impl ShortOptions {
     }
 
     fn set_named(&mut self, name: &[u8], enabled: bool) -> bool {
-        if name == b"ignoreeof" {
-            self.ignore_eof = enabled;
-            return true;
-        }
         let flag = match name {
+            b"ignoreeof" => {
+                self.ignore_eof = enabled;
+                return true;
+            }
+            b"nolog" => {
+                self.nolog = enabled;
+                return true;
+            }
             b"allexport" => b'a',
             b"notify" => b'b',
             b"noclobber" => b'C',
@@ -381,6 +386,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         monitor: short.monitor.unwrap_or(interactive),
         notify: short.notify,
         ignore_eof: short.ignore_eof,
+        nolog: short.nolog,
         pipefail,
         errexit: short.errexit,
         nounset: short.nounset,
@@ -454,6 +460,7 @@ struct Shell<'a> {
     monitor: bool,
     notify: bool,
     ignore_eof: bool,
+    nolog: bool,
     pipefail: bool,
     errexit: bool,
     nounset: bool,
@@ -539,6 +546,7 @@ impl Shell<'_> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob, monitor: self.monitor,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             ignore_eof: self.ignore_eof,
+            nolog: self.nolog,
             notify: self.notify,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
             variables, locale_lookup: Some(lookup_pattern_locale),
@@ -1133,6 +1141,11 @@ impl Shell<'_> {
         }
         if pipeline.len() == 1 && !background {
             if let Some((name, body)) = pipeline.function(0, line) {
+                if self.nolog && self.source_depth == 0 && self.function_depth == 0
+                    && !self.evaluating && !self.running_trap
+                {
+                    self.skip_history = true;
+                }
                 let flow = self.define_function(name, body, here, interactive);
                 if pipeline.is_negated() && flow == Flow::Continue {
                     self.status = u8::from(self.status == 0);
@@ -1445,6 +1458,7 @@ impl Shell<'_> {
             verbose: self.verbose, xtrace: self.xtrace, noexec: self.noexec,
             monitor: Some(self.monitor),
             ignore_eof: self.ignore_eof,
+            nolog: self.nolog,
             notify: self.notify,
         };
         let mut pipefail = self.pipefail;
@@ -1488,6 +1502,7 @@ impl Shell<'_> {
         self.noexec = short.noexec && !self.interactive;
         self.monitor = short.monitor.unwrap_or(self.monitor);
         self.ignore_eof = short.ignore_eof;
+        self.nolog = short.nolog;
         self.notify = short.notify;
         self.pipefail = pipefail;
         self.errexit = short.errexit;
@@ -1499,6 +1514,7 @@ impl Shell<'_> {
                 (b"noclobber\n".as_slice(), short.noclobber), (b"noglob\n", short.noglob),
                 (b"noexec\n", self.noexec), (b"pipefail\n", pipefail), (b"errexit\n", short.errexit), (b"nounset\n", short.nounset),
                 (b"monitor\n", self.monitor), (b"ignoreeof\n", self.ignore_eof),
+                (b"nolog\n", self.nolog),
                 (b"notify\n", self.notify),
                 (b"allexport\n", short.allexport), (b"verbose\n", short.verbose), (b"xtrace\n", short.xtrace),
             ] {

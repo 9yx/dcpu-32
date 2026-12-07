@@ -137,6 +137,27 @@ def command_history(master):
     assert b"\r\nhistory=saved\r\n" in loaded, loaded
 
 
+def history_nolog(master):
+    hidden = b"history_hidden() { printf 'hidden ran\\n'; }"
+    visible = b"history_visible() { :; }"
+    enabled = command_at_prompt(master, b"set -o nolog; saved_options=$(set +o); set +o")
+    assert b"\r\nset -o nolog\r\n" in enabled, enabled
+    command_at_prompt(master, hidden)
+    ran = command_at_prompt(master, b"history_hidden")
+    assert b"\r\nhidden ran\r\n" in ran, ran
+    disabled = command_at_prompt(master, b"set +o nolog; set +o")
+    assert b"\r\nset +o nolog\r\n" in disabled, disabled
+    command_at_prompt(master, visible)
+    listed = command_at_prompt(master, b"fc -ln -5 -1")
+    assert b"\r\n\t" + visible + b"\r\n" in listed, listed
+    assert hidden not in listed, listed
+    startup = command_at_prompt(master, b"""sh -o nolog -c 'printf "%s\\n" "$(set +o)"'""")
+    assert b"\r\nset -o nolog\r\n" in startup, startup
+    restored = command_at_prompt(master, b'eval "$saved_options"; set +o')
+    assert b"\r\nset -o nolog\r\n" in restored, restored
+    command_at_prompt(master, b"set +o nolog")
+
+
 def stop_and_resume(master):
     command = b"job-probe stop-pipe | job-probe exit37"
     os.write(master, command + b"\n")
@@ -640,6 +661,7 @@ def run(image, archive, check_fork_failure):
                 monitor_option(master)
                 asynchronous_notification(master)
                 command_history(master)
+                history_nolog(master)
                 ignore_eof(master, explicit_exit=check_fork_failure)
                 assert guest.wait(timeout=5) == 0, guest.stderr.read()
             except AssertionError as error:

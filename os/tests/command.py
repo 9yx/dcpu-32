@@ -309,6 +309,7 @@ set +o errexit
 set +o nounset
 set +o monitor
 set +o ignoreeof
+set +o nolog
 set +o notify
 set +o allexport
 set +o verbose
