@@ -44,6 +44,7 @@ TZ=UTC0 who -Ts /records
 if mesg n; then exit 34; fi
 if mesg </dev/null >/dev/null 2>&1; then exit 35; else test "$?" -eq 2; fi
 TZ=UTC0 who -b /records
+TZ=Asia/Kathmandu who -b /records
 TZ=UTC0 who -l /records
 TZ=UTC0 who -d /records
 TZ=UTC0 who -p /records
@@ -73,6 +74,7 @@ expected = (
     b"alice + tty Nov 14 22:13\n"
     b"bob ? pts/17 Nov 14 22:13\n"
     b" system boot Nov 14 22:13\n"
+    b" system boot Nov 15 03:58\n"
     b"LOGIN tty2 Nov 14 22:13 16\n"
     b"ended pts/18 Nov 14 22:13 21 term=? exit=?\n"
     b"initproc  Nov 14 22:13 22\n"
@@ -88,9 +90,9 @@ expected = (
     b"bob pts/17 Nov 14 22:13 ? 14\n"
     b"$ exit $?\nconsole: stopped\n"
 )
-def archive_files(volume, programs, files):
+def archive_files(volume, programs, files, directories=()):
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for directory in ("bin", "etc"):
+        for directory in ("bin", "etc", *directories):
             entry = tarfile.TarInfo(directory)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
@@ -142,10 +144,14 @@ with TemporaryDirectory() as temp:
     temp = Path(temp)
     volume = temp / "root.ustar"
     configured = temp / "configured.ustar"
+    kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
+    kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
     archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat", "localedef"),
                   (("records", records), ("checks", checks), ("invalid", bytes(181)),
                    ("russian-time.src", b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n'),
-                   ("long-time.src", long_time_source)))
+                   ("long-time.src", long_time_source),
+                   ("usr/share/zoneinfo/Asia/Kathmandu", kathmandu)),
+                  directories=("usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia"))
     utf8_prefix = b"a" * 255 + "🙂 Л\u2003".encode()
     legacy_message = "Привет\n".encode("cp1251")
     restart_script = b"who -q\nTZ=UTC0 who -b\nTZ=UTC0 LC_TIME=ru_RU.UTF-8 who -t\nTZ=UTC0 who am i\n"

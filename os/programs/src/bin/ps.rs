@@ -8,11 +8,12 @@ mod namelist;
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use dcpu32_programs::{
-    accounts, calendar::LocalTime, calendar_format,
+    accounts, calendar::{resolve_timezone, LocalTime}, calendar_format,
     io::{diagnostic, number, read_bounded_file, write_all}, startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator,
+    calendar::TimeZone,
     getpid,
     process::{arguments, snapshot, snapshot_long, snapshot_with_memory, snapshot_with_start_time,
         ProcessStatus, ARGUMENT_BYTES, MAX_TASKS},
@@ -258,10 +259,12 @@ fn run(start: &Startup<'_>) -> i32 {
         extended_listing(&mut columns, full, long, &names);
     }
     let columns = if columns.is_empty() { DEFAULT } else { &columns };
+    let mut zone_data = Vec::new();
     let timezone = if full {
-        start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or(b"")
+        let name = start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or_default();
+        resolve_timezone(name, &mut zone_data).unwrap_or(TimeZone::UTC)
     } else {
-        b""
+        TimeZone::UTC
     };
     let mut records = [ProcessStatus::EMPTY; MAX_TASKS];
     let result = (|| {
@@ -277,7 +280,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let records = &records[..count];
         let pid = getpid()?;
         let caller = records.iter().find(|row| row.pid == pid).ok_or(dcpu32_user::ESRCH)?;
-        render(records, caller, columns, &selections, listing, timezone, &names)
+        render(records, caller, columns, &selections, listing, &timezone, &names)
     })();
     match result {
         Ok(found) => i32::from(!found),
@@ -300,7 +303,7 @@ fn namelist_error(path: &[u8], message: &[u8]) -> i32 {
 
 fn render(
     records: &[ProcessStatus], caller: &ProcessStatus, columns: &[Column<'_>],
-    selections: &[Selection], listing: bool, timezone: &[u8], names: &Namelist<'_>,
+    selections: &[Selection], listing: bool, timezone: &TimeZone<'_>, names: &Namelist<'_>,
 ) -> Result<bool, u32> {
     let mut line = Vec::new();
     if columns.iter().any(|column| !column.heading.is_empty()) {
@@ -371,7 +374,7 @@ fn command(row: &ProcessStatus, output: &mut Vec<u8>) {
 }
 
 fn cell(
-    row: &ProcessStatus, field: Field, argv: &[u8], timezone: &[u8], names: &Namelist<'_>,
+    row: &ProcessStatus, field: Field, argv: &[u8], timezone: &TimeZone<'_>, names: &Namelist<'_>,
     output: &mut Vec<u8>, time_text: &mut String,
 ) {
     let n = match field {
@@ -443,7 +446,7 @@ fn cell(
         }
         Field::StartTime => {
             let seconds = (row.started_realtime_us.expect("full snapshot start time") / 1_000_000) as i64;
-            let local = LocalTime::new(seconds, timezone).or_else(|| LocalTime::new(seconds, b"UTC0"));
+            let local = LocalTime::from_zone(seconds, timezone);
             if let Some(local) = local {
                 time_text.clear();
                 calendar_format::format(time_text, "%Y-%m-%dT%H:%M:%S%z", &local).unwrap();

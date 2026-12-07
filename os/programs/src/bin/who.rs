@@ -1,12 +1,15 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 #[path = "common/time_locale.rs"]
 mod time_locale;
 
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use dcpu32_programs::{
-    calendar::LocalTime,
+    calendar::{resolve_timezone, LocalTime},
     io::{diagnostic, write_all},
     startup::Startup,
     terminal_messages::{device_path, terminal_name},
@@ -14,7 +17,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     close, open, stat, tcgetsid, ttyname, EINVAL, EIO, ENODEV, ENOTTY, ENXIO,
     O_NOCTTY, O_RDONLY, TTY_NAME_MAX,
-    calendar::{TimeLocale, format::format_localized},
+    calendar::{TimeLocale, TimeZone, format::format_localized},
     stat::{Stat, S_IFCHR, S_IFMT},
     time::{clock_gettime, last_realtime_change, CLOCK_REALTIME},
     utmpx::{self, Utmpx, BOOT_TIME, DEAD_PROCESS, INIT_PROCESS, LOGIN_PROCESS, NEW_TIME, OLD_TIME, USER_PROCESS},
@@ -120,7 +123,13 @@ fn report(start: &Startup<'_>, options: Options, file: Option<&[u8]>) -> Result<
     } else {
         None
     };
-    let zone = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or_default();
+    let mut zone_data = Vec::new();
+    let zone = if options.quick {
+        None
+    } else {
+        let name = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or_default();
+        resolve_timezone(name, &mut zone_data)
+    };
     let locale = if options.quick { dcpu32_user::ffi::time_locale() } else { time_locale::from_environment(start) };
     let now = options.idle.then(|| clock_gettime(CLOCK_REALTIME).map(|time| time.tv_sec).ok()).flatten();
     let mut count = 0;
@@ -161,12 +170,12 @@ fn report(start: &Startup<'_>, options: Options, file: Option<&[u8]>) -> Result<
                 count += 1;
                 return Ok(());
             }
-            print_entry(entry, line, zone, locale, now, &options)
+            print_entry(entry, line, zone.as_ref(), locale, now, &options)
         })?;
     }
     if let Some((before, after)) = clock_change {
         for (ut_type, ut_tv) in [(OLD_TIME, before), (NEW_TIME, after)] {
-            print_entry(Utmpx { ut_type, ut_tv, ..Utmpx::EMPTY }, b"", zone, locale, now, &options)?;
+            print_entry(Utmpx { ut_type, ut_tv, ..Utmpx::EMPTY }, b"", zone.as_ref(), locale, now, &options)?;
         }
     }
     if options.quick {
@@ -198,7 +207,7 @@ fn terminal_info(line: &[u8]) -> Option<Stat> {
 }
 
 fn print_entry(
-    entry: Utmpx, terminal: &[u8], zone: &[u8], locale: &TimeLocale, now: Option<i64>, options: &Options,
+    entry: Utmpx, terminal: &[u8], zone: Option<&TimeZone<'_>>, locale: &TimeLocale, now: Option<i64>, options: &Options,
 ) -> Result<(), u32> {
     let mut line = Line::new();
     let (name, device) = match entry.ut_type {
@@ -222,7 +231,7 @@ fn print_entry(
     line.bytes(b" ")?;
     line.bytes(device)?;
     line.bytes(b" ")?;
-    let local = LocalTime::new(entry.ut_tv.tv_sec, zone).ok_or(EINVAL)?;
+    let local = LocalTime::from_zone(entry.ut_tv.tv_sec, zone.ok_or(EINVAL)?).ok_or(EINVAL)?;
     format_localized(&mut |bytes: &[u8]| line.bytes(bytes), b"%b %e %H:%M", &local, locale)?;
     if options.idle && entry.ut_type == USER_PROCESS {
         line.bytes(b" ")?;

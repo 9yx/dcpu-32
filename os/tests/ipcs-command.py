@@ -2,13 +2,17 @@
 from io import BytesIO
 from pathlib import Path
 import re
+from struct import pack
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
 emulator, direct, ninep, binaries = sys.argv[1:]
-expected = b"""$ ipcs-probe
+expected = b"""$ TZ=Asia/Kathmandu ipcs -q
+NAMED_DATE
+Message Queue facility not in system.
+$ ipcs-probe
 empty
 REPORT
 Message Queue facility not in system.
@@ -52,6 +56,7 @@ console: stopped
 pattern = (
     re.escape(expected.replace(b"REPORT", b"@DATE@").replace(b" PID", b" @PID@").replace(b" TIME", b" @TIME@"))
     .replace(b"@DATE@", rb"IPC status from POSIX service as of [A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} UTC \d{4}")
+    .replace(b"NAMED_DATE", rb"IPC status from POSIX service as of Wed Nov 15 03:58:\d{2} \+0545 2023")
     .replace(b"@TIME@", rb"\d{1,2}:\d{2}:\d{2}")
     .replace(b"@PID@", rb"[1-9]\d*")
 )
@@ -68,7 +73,7 @@ with TemporaryDirectory() as directory:
     volume = work / "ipcs.ustar"
     events = work / "uart.events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for directory in ("bin", "etc"):
+        for directory in ("bin", "etc", "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia"):
             entry = tarfile.TarInfo(directory)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
@@ -77,11 +82,14 @@ with TemporaryDirectory() as directory:
             add(archive, f"bin/{name}", data, 0o755)
         add(archive, "etc/passwd", b"root:x:0:0:root:/:/bin/sh\n")
         add(archive, "etc/group", b"root:x:0:\n")
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"ipcs-probe\nexit\n"))
+        kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
+        kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
+        add(archive, "usr/share/zoneinfo/Asia/Kathmandu", kathmandu)
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"TZ=Asia/Kathmandu ipcs -q\nipcs-probe\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
             [emulator, "run", image, "350000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1700000000000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr)
         assert re.fullmatch(pattern, result.stdout), (image, result.stdout, expected)

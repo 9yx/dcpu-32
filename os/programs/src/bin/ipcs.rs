@@ -8,9 +8,9 @@ extern crate alloc;
 mod lines;
 
 use alloc::{format, string::String};
-use dcpu32_programs::{calendar::LocalTime, calendar_format, io::{diagnostic, number}, startup::Startup};
+use dcpu32_programs::{calendar::{with_timezone, LocalTime}, calendar_format, io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::{
-    EINVAL, accounts::{getgrgid, getpwuid},
+    EINVAL, accounts::{getgrgid, getpwuid}, calendar::TimeZone,
     ipc_status::{Entry, Facility, FIRST_EVENT, SECOND_EVENT, Snapshot, WAIT_RECEIVE, WAIT_SEND},
     time::{CLOCK_REALTIME, clock_gettime},
 };
@@ -49,7 +49,7 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     };
     let mut output = BufferedOutput::new(1);
-    let result = (|| {
+    let result = with_timezone(timezone, |timezone| {
         output.append(b"IPC status from POSIX service as of ")?;
         write_time(&mut output, Some(now.tv_sec), timezone, true)?;
         for facility in FACILITIES {
@@ -58,7 +58,7 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
         output.flush()
-    })();
+    }).unwrap_or(Err(EINVAL));
     if result.is_err() {
         diagnostic(NAME, b"", b"cannot write IPC report");
         return 1;
@@ -103,7 +103,7 @@ fn parse(start: &Startup<'_>) -> Option<Options> {
 
 fn write_facility(
     output: &mut BufferedOutput, snapshot: &Snapshot, facility: Facility,
-    options: &Options, timezone: &[u8],
+    options: &Options, timezone: &TimeZone<'_>,
 ) -> Result<(), u32> {
     let (active, absent): (&[u8], &[u8]) = match facility {
         Facility::Queue => (b"Message Queues:\n", b"Message Queue facility not in system.\n"),
@@ -143,7 +143,7 @@ fn write_facility(
     Ok(())
 }
 
-fn write_entry(output: &mut BufferedOutput, entry: Entry, options: &Options, timezone: &[u8]) -> Result<(), u32> {
+fn write_entry(output: &mut BufferedOutput, entry: Entry, options: &Options, timezone: &TimeZone<'_>) -> Result<(), u32> {
     let facility = entry.facility;
     let kind = match facility { Facility::Queue => 'q', Facility::Memory => 'm', Facility::Semaphore => 's' };
     let permissions = entry.permissions;
@@ -204,10 +204,10 @@ fn account(output: &mut BufferedOutput, id: u32, user: bool) -> Result<(), u32> 
     }
 }
 
-fn write_time(output: &mut BufferedOutput, seconds: Option<i64>, timezone: &[u8], full: bool) -> Result<(), u32> {
+fn write_time(output: &mut BufferedOutput, seconds: Option<i64>, timezone: &TimeZone<'_>, full: bool) -> Result<(), u32> {
     if !full { output.append(b" ")?; }
     let Some(seconds) = seconds else { return output.append(b"no-entry"); };
-    let time = LocalTime::new(seconds, timezone).ok_or(EINVAL)?;
+    let time = LocalTime::from_zone(seconds, timezone).ok_or(EINVAL)?;
     let mut rendered = String::new();
     let pattern = if full { "%a %b %e %H:%M:%S %Z %Y" } else { "%H:%M:%S" };
     calendar_format::format(&mut rendered, pattern, &time).map_err(|_| EINVAL)?;

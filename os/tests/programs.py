@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+from struct import pack
 import re
 import subprocess
 import tarfile
@@ -606,6 +607,9 @@ set -- $(TZ=EET-2 ps -fp 1)
 shift 8
 test "$8" = '[sh]' || exit 19
 case "$5" in *+0200) ;; *) exit 19 ;; esac
+set -- $(TZ=Asia/Kathmandu ps -fp 1)
+shift 8
+case "$5" in *+0545) ;; *) exit 30 ;; esac
 TZ=UTC0 sh -c 'set -- $(ps -fp "$$"); shift 8
 case "$5" in 2024-01-01T00:*+0000) ;; *) exit 20 ;; esac' || exit 20
 set -- $(ps -lp 1)
@@ -632,8 +636,11 @@ cat /ps-success
                 "bin/wc": programs["bin/wc"],
                 **{name: nice_programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/check-cwd")},
             }
+            kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
+            kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
             disk(volume, ps_programs, {
                 "ps-main": ps_script, "ps-success": b"ps ok\n",
+                "usr/share/zoneinfo/Asia/Kathmandu": kathmandu,
                 "etc/passwd": b"root:x:0:0:root:/:/bin/sh\n",
                 "etc/group": b"staff:x:7:\nactive:x:8:\n",
                 "etc/ps-names": b"# Waiting for a child\nchild\twaitchild # comment\ntimer deadline",
@@ -641,7 +648,7 @@ cat /ps-success
                 "etc/ps-big": b"#" + b" " * 1024,
                 "etc/ps-duplicate": b"child waitchild\nchild other\n",
                 "etc/ps-control": b"child \x1b[31m\n",
-            }, directories=("etc",))
+            }, directories=("etc", "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia"))
             commands = b"ARGV_ENV_ONLY=secret sh /ps-main 'spaced argument'\ncheck-cwd --arguments \"$?\"\nexit\n"
             ps_events = temp / "ps.events"
             ps_events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
