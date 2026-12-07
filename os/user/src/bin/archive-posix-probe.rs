@@ -129,6 +129,8 @@ fn check_device_volume() {
 
 fn check_process_files() {
     check_process_maps();
+    check_minor_faults();
+    check_wait_channel();
     let mut buffer = [0; 23];
     let status_path = process_file(getpid().unwrap(), &mut buffer);
     let process_path = &status_path[..status_path.len() - b"/status".len()];
@@ -137,25 +139,57 @@ fn check_process_files() {
     assert_eq!(stat(b"/proc/shadow"), Err(ENOENT));
     assert_eq!(stat(b"/proc/self/status").unwrap().st_ino, fstat(status).unwrap().st_ino);
     let stats = open(b"/proc/self/stat", O_RDONLY).unwrap();
-    let mut record = [0; 768];
-    let size = read(stats, &mut record).unwrap();
-    let stat_text = core::str::from_utf8(&record[..size]).unwrap().trim_end();
-    let (pid, rest) = stat_text.split_once(" (").unwrap();
-    assert_eq!(pid.parse::<u32>().unwrap(), getpid().unwrap());
-    let (_, fields) = rest.rsplit_once(") ").unwrap();
-    let mut values = fields.split_ascii_whitespace();
-    assert!(matches!(values.next(), Some("R" | "S")));
-    let mut numbers = [0i64; 53];
-    for number in &mut numbers[4..] {
-        *number = values.next().unwrap().parse().unwrap();
+    use dcpu32_user::signal::{signal_bit, sigaction, sigprocmask, raise, SigAction, SIGUSR1, SIGUSR2, SIG_BLOCK, SIG_SETMASK};
+    extern "C" fn handled(_: i32) {}
+    let usr1 = signal_bit(SIGUSR1).unwrap();
+    let usr2 = signal_bit(SIGUSR2).unwrap();
+    let old1 = sigaction(SIGUSR1, Some(SigAction::IGNORE)).unwrap();
+    let old2 = sigaction(SIGUSR2, Some(SigAction::handler(handled, 0, 0))).unwrap();
+    let old_mask = sigprocmask(SIG_BLOCK, Some(usr2)).unwrap();
+    raise(SIGUSR2).unwrap();
+    let (_, t0) = dcpu32_user::time::times().unwrap();
+    let numbers = stat_fields(stats, "archive-posix-probe");
+    let (elapsed, t1) = dcpu32_user::time::times().unwrap();
+    assert_eq!(numbers[31] as u32 & usr2, usr2);
+    assert_eq!(numbers[32] as u32, old_mask | usr2);
+    assert_eq!(numbers[33] as u32 & usr1, usr1);
+    assert_eq!(numbers[34] as u32 & usr2, usr2);
+    sigprocmask(SIG_SETMASK, Some(old_mask)).unwrap();
+    sigaction(SIGUSR2, Some(old2)).unwrap();
+    sigaction(SIGUSR1, Some(old1)).unwrap();
+    for (field, lo, hi) in [
+        (14, t0.user, t1.user), (15, t0.system, t1.system),
+        (16, t0.children_user, t1.children_user), (17, t0.children_system, t1.children_system),
+    ] { assert!((i64::from(lo)..=i64::from(hi)).contains(&numbers[field])); }
+    assert!(numbers[22] >= 0 && numbers[22] <= i64::from(elapsed));
+    assert_eq!(numbers[25], i64::from(dcpu32_os_abi::RLIM_INFINITY));
+    let nice = i64::from(dcpu32_user::resource::getpriority(dcpu32_os_abi::PRIO_PROCESS, 0).unwrap());
+    assert_eq!((numbers[18], numbers[19]), (20 + nice, nice));
+    assert_eq!((numbers[38], numbers[40], numbers[41], numbers[52]), (i64::from(dcpu32_user::signal::SIGCHLD), 0, 0, 0));
+    if let Ok(group) = dcpu32_user::tcgetpgrp(0) {
+        assert!(numbers[7] != 0);
+        assert_eq!(numbers[8], i64::from(group));
+    } else {
+        assert_eq!((numbers[7], numbers[8]), (0, -1));
     }
-    assert!(values.next().is_none());
+    assert_eq!(numbers[1], i64::from(getpid().unwrap()));
+    assert!(matches!(numbers[3] as u8, b'R' | b'S'));
+    assert_eq!(numbers[9] & 0x40, 0);
+    for field in [12, 13, 21, 29, 30, 35, 36, 37, 39, 42, 43, 44, 47] {
+        assert_eq!(numbers[field], 0);
+    }
     assert_eq!(numbers[4], i64::from(dcpu32_user::getppid().unwrap()));
     assert_eq!(numbers[5], i64::from(dcpu32_user::getpgid(0).unwrap()));
     assert_eq!(numbers[6], i64::from(dcpu32_user::getsid(0).unwrap()));
     assert_eq!(numbers[20], 1);
     assert!(numbers[24] > 0 && numbers[24] * 4096 <= numbers[23]);
     assert_eq!(numbers[49] - numbers[48], b"archive-posix-probe\0proc-probe\0".len() as i64);
+    let function = check_process_files as *const () as usize as i64;
+    assert!((numbers[26]..numbers[27]).contains(&function));
+    assert!(numbers[45] >= numbers[26] && numbers[46] >= numbers[45]);
+    assert!(numbers[28] > 0 && numbers[28] <= numbers[48]);
+    assert_eq!(numbers[50], numbers[49]);
+    assert_eq!(numbers[51] - numbers[50], b"PRIVATE=hidden\0".len() as i64);
     close(stats).unwrap();
     let cmdline = open(b"/proc/self/cmdline", O_RDONLY).unwrap();
     let mut argv = [0; 128];
@@ -255,6 +289,111 @@ fn check_process_files() {
     close(old_child).unwrap();
     close(directory).unwrap();
     close(status).unwrap();
+}
+
+fn stat_fields(fd: i32, expected_command: &str) -> [i64; 53] {
+    let mut buffer = [0; 768];
+    let mut used = 0;
+    while !buffer[..used].ends_with(b"\n") {
+        let count = read(fd, &mut buffer[used..]).unwrap();
+        assert!(count > 0);
+        used += count;
+    }
+    let text = core::str::from_utf8(&buffer[..used]).unwrap();
+    let (pid, rest) = text.split_once(" (").unwrap();
+    let (command, tail) = rest.rsplit_once(") ").unwrap();
+    assert_eq!(command, expected_command);
+    let mut fields = tail.split_ascii_whitespace();
+    let mut numbers = [0; 53];
+    numbers[1] = pid.parse().unwrap();
+    numbers[3] = i64::from(fields.next().unwrap().as_bytes()[0]);
+    for value in &mut numbers[4..] { *value = fields.next().unwrap().parse().unwrap(); }
+    assert!(fields.next().is_none());
+    numbers
+}
+
+fn read_stat(path: &[u8]) -> [i64; 53] {
+    let fd = open(path, O_RDONLY).unwrap();
+    let result = stat_fields(fd, "archive-posix-probe");
+    close(fd).unwrap();
+    result
+}
+
+fn own_faults() -> [i64; 2] {
+    read_stat(b"/proc/self/stat")[10..12].try_into().unwrap()
+}
+
+fn check_wait_channel() {
+    use dcpu32_user::{pthread, seteuid, setresuid, signal::{kill, raise, SIGCONT, SIGSTOP}, WUNTRACED};
+    unsafe extern "C" fn waiter(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let mut byte = [0];
+        let _ = read(arg.addr() as i32, &mut byte);
+        core::ptr::null_mut()
+    }
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        setresuid(1000, 1001, 1001).unwrap();
+        raise(SIGSTOP).unwrap();
+        let thread = unsafe { pthread::create(waiter, (reader as usize) as *mut _, false) }.unwrap();
+        raise(SIGSTOP).unwrap();
+        assert_eq!(pthread::thread_join(thread), Ok(0));
+        exit(0);
+    }
+    let mut buffer = [0; 23];
+    let status = process_file(child as u32, &mut buffer);
+    let path = &status[..status.len() - 2];
+    let stopped = (SIGSTOP << 8) | 0x7f;
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, stopped)));
+    let fields = read_stat(path);
+    assert_eq!((fields[9] & 0x40, fields[20], fields[35]), (0x40, 1, 1));
+    assert!(fields[26] > 1 && fields[27] > fields[26] && fields[28] > 1);
+    seteuid(1000).unwrap();
+    let hidden = read_stat(path);
+    assert_eq!((hidden[26], hidden[27]), (1, 1));
+    for field in [28, 35, 45, 46, 47, 48, 49, 50, 51, 52] { assert_eq!(hidden[field], 0); }
+    seteuid(0).unwrap();
+    kill(child, SIGCONT).unwrap();
+    assert_eq!(waitpid(child, WUNTRACED), Ok((child, stopped)));
+    let fields = read_stat(path);
+    assert_eq!((fields[20], fields[35]), (2, 0));
+    kill(child, SIGCONT).unwrap();
+    write(writer, b"!").unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(reader).unwrap();
+    close(writer).unwrap();
+}
+
+fn check_minor_faults() {
+    use dcpu32_user::{dup2, execve, ftruncate, memfd::memfd_create, vm::*};
+    let fd = memfd_create(b"proc-stat", 0).unwrap();
+    let page = PAGE_SIZE as usize;
+    ftruncate(fd, page as i64).unwrap();
+    let ptr = unsafe { mmap(core::ptr::null_mut(), page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) }.unwrap();
+    let before = own_faults();
+    unsafe { ptr.write_volatile(1); ptr.write_volatile(2); }
+    assert_eq!(own_faults(), [before[0] + 1, before[1]]);
+    msync(ptr, page, MS_SYNC).unwrap();
+    let (reader, writer) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(own_faults(), [0, 0]);
+        unsafe { ptr.write_volatile(3); }
+        assert_eq!(own_faults(), [1, 0]);
+        close(reader).unwrap();
+        dup2(writer, 1).unwrap();
+        close(writer).unwrap();
+        execve(b"/bin/cat", &[b"cat", b"/proc/self/stat"], &[]).unwrap();
+    }
+    close(writer).unwrap();
+    let fields = stat_fields(reader, "cat");
+    assert_eq!((fields[9] & 0x40, fields[10], fields[11], fields[35]), (0, 1, 0, 0));
+    close(reader).unwrap();
+    assert_eq!(own_faults()[1], before[1]);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(own_faults(), [before[0] + 1, before[1] + 1]);
+    unsafe { munmap(ptr, page) }.unwrap();
+    close(fd).unwrap();
 }
 
 fn check_process_maps() {

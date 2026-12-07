@@ -341,6 +341,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "linux-bpf-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "linux-seccomp-probe"
 test = false
 bench = false

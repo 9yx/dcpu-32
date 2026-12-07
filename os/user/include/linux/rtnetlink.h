@@ -22,6 +22,11 @@ struct rtattr { uint16_t rta_len, rta_type; };
 #define RTM_NEWADDR 20
 #define RTM_DELADDR 21
 #define RTM_GETADDR 22
+#define RTMGRP_LINK 1
+#define RTMGRP_IPV4_IFADDR 0x10
+#define RTMGRP_IPV4_ROUTE 0x40
+#define RTMGRP_IPV6_IFADDR 0x100
+#define RTMGRP_IPV6_ROUTE 0x400
 #define RTM_NEWROUTE 24
 #define RTM_DELROUTE 25
 #define RTM_GETROUTE 26

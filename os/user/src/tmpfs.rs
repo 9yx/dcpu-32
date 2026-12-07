@@ -7,6 +7,7 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
+mod memfd;
 mod ram;
 use ram::Ram;
 pub use ram::{SharedExtent, SharedTmpRam};
@@ -74,13 +75,14 @@ struct Inode {
     access: FileAccess,
     device: u32,
     size: usize,
+    birth: Timespec,
     times: [Timespec; 3], // atime, mtime, ctime
 }
 
 impl Inode {
     const EMPTY: Self = Self {
         seals: None, allocated: false, links: 0, number: 0, access: FileAccess::root(0), device: 0, size: 0,
-        times: [Timespec::new(0, 0); 3],
+        birth: Timespec::new(0, 0), times: [Timespec::new(0, 0); 3],
     };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
     const SHM_ROOT: Self = Self { number: 2, access: FileAccess::root(S_IFDIR | 0o1777), ..Self::EMPTY };
@@ -118,6 +120,7 @@ pub(crate) struct TmpFs<'a> {
     entries: [Entry; ENTRIES],
     next_inode: u64,
     ram: Ram<'a>,
+    memfds: [memfd::MemfdBytes; FILES],
     clock: fn() -> Result<Timespec, u32>,
 }
 
@@ -126,6 +129,7 @@ impl<'a> TmpFs<'a> {
         Self {
             nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT, Inode::SEM_ROOT, Inode::MQUEUE_ROOT],
             entries: [Entry::EMPTY; ENTRIES], next_inode: ROOTS as u64 + 1, ram: Ram::Private(ram),
+            memfds: [const { memfd::MemfdBytes::new() }; FILES],
             clock: || Ok(Timespec::new(0, 0)),
         }
     }
@@ -170,7 +174,12 @@ impl<'a> TmpFs<'a> {
         if node.is_directory() || self.inode(node).access.mode & S_IFMT != S_IFREG {
             return Err(crate::ENODEV);
         }
-        let extent = self.ram.extent(node.0 * FILE_BYTES, self.inode(node).size)?;
+        let file = self.inode(node);
+        let extent = if file.seals.is_some() {
+            self.memfds[node.0].extent(file.size)?
+        } else {
+            self.ram.extent(node.0 * FILE_BYTES, file.size)?
+        };
         self.mark_accessed(node)?;
         Ok(extent)
     }
@@ -302,7 +311,10 @@ impl<'a> TmpFs<'a> {
         let next = number.checked_add(1).ok_or(crate::EOVERFLOW)?;
         let now = self.now()?;
         self.next_inode = next;
-        self.nodes[index] = Inode { allocated: true, access, number, times: [now; 3], ..Inode::EMPTY };
+        if index < FILES && self.nodes[index].seals.is_some() {
+            self.memfds[index] = memfd::MemfdBytes::new();
+        }
+        self.nodes[index] = Inode { allocated: true, access, number, birth: now, times: [now; 3], ..Inode::EMPTY };
         Ok((node, now))
     }
 
@@ -460,6 +472,11 @@ impl<'a> TmpFs<'a> {
         file.times[2] = now;
     }
 
+    pub(crate) fn birth_time(&self, node: TmpNode) -> Option<Timespec> {
+        // Boot roots precede the installation of the service clock.
+        self.inode(node).allocated.then(|| self.inode(node).birth)
+    }
+
     pub(crate) fn stat(&self, node: TmpNode) -> Stat {
         let file = self.inode(node);
         let mut stat = Stat::device(DEVICE, file.number, file.access.mode);
@@ -520,7 +537,7 @@ impl<'a> TmpFs<'a> {
         use crate::memfd::*;
         let inode = self.inode_mut(node);
         match op {
-            INIT if inode.links == 0 && inode.access.mode & S_IFMT == S_IFREG && inode.seals.is_none() => {
+            INIT if inode.links == 0 && inode.size == 0 && inode.access.mode & S_IFMT == S_IFREG && inode.seals.is_none() => {
                 validate_flags(arg)?;
                 let nx = arg & MFD_NOEXEC_SEAL != 0;
                 let seals = if nx { F_SEAL_EXEC } else if arg & MFD_ALLOW_SEALING == 0 { F_SEAL_SEAL } else { 0 };
@@ -536,6 +553,15 @@ impl<'a> TmpFs<'a> {
             }
             _ => Err(EINVAL)
         }
+    }
+
+    pub(crate) fn release_memfd(&mut self, node: TmpNode) -> bool {
+        if node.0 < FILES && self.nodes[node.0].seals.is_some() && self.nodes[node.0].links == 0 {
+            self.memfds[node.0] = memfd::MemfdBytes::new();
+            self.nodes[node.0] = Inode::EMPTY;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn check_chmod(&self, node: TmpNode, mode: u32) -> Result<(), u32> {
@@ -563,6 +589,15 @@ impl<'a> TmpFs<'a> {
         let seals = inode.seals.unwrap_or(0);
         if (length < inode.size as u64 && seals & crate::memfd::F_SEAL_SHRINK != 0)
             || (length > inode.size as u64 && seals & crate::memfd::F_SEAL_GROW != 0) { return Err(EPERM); }
+        if inode.seals.is_some() {
+            let old = inode.size;
+            let length = usize::try_from(length).map_err(|_| EFBIG)?;
+            self.memfds[node.0].resize(node.0, old, length)?;
+            let file = &mut self.nodes[node.0];
+            file.size = length;
+            file.set_modified(now);
+            return Ok(());
+        }
         if length > FILE_BYTES as u64 {
             return Err(EFBIG);
         }
@@ -576,10 +611,6 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn allocate(&mut self, node: TmpNode, end: u64) -> Result<(), u32> {
-        // Every regular inode already owns a fixed-size storage slot.
-        if end > FILE_BYTES as u64 {
-            return Err(EFBIG);
-        }
         if end > self.nodes[node.0].size as u64 {
             self.resize(node, end, self.now()?)?;
         }
@@ -611,7 +642,11 @@ impl<'a> TmpFs<'a> {
         let start = offset.min(end as u64) as usize;
         let count = output.len().min(end - start);
         let base = node.0 * FILE_BYTES;
-        self.ram.read(base + start, &mut output[..count]);
+        if self.nodes[node.0].seals.is_some() {
+            self.memfds[node.0].read(start, &mut output[..count]);
+        } else {
+            self.ram.read(base + start, &mut output[..count]);
+        }
         Ok(count)
     }
 
@@ -626,6 +661,20 @@ impl<'a> TmpFs<'a> {
         if seals & crate::memfd::WRITE_SEALS != 0
             || (seals & crate::memfd::F_SEAL_GROW != 0
                 && start.saturating_add(bytes.len() as u64) > self.nodes[node.0].size as u64) { return Err(EPERM); }
+        if self.nodes[node.0].seals.is_some() {
+            let now = self.now()?;
+            let start = usize::try_from(start).map_err(|_| EFBIG)?;
+            let end = start.checked_add(bytes.len()).ok_or(EFBIG)?;
+            let file = &mut self.nodes[node.0];
+            if end > file.size {
+                self.memfds[node.0].resize(node.0, file.size, end)?;
+                file.size = end;
+            }
+            self.memfds[node.0].write(start, bytes);
+            file.access.mode &= !SET_ID;
+            file.set_modified(now);
+            return Ok((bytes.len(), end as u64));
+        }
         if start >= FILE_BYTES as u64 {
             return Err(EFBIG);
         }

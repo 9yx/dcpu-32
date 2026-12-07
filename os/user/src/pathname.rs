@@ -62,7 +62,7 @@ impl WorkingDirectory {
     }
 
     pub(crate) fn relative(&self) -> SearchBase {
-        SearchBase { directory: *self, search_authorized: false }
+        SearchBase { directory: *self, search_authorized: false, mount_serial: None }
     }
 
     pub(crate) fn absolute<D: BlockDevice>(&self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
@@ -91,6 +91,7 @@ impl WorkingDirectory {
 }
 
 pub(crate) struct SearchBase {
+    pub(crate) mount_serial: Option<u32>,
     pub(crate) directory: WorkingDirectory,
     pub(crate) search_authorized: bool,
 }
@@ -358,6 +359,7 @@ impl FinalLink {
 }
 
 pub(crate) struct Resolved {
+    inherited_mount: bool,
     pub(crate) mount: usize,
     pub(crate) magic: Option<crate::filesystem::proc_links::Target>,
     pub(crate) path: AbsolutePath,
@@ -412,6 +414,18 @@ pub(crate) fn named_object_name(name: &[u8]) -> Result<&[u8], u32> {
 }
 
 impl ResolvedEntry<'_> {
+    pub fn mount_serial(&self, base: &SearchBase, mounts: &mounts::MountNamespaces) -> Option<u32> {
+        let mount = self.mount(base);
+        let inherited = match self {
+            Self::Path(found) => found.inherited_mount,
+            _ => mount == base.directory.mount,
+        };
+        if inherited {
+            if let Some(serial) = base.mount_serial { return Some(serial); }
+        }
+        mounts.serial(mount)
+    }
+
     pub fn mount(&self, base: &SearchBase) -> usize {
         match self {
             Self::Path(found) => found.mount,
@@ -644,6 +658,7 @@ fn lookup_with_limit<D: BlockDevice>(
     }
     let absolute = path.starts_with(b"/");
     let root = fs.mounts.tree().root();
+    let mut inherited_mount = !absolute;
     let mut mount = if absolute { root.mount } else { base.directory.mount };
     let initial = if absolute { fs.mounts.anchor(root.directory)? } else { base.directory };
     let mut normalized = initial.absolute(fs)?;
@@ -658,7 +673,7 @@ fn lookup_with_limit<D: BlockDevice>(
         };
         let Some(part) = component(input.bytes(), start) else {
             return Ok(Resolved {
-                mount, magic: None, node: Some(parent), path: normalized, directory: true, parent,
+                inherited_mount, mount, magic: None, node: Some(parent), path: normalized, directory: true, parent,
             });
         };
         if !search_authorized && !subject.privileged() {
@@ -675,6 +690,7 @@ fn lookup_with_limit<D: BlockDevice>(
                     if origin != location {
                         normalized = fs.mounts.anchor(origin.directory)?.absolute(fs)?;
                         mount = origin.mount;
+                        inherited_mount = false;
                     }
                 }
                 normalized.parent();
@@ -688,7 +704,7 @@ fn lookup_with_limit<D: BlockDevice>(
         let mut node = match fs.lookup_entry(normalized.member(), metadata) {
             Ok(node) => node,
             Err(ENOENT) if part.last => {
-                return Ok(Resolved { mount, magic: None, node: None, path: normalized, directory: part.trailing, parent });
+                return Ok(Resolved { inherited_mount, mount, magic: None, node: None, path: normalized, directory: part.trailing, parent });
             }
             Err(errno) => return Err(errno),
         };
@@ -700,6 +716,7 @@ fn lookup_with_limit<D: BlockDevice>(
                 normalized = anchor.absolute(fs)?;
                 node = anchor.node();
                 mount = visible.mount;
+                inherited_mount = false;
             }
         }
         if final_link.follows(part) && fs.is_symlink(node) {
@@ -708,7 +725,7 @@ fn lookup_with_limit<D: BlockDevice>(
             }
             if let Some(target)=fs.proc_target(node)? {
                 let held=fs.proc_node(target)?;
-                if part.last {return Ok(Resolved {mount, magic:Some(target),node:Some(held),path:normalized,directory:part.trailing,parent});}
+                if part.last {return Ok(Resolved {inherited_mount, mount, magic:Some(target),node:Some(held),path:normalized,directory:part.trailing,parent});}
                 if !held.is_directory(){return Err(ENOTDIR)}
                 let mut member=[0;crate::protocol::ABSOLUTE_MEMBER_MAX];
                 normalized=AbsolutePath::from_member(fs.directory_path(held,&mut member)?);
@@ -726,13 +743,14 @@ fn lookup_with_limit<D: BlockDevice>(
                 normalized = directory.absolute(fs)?;
                 enclosing = Some(directory.node());
                 mount = root.mount;
+                inherited_mount = false;
                 search_authorized = false;
             } else {
                 normalized.parent();
                 enclosing = Some(parent);
             }
         } else if part.last {
-            return Ok(Resolved { mount, magic:None, node: Some(node), path: normalized, directory: part.trailing, parent });
+            return Ok(Resolved { inherited_mount, mount, magic:None, node: Some(node), path: normalized, directory: part.trailing, parent });
         } else if !node.is_directory() {
             return Err(ENOTDIR);
         } else {

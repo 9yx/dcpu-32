@@ -390,6 +390,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "bpfprof"
+path = "src/bin/bpfprof.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "time"
 test = false
 bench = false
@@ -629,6 +635,21 @@ name = "programs-probe"
 test = false
 bench = false
 
+[[example]]
+name = "profile-latency"
+test = false
+bench = false
+
+[[example]]
+name = "profile-library"
+test = false
+bench = false
+
+[[example]]
+name = "profile-hot"
+test = false
+bench = false
+
 [[bin]]
 name = "gettext-probe"
 test = false
@@ -666,3 +687,28 @@ name = "pmwin-probe"
 required-features = ["graphics"]
 test = false
 bench = false
+
+[[bin]]
+name = "pmexec"
+path = "src/bin/pmexec.rs"
+required-features = ["graphics"]
+
+[[bin]]
+name = "pmfile"
+path = "src/bin/pmfile.rs"
+required-features = ["graphics"]
+
+[[bin]]
+name = "pmcpl"
+path = "src/bin/pmcpl.rs"
+required-features = ["graphics"]
+
+[[bin]]
+name = "pmshell"
+path = "src/bin/pmshell.rs"
+required-features = ["graphics"]
+
+[[bin]]
+name = "pmspool"
+path = "src/bin/pmspool.rs"
+required-features = ["graphics"]

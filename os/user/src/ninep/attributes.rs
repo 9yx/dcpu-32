@@ -8,14 +8,16 @@ use crate::{
 };
 
 pub(super) const NLINK: u64 = 0x02;
+pub(super) const BTIME: u64 = 0x800;
 pub(super) const BASIC: u64 = 0x7ff;
 // P9_STATS_MODE, P9_STATS_UID, P9_STATS_GID and P9_STATS_INO.
 pub(super) const ACCESS: u64 = 0x10d;
 pub(super) const SIZE: usize = 153;
 
-pub(super) fn encode(out: &mut [u8], mask: u64, qid: Qid, stat: Stat) -> Option<usize> {
+pub(super) fn encode(out: &mut [u8], mask: u64, qid: Qid, stat: Stat, birth: Option<Timespec>) -> Option<usize> {
     let mut body = Writer::new(out.get_mut(..SIZE)?);
-    body.u64(mask & BASIC)?;
+    let birth = birth.filter(|_| mask & BTIME != 0);
+    body.u64((mask & BASIC) | if birth.is_some() { BTIME } else { 0 })?;
     qid.encode(body.reserve(Qid::SIZE)?);
     for value in [stat.st_mode, stat.st_uid, stat.st_gid] {
         body.u32(value)?;
@@ -33,12 +35,14 @@ pub(super) fn encode(out: &mut [u8], mask: u64, qid: Qid, stat: Stat) -> Option<
         body.u64(time.tv_sec as u64)?;
         body.u64(time.tv_nsec as u64)?;
     }
-    // birth time, generation and data version are not reported by ustar.
-    body.reserve(4 * 8)?.fill(0);
+    let birth = birth.unwrap_or_default();
+    body.u64(birth.tv_sec as u64)?;
+    body.u64(birth.tv_nsec as u64)?;
+    body.reserve(2 * 8)?.fill(0); // generation and data version
     Some(body.len())
 }
 
-fn decode_prefix(body: &mut Reader<'_>, requested: u64) -> Result<(Qid, FileAccess), u32> {
+fn decode_prefix(body: &mut Reader<'_>, requested: u64) -> Result<(Qid, FileAccess, u64), u32> {
     let valid = body.u64().ok_or(EPROTO)?;
     if valid & requested != requested {
         return Err(EPROTO);
@@ -49,20 +53,24 @@ fn decode_prefix(body: &mut Reader<'_>, requested: u64) -> Result<(Qid, FileAcce
         uid: body.u32().ok_or(EPROTO)?,
         gid: body.u32().ok_or(EPROTO)?,
     };
-    Ok((qid, access))
+    Ok((qid, access, valid))
 }
 
 pub(super) fn decode_access(mut body: Reader<'_>) -> Result<(Qid, FileAccess), u32> {
-    let value = decode_prefix(&mut body, ACCESS)?;
+    let (qid, access, _) = decode_prefix(&mut body, ACCESS)?;
     // Rgetattr has a fixed layout, even when only some fields are valid.
     if body.take(SIZE - (8 + Qid::SIZE + 3 * 4)).is_none() || !body.done() {
         return Err(EPROTO);
     }
-    Ok(value)
+    Ok((qid, access))
 }
 
-pub(super) fn decode(mut body: Reader<'_>, device: u32) -> Result<(Qid, Stat), u32> {
-    let (qid, access) = decode_prefix(&mut body, BASIC)?;
+pub(super) fn decode(body: Reader<'_>, device: u32) -> Result<(Qid, Stat), u32> {
+    decode_extended(body, device).map(|(qid, stat, _)| (qid, stat))
+}
+
+pub(super) fn decode_extended(mut body: Reader<'_>, device: u32) -> Result<(Qid, Stat, Option<Timespec>), u32> {
+    let (qid, access, valid) = decode_prefix(&mut body, BASIC)?;
     let mut stat = Stat::device(device, qid.path, access.mode);
     stat.st_uid = access.uid;
     stat.st_gid = access.gid;
@@ -100,10 +108,16 @@ pub(super) fn decode(mut body: Reader<'_>, device: u32) -> Result<(Qid, Stat), u
         *time = Timespec::seconds(seconds);
         time.tv_nsec = nanoseconds as i32;
     }
-    if body.take(4 * 8).is_none() || !body.done() {
+    let seconds = body.u64().ok_or(EPROTO)? as i64;
+    let nanos = body.u64().ok_or(EPROTO)?;
+    let birth = if valid & BTIME != 0 {
+        if nanos >= 1_000_000_000 { return Err(EPROTO); }
+        Some(Timespec::new(seconds, nanos as i32))
+    } else { None };
+    if body.take(2 * 8).is_none() || !body.done() {
         return Err(EPROTO);
     }
-    Ok((qid, stat))
+    Ok((qid, stat, birth))
 }
 
 const SET_MODE: u32 = 1;
@@ -232,13 +246,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn birth_time_round_trips_only_when_available_and_requested() {
+        let qid = Qid { kind: 0, version: 0, path: 42 };
+        let stat = Stat::device(4, 42, crate::stat::S_IFREG | 0o600);
+        let birth = Some(Timespec::new(0, 0));
+        for (requested, supplied, expected) in [(BASIC, birth, None), (BASIC | BTIME, birth, birth), (BASIC | BTIME, None, None)] {
+            let mut wire = [0; SIZE];
+            assert_eq!(encode(&mut wire, requested, qid, stat, supplied), Some(SIZE));
+            assert_eq!(decode_extended(Reader::new(&wire), 4).unwrap().2, expected);
+        }
+    }
+
+    #[test]
     fn access_reply_does_not_convert_file_size() {
         let qid = Qid { kind: 0, version: 3, path: 0x1234_5678_9abc_def0 };
         let mut stat = Stat::device(42, qid.path, crate::stat::S_IFREG | 0o640);
         stat.st_uid = 1000;
         stat.st_gid = 100;
         let mut bytes = [0; SIZE];
-        assert_eq!(encode(&mut bytes, BASIC, qid, stat), Some(SIZE));
+        assert_eq!(encode(&mut bytes, BASIC, qid, stat, None), Some(SIZE));
         // The wire size is unsigned. Set its high bit without changing the identity.
         let file_size = 8 + Qid::SIZE + 3 * 4 + 2 * 8;
         bytes[file_size..file_size + 8].copy_from_slice(&(1u64 << 63).to_le_bytes());
@@ -253,7 +279,7 @@ mod tests {
         let qid = Qid { kind: 0, version: 0, path: 12 };
         let stat = Stat::device(42, qid.path, crate::stat::S_IFREG | 0o644);
         let mut bytes = [0; SIZE + 1];
-        assert_eq!(encode(&mut bytes, ACCESS, qid, stat), Some(SIZE));
+        assert_eq!(encode(&mut bytes, ACCESS, qid, stat, None), Some(SIZE));
         assert!(decode_access(Reader::new(&bytes[..SIZE])).is_ok());
         assert!(matches!(decode_access(Reader::new(&bytes[..SIZE - 1])), Err(EPROTO)));
         assert!(matches!(decode_access(Reader::new(&bytes)), Err(EPROTO)));

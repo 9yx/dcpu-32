@@ -186,6 +186,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [guest](guest) | 包含 SDK 和 `hello` 应用程序的独立 Cargo 工作区 |
 | [os/pmgre](os/pmgre/src/lib.rs) | 基于设备颜色和调色板的 PMGRE 光栅操作 |
 | [os/gpi](os/gpi/src/lib.rs) | 呈现空间 OS/2 1.1 · [示例、通过 POSIX 和 9P 的帧路径以及启动](os/gpi.zh-Hans.md) |
+| [原生 PM 桌面](os/pm-desktop.zh-Hans.md) | 面向客户机 9P 会话的五个图形工具。运行 `make -C os pm-desktop`。 |
 | [在 LPT1 上打印 GPI](os/programs/src/gpi_printer.rs) | 通过 POSIX 和 9P 的直接和缓冲 IBM 4201 输出 · [HDC 打开和验证](os/gpi.zh-Hans.md#текущее-покрытие) |
 | [GPI 打印队列](os/programs/src/bin/gpi-spooler.rs) | 用于就绪的 IBM_Q_STD 作业的用户服务 · [启动和客户机验证](os/gpi.zh-Hans.md#служба-очереди-печати) |
 | [PMWIN.DLL](os/pmwin.zh-Hans.md) | 原生 Presentation Manager 消息队列 · 通过 POSIX 和 9P 加载 DLL · `make -C os pmwin-check` |

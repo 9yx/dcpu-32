@@ -14,12 +14,15 @@ pub(super) struct CpuTimes {
     system: u64,
     children_user: u64,
     children_system: u64,
+    minor_faults: u32,
+    child_minor_faults: u32,
     limit: CpuLimit,
 }
 
 impl CpuTimes {
     pub const ZERO: Self = Self {
         user: 0, system: 0, children_user: 0, children_system: 0,
+        minor_faults: 0, child_minor_faults: 0,
         limit: CpuLimit { soft: RLIM_INFINITY, hard: RLIM_INFINITY, warned: false },
     };
 
@@ -29,6 +32,10 @@ impl CpuTimes {
 
     pub(super) fn counters(self) -> [u64; 4] {
         [self.user, self.system, self.children_user, self.children_system]
+    }
+
+    pub(super) fn faults(self) -> [u32; 2] {
+        [self.minor_faults, self.child_minor_faults]
     }
 
     pub(super) fn total_us(self) -> u64 {
@@ -51,6 +58,12 @@ pub(super) enum SystemCharge {
 }
 
 impl Kernel {
+    pub fn account_minor_fault(&mut self) {
+        let leader = self.tasks[self.current].leader_slot();
+        let times = &mut self.tasks[leader].cpu_times;
+        times.minor_faults = times.minor_faults.saturating_add(1);
+    }
+
     // The hardware timer interrupts user dispatch after at most one quantum.
     // Each boundary interval is shorter than one wrap of the low timer word.
     pub fn account_dispatch(&mut self, now: u32) {
@@ -204,6 +217,8 @@ impl Kernel {
         let parent = self.tasks[parent].leader_slot();
         let child_times = self.tasks[child].cpu_times;
         let parent_times = &mut self.tasks[parent].cpu_times;
+        parent_times.child_minor_faults = parent_times.child_minor_faults
+            .saturating_add(child_times.minor_faults).saturating_add(child_times.child_minor_faults);
         parent_times.children_user = parent_times.children_user
             .saturating_add(child_times.user).saturating_add(child_times.children_user);
         parent_times.children_system = parent_times.children_system
@@ -334,10 +349,12 @@ mod tests {
             let child = 2;
             kernel.tasks[child].parent = 1;
             kernel.tasks[child].cpu_times.children_user = MICROS_PER_TICK;
+            kernel.tasks[child].cpu_times.child_minor_faults = 2;
             if parent_waiting {
                 kernel.waitpid(3, 0);
             }
             kernel.current = child;
+            kernel.account_minor_fault();
             kernel.account_dispatch(0);
             kernel.account_trap(10_000, true);
             kernel.terminate(super::super::ChildStatus::Exited(0));
@@ -351,8 +368,10 @@ mod tests {
                 assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
                 kernel.usage_reply(CLIENT, RUSAGE_CHILDREN);
                 assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
+                assert_eq!(kernel.tasks[CLIENT].cpu_times.faults(), [0, 0]);
                 kernel.waitpid(3, 0);
             }
+            assert_eq!(kernel.tasks[CLIENT].cpu_times.faults(), [0, 3]);
             assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 3);
             kernel.times_reply(CLIENT);
             assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 0, 2, 1]);

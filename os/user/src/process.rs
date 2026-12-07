@@ -71,7 +71,7 @@ pub fn memory_pages() -> Result<[u32; 2], u32> {
 pub fn proc_accounting(pid: u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32> {
     let mut record = dcpu32_os_abi::process::ProcessAccounting::default();
     let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_ACCOUNTING, pid,
-        [core::ptr::from_mut(&mut record) as u32, 0, 0, 0]);
+        [core::ptr::from_mut(&mut record) as u32, core::mem::size_of_val(&record) as u32, 0, 0]);
     if reply.status == 0 { Ok(record) } else { Err(reply.words[0]) }
 }
 

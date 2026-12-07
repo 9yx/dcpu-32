@@ -16,9 +16,31 @@ pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
             19 => linux_events::eventfd(arg!(), arg!()),
             20 => linux_events::epoll_create1(arg!()),
             21 => linux_events::epoll_ctl(arg!(), arg!(), arg!(), arg!()),
+            22 | 441 => {
+                let ep = arg!();
+                let events = arg!();
+                let max = arg!();
+                // Both forms use one word for their fourth argument.
+                let timeout: usize = if number == 22 {
+                    args.next_arg::<i32>() as usize
+                } else {
+                    args.next_arg::<*const crate::time::Timespec>() as usize
+                };
+                let mask: *const crate::signal::SigSet = arg!();
+                let size: usize = arg!();
+                if !mask.is_null() && size != core::mem::size_of::<crate::signal::SigSet>() {
+                    return super::failure(crate::EINVAL as i32) as c_long;
+                }
+                if number == 22 {
+                    linux_events::epoll_pwait(ep, events, max, timeout as i32, mask)
+                } else {
+                    linux_events::wait_timespec(ep, events, max, timeout as *const _, mask, true)
+                }
+            }
             26 => linux_events::inotify_init1(arg!()),
             27 => linux_events::inotify_add_watch(arg!(), arg!(), arg!()),
             28 => linux_events::inotify_rm_watch(arg!(), arg!()),
+            29 => super::ioctl(arg!(), arg!(), args.next_arg::<*mut core::ffi::c_void>()),
             40 => super::mount(arg!(), arg!(), arg!(), arg!(), arg!()),
             41 => super::pivot_root(arg!(), arg!()),
             57 => super::close(arg!()),
@@ -43,6 +65,12 @@ pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
             277 => super::seccomp(arg!(), arg!(), arg!()),
             278 => super::entropy::getrandom(arg!(), arg!(), arg!()) as c_long,
             279 => linux_file::memfd_create(arg!(), arg!()),
+            280 => {
+                let cmd: i32 = arg!();
+                let attr: *mut core::ffi::c_void = arg!();
+                let size: u32 = arg!();
+                super::pid_result(super::bpf::call(cmd as u32, attr as u32, size as usize))
+            }
             291 => linux_file::statx(arg!(), arg!(), arg!(), arg!(), arg!()),
             424 => linux_process::pidfd_send_signal(arg!(), arg!(), arg!(), arg!()),
             425 => super::io_uring::io_uring_setup(arg!(), arg!()),

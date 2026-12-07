@@ -31,6 +31,39 @@ fn take(stream: &mut &[u8], wd: i32, mask: u32, name: &[u8]) -> u32 {
     *stream = &stream[16 + len..];
     cookie
 }
+fn growing_queues(dir: &[u8]) {
+    let mut source = [b'a'; 159];
+    source[..dir.len()].copy_from_slice(dir);
+    source[dir.len()] = b'/';
+    let mut dest = source;
+    dest[158] = b'b';
+    close(open(&source, O_CREAT | O_EXCL | O_RDWR).unwrap()).unwrap();
+    let mut fds = [0; 6];
+    let mut watches = [0; 6];
+    for (fd, watch) in fds.iter_mut().zip(&mut watches) {
+        *fd = inotify_init1(O_NONBLOCK).unwrap();
+        *watch = inotify_add_watch(*fd, dir, IN_MOVE).unwrap();
+    }
+    for _ in 0..8 {
+        rename(&source, &dest).unwrap();
+        rename(&dest, &source).unwrap();
+    }
+    for (fd, wd) in fds.into_iter().zip(watches) {
+        let mut buf = [0; 192];
+        for _ in 0..8 {
+            for (from, to) in [(&source, &dest), (&dest, &source)] {
+                let n = read(fd, &mut buf).unwrap();
+                let cookie = take(&mut &buf[..n], wd, IN_MOVED_FROM, &from[dir.len() + 1..]);
+                let n = read(fd, &mut buf).unwrap();
+                assert_eq!(take(&mut &buf[..n], wd, IN_MOVED_TO, &to[dir.len() + 1..]), cookie);
+            }
+        }
+        assert_eq!(read(fd, &mut buf), Err(EAGAIN));
+        close(fd).unwrap();
+    }
+    unlink(&source).unwrap();
+}
+
 fn run() -> i32 {
     let dir = b"/tmp/watch-probe";
     let first = b"/tmp/watch-probe/first";
@@ -108,6 +141,7 @@ fn run() -> i32 {
     take(&mut &buf[..n], parent, IN_IGNORED, b"");
     close(ep).unwrap();
     close(fd).unwrap();
+    growing_queues(dir);
     write(1, b"Linux inotify ok\n").unwrap();
     0
 }

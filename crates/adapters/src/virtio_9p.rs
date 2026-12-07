@@ -252,6 +252,31 @@ mod tests {
                 .len(),
             153
         );
+        // A watch installed after the path was replaced still sees writes to
+        // the pinned original. The replacement and the rejected symlink cannot
+        // redirect the native watch outside the export.
+        let control = |op, wd, mask| [2u32, op, 0, wd, mask, 512]
+            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(packet(&mut dev, 244, &control(0, 37, 2)).0, 245);
+        fs::write(dir.join("file"), b"replacement changed").unwrap();
+        assert_eq!(packet(&mut dev, 244, &control(2, 0, 0)).1, [0; 4]);
+        fs::write(dir.join("old"), b"old changed").unwrap();
+        let reply = packet(&mut dev, 244, &control(2, 0, 0)).1;
+        assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(reply[4..8].try_into().unwrap()), 37);
+        assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 2);
+        let update = packet(&mut dev, 244, &control(0, 38, 0x8000_0002));
+        assert_eq!(update.1[4..], 37i32.to_le_bytes());
+        fs::write(dir.join("old"), b"one shot").unwrap();
+        let renewed = packet(&mut dev, 244, &control(0, 38, 0x1000_0002));
+        assert_eq!(renewed.1[4..], 38i32.to_le_bytes());
+        fs::write(dir.join("old"), b"new watch").unwrap();
+        let pending = packet(&mut dev, 244, &control(2, 0, 0)).1;
+        let watches = pending[4..].chunks_exact(16).map(|event| (
+            i32::from_le_bytes(event[..4].try_into().unwrap()),
+            u32::from_le_bytes(event[4..8].try_into().unwrap()),
+        )).collect::<Vec<_>>();
+        assert_eq!(watches, [(37, 2), (37, 0x8000), (38, 2)]);
         dev.reset();
         assert_eq!(
             packet(&mut dev, 24, &[2, 0, 0, 0, 255, 7, 0, 0, 0, 0, 0, 0]).0,

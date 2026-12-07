@@ -30,6 +30,8 @@ struct Mapped {
     sqes: *mut Sqe,
     fd: i32,
     n: u32,
+    cq_mask: u32,
+    sq_array: usize,
 }
 impl Mapped {
     unsafe fn index(&self, off: usize) -> &AtomicU32 {
@@ -42,7 +44,7 @@ impl Mapped {
         unsafe {
             self.sqes.add(i as usize).write_volatile(s);
             self.ring
-                .add(SQ_ARRAY + i as usize * 4)
+                .add(self.sq_array + i as usize * 4)
                 .cast::<u32>()
                 .write_volatile(i)
         };
@@ -54,7 +56,7 @@ impl Mapped {
         assert_ne!(head, unsafe { self.index(CQ_TAIL) }.load(Ordering::Acquire));
         let c = unsafe {
             self.ring
-                .add(CQES + (head & (2 * self.n - 1)) as usize * 16)
+                .add(CQES + (head & self.cq_mask) as usize * 16)
                 .cast::<Cqe>()
                 .read_volatile()
         };
@@ -89,8 +91,69 @@ unsafe fn raw_syscalls() {
     );
     close(fd).unwrap();
 }
+unsafe fn negotiated_rings() {
+    let mut params = Params {
+        flags: SETUP_CQSIZE,
+        cq_entries: 500,
+        ..Params::default()
+    };
+    let fd = setup(100, &mut params).unwrap();
+    assert_eq!((params.sq_entries, params.cq_entries), (128, 512));
+    let sq_array = params.sq_off.array_or_flags as usize;
+    let ring_len = (sq_array + params.sq_entries as usize * 4).max(
+        params.cq_off.dropped_or_cqes as usize + params.cq_entries as usize * size_of::<Cqe>(),
+    );
+    let sqes_len = params.sq_entries as usize * size_of::<Sqe>();
+    let map = |off, len| unsafe {
+        vm::mmap(
+            ptr::null_mut(),
+            len,
+            vm::PROT_READ | vm::PROT_WRITE,
+            vm::MAP_SHARED,
+            fd,
+            off,
+        )
+        .unwrap()
+    };
+    let ring = map(SQ_RING as i64, ring_len);
+    let sqes = map(SQES as i64, sqes_len);
+    let m = Mapped {
+        fd,
+        ring,
+        sqes: sqes.cast(),
+        n: params.sq_entries,
+        cq_mask: params.cq_entries - 1,
+        sq_array,
+    };
+    unsafe {
+        for i in 0..m.n {
+            m.submit(Sqe {
+                user_data: i as u64,
+                ..Sqe::default()
+            });
+        }
+        assert_eq!(enter(fd, m.n, m.n, 1, None), Ok(m.n));
+        for i in 0..m.n {
+            assert_eq!(m.take().user_data, i as u64);
+        }
+        vm::munmap(ring, ring_len).unwrap();
+        vm::munmap(sqes, sqes_len).unwrap();
+    }
+    let mut more = [-1; 4];
+    for other in &mut more {
+        *other = setup(1, &mut Params::default()).unwrap();
+    }
+    for other in more {
+        close(other).unwrap();
+    }
+    close(fd).unwrap();
+}
+
 unsafe fn run() {
-    unsafe { raw_syscalls() };
+    unsafe {
+        raw_syscalls();
+        negotiated_rings();
+    }
     let mut params = Params::default();
     let fd = setup(3, &mut params).unwrap();
     assert_eq!((params.sq_entries, params.cq_entries), (4, 8));
@@ -114,6 +177,8 @@ unsafe fn run() {
         sqes,
         fd: alias,
         n: 4,
+        cq_mask: params.cq_entries - 1,
+        sq_array: params.sq_off.array_or_flags as usize,
     };
     close(fd).unwrap();
     let mut caps = [0; 16 + 8 * 24];
@@ -182,14 +247,16 @@ unsafe fn run() {
             assert_eq!(c.res, 5);
         }
         assert_eq!(got, data);
-        register_files(alias, &[file, -1]).unwrap();
+        let mut fixed = [-1; 24];
+        fixed[23] = file;
+        register_files(alias, &fixed).unwrap();
         close(file).unwrap();
         got.fill(0);
         assert_eq!(
             m.one(Sqe {
                 opcode: READ,
                 flags: 1,
-                fd: 0,
+                fd: 23,
                 off: 7,
                 addr: got.as_mut_ptr() as u64,
                 len: 5,
@@ -266,6 +333,46 @@ unsafe fn run() {
             })
             .res < 0
         );
+        let mut cancel_blocked = |opcode, fd| {
+            m.submit(Sqe {
+                opcode,
+                fd,
+                off: u64::MAX,
+                addr: (&mut byte as *mut u8) as u64,
+                len: 1,
+                user_data: 201,
+                ..Sqe::default()
+            });
+            assert_eq!(enter(alias, 1, 0, 0, None), Ok(1));
+            dcpu32_user::time::nanosleep(dcpu32_user::time::Timespec::new(0, 10_000_000), None)
+                .unwrap();
+            m.submit(Sqe {
+                opcode: ASYNC_CANCEL,
+                addr: 201,
+                user_data: 202,
+                ..Sqe::default()
+            });
+            assert_eq!(enter(alias, 1, 1, 1, None), Ok(1));
+            let a = m.take();
+            if a.user_data == 202 {
+                assert_eq!(a.res, 0);
+            }
+            assert_eq!(enter(alias, 0, 1, 1, None), Ok(0));
+            let b = m.take();
+            let (target, cancel) = if a.user_data == 201 { (a, b) } else { (b, a) };
+            assert_eq!(
+                (target.user_data, target.res, cancel.user_data, cancel.res),
+                (201, -(ECANCELED as i32), 202, 0)
+            );
+        };
+        cancel_blocked(READ, r);
+        use dcpu32_user::{fcntl, EAGAIN, F_SETFL, O_NONBLOCK};
+        fcntl(w, F_SETFL, O_NONBLOCK).unwrap();
+        while write(w, &[0; 512]) == Ok(512) {}
+        while write(w, b"z") == Ok(1) {}
+        assert_eq!(write(w, b"z"), Err(EAGAIN));
+        fcntl(w, F_SETFL, 0).unwrap();
+        cancel_blocked(WRITE, w);
         close(r).unwrap();
         close(w).unwrap();
         close(alias).unwrap();

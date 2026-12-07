@@ -1,6 +1,7 @@
 //! Archive service port for the unified CPU and memory hierarchy.
 pub const CALL: u32 = 253;
-pub const GROUPS: usize = 16;
+/// The kernel stores a compact group owner with each physical page and task.
+pub const GROUPS: usize = u8::MAX as usize + 1;
 pub const MAX: u32 = u32::MAX;
 pub const CREATE: u32 = 0;
 pub const REMOVE: u32 = 1;

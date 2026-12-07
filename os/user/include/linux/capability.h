@@ -9,6 +9,8 @@
 #define _LINUX_CAPABILITY_U32S_3 2
 #define CAP_CHOWN 0
 #define CAP_DAC_OVERRIDE 1
+#define CAP_DAC_READ_SEARCH 2
+#define CAP_MKNOD 27
 #define CAP_FOWNER 3
 #define CAP_FSETID 4
 #define CAP_KILL 5

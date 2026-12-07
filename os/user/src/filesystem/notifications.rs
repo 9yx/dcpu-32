@@ -305,9 +305,10 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         credentials: &Credentials,
         mode: u32,
         device: u32,
+        authorized: bool,
         live: impl Fn() -> u32,
     ) -> Result<(), u32> {
-        let result = self.make_device_inner(&found, credentials, mode, device, live)?;
+        let result = self.make_device_inner(&found, credentials, mode, device, authorized, live)?;
         if self.notices.active() {
             self.entry_event(&found, IN_CREATE, 0);
         }

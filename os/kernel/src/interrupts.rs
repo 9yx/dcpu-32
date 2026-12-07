@@ -70,9 +70,10 @@ pub fn arm(delay: u32) {
     }
 }
 
-pub fn service(kernel: &mut Kernel) -> bool {
+pub fn service(kernel: &mut Kernel, timer_sample: impl FnOnce(&mut Kernel)) -> bool {
     let pending = unsafe { PENDING.read_volatile() };
     if pending & TIMER != 0 {
+        timer_sample(kernel);
         kernel.sample_clock(now());
     }
     if pending & UART != 0 {

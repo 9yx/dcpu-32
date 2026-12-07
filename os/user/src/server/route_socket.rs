@@ -1,7 +1,8 @@
 //! Route socket I/O. All replies use the regular datagram receive and poll paths.
 use super::*;
 use crate::{
-    netlink::{Address, ROUTE_BYTES},
+    netlink::{Address, NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP, ROUTE_BYTES, ROUTE_GROUPS,
+        ROUTE_NOTIFY, ROUTE_REPLY_PREFIX},
     socket::{DATAGRAM_PREFIX, MSG_NOSIGNAL},
 };
 
@@ -22,7 +23,7 @@ impl<D: BlockDevice> Server<'_, D> {
             SOCKET_NAME | SOCKET_PEER => {
                 let bytes = Address {
                     port: if op == SOCKET_PEER { 0 } else { bound },
-                    groups: 0,
+                    groups: if op == SOCKET_PEER { 0 } else { self.files.socket(index).netlink_groups },
                 }
                 .bytes();
                 let n = (hi as usize).min(bytes.len());
@@ -38,15 +39,27 @@ impl<D: BlockDevice> Server<'_, D> {
                 let mut bytes = [0; 12];
                 (self.copy_input)(caller, &mut bytes)?;
                 let dest = Address::decode(&bytes)?;
-                if dest.groups != 0 {
+                if dest.groups & !ROUTE_GROUPS != 0 || (op == SOCKET_CONNECT && dest.groups != 0) {
                     return Err(crate::EOPNOTSUPP);
                 }
                 if op == SOCKET_BIND {
                     self.files.netlink_bind(index, dest.port, pid)?;
+                    self.files.socket(index).netlink_groups = dest.groups;
                 } else if dest.port != 0 {
                     return Err(crate::ECONNREFUSED);
                 } else if bound == 0 {
                     self.files.netlink_bind(index, 0, pid)?;
+                }
+                return Ok(0);
+            }
+            SOCKET_SETOPT => {
+                let bit = hi.checked_sub(1).and_then(|shift| 1u32.checked_shl(shift))
+                    .filter(|bit| bit & ROUTE_GROUPS != 0).ok_or(EINVAL)?;
+                let groups = &mut self.files.socket(index).netlink_groups;
+                match lo as i32 {
+                    NETLINK_ADD_MEMBERSHIP => *groups |= bit,
+                    NETLINK_DROP_MEMBERSHIP => *groups &= !bit,
+                    _ => return Err(crate::ENOPROTOOPT),
                 }
                 return Ok(0);
             }
@@ -75,7 +88,7 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             hi as usize
         };
-        if !(16..=ROUTE_BYTES - 32).contains(&count) {
+        if !(16..=ROUTE_BYTES - 32 - ROUTE_REPLY_PREFIX).contains(&count) {
             return Err(if count < 16 { EINVAL } else { crate::EMSGSIZE });
         }
         let mut frame = [0; ROUTE_BYTES];
@@ -105,7 +118,7 @@ impl<D: BlockDevice> Server<'_, D> {
         } else {
             bound
         };
-        frame[..4].copy_from_slice(&u32::from(admin).to_le_bytes());
+        frame[..4].copy_from_slice(&(u32::from(admin) | ROUTE_NOTIFY).to_le_bytes());
         frame[4..8].copy_from_slice(&port.to_le_bytes());
         let packet = self.files.packet_id(index).ok_or(EIO)?;
         self.files.can_reply_netlink(packet)?;
@@ -115,12 +128,25 @@ impl<D: BlockDevice> Server<'_, D> {
             .as_mut()
             .ok_or(crate::ENODEV)?
             .route_in_namespace(group, &frame[..8 + count], reply)?;
-        if n != 0 {
+        let reply = reply.get(..n).ok_or(EIO)?;
+        let header = reply.get(..ROUTE_REPLY_PREFIX).ok_or(EIO)?;
+        let unicast = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let destination = u32::from_le_bytes(header[4..].try_into().unwrap());
+        let (response, event) = reply[ROUTE_REPLY_PREFIX..].split_at_checked(unicast).ok_or(EIO)?;
+        if destination != 0 {
+            if destination.count_ones() != 1 || destination & ROUTE_GROUPS == 0 || event.len() < 16 {
+                return Err(EIO);
+            }
+            self.files.notify_route(group, destination, event, (!response.is_empty()).then_some(packet));
+        } else if !event.is_empty() {
+            return Err(EIO);
+        }
+        if !response.is_empty() {
             self.files
                 .send_packet(
                     packet,
                     packet,
-                    reply.get(..n).ok_or(EIO)?,
+                    response,
                     true,
                     false,
                     None,

@@ -37,6 +37,10 @@ impl<'a> TmpExport<'a> {
         }
     }
 
+    pub(super) const fn set_clock(&mut self, clock: fn() -> Result<Timespec, u32>) {
+        self.fs.set_clock(clock);
+    }
+
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
         self.fs.set_clock(clock);
         self
@@ -151,6 +155,10 @@ impl Tree for TmpExport<'_> {
 
     fn supports_allocation(&self, _: ExportNode) -> bool {
         true
+    }
+
+    fn birth_time(&self, ExportNode(node): ExportNode) -> Option<Timespec> {
+        self.fs.birth_time(node)
     }
 
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
@@ -403,7 +411,11 @@ impl Tree for TmpExport<'_> {
 
     fn release(&mut self, ExportNode(node): ExportNode) {
         if !node.is_root() {
-            self.references[node.pin().trailing_zeros() as usize] -= 1;
+            let references = &mut self.references[node.pin().trailing_zeros() as usize];
+            *references -= 1;
+            if *references == 0 {
+                self.fs.release_memfd(node);
+            }
         }
     }
 }

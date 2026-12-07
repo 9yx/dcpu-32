@@ -82,6 +82,19 @@ pub(crate) fn call_exchange_buffer(op: u32, buffer: &mut [u8], request: usize) -
     call_result(reply).map(|words| words[1] as usize)
 }
 
+/// The kernel copies the request and result through distinct one-use grants.
+pub(crate) unsafe fn split_exchange(
+    operation: u32, request: &[u8], output: *mut u8, capacity: u32, mask: Option<u32>,
+) -> Result<usize, u32> {
+    if request.len() > IO_BUFFER_MAX || capacity as usize > IO_BUFFER_MAX {
+        return Err(EINVAL);
+    }
+    let sizes = dcpu32_os_abi::SPLIT_EXCHANGE | (capacity << 16) | request.len() as u32;
+    let (trap, arg) = mask.map_or((CALL_EXCHANGE_BUFFER, SERVER_PID), |mask| (MASKED_EXCHANGE_BUFFER, mask));
+    let reply = invoke(trap, arg, [operation, sizes, request.as_ptr() as u32, output as u32]);
+    call_result(reply).map(|words| words[1] as usize)
+}
+
 pub(crate) fn masked_exchange(
     op: u32, buffer: &mut [u8], request: usize, mask: u32,
 ) -> Result<usize, u32> {
@@ -190,8 +203,11 @@ pub fn receive() -> Option<(u32, Message)> {
 }
 
 pub enum ServerEvent {
+    SeccompNotification,
     Call(u32, Message),
     Exit(u32),
+    ThreadExit(u32, u32),
+    SeccompLog { tid: u32, syscall: u32, dropped: u32 },
     FileMappingRelease(u64),
     FileMappingWrite,
     Interrupt(u32),
@@ -200,6 +216,7 @@ pub enum ServerEvent {
     TerminalRecheck,
     Deadline,
     RealtimeDeadline,
+    RealtimeStep,
 }
 
 pub fn receive_event() -> Option<ServerEvent> {
@@ -250,6 +267,9 @@ fn receive_event_identity(
     realtime: Option<u64>, process_identity: bool,
 ) -> Option<(ServerEvent, u32)> {
     let mut interest = u32::from(watch_uart) * RECEIVE_UART | u32::from(watch_keyboard) * RECEIVE_KEYBOARD;
+    if process_identity {
+        interest |= dcpu32_os_abi::RECEIVE_REALTIME_STEP;
+    }
     if deadline.is_some() {
         interest |= RECEIVE_DEADLINE;
         if deadline_first {
@@ -280,11 +300,17 @@ fn receive_event_identity(
     }
     let process = if reply.status == 0 { reply.endpoint } else { reply.status as u32 };
     let event = match (reply.endpoint, reply.words[1]) {
+        (0, dcpu32_os_abi::EVENT_SECCOMP_NOTIFY) => ServerEvent::SeccompNotification,
+        (0, dcpu32_os_abi::EVENT_SECCOMP_LOG) => ServerEvent::SeccompLog {
+            tid: reply.words[0], syscall: reply.words[2], dropped: reply.words[3],
+        },
+        (0, dcpu32_os_abi::EVENT_THREAD_EXIT) => ServerEvent::ThreadExit(reply.words[0], reply.words[2]),
         (0, EVENT_INTERRUPT) => ServerEvent::Interrupt(reply.words[0]),
         (0, EVENT_UART) => ServerEvent::Uart,
         (0, EVENT_KEYBOARD) => ServerEvent::Keyboard,
         (0, EVENT_TTY_RECHECK) => ServerEvent::TerminalRecheck,
         (0, EVENT_DEADLINE) => ServerEvent::Deadline,
+        (0, dcpu32_os_abi::EVENT_REALTIME_STEP) => ServerEvent::RealtimeStep,
         (0, EVENT_REALTIME_DEADLINE) => ServerEvent::RealtimeDeadline,
         (0, EVENT_FILE_MAPPING_WRITE) => ServerEvent::FileMappingWrite,
         (0, EVENT_FILE_MAPPING_RELEASE) => {

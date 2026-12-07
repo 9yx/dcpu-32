@@ -27,6 +27,14 @@ public:
       return AsmPrinter::PrintAsmOperand(MI, I, Modifier, OS);
     return false;
   }
+  void emitBasicBlockEnd(const MachineBasicBlock &MBB) override {
+    if (MF->needsFrameMoves() && OutStreamer->hasUnfinishedDwarfFrameInfo()) {
+      auto Ret = MBB.getFirstTerminator();
+      if (Ret != MBB.end() && Ret->getFlag(MachineInstr::FrameDestroy))
+        OutStreamer->emitCFIRestoreState(SMLoc());
+    }
+    AsmPrinter::emitBasicBlockEnd(MBB);
+  }
   void emitInstruction(const MachineInstr *MI) override {
     MCInst Inst;
     Inst.setOpcode(MI->getOpcode());

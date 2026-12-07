@@ -344,6 +344,36 @@ pmwin-check: boot-9p-binaries image-tool pmwin-root pmwin-module-fixture
 	    --transform 's|^pmwin-probe$$|native/pmwin-sync-probe|' -C "$(BINS)" pmwin-probe
 	DCPU32_PMWIN_IMAGE="$(OUT)/pmwin.bin" DCPU32_PMWIN_ARCHIVE="$(OUT)/pmwin-check.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test pmwin -- --ignored
 
+PM_DESKTOP_APPS := pmexec pmfile pmcpl pmshell pmspool
+PM_DESKTOP_TOOLS := gpi-spooler mv
+PM_DESKTOP_OUT := $(OUT)/pm-desktop
+PM_DESKTOP_ROOT := $(PM_DESKTOP_OUT)/root
+PM_DESKTOP_BINS := $(PM_DESKTOP_OUT)/$(TARGET)/release
+
+.PHONY: pm-desktop pm-desktop-gpu pm-desktop-image pm-desktop-binaries pm-desktop-check
+pm-desktop-binaries:
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(PM_DESKTOP_OUT)" --release --target $(TARGET) $(GRAPHICS_CLIENTS) $(addprefix --bin ,$(PM_DESKTOP_APPS) $(PM_DESKTOP_TOOLS)) --bin hgc-server
+
+pm-desktop-image: boot-9p-binaries image-tool pm-desktop-binaries
+	install -d "$(PM_DESKTOP_ROOT)/bin"
+	install -m 755 $(foreach program,$(PM_DESKTOP_APPS) $(PM_DESKTOP_TOOLS),"$(PM_DESKTOP_BINS)/$(program)") "$(PM_DESKTOP_ROOT)/bin"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(PM_DESKTOP_OUT)/desktop.ustar" -C "$(PM_DESKTOP_ROOT)" bin
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(PM_DESKTOP_OUT)/desktop.ustar" -C rootfs etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(PM_DESKTOP_BINS)/pmshell" "$(BINS)/posix-server-9p" "$(PM_DESKTOP_OUT)/desktop.bin" --archive "$(BINS)/archive-server" --graphics "$(PM_DESKTOP_BINS)/hgc-server" --env PATH=/bin
+
+pm-desktop: pm-desktop-image emulator-sdl
+	"$(SDL_EMU)" run "$(PM_DESKTOP_OUT)/desktop.bin" $(INTERACTIVE_STEPS) --block-cache --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(PM_DESKTOP_OUT)/desktop.ustar"
+
+pm-desktop-gpu: pm-desktop-image emulator-sdl
+	"$(SDL_EMU)" run "$(PM_DESKTOP_OUT)/desktop.bin" $(INTERACTIVE_STEPS) --block-cache --ram-mib 64 --hgc --virtio-gpu --disk-ro "$(PM_DESKTOP_OUT)/desktop.ustar"
+
+pm-desktop-check: pm-desktop-image
+	@set -e; for program in pmfile pmcpl pmspool; do \
+	    set --; if test "$$program" = pmfile; then set -- --arg /tmp; fi; \
+	    "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(PM_DESKTOP_BINS)/$$program" "$(BINS)/posix-server-9p" "$(PM_DESKTOP_OUT)/$$program.bin" --archive "$(BINS)/archive-server" --graphics "$(PM_DESKTOP_BINS)/hgc-server" --env PATH=/bin "$$@"; \
+	done
+	DCPU32_PM_DESKTOP_IMAGES="$(PM_DESKTOP_OUT)" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test pm_desktop -- --ignored
+
 .PHONY: user-window-binaries
 user-window-binaries:
 	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin user-demo --bin hgc-server

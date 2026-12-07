@@ -1,7 +1,8 @@
 //! The POSIX service consumes SQEs and publishes CQEs. A 9P fid pins sysmem
 //! pages. Local pages are accessed directly and remote-owner pages through 9P.
 use super::*;
-use crate::{io_uring::*, EAGAIN, EBUSY, ECANCELED, EMFILE};
+use crate::{allocator::Buffer, descriptors::OPEN_MAX};
+use crate::{io_uring::*, EBUSY, ECANCELED, EMFILE};
 use core::sync::atomic::{fence, Ordering};
 
 #[derive(Clone, Copy)]
@@ -10,6 +11,9 @@ struct Pending {
     file: Option<OpenFile>,
     events: i16,
     caller: u32,
+    worker: Option<u32>,
+    worker_handshake: bool,
+    canceled: bool,
 }
 #[derive(Clone, Copy)]
 struct Backing {
@@ -17,29 +21,29 @@ struct Backing {
     #[cfg(target_arch = "dcpu32")]
     local: Option<u32>,
 }
-#[derive(Clone, Copy)]
 struct Ring {
     file: OpenFile,
     node: Backing,
-    entries: u32,
+    layout: RingLayout,
     head: u32,
     tail: u32,
-    pending: [Option<Pending>; MAX as usize],
-    fixed: [Option<OpenFile>; 16],
-    fixed_count: usize,
+    pending: Buffer<Option<Pending>>,
+    fixed: Buffer<Option<OpenFile>>,
 }
 pub(super) struct Rings {
-    slots: [Option<Ring>; 4],
+    slots: [Option<Ring>; OPEN_MAX],
     waits: [Option<(u32, u32, usize, u32)>; MAX_TASKS],
     count: usize,
+    canceled_waiters: [Option<u32>; MAX_TASKS],
     last_sweep: u32,
 }
 impl Rings {
     pub(super) const fn new() -> Self {
         Self {
-            slots: [None; 4],
+            slots: [const { None }; OPEN_MAX],
             waits: [None; MAX_TASKS],
             count: 0,
+            canceled_waiters: [None; MAX_TASKS],
             last_sweep: 0,
         }
     }
@@ -47,6 +51,9 @@ impl Rings {
         self.slots
             .iter()
             .position(|r| r.as_ref().is_some_and(|r| r.file == file))
+    }
+    pub(super) fn layout(&self, file: OpenFile) -> Option<RingLayout> {
+        self.slots[self.index(file)?].as_ref().map(|r| r.layout)
     }
     pub(super) fn contains(&self, file: OpenFile) -> bool {
         self.count != 0 && self.index(file).is_some()
@@ -101,7 +108,7 @@ impl<D: BlockDevice> Server<'_, D> {
     fn ring_read(&mut self, node: Backing, off: usize, b: &mut [u8]) -> Result<(), u32> {
         #[cfg(target_arch = "dcpu32")]
         if let Some(base) = node.local {
-            // The retained sysmem fid pins the two pages for this ring.
+            // The retained sysmem fid pins the full negotiated ring extent.
             unsafe { crate::shared_ram::read_mapped(base as usize + off, b) };
             return Ok(());
         }
@@ -141,10 +148,10 @@ impl<D: BlockDevice> Server<'_, D> {
     }
     fn cq_count(&mut self, i: usize) -> Result<u32, u32> {
         let r = self.rings.slots[i].as_ref().ok_or(EBADF)?;
-        let (node, tail, n) = (r.node, r.tail, r.entries);
+        let (node, tail, capacity) = (r.node, r.tail, r.layout.cq);
         let head = self.ring_word(node, CQ_HEAD)?;
         let count = tail.wrapping_sub(head);
-        if count > 2 * n {
+        if count > capacity {
             Err(EINVAL)
         } else {
             Ok(count)
@@ -152,7 +159,7 @@ impl<D: BlockDevice> Server<'_, D> {
     }
     fn ring_complete(&mut self, i: usize, data: u64, result: i32) -> Result<(), u32> {
         let r = self.rings.slots[i].as_ref().ok_or(EBADF)?;
-        let (node, tail, mask) = (r.node, r.tail, r.entries * 2 - 1);
+        let (node, tail, mask) = (r.node, r.tail, r.layout.cq - 1);
         let mut cqe = [0; 16];
         cqe[..8].copy_from_slice(&data.to_le_bytes());
         cqe[8..12].copy_from_slice(&result.to_le_bytes());
@@ -258,6 +265,14 @@ impl<D: BlockDevice> Server<'_, D> {
         }
     }
     pub(super) fn next_ring_reply(&mut self, put: &mut impl FnMut(u8)) -> Option<(u32, Message)> {
+        if let Some(worker) = self
+            .rings
+            .canceled_waiters
+            .iter_mut()
+            .find_map(Option::take)
+        {
+            return Some((worker, [ECANCELED, 0, 0, 0]));
+        }
         if self.rings.count == 0 && self.rings.waits.iter().all(Option::is_none) {
             return None;
         }
@@ -270,7 +285,7 @@ impl<D: BlockDevice> Server<'_, D> {
             if self.rings.slots[i].is_none() {
                 continue;
             }
-            for j in 0..MAX as usize {
+            for j in 0..self.rings.slots[i].as_ref().unwrap().pending.len() {
                 let Some(p) = self.rings.slots[i].as_ref().unwrap().pending[j] else {
                     continue;
                 };
@@ -313,7 +328,7 @@ impl<D: BlockDevice> Server<'_, D> {
             if self.rings.slots[i].is_none() {
                 continue;
             }
-            for j in 0..MAX as usize {
+            for j in 0..self.rings.slots[i].as_ref().unwrap().pending.len() {
                 let p = self.rings.slots[i].as_ref().unwrap().pending[j];
                 if p.is_some_and(|p| p.file.is_none() && p.caller == pid) {
                     let _ = self.finish_ring_job(i, j, -(ECANCELED as i32));
@@ -330,7 +345,8 @@ impl<D: BlockDevice> Server<'_, D> {
         let [op, fd, b, c] = r;
         let file = self.processes[slot].descriptors.get(fd)?;
         if op == URING_BIND {
-            if b == 0 || b > MAX || !b.is_power_of_two() || self.rings.contains(file) {
+            let layout = RingLayout::new(b, c, if c == 0 { 0 } else { SETUP_CQSIZE })?;
+            if b != layout.sq || (c != 0 && c != layout.cq) || self.rings.contains(file) {
                 return Err(EINVAL);
             }
             let OpenFile::Filesystem(idx) = file else {
@@ -343,7 +359,7 @@ impl<D: BlockDevice> Server<'_, D> {
             if !desc.node.is_device_mount()
                 || stat.st_ino >> 32 != 4
                 || !desc.can_write()
-                || self.fs.stat(desc.node)?.st_size != 8192
+                || self.fs.stat(desc.node)?.st_size != i64::from(layout.bytes())
             {
                 return Err(EINVAL);
             }
@@ -359,31 +375,34 @@ impl<D: BlockDevice> Server<'_, D> {
                 local: self
                     .fs
                     .shared_remote_extent(desc.node, desc.node.remote_handle())?
-                    .filter(|(owner, e)| *owner == dcpu32_os_abi::SERVER_PID && e.bytes >= 8192)
+                    .filter(|(owner, e)| {
+                        *owner == dcpu32_os_abi::SERVER_PID && e.bytes >= layout.bytes()
+                    })
                     .map(|(_, e)| e.address),
             };
             self.files.retain(file);
             self.rings.slots[i] = Some(Ring {
                 file,
                 node: backing,
-                entries: b,
+                layout,
                 head: 0,
                 tail: 0,
-                pending: [None; MAX as usize],
-                fixed: [None; 16],
-                fixed_count: 0,
+                pending: Buffer::new(),
+                fixed: Buffer::new(),
             });
             self.rings.count += 1;
             return Ok(Some(0));
         }
         let i = self.rings.index(file).ok_or(EINVAL)?;
-        match (op >> 16) & 255 {
-            0 => {
-                let max = (op >> 24).max(1).min(MAX);
+        let command = (op >> 16) & 255;
+        match command {
+            0 | 7 => {
+                let extended = command == 7;
+                let max = (op >> 24).max(1);
                 let mut count = 0;
                 let mut token = 0;
                 while count < max {
-                    match self.fetch_ring(i, slot, caller) {
+                    match self.fetch_ring(i, slot, caller, extended) {
                         Ok(0) => break,
                         Ok(t) => {
                             count += 1;
@@ -396,22 +415,47 @@ impl<D: BlockDevice> Server<'_, D> {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(Some((count << 8) | token))
+                Ok(Some((count << if extended { 24 } else { 8 }) | token))
             }
             1 => {
                 let j = b as usize;
-                if j >= MAX as usize {
+                if j >= self.rings.slots[i].as_ref().unwrap().pending.len() {
                     return Err(EINVAL);
                 }
                 let p = self.rings.slots[i].as_ref().unwrap().pending[j].ok_or(EINVAL)?;
-                if p.file.is_some() || p.caller != self.processes[slot].pid {
+                if p.file.is_some()
+                    || p.caller != self.processes[slot].pid
+                    || p.worker.is_some_and(|id| id != caller)
+                {
                     return Err(EPERM);
                 }
                 self.finish_ring_job(i, j, c as i32)?;
                 Ok(Some(0))
             }
+            6 => {
+                let pending = self.rings.slots[i]
+                    .as_mut()
+                    .unwrap()
+                    .pending
+                    .get_mut(b as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or(EINVAL)?;
+                if !pending.worker_handshake
+                    || pending.file.is_some()
+                    || pending.caller != self.processes[slot].pid
+                    || pending.worker.is_some()
+                {
+                    return Err(EPERM);
+                }
+                pending.worker = Some(caller);
+                if pending.canceled {
+                    Err(ECANCELED)
+                } else {
+                    Ok(Some(0))
+                }
+            }
             2 => {
-                if b > self.rings.slots[i].as_ref().unwrap().entries * 2 {
+                if b > self.rings.slots[i].as_ref().unwrap().layout.cq {
                     return Err(EINVAL);
                 }
                 if self.cq_count(i)? >= b {
@@ -424,15 +468,19 @@ impl<D: BlockDevice> Server<'_, D> {
             3 => Ok(Some(0)),
             4 => {
                 let len = c as usize;
-                if len == 0 || len > 64 || len % 4 != 0 {
+                if len / 4 > self.processes[slot].descriptors.open_limit().rlim_cur as usize {
+                    return Err(EMFILE);
+                }
+                if len == 0 || len % 4 != 0 {
                     return Err(EINVAL);
                 }
-                if self.rings.slots[i].as_ref().unwrap().fixed_count != 0 {
+                if !self.rings.slots[i].as_ref().unwrap().fixed.is_empty() {
                     return Err(EBUSY);
                 }
-                let mut bytes = [0; 64];
+                let mut bytes = [0; OPEN_MAX * 4];
                 (self.copy_input)(caller, &mut bytes[..len])?;
-                let mut files = [None; 16];
+                let mut files = Buffer::new();
+                files.resize(len / 4, None)?;
                 for (j, id) in bytes[..len].chunks_exact(4).enumerate() {
                     let fd = i32::from_le_bytes(id.try_into().unwrap());
                     if fd == -1 {
@@ -449,30 +497,35 @@ impl<D: BlockDevice> Server<'_, D> {
                 }
                 let r = self.rings.slots[i].as_mut().unwrap();
                 r.fixed = files;
-                r.fixed_count = len / 4;
                 Ok(Some(0))
             }
             5 => {
                 let r = self.rings.slots[i].as_mut().unwrap();
-                if r.fixed_count == 0 {
+                if r.fixed.is_empty() {
                     return Err(crate::ENXIO);
                 }
-                for f in &mut r.fixed {
+                for f in r.fixed.iter_mut() {
                     if let Some(f) = f.take() {
                         self.files.release_io(f)
                     }
                 }
-                r.fixed_count = 0;
+                r.fixed = Buffer::new();
                 Ok(Some(0))
             }
             _ => Err(EINVAL),
         }
     }
-    fn fetch_ring(&mut self, i: usize, slot: usize, caller: u32) -> Result<u32, u32> {
+    fn fetch_ring(
+        &mut self,
+        i: usize,
+        slot: usize,
+        caller: u32,
+        extended: bool,
+    ) -> Result<u32, u32> {
         let r = self.rings.slots[i].as_ref().unwrap();
-        let (head, n, node, pending) = (
+        let (head, layout, node, pending) = (
             r.head,
-            r.entries,
+            r.layout,
             r.node,
             r.pending.iter().flatten().count() as u32,
         );
@@ -482,15 +535,18 @@ impl<D: BlockDevice> Server<'_, D> {
         if available == 0 {
             return Ok(0);
         }
-        if available > n {
+        if available > layout.sq {
             return Err(EINVAL);
         }
-        if self.cq_count(i)? + pending >= 2 * n {
+        if self.cq_count(i)? + pending >= layout.cq {
             return Err(EBUSY);
         }
-        let index = self.ring_word(node, SQ_ARRAY + (head & (n - 1)) as usize * 4)?;
+        let index = self.ring_word(
+            node,
+            layout.sq_array() + (head & (layout.sq - 1)) as usize * 4,
+        )?;
         let next = head.wrapping_add(1);
-        if index >= n {
+        if index >= layout.sq {
             let dropped = self.ring_word(node, 20)?.wrapping_add(1);
             self.ring_write(node, 20, &dropped.to_le_bytes())?;
             self.ring_write(node, 0, &next.to_le_bytes())?;
@@ -498,7 +554,7 @@ impl<D: BlockDevice> Server<'_, D> {
             return Ok(1);
         }
         let mut s = [0; 64];
-        self.ring_read(node, 4096 + index as usize * 64, &mut s)?;
+        self.ring_read(node, layout.rings_bytes() + index as usize * 64, &mut s)?;
         let word = |a: usize| u32::from_le_bytes(s[a..a + 4].try_into().unwrap());
         let long = |a: usize| u64::from_le_bytes(s[a..a + 8].try_into().unwrap());
         let fd = word(4);
@@ -514,20 +570,41 @@ impl<D: BlockDevice> Server<'_, D> {
                         .unwrap()
                         .pending
                         .iter()
-                        .position(|p| p.is_some_and(|p| p.data == long(16)));
+                        .position(|p| {
+                            p.is_some_and(|p| {
+                                p.data == long(16) && (s[0] == ASYNC_CANCEL || p.file.is_some())
+                            })
+                        });
                     match pos {
                         None => Err(ENOENT),
-                        Some(j)
-                            if self.rings.slots[i].as_ref().unwrap().pending[j]
-                                .unwrap()
-                                .file
-                                .is_none() =>
-                        {
-                            Err(crate::EALREADY)
-                        }
                         Some(j) => {
-                            self.finish_ring_job(i, j, -(ECANCELED as i32))?;
-                            Ok(0)
+                            let p = self.rings.slots[i].as_ref().unwrap().pending[j].unwrap();
+                            if p.file.is_some() {
+                                self.finish_ring_job(i, j, -(ECANCELED as i32))?;
+                                Ok(0)
+                            } else if p.canceled || !p.worker_handshake {
+                                Err(crate::EALREADY)
+                            } else if let Some(worker) = p.worker {
+                                // Once a worker has started, only a broker-owned
+                                // blocked request can still be interrupted.
+                                if self.cancel_io(worker) {
+                                    self.rings.canceled_waiters[task_slot(worker).unwrap()] =
+                                        Some(worker);
+                                    self.rings.slots[i].as_mut().unwrap().pending[j]
+                                        .as_mut()
+                                        .unwrap()
+                                        .canceled = true;
+                                    Ok(0)
+                                } else {
+                                    Err(crate::EALREADY)
+                                }
+                            } else {
+                                self.rings.slots[i].as_mut().unwrap().pending[j]
+                                    .as_mut()
+                                    .unwrap()
+                                    .canceled = true;
+                                Ok(0)
+                            }
                         }
                     }
                 }
@@ -548,6 +625,9 @@ impl<D: BlockDevice> Server<'_, D> {
                         let poll = s[0] == POLL_ADD;
                         let p = Pending {
                             data,
+                            worker: None,
+                            worker_handshake: extended,
+                            canceled: false,
                             file: poll.then_some(file),
                             events: word(28) as i16,
                             caller: if poll {
@@ -562,13 +642,19 @@ impl<D: BlockDevice> Server<'_, D> {
                             poll.then(|| self.poll_ring_file(p, 0)).filter(|&e| e != 0)
                         {
                             Ok(events as i32)
-                        } else if let Some(j) = self.rings.slots[i]
-                            .as_ref()
-                            .unwrap()
-                            .pending
-                            .iter()
-                            .position(Option::is_none)
-                        {
+                        } else {
+                            let pending = &mut self.rings.slots[i].as_mut().unwrap().pending;
+                            let j = match pending.iter().position(Option::is_none) {
+                                Some(index) => index,
+                                None => {
+                                    let index = pending.len();
+                                    pending.extend(&[None])?;
+                                    index
+                                }
+                            };
+                            if !poll && !extended && j > u8::MAX as usize - 2 {
+                                return Err(crate::EAGAIN);
+                            }
                             if !poll {
                                 let table = &mut self.processes[slot].descriptors;
                                 let pinned = table.dup_from(
@@ -606,8 +692,6 @@ impl<D: BlockDevice> Server<'_, D> {
                             r.head = next;
                             r.pending[j] = Some(p);
                             return Ok(if poll { 1 } else { 2 + j as u32 });
-                        } else {
-                            Err(EAGAIN)
                         }
                     } else {
                         Err(EBADF)
@@ -663,12 +747,11 @@ mod tests {
         server.rings.slots[0] = Some(Ring {
             file,
             node: backing,
-            entries: 2,
+            layout: RingLayout::new(2, 0, 0).unwrap(),
             head: u32::MAX,
             tail: u32::MAX,
-            pending: [None; MAX as usize],
-            fixed: [None; 16],
-            fixed_count: 0,
+            pending: Buffer::new(),
+            fixed: Buffer::new(),
         });
         server
             .ring_write(backing, CQ_HEAD, &u32::MAX.to_le_bytes())
@@ -677,17 +760,17 @@ mod tests {
             server.ring_write(backing, 4, &tail.to_le_bytes()).unwrap();
             assert_eq!(
                 server.uring_request(0, 1, [URING_OP | (2 << 24), fd, 0, 64]),
-                Ok(Some(513))
+                Ok(Some((2 << 8) | 1))
             );
         }
         assert_eq!(server.cq_count(0), Ok(4));
         server.ring_write(backing, 4, &4u32.to_le_bytes()).unwrap();
-        assert_eq!(server.fetch_ring(0, 0, 1), Err(EBUSY));
+        assert_eq!(server.fetch_ring(0, 0, 1, true), Err(EBUSY));
         assert_eq!(server.ring_word(backing, 0), Ok(3));
         server
             .ring_write(backing, CQ_HEAD, &0u32.to_le_bytes())
             .unwrap();
-        assert_eq!(server.fetch_ring(0, 0, 1), Ok(1));
+        assert_eq!(server.fetch_ring(0, 0, 1, true), Ok(1));
         assert_eq!(server.cq_count(0), Ok(4));
         server.ring_write(backing, 4, &5u32.to_le_bytes()).unwrap();
         server
@@ -696,7 +779,7 @@ mod tests {
         server
             .ring_write(backing, SQ_ARRAY, &999u32.to_le_bytes())
             .unwrap();
-        assert_eq!(server.fetch_ring(0, 0, 1), Ok(1));
+        assert_eq!(server.fetch_ring(0, 0, 1, true), Ok(1));
         assert_eq!(server.ring_word(backing, 20), Ok(1));
         assert_eq!(server.cq_count(0), Ok(3));
     }

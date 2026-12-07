@@ -223,7 +223,9 @@ impl Registry {
             let mut library = module.library.take().unwrap();
             let mut imports = 0;
             let mut failure = None;
-            let result = library.link(|name, defined| {
+            let path = module.path;
+            let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+            let result = library.link(&path[..end], |name, defined| {
                 if let Some(address) = program::symbol(name) {
                     return Some(address);
                 }

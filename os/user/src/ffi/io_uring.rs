@@ -42,7 +42,10 @@ pub unsafe extern "C" fn io_uring_register(fd: i32, op: u32, arg: *mut c_void, n
         };
     }
     if op == 2 {
-        if n == 0 || n > 16 {
+        if n as usize > crate::descriptors::OPEN_MAX {
+            return finish(Err(crate::EMFILE));
+        }
+        if n == 0 {
             return finish(Err(EINVAL));
         }
         if arg.is_null() {

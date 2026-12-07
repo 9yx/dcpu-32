@@ -16,6 +16,32 @@ trap 'rm -rf "$tmp"' EXIT
 
 "${CC:-cc}" -m32 -std=c11 -Wall -Werror -nostdinc -ffreestanding \
     -I"$root/os/user/include" -x c -fsyntax-only - <<'C'
+#include <linux/bpf.h>
+#include <linux/filter.h>
+_Static_assert(sizeof(struct dcpu_bpf_profile_event) == 56 &&
+               __builtin_offsetof(struct dcpu_bpf_profile_event, event) == 12 &&
+               __builtin_offsetof(struct dcpu_bpf_profile_event, system_us) == 24 &&
+               __builtin_offsetof(struct dcpu_bpf_profile_event, blocked_us) == 48, "DCPU profiling context");
+_Static_assert(__builtin_offsetof(struct __sk_buff, protocol) == 16 &&
+               __builtin_offsetof(struct __sk_buff, ifindex) == 40 &&
+               __builtin_offsetof(struct __sk_buff, wire_len) == 160 && sizeof(struct __sk_buff) == 192, "BPF packet context ABI");
+_Static_assert((BPF_LDX | BPF_MEMSX | BPF_H) == 0x89, "BPF signed halfword load opcode");
+_Static_assert(BPF_MAP_TYPE_QUEUE == 22 && BPF_MAP_TYPE_STACK == 23 && BPF_FUNC_map_push_elem == 87 &&
+               BPF_FUNC_map_pop_elem == 88 && BPF_FUNC_map_peek_elem == 89, "BPF queue/stack ABI");
+_Static_assert(BPF_MAP_LOOKUP_AND_DELETE_ELEM == 21 && BPF_MAP_FREEZE == 22, "BPF map command ABI");
+_Static_assert(BPF_PROG_GET_NEXT_ID == 11 && BPF_MAP_GET_FD_BY_ID == 14 &&
+               BPF_OBJ_GET_INFO_BY_FD == 15 && __builtin_offsetof(union bpf_attr, info.info) == 8 &&
+               __builtin_offsetof(struct bpf_map_info, map_flags) == 20 &&
+               __builtin_offsetof(struct bpf_map_info, name) == 24 && sizeof(struct bpf_map_info) == 40 &&
+               __builtin_offsetof(struct bpf_prog_info, id) == 4, "BPF object info ABI");
+_Static_assert(sizeof(struct bpf_insn) == 8 && sizeof(struct sock_filter) == 8 &&
+               __builtin_offsetof(struct bpf_insn, off) == 2 &&
+               __builtin_offsetof(struct bpf_insn, imm) == 4, "BPF instruction ABI");
+_Static_assert(__alignof__(union bpf_attr) == 8 &&
+               __builtin_offsetof(union bpf_attr, key) == 8 &&
+               __builtin_offsetof(union bpf_attr, next_key) == 16 &&
+               __builtin_offsetof(union bpf_attr, log_buf) == 32 &&
+               __builtin_offsetof(union bpf_attr, test.ctx_in) == 48, "BPF syscall ABI");
 #include <tar.h>
 #include <cpio.h>
 _Static_assert(sizeof(TMAGIC) == TMAGLEN && sizeof(TVERSION) - 1 == TVERSLEN &&
@@ -1068,7 +1094,7 @@ mkdir -p "$tmp/collation-root/usr/share/i18n"
 cargo run --manifest-path "$root/os/Cargo.toml" --locked --target-dir "$out" --release \
     -p dcpu32-collation --example primary-equivalences > "$tmp/collation-root/usr/share/i18n/primary-equivalences.bin"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/collation-root" -cf "$tmp/collation.ustar" usr
-for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -1118,7 +1144,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
         esac
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
-            aio|pthread-cancel|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
+            aio|epoll|pthread-cancel|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
             pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs|console-job)
                 # Inject input at the point where the guest has blocked in read.
                 "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 --rtc-us 0 \

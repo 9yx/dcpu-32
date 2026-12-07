@@ -179,6 +179,21 @@ fn build_with_clients(
         let (root, next) = populate(&mut board, free, regions, devices)?;
         let descriptor = BOOT_TASKS + (core::mem::size_of::<BootTask>() * slot) as u32;
         let task: BootTask = [root, process.entry(), process.stack_top()];
+        let mut bounds = dcpu32_os_abi::process::ImageBounds::EMPTY;
+        let mut hash = dcpu32_os_abi::profile::ImageHash::new();
+        for segment in process.segments() {
+            if segment.elf_flags & 1 != 0 && segment.mem_len != 0 {
+                hash.segment(segment.va, segment.file.len() as u32);
+                hash.update(segment.file);
+            }
+            bounds.include(segment.va, segment.va + segment.file.len() as u32, segment.elf_flags & 1 != 0);
+        }
+        let at = dcpu32_os_abi::BOOT_IMAGE_HASHES + slot as u32 * 8;
+        board.load_ram(at, hash.finish().map(u32::to_le_bytes).as_flattened())?;
+        let base = dcpu32_os_abi::BOOT_IMAGE_BOUNDS + slot as u32 * 16;
+        for (i, value) in [bounds.code_start, bounds.code_end, bounds.data_start, bounds.data_end].into_iter().enumerate() {
+            board.load_ram(base + i as u32 * 4, &value.to_le_bytes())?;
+        }
         for (i, word) in task.into_iter().enumerate() {
             board.load_ram(descriptor + 4 * i as u32, &word.to_le_bytes())?;
         }
@@ -188,11 +203,14 @@ fn build_with_clients(
     board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
     if let Some(start) = start {
         board.load_ram(BOOT_CLIENT_START, &start.block_va.to_le_bytes())?;
-        if let Some(launch) = launch.filter(|l| !l.argv.is_empty()) {
+        if let Some(launch) = launch {
             let base = dcpu32_os_abi::BOOT_CLIENT_ARGV;
-            board.load_ram(base, &start.bytes[16..20])?; // argv[0] from the validated start block
+            let text = start.block_va + 16 + 4 * (launch.argv.len() + launch.envp.len() + 2) as u32;
+            board.load_ram(base, &text.to_le_bytes())?;
             let length: usize = launch.argv.iter().map(|arg| arg.len() + 1).sum();
             board.load_ram(base + 4, &(length as u32).to_le_bytes())?;
+            let env_bytes: usize = launch.envp.iter().map(|arg| arg.len() + 1).sum();
+            board.load_ram(dcpu32_os_abi::BOOT_CLIENT_ENV_BYTES, &(env_bytes as u32).to_le_bytes())?;
         }
     }
     let services = u32::from(isolated_archive) * BOOT_ARCHIVE
@@ -387,6 +405,7 @@ mod tests {
         let words = (0..9).map(|i| word(&image, frame + i * 4)).collect::<Vec<_>>();
         assert_eq!(words, [1, 2, USER_STACK + 16, USER_STACK + 28,
                            USER_STACK + 36, USER_STACK + 43, 0, USER_STACK + 51, 0]);
+        assert_eq!(word(&image, dcpu32_os_abi::BOOT_CLIENT_ENV_BYTES), 11);
         let strings = b"client\0one two\0HOME=/root\0";
         assert_eq!(&image[frame as usize + 36..frame as usize + 36 + strings.len()], strings);
         for slot in [1, 2] {

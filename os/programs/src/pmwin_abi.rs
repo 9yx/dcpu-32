@@ -26,7 +26,7 @@ mod clipboard;
 mod code_page;
 mod queue_proc;
 mod thread_registers;
-mod window;
+pub(crate) mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
     initialize, terminate, create, destroy, post, peek, query_pos, query_time, get, wait, post_window,

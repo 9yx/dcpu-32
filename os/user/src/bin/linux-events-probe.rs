@@ -24,6 +24,40 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = writeln!(Errout, "linux-events: {info}");
     exit(127)
 }
+fn cancel_on_clock_step() {
+    use dcpu32_user::{time::{clock_gettime, clock_settime, nanosleep, CLOCK_REALTIME}, ECANCELED};
+
+    let original = clock_gettime(CLOCK_REALTIME).unwrap();
+    let later = Timespec::new(original.tv_sec + 60, 0);
+    let far = Itimerspec { it_value: Timespec::new(later.tv_sec + 3600, 0), ..Itimerspec::default() };
+    let flags = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+    let timer = timerfd_create(CLOCK_REALTIME, O_NONBLOCK).unwrap();
+    let ep = epoll_create1(0).unwrap();
+    epoll_ctl(ep, EPOLL_CTL_ADD, timer, Some(EpollEvent { events: EPOLLIN, data: 17 })).unwrap();
+    clock_settime(CLOCK_REALTIME, later).unwrap();
+    timerfd_settime(timer, flags, far).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        nanosleep(Timespec::new(0, 10_000_000), None).unwrap();
+        clock_settime(CLOCK_REALTIME, original).unwrap();
+        exit(0);
+    }
+    let mut event = [EpollEvent::default()];
+    assert_eq!(epoll_wait(ep, &mut event, 1000), Ok(1));
+    assert_eq!(event[0], EpollEvent { events: EPOLLIN, data: 17 });
+    let mut bytes = [0; 8];
+    assert_eq!(read(timer, &mut bytes), Err(ECANCELED));
+    assert_eq!(read(timer, &mut bytes), Err(EAGAIN));
+    waitpid(child, 0).unwrap();
+    clock_settime(CLOCK_REALTIME, later).unwrap();
+    assert_eq!(timerfd_settime(timer, flags, far), Err(ECANCELED));
+    assert!(timerfd_gettime(timer).unwrap().it_value.tv_sec > 0);
+    assert_eq!(read(timer, &mut bytes), Err(EAGAIN));
+    close(timer).unwrap();
+    close(ep).unwrap();
+    clock_settime(CLOCK_REALTIME, original).unwrap();
+}
+
 fn run() -> i32 {
     let ep = epoll_create1(0).unwrap();
     let fd = eventfd(0, O_NONBLOCK).unwrap();
@@ -92,6 +126,7 @@ fn run() -> i32 {
     assert_eq!(read(timer, &mut bytes), Ok(8));
     assert!(u64::from_le_bytes(bytes) >= 1);
     close(timer).unwrap();
+    cancel_on_clock_step();
     let mask = signal_bit(SIGUSR1).unwrap();
     sigprocmask(SIG_BLOCK, Some(mask)).unwrap();
     let signals = signalfd(-1, mask, O_NONBLOCK).unwrap();

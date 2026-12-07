@@ -42,6 +42,17 @@ fn draw() -> Result<(), u32> {
     }
     frame.present_rect(0, 64, 64, 128, 64)?;
     write(1, b"virtio-gpu region\n")?;
+    let mut layer = Collection::create(Constraints::exact(XRGB8888, 4, 4, 2), 0)?;
+    let layer_stride = layer.layout().stride as usize;
+    let red = [0, 0, 255, 0, 0, 0, 255, 0];
+    layer.write_range(1, layer_stride + 4, &red)?;
+    layer.write_range(1, 2 * layer_stride + 4, &red)?;
+    frame.present_overlay(0, &layer, 1, [1, 1, 2, 2], [-2, 8], [6, 4], 128)?;
+    write(1, b"virtio-gpu overlay\n")?;
+    frame.present_overlay(0, &layer, 1, [1, 1, 2, 2], [2559, 8], [6, 4], 255)?;
+    write(1, b"virtio-gpu overlay moved\n")?;
+    frame.hide_overlay(0)?;
+    write(1, b"virtio-gpu overlay removed\n")?;
     Ok(())
 }
 

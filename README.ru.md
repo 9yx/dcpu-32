@@ -150,6 +150,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |
 | [os/pmgre](os/pmgre/src/lib.rs) | Растровые операции PMGRE над цветом и палитрой устройства |
 | [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [пример, путь кадра через POSIX и 9P и запуск](os/gpi.ru.md) |
+| [Рабочий стол PM](os/pm-desktop.ru.md) | Пять графических программ для гостевого сеанса 9P. Запуск `make -C os pm-desktop`. |
 | [Печать GPI на LPT1](os/programs/src/gpi_printer.rs) | Прямой и буферизованный вывод IBM 4201 через POSIX и 9P · [открытие HDC и проверка](os/gpi.ru.md#текущее-покрытие) |
 | [Очередь печати GPI](os/programs/src/bin/gpi-spooler.rs) | Пользовательская служба для готовых заданий IBM_Q_STD · [запуск и гостевая проверка](os/gpi.ru.md#служба-очереди-печати) |
 | [PMWIN.DLL](os/pmwin.ru.md) | Нативная очередь сообщений Presentation Manager · загрузка DLL через POSIX и 9P · `make -C os pmwin-check` |

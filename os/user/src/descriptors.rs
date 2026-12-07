@@ -23,6 +23,7 @@ pub(crate) use rights::RightSet;
 use crate::record_locks::{LockFile, Owner, RecordLocks};
 
 pub(crate) const OPEN_MAX: usize = 32;
+pub(crate) const LINUX_OBJECTS: usize = 32;
 pub(crate) const FILE_DESCRIPTIONS: usize = OPEN_MAX * MAX_TASKS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub(crate) struct LocalSocket {
     pub(crate) internet: Option<u8>,
     pub(crate) network_group: usize,
     pub(crate) netlink: Option<(u32,i32)>,
+    pub(crate) netlink_groups: u32,
+    pub(crate) bpf_filter: Option<OpenFile>,
     connect_error: Option<(u32, bool)>,
     nonblocking: bool,
     timeout: [u64; 2],
@@ -59,7 +62,8 @@ impl LocalSocket {
     fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
         Self {
             kind: SocketKind::Stream, queues, packet: None, binding: None, peer: UnixAddress::UNNAMED,
-            connect_error: None, nonblocking, accepted: false, internet: None, network_group: 0, netlink: None,
+            connect_error: None, nonblocking, accepted: false, internet: None, network_group: 0,
+            netlink: None, netlink_groups: 0, bpf_filter: None,
             timeout: [0; 2], refs: 1,
             backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
@@ -130,6 +134,7 @@ impl LocalSocket {
 #[derive(Clone, Copy)]
 pub(crate) struct FileDescription {
     pub(crate) mount: usize,
+    pub(crate) mount_serial: Option<u32>,
     pub(crate) node: Node,
     pub(crate) linux: Option<usize>,
     pub(crate) memfd: bool,
@@ -207,7 +212,9 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     pub(crate) release_epoch: u32,
+    pub(crate) released_tmp_nodes: u32,
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
+    pub(crate) bpf: [Option<crate::ebpf_objects::Object>; LINUX_OBJECTS],
     file: [Option<FileDescription>; FILE_DESCRIPTIONS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     last_mapping_origin: u64,
@@ -243,7 +250,9 @@ impl OpenFiles {
     pub(crate) const fn new() -> Self {
         Self {
             release_epoch: 0,
+            released_tmp_nodes: 0,
             memfd_names: [[0; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
+            bpf: [const {None}; LINUX_OBJECTS],
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
             last_mapping_origin: 0,
@@ -302,7 +311,9 @@ impl OpenFiles {
 
     pub(crate) fn netlink_bind(&mut self, socket: usize, requested: u32, pid: u32) -> Result<u32,u32> {
         let state = self.socket(socket).netlink.ok_or(EINVAL)?;
-        if state.0 != 0 {return Err(EINVAL)}
+        if state.0 != 0 {
+            return if requested == 0 || requested == state.0 { Ok(state.0) } else { Err(EINVAL) };
+        }
         let group = self.socket(socket).network_group;
         let used = |p| self.sockets.iter().flatten().any(|s| s.network_group == group && s.netlink.is_some_and(|(port,_)|port==p));
         let mut port=if requested==0 {pid} else {requested};
@@ -433,7 +444,7 @@ impl OpenFiles {
     }
 
     pub(crate) fn take_closed_remote(&mut self) -> [u32; crate::filesystem::REMOTE_MOUNTS] {
-        core::mem::take(&mut self.released_remote)
+        core::mem::replace(&mut self.released_remote, [0; crate::filesystem::REMOTE_MOUNTS])
     }
 
     pub(crate) fn take_closed_pty_masters(&mut self) -> u32 {
@@ -482,6 +493,43 @@ impl OpenFiles {
                 *self.pipes.get(output).nonblocking(End::Write) = nonblocking;
             }
         }
+    }
+
+    pub(crate) fn run_bpf(&mut self, id: usize, packet: &[u8], metadata: crate::ebpf_vm::PacketMetadata) -> Option<u32> {
+        use crate::ebpf_objects::Object;
+        if !matches!(self.bpf.get(id)?, Some(Object::Program(p)) if p.kind == crate::ebpf_objects::SOCKET_FILTER) {
+            return None;
+        }
+        let Some(Object::Program(program)) = self.bpf[id].take() else {
+            unreachable!()
+        };
+        let result = crate::ebpf_vm::execute_verified(&program.code, packet, metadata, &mut self.bpf);
+        self.bpf[id] = Some(Object::Program(program));
+        result
+    }
+    pub(crate) fn trace_request(&mut self, id: usize, program_id: u32, pid: u32, tid: u32, operation: u32) -> bool {
+        self.run_event(id, program_id, crate::ebpf_objects::TRACEPOINT, pid, tid, operation)
+    }
+
+    pub(crate) fn run_event(&mut self, id: usize, program_id: u32, kind: u32, pid: u32, tid: u32, event: u32) -> bool {
+        use crate::ebpf_objects::Object;
+        // IDs never repeat, even if a closed descriptor's storage slot is reused.
+        if !matches!(&self.bpf[id], Some(Object::Program(p)) if p.id == program_id && p.kind == kind) {
+            return false;
+        }
+        let Some(Object::Program(program)) = self.bpf[id].take() else { unreachable!() };
+        let result = crate::ebpf_vm::execute_trace_verified(&program.code, pid, tid, event, &mut self.bpf);
+        self.bpf[id] = Some(Object::Program(program));
+        result.is_some()
+    }
+
+    pub(crate) fn run_profile_event(&mut self, id: usize, sample: &dcpu32_os_abi::profile::Sample) -> bool {
+        use crate::ebpf_objects::{Object, PROFILE_EVENT};
+        if !matches!(&self.bpf[id], Some(Object::Program(p)) if p.kind == PROFILE_EVENT) { return false; }
+        let Some(Object::Program(program)) = self.bpf[id].take() else { unreachable!() };
+        let result = crate::ebpf_vm::execute_profile_verified(&program.code, sample, &mut self.bpf);
+        self.bpf[id] = Some(Object::Program(program));
+        result.is_some()
     }
 
     pub(crate) fn retain(&mut self, file: OpenFile) {
@@ -596,8 +644,14 @@ impl OpenFiles {
                     }
                 }
                 if description.refs == 0 {
+                    self.released_tmp_nodes |= description.node.tmp_pin();
                     self.release_tmp_notice(description.node);
                     self.file[index] = None;
+                    if let Some(id)=description.linux {
+                        if let Some(crate::ebpf_objects::Object::Program(program))=self.bpf[id].take() {
+                            for &file in program.maps.iter(){self.release_io(file);}
+                        }
+                    }
                     if self.terminal_handshake_owner == Some(file) {
                         self.terminal_handshake_owner = None;
                     }
@@ -615,6 +669,7 @@ impl OpenFiles {
                 if socket.refs == 0 {
                     self.connects.close(index);
                     let mut socket = self.sockets[index].take().unwrap();
+                    if let Some(file)=socket.bpf_filter {self.release_io(file);}
                     if let Some(handle) = socket.internet {
                         self.released_network |= 1 << handle;
                     }
@@ -866,7 +921,7 @@ impl Descriptors {
         self.replace(file, slot as u32, flags, files)
     }
 
-    fn replace(
+    pub(crate) fn replace(
         &mut self,
         file: OpenFile,
         target: u32,
@@ -962,7 +1017,7 @@ impl Descriptors {
             }
         };
         files.file[index] = Some(FileDescription {
-            mount: 0,
+            mount: 0, mount_serial: None,
             linux: None, memfd: false,
             node,
             fifo,
@@ -1142,7 +1197,7 @@ impl Descriptors {
         }
     }
 
-    fn free_slot_from(&self, first: usize) -> Result<usize, u32> {
+    pub(crate) fn free_slot_from(&self, first: usize) -> Result<usize, u32> {
         self.slots.get(first..self.open_limit.rlim_cur as usize).ok_or(EMFILE)?
             .iter()
             .position(Option::is_none)

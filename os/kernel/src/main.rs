@@ -51,9 +51,13 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     kernel.start(&entries[..count], services);
     let client_start = unsafe { ptr::read_volatile(BOOT_CLIENT_START as *const u32) };
     let argv = unsafe { ptr::read_volatile(dcpu32_os_abi::BOOT_CLIENT_ARGV as *const [u32; 2]) };
-    kernel.set_boot_client_start(client_start, argv);
+    let env_bytes = unsafe { ptr::read_volatile(dcpu32_os_abi::BOOT_CLIENT_ENV_BYTES as *const u32) };
+    kernel.set_boot_client_start(client_start, argv, env_bytes);
     let names = unsafe { ptr::read_volatile(BOOT_NAMES as *const [CommandName; MAX_BOOT_TASKS]) };
     kernel.set_boot_names(&names[..count]);
+    let images = unsafe { ptr::read_volatile(dcpu32_os_abi::BOOT_IMAGE_BOUNDS as *const [dcpu32_os_abi::process::ImageBounds; MAX_BOOT_TASKS]) };
+    let hashes = unsafe { ptr::read_volatile(dcpu32_os_abi::BOOT_IMAGE_HASHES as *const [[u32; 2]; MAX_BOOT_TASKS]) };
+    kernel.set_boot_images(&images[..count], &hashes[..count]);
     kernel.init_realtime(interrupts::realtime_epoch());
     let selected = kernel.selected(|root, address, bytes| memory.write_user(root, address, bytes));
     kernel.account_dispatch(interrupts::now_low());
@@ -71,11 +75,16 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     let frame = unsafe { ptr::read(saved) };
     let changes_timer = syscall && frame.changes_timer();
     let waiting = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
-    let timer_irq = cause == interrupts::EXTERNAL_IRQ && interrupts::service(kernel);
+    let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    if kernel.timing_enabled() {
+        kernel.timing_enter(interrupts::now(), syscall, &frame, |op| unsafe { (&mut *memory).copy_ipc(op) });
+    }
+    let timer_irq = cause == interrupts::EXTERNAL_IRQ && interrupts::service(kernel, |kernel| {
+        kernel.profile_interrupt(&frame, entered, |op| unsafe { (&mut *memory).copy_ipc(op) });
+    });
     if !timer_irq && (kernel.has_deadlines() || kernel.sample_group_clock() || (syscall && frame.clock_call())) {
         kernel.sample_clock(interrupts::now());
     }
-    let memory = ptr::addr_of_mut!(FORK_MEMORY);
     unsafe {(&mut *memory).set_charge_group(kernel.billing_group())};
     // Memory operations are synchronous. Neither borrow escapes the trap.
     let write_user = move |root, address, bytes: &[u8]| unsafe { (&mut *memory).write_user(root, address, bytes) };
@@ -89,6 +98,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
         ),
         interrupts::EXTERNAL_IRQ => kernel.interrupt_trap(frame),
         interrupts::PAGE_WRITE if unsafe { (&mut *memory).retry_mapped_write(frame.root, bad_address) } => {
+            kernel.account_minor_fault();
             kernel.interrupt_trap(frame);
         }
         _ => {
@@ -115,6 +125,9 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     if waiting != devices {
         interrupts::device_mask(devices.0, devices.1);
     }
+    if kernel.timing_enabled() {
+        kernel.timing_dispatch(interrupts::now(), !selected.is_null(), |op| unsafe { (&mut *memory).copy_ipc(op) });
+    }
     kernel.account_dispatch(interrupts::now_low());
     selected
 }
@@ -131,7 +144,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     let waiting = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
     let quantum = kernel.dispatch_quantum();
-    let timer_irq = interrupts::service(kernel);
+    let timer_irq = interrupts::service(kernel, |_| {});
     if !timer_irq && kernel.has_deadlines() {
         kernel.sample_clock(interrupts::now());
     }
@@ -144,6 +157,9 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     let devices = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
     if waiting != devices {
         interrupts::device_mask(devices.0, devices.1);
+    }
+    if kernel.timing_enabled() {
+        kernel.timing_dispatch(interrupts::now(), !selected.is_null(), |op| unsafe { (&mut *memory).copy_ipc(op) });
     }
     kernel.account_dispatch(interrupts::now_low());
     selected

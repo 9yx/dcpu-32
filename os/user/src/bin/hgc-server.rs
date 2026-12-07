@@ -25,6 +25,17 @@ impl dcpu32_user::ninep::ColorScanout for virtio_gpu::Driver {
     fn present(&mut self, layout: dcpu32_user::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32> {
         virtio_gpu::Driver::present(self, layout, rect)
     }
+    fn overlay(
+        &mut self,
+        plane: u32,
+        source: Option<(&dcpu32_user::SharedRam, dcpu32_user::sysmem::Layout, u32)>,
+        src: [u32; 4],
+        dst: [i32; 2],
+        size: [u32; 2],
+        opacity: u8,
+    ) -> Result<(), u32> {
+        virtio_gpu::Driver::set_overlay(self, plane, source, src, dst, size, opacity)
+    }
     fn release(&mut self) { virtio_gpu::Driver::release(self) }
 }
 
@@ -59,7 +70,7 @@ static mut CLIPBOARD_PAINT: [u8; USER_CLIPBOARD_PAINT_MAX] = [0; USER_CLIPBOARD_
 // The service entry point runs once and owns the session and its backing buffers.
 // Constructing the session here keeps its state and builder temporaries off the guest stack.
 static mut GRAPHICS_SESSION: Session<GraphicsExport<'static, Hercules>> = Session::new(
-    GraphicsExport::new(Hercules { mode: INITIAL_MODE }, monotonic_micros)
+    GraphicsExport::new(Hercules { mode: INITIAL_MODE, dirty: None }, monotonic_micros)
         .with_timer_clock(monotonic_micros)
         .with_child_layers(unsafe { &mut *core::ptr::addr_of_mut!(CHILD_LAYERS) })
         .with_entropy(entropy::fill)
@@ -90,6 +101,7 @@ const TEXT_TIMING: [u8; 14] = [
 
 struct Hercules {
     mode: u32,
+    dirty: Option<[usize; 4]>,
 }
 
 impl Hercules {
@@ -175,6 +187,10 @@ fn send_parallel(bytes: &[u8]) -> Result<usize, u32> {
 }
 
 impl FrameSink for Hercules {
+    fn take_output_damage(&mut self) -> Option<[usize; 4]> {
+        self.dirty.take()
+    }
+
     fn mouse_present(&self) -> bool {
         unsafe { POINTER_WARP.read_volatile() != 0 }
     }
@@ -217,7 +233,11 @@ impl FrameSink for Hercules {
     }
 
     fn write_visible_span(&mut self, y: usize, start: usize, bytes: &[u8]) {
-        if !Self::attached() { return; }
+        if bytes.is_empty() || !Self::attached() { return; }
+        let end = start + bytes.len();
+        self.dirty = Some(self.dirty.map_or([start, y, end, y + 1], |[x0, y0, x1, y1]| {
+            [x0.min(start), y0.min(y), x1.max(end), y1.max(y + 1)]
+        }));
         let page = usize::from(self.mode & PAGE_ONE != 0);
         let address = Self::row_address(page, y) + start;
         for (index, &byte) in bytes.iter().enumerate() {
@@ -227,6 +247,7 @@ impl FrameSink for Hercules {
 
     fn present(&mut self) {
         self.set_mode(self.mode ^ PAGE_ONE);
+        self.dirty = Some([0, 0, HGC_STRIDE, dcpu32_user::ninep::HGC_HEIGHT]);
     }
 
     fn set_output_enabled(&mut self, enabled: bool) {
@@ -299,6 +320,7 @@ fn run() -> i32 {
         session.export_mut().erase_pm_cursor_overlay();
         let ServerEvent::Call(caller, [request, origin, _, capacity]) = event else {
             session.export_mut().compose_pm_cursor_overlay();
+            let _ = session.export_mut().present_pm_color();
             continue;
         };
         let request = request as usize;
@@ -354,6 +376,7 @@ fn run() -> i32 {
                 .and_then(|size| copy_to_caller(caller, &output[..size]).map(|()| size as u32))
         };
         session.export_mut().compose_pm_cursor_overlay();
+        let _ = session.export_mut().present_pm_color();
         let words = match result {
             Ok(size) => [0, size, 0, 0],
             Err(errno) => [errno, 0, 0, 0],

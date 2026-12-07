@@ -76,7 +76,11 @@ impl SignalOrigin {
     ) -> [u8; SIGNAL_FRAME_BYTES as usize] {
         let (status, value) = if matches!(self.code, SI_QUEUE | SI_TIMER | SI_MESGQ | SI_ASYNCIO) { (0, self.status) } else { (self.status, 0) };
         let pid = if self.code == SI_TIMER { 0 } else { self.pid };
-        let info = [number, self.code as u32, 0, pid, self.uid, address, status as u32, value as u32];
+        let info = if number == SIGSYS as u32 {
+            [number, SYS_SECCOMP as u32, self.status as u32, self.pid, self.uid, address, 0, 0]
+        } else {
+            [number, self.code as u32, 0, pid, self.uid, address, status as u32, value as u32]
+        };
         let words = info.into_iter().chain([0, saved.mask]).chain(alt_stack)
             .chain(saved.context.regs).chain([saved.context.pc]);
         let mut bytes = [0; SIGNAL_FRAME_BYTES as usize];
@@ -231,7 +235,7 @@ impl Saved {
 
 #[derive(Clone, Copy)]
 pub(super) struct Signals {
-    actions: [Action; SIGNALS],
+    actions: [Action; SIGSYS as usize],
     frames: [Saved; NESTING],
     depth: usize,
     mask: u32,
@@ -248,7 +252,7 @@ pub(super) struct Signals {
 
 impl Signals {
     pub(super) const EMPTY: Self = Self {
-        actions: [Action::DEFAULT; SIGNALS], frames: [Saved::EMPTY; NESTING],
+        actions: [Action::DEFAULT; SIGSYS as usize], frames: [Saved::EMPTY; NESTING],
         depth: 0, mask: 0, pending: 0, origins: [SignalOrigin::KERNEL; SIGNALS], exchange_mask: None,
         process_pending: 0, process_origins: [SignalOrigin::KERNEL; SIGNALS],
         queued: SignalQueue::EMPTY,
@@ -298,7 +302,7 @@ impl Signals {
     }
 
     fn action(&mut self, number: i32, [handler, mask, flags, trampoline]: [u32; 4]) -> Result<[u32; 4], u32> {
-        signal_bit(number).ok_or(EINVAL)?;
+        if number != SIGSYS { signal_bit(number).ok_or(EINVAL)?; }
         let slot = &self.actions[number as usize - 1];
         let previous = [slot.handler, slot.mask, slot.flags, 0];
         if handler == SIG_QUERY {
@@ -321,7 +325,7 @@ impl Signals {
     fn install_action(&mut self, number: i32, action: Action) {
         self.actions[number as usize - 1] = action;
         if action.handler == SIG_IGN || (matches!(number, SIGCONT | SIGCHLD | SIGWINCH) && action.handler == SIG_DFL) {
-            self.discard_pending(1 << (number - 1));
+            self.discard_pending(signal_bit(number).unwrap_or(0));
         }
     }
 
@@ -376,7 +380,7 @@ impl Signals {
     pub(super) fn process_masks(&self) -> [u32; 4] {
         let mut ignored = 0;
         let mut caught = 0;
-        for (index, action) in self.actions.iter().enumerate() {
+        for (index, action) in self.actions[..SIGNALS].iter().enumerate() {
             if action.handler == SIG_IGN { ignored |= 1 << index; }
             if action.handler > SIG_IGN { caught |= 1 << index; }
         }
@@ -602,7 +606,7 @@ impl Signals {
         }
         self.mask |= action.mask;
         if action.flags & SA_NODEFER == 0 {
-            self.mask |= 1 << index;
+            self.mask |= signal_bit(index as i32 + 1).unwrap_or(0);
         }
         let number = index as i32 + 1;
         let reset = action.flags & SA_RESETHAND != 0 && !matches!(number, SIGILL | SIGTRAP);
@@ -815,6 +819,24 @@ impl Task {
 }
 
 impl Kernel {
+    pub(super) fn seccomp_trap(&mut self, syscall: u32, data: u32,
+        write: &mut impl FnMut(u32, u32, &[u8]) -> Result<(), u32>)
+    {
+        let task = &mut self.tasks[self.current];
+        let index = SIGSYS as usize - 1;
+        if task.signals.actions[index].handler <= SIG_IGN {
+            return self.terminate(super::ChildStatus::Killed(SIGSYS));
+        }
+        let address = task.frame.pc.wrapping_sub(4);
+        let origin = SignalOrigin { code: SYS_SECCOMP, pid: syscall, uid: dcpu32_os_abi::seccomp::AUDIT_ARCH_DCPU32, status: data as i32 };
+        task.error(38); // Native return value if the handler returns.
+        match task.signals.enter_handler(&mut task.frame, index, origin, address, None, write) {
+            Ok(Some(signal)) => self.publish_sibling_action(self.current, signal),
+            Ok(None) => (),
+            Err(signal) => self.terminate(super::ChildStatus::Killed(signal as i32)),
+        }
+    }
+
     pub fn fault_trap(
         &mut self, frame: Context, fault: UserFault,
         mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
@@ -1180,7 +1202,7 @@ impl Kernel {
                     task.frame.pc = task.frame.pc.wrapping_sub(4);
                     task.state = State::Ready;
                 }
-                State::WaitingChild(..) => {
+                State::WaitingChild(..) | State::SeccompWait { .. } => {
                     task.interrupted = InterruptedCall::Wait;
                     task.state = State::Ready;
                 }

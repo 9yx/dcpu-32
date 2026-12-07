@@ -11,7 +11,7 @@ use dcpu32_os_abi::signal::{
 };
 use dcpu32_os_abi::{
     network_slot, task_slot, BootTask, NETWORK_ENDPOINT, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
-    CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
+    SPLIT_EXCHANGE, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_KEYBOARD, EVENT_TTY_RECHECK, EVENT_UART,
     GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL,
@@ -20,11 +20,14 @@ use dcpu32_os_abi::{
 };
 
 mod accounting;
+mod timing;
+mod profile;
 mod cgroup;
 mod cancellation;
 mod capability;
 mod seccomp;
 mod seccomp_filter;
+mod seccomp_notify;
 mod clock;
 mod process;
 mod pid_namespace;
@@ -151,6 +154,7 @@ enum State {
     WaitingTimer(u32),
     WaitingJoin(u32),
     ThreadExited(u32),
+    SeccompWait { listener: u32, id: u64, received: bool },
     ForkPending,
     Zombie(ChildStatus),
     Dead,
@@ -349,8 +353,14 @@ enum Prepared {
 }
 
 pub struct Kernel {
+    profile: profile::Profiles,
+    timings: timing::Intervals,
     groups: cgroup::Groups,
     filters: seccomp::Programs,
+    notif_sequence: u64,
+    notif_wakeup: bool,
+    continue_trap: Option<usize>,
+    seccomp_audit: seccomp::AuditQueue,
     tasks: [Task; MAX_TASKS],
     user_namespaces: [user_namespace::UserNamespace; MAX_TASKS],
     map_files: [user_namespace::MapFile; MAX_TASKS],
@@ -362,6 +372,7 @@ pub struct Kernel {
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     exited: [u32; MAX_TASKS],
+    thread_exit_process: [u32; MAX_TASKS],
     released_mappings: u64,
     mapped_write_notice: bool,
     deferred_interrupts: u32,
@@ -382,6 +393,8 @@ pub struct Kernel {
     event_realtime_deadline: Option<u64>,
     event_deadline_first: bool,
     realtime: u64,
+    realtime_generation: u64,
+    realtime_step_pending: bool,
     last_realtime_change: Option<(u64, u64)>,
     clock_raw: u64,
     clock_elapsed: u64,
@@ -400,8 +413,14 @@ pub struct Kernel {
 impl Kernel {
     pub const fn new() -> Self {
         Self {
+            profile: profile::Profiles::EMPTY,
+            timings: timing::Intervals::EMPTY,
             groups:cgroup::Groups::new(),
             filters: seccomp::Programs::EMPTY,
+            notif_sequence: 0,
+            notif_wakeup: false,
+            continue_trap: None,
+            seccomp_audit: seccomp::AuditQueue::EMPTY,
             tasks: [Task::EMPTY; MAX_TASKS],
             user_namespaces: [user_namespace::UserNamespace::ROOT; MAX_TASKS],
             map_files: [user_namespace::MapFile::EMPTY; MAX_TASKS],
@@ -413,6 +432,7 @@ impl Kernel {
             pending: [0; MAX_TASKS],
             pending_count: 0,
             exited: [0; MAX_TASKS],
+            thread_exit_process: [0; MAX_TASKS],
             released_mappings: 0,
             mapped_write_notice: false,
             deferred_interrupts: 0,
@@ -431,6 +451,8 @@ impl Kernel {
             event_realtime_deadline: None,
             event_deadline_first: false,
             realtime: 0,
+            realtime_generation: 0,
+            realtime_step_pending: false,
             last_realtime_change: None,
             clock_raw: 0,
             clock_elapsed: 0,
@@ -455,6 +477,7 @@ impl Kernel {
         self.slot_end = entries.len();
         for (slot, (task, &[root, pc, stack_top])) in self.tasks.iter_mut().zip(entries).enumerate() {
             task.frame = Context::launch(root, pc, stack_top, 0);
+            self.arguments[slot].launch.stack_start = stack_top;
             task.state = State::Ready;
             task.pid = slot as u32 + 1;
             task.process_id = task.pid;
@@ -467,7 +490,8 @@ impl Kernel {
         }
     }
 
-    pub fn set_boot_client_start(&mut self, start: u32, argv: [u32; 2]) {
+    pub fn set_boot_client_start(&mut self, start: u32, argv: [u32; 2], env_bytes: u32) {
+        self.arguments[CLIENT].launch.env_bytes = env_bytes;
         self.arguments[CLIENT].launch.range = argv;
         self.arguments[CLIENT].owner = process::argument_owner(&self.tasks[CLIENT]);
         self.tasks[CLIENT].frame.regs[A] = start;
@@ -482,6 +506,13 @@ impl Kernel {
             self.rotate();
         }
         ptr::null_mut()
+    }
+
+    pub fn set_boot_images(&mut self, images: &[dcpu32_os_abi::process::ImageBounds], hashes: &[[u32; 2]]) {
+        for ((args, image), hash) in self.arguments.iter_mut().zip(images).zip(hashes) {
+            args.launch.image = *image;
+            args.launch.image_hash = *hash;
+        }
     }
 
     pub fn set_boot_names(&mut self, names: &[CommandName]) {
@@ -500,6 +531,7 @@ impl Kernel {
     ) {
         self.tasks[self.current].frame = frame;
         self.syscall(copy, exec, transfer, virtual_memory);
+        self.check_profile_credentials();
         if !self.has_sporadic_syscall_charge() {
             self.rotate();
         }
@@ -633,6 +665,8 @@ impl Kernel {
     }
 
     fn terminate_process(&mut self, dead: usize, status: ChildStatus) {
+        self.timing_end_image(self.tasks[dead].process_id);
+        self.profile.exit(self.tasks[dead].process_id);
         if dead == ARCHIVE_SLOT && self.is_service(dead) {
             for ns in &mut self.user_namespaces { ns.open_files = 0; }
             self.map_files.fill(user_namespace::MapFile::EMPTY);
@@ -695,21 +729,37 @@ impl Kernel {
     fn exit_caller_thread(&mut self, value: u32, virtual_memory: &mut impl FnMut(VmRequest) -> Result<u32, u32>) {
         let Some(slot) = self.transaction_owner() else { return; };
         let id = self.tasks[slot].pid;
-        let process = self.tasks[slot].process_id;
-        let sibling = self.tasks[..self.slot_end].iter()
-            .position(|task| task.process_id == process && task.pid != id && task.thread_alive());
-        let Some(sibling) = sibling else {
+        let Some(sibling) = self.sibling_thread(slot) else {
             return self.reply(id, [0, process_abi::EXIT_LAST_THREAD, 0, 0], None);
         };
+        if let Err(errno) = self.release_thread_stack(slot, virtual_memory) {
+            return self.tasks[SERVER].error(errno);
+        }
+        self.retire_thread(slot, sibling, value);
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+    }
+
+    fn sibling_thread(&self, slot: usize) -> Option<usize> {
+        let task = &self.tasks[slot];
+        self.tasks[..self.slot_end].iter().position(|other| other.process_id == task.process_id
+            && other.pid != task.pid && other.thread_alive())
+    }
+
+    fn release_thread_stack(&mut self, slot: usize, virtual_memory: &mut impl FnMut(VmRequest) -> Result<u32, u32>) -> Result<(), u32> {
         if let Some((address, length)) = self.tasks[slot].stack_mapping {
             let request = VmRequest {
                 root: self.tasks[slot].frame.root, operation: vm::UNMAP, address, length,
                 protection: 0, flags: 0, destination: 0, address_limit: self.address_limit(slot)[0], backing: None,
             };
-            if let Err(errno) = virtual_memory(request) { return self.tasks[SERVER].error(errno); }
+            virtual_memory(request)?;
             self.tasks[slot].stack_mapping = None;
         }
+        Ok(())
+    }
 
+    fn retire_thread(&mut self, slot: usize, sibling: usize, value: u32) {
+        let id = self.tasks[slot].pid;
+        let process = self.tasks[slot].process_id;
         self.stop_thread_timers(slot);
         self.release_join_claims(id);
         if id == process {
@@ -737,7 +787,6 @@ impl Kernel {
             }
             JoinStatus::Joinable => {}
         }
-        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
     fn release_thread_result(&mut self, slot: usize) {
@@ -932,7 +981,7 @@ impl Kernel {
     fn free_task(&self) -> Option<(usize, u32)> {
         // Init and boot services retain their reserved slots.
         let (slot, old) = self.tasks.iter().enumerate().skip(2).find(|(slot, task)| {
-            !self.is_service(*slot) && task.state == State::Dead
+            !self.is_service(*slot) && task.state == State::Dead && self.thread_exit_process[*slot] == 0
                 && task.pid <= i32::MAX as u32 - dcpu32_os_abi::CLOCK_THREAD_CPUTIME_ID as u32 - MAX_TASKS as u32
         })?;
         let id = if old.pid == 0 { slot as u32 + 1 } else { old.pid + MAX_TASKS as u32 };
@@ -1157,6 +1206,10 @@ impl Kernel {
         let frame = &self.tasks[caller].frame;
         let mut words = frame.payload();
         if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER | CALL_EXCHANGE_BUFFER) {
+            if server == SERVER && frame.regs[EX] == CALL_EXCHANGE_BUFFER && words[1] & SPLIT_EXCHANGE != 0 {
+                words[3] = (words[1] & !SPLIT_EXCHANGE) >> 16;
+                words[1] &= 0xffff;
+            }
             // Retain the address exclusively in the blocked client's frame.
             words[2] = if caller == SERVER && Some(server) == network_slot(self.services)
                 && dcpu32_os_abi::is_network_file_origin(words[1]) {
@@ -1230,12 +1283,31 @@ impl Kernel {
             return;
         }
         let posix_events = server == SERVER && mode != Receive::Plain;
+        if matches!(mode, Receive::Events { devices } if devices & dcpu32_os_abi::RECEIVE_REALTIME_STEP != 0)
+            && core::mem::take(&mut self.realtime_step_pending)
+        {
+            self.tasks[server].frame.complete(0, 0, [0, dcpu32_os_abi::EVENT_REALTIME_STEP, 0, 0]);
+            self.tasks[server].state = State::Ready;
+            return;
+        }
         if posix_events {
+            if core::mem::take(&mut self.notif_wakeup) {
+                self.tasks[server].frame.complete(0, 0, [0, dcpu32_os_abi::EVENT_SECCOMP_NOTIFY, 0, 0]);
+                self.tasks[server].state = State::Ready;
+                return;
+            }
             if self.released_mappings != 0 {
                 let leases = core::mem::take(&mut self.released_mappings);
                 self.tasks[server].frame.complete(
                     0, 0, [leases as u32, EVENT_FILE_MAPPING_RELEASE, (leases >> 32) as u32, 0],
                 );
+                self.tasks[server].state = State::Ready;
+                return;
+            }
+            if let Some(slot) = self.thread_exit_process.iter().position(|&process| process != 0) {
+                let process = core::mem::take(&mut self.thread_exit_process[slot]);
+                self.tasks[server].frame.complete(0, 0,
+                    [self.tasks[slot].pid, dcpu32_os_abi::EVENT_THREAD_EXIT, process, 0]);
                 self.tasks[server].state = State::Ready;
                 return;
             }
@@ -1284,6 +1356,9 @@ impl Kernel {
         } else if realtime_due || posix_deadline_due || backend_deadline_due {
             let event = if realtime_due { dcpu32_os_abi::EVENT_REALTIME_DEADLINE } else { EVENT_DEADLINE };
             self.tasks[server].frame.complete(0, 0, [0, event, 0, 0]);
+            self.tasks[server].state = State::Ready;
+        } else if let Some(record) = posix_events.then(|| self.seccomp_audit.pop()).flatten() {
+            self.tasks[server].frame.complete(0, 0, record);
             self.tasks[server].state = State::Ready;
         } else if self.clients_alive(server) {
             self.tasks[server].state = State::Receiving(mode);
@@ -1356,6 +1431,7 @@ impl Kernel {
                     if matches!(self.tasks[slot].children_pid_namespace, pid_namespace::Children::AwaitingInit { .. }) {
                         self.tasks[slot].children_pid_namespace = pid_namespace::Children::WithInit(self.tasks[child].pid);
                     }
+                    self.profile.fork(self.tasks[slot].leader_slot(), child);
                     self.tasks[child].state = State::Ready;
                     self.track_inherited_scheduling(child);
                     // The namespace init can exit while the service prepares the reply.
@@ -1374,6 +1450,13 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
+                // Activate only on the broker's atomic publication of all
+                // credentials for this image. Older adapters may omit IDs.
+                let reply = &self.tasks[server].frame;
+                let published_ids = reply.regs[EX] == process_abi::REPLY_CREDENTIALS
+                    && reply.regs[C] == process_abi::CredentialIds::BYTES as u32;
+                self.timing_end_image(self.tasks[slot].process_id);
+                self.profile.exec(self.tasks[slot].process_id, published_ids);
                 let slot = self.prepare_exec_survivor(slot);
                 resumed = slot;
                 self.priority_ceiling.clear(slot);
@@ -1516,7 +1599,17 @@ impl Kernel {
 
     fn exchange_with_posix(&mut self, caller: usize) {
         let [_, request, start, capacity] = self.tasks[caller].frame.payload();
-        if request == 0 || request > capacity {
+        if request & SPLIT_EXCHANGE != 0 {
+            let input = request & 0xffff;
+            let output = (request & !SPLIT_EXCHANGE) >> 16;
+            if input == 0 || output == 0 || input as usize > IO_BUFFER_MAX || output as usize > IO_BUFFER_MAX {
+                self.tasks[caller].error(EINVAL);
+            } else if start.checked_add(input - 1).is_none() {
+                self.tasks[caller].error(EFAULT);
+            } else {
+                self.call_buffer(SERVER, caller, capacity, output);
+            }
+        } else if request == 0 || request > capacity {
             self.tasks[caller].error(EINVAL);
         } else {
             self.call_buffer(SERVER, caller, start, capacity);
@@ -1549,10 +1642,12 @@ impl Kernel {
             return self.copy_vector(caller, to_client, server_addr, len, &mut transfer);
         }
         let [first, second, client_addr, capacity] = client.payload();
-        let request_len = if endpoint == SERVER { second } else { first };
+        let split_read = endpoint == SERVER && client.regs[EX] == CALL_EXCHANGE_BUFFER && second & SPLIT_EXCHANGE != 0;
+        let request_len = if split_read { second & 0xffff } else if endpoint == SERVER { second } else { first };
+        let limit = if split_read { request_len } else { capacity };
         let call = if to_client { CALL_WRITE_BUFFER } else { CALL_READ_BUFFER };
         let exchange_read = !to_client && client.regs[EX] == CALL_EXCHANGE_BUFFER && len == request_len;
-        if (!exchange_read && client.regs[EX] != call) || len == 0 || len > capacity {
+        if (!exchange_read && client.regs[EX] != call) || len == 0 || len > limit {
             self.tasks[endpoint].error(EINVAL);
             return;
         }
@@ -1566,10 +1661,19 @@ impl Kernel {
         match transfer(BufferOperation::Copy(BufferCopy { source_root, source, destination_root, destination, len })) {
             Ok(()) => {
                 // Each successful copy uses one direction of the grant.
-                let caller = &mut self.tasks[caller].frame;
-                caller.regs[EX] = if exchange_read { CALL_WRITE_BUFFER } else { 0 };
+                let frame = &mut self.tasks[caller].frame;
+                if split_read {
+                    frame.regs[C + 1] = capacity;
+                    frame.regs[Y] = (second & !SPLIT_EXCHANGE) >> 16;
+                }
+                frame.regs[EX] = if exchange_read { CALL_WRITE_BUFFER } else { 0 };
                 if to_client && endpoint != SERVER {
-                    caller.regs[C] = len;
+                    frame.regs[C] = len;
+                }
+                // Consuming the split output grant commits the result. A later
+                // signal must not turn a delivered event into an EINTR return.
+                if to_client && endpoint == SERVER && second & SPLIT_EXCHANGE != 0 {
+                    self.restore_exchange_mask(caller);
                 }
                 self.tasks[endpoint].frame.complete(0, 0, [0; 4]);
             }
@@ -1579,6 +1683,23 @@ impl Kernel {
 
     fn syscall(
         &mut self,
+        mut copy: impl FnMut(u32, usize) -> Result<u32, u32>,
+        mut exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
+        mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+        mut virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
+    ) {
+        self.dispatch_trap(true, &mut copy, &mut exec, &mut transfer, &mut virtual_memory);
+        if let Some(slot) = self.continue_trap.take() {
+            // The supervisor approved the trap already stored in the blocked
+            // task's context. Execute that very trap before returning to user mode.
+            let supervisor = core::mem::replace(&mut self.current, slot);
+            self.dispatch_trap(false, &mut copy, &mut exec, &mut transfer, &mut virtual_memory);
+            self.current = supervisor;
+        }
+    }
+
+    fn dispatch_trap(
+        &mut self, filtered: bool,
         copy: impl FnMut(u32, usize) -> Result<u32, u32>,
         exec: impl FnMut(ExecRequest) -> Result<ExecImage, u32>,
         mut transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
@@ -1586,14 +1707,49 @@ impl Kernel {
     ) {
         let frame = self.tasks[self.current].frame;
         let filter = self.tasks[self.current].filter;
-        if filter.is_some() && !self.check_filter(&frame, filter) { return; }
+        if filtered && filter.is_some() && !self.check_filter(&frame, filter, &mut transfer, &mut virtual_memory) { return; }
         match (frame.regs[EX], self.current) {
             (dcpu32_os_abi::seccomp::CALL, caller) => {
-                self.seccomp_call(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
+                if frame.regs[A] >= dcpu32_os_abi::seccomp::LISTENER_INSTALL {
+                    self.listener_call(caller, frame.regs[A], frame.payload(), &mut transfer);
+                } else {
+                    self.seccomp_call(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
+                }
             }
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
             (dcpu32_os_abi::PUBLISH_REQUEST_SLICE, SERVER) => self.publish_request_slice(frame.regs[A],frame.payload()),
             (dcpu32_os_abi::ACCESS_REQUEST_SLICE, caller) => self.access_request_slice(caller,frame.regs[A],frame.payload(),&mut transfer),
+            (dcpu32_os_abi::WRITE_USER_WORDS, caller) => {
+                let [len, first, second, third] = frame.payload();
+                let bytes = [first, second, third].map(u32::to_le_bytes);
+                let Some(bytes) = bytes.as_flattened().get(..len as usize) else {
+                    return self.tasks[caller].error(EINVAL);
+                };
+                match transfer(BufferOperation::WriteUser { root: frame.root, address: frame.regs[A], bytes }) {
+                    Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),
+                    Err(errno) => self.tasks[caller].error(errno),
+                }
+            }
+            (dcpu32_os_abi::profile::ARM, caller) => self.arm_profile(caller),
+            (dcpu32_os_abi::profile::ATTACH, caller) => self.attach_profile(caller),
+            (dcpu32_os_abi::profile::STOP, caller) => self.stop_profile(caller),
+            (dcpu32_os_abi::profile::READ | dcpu32_os_abi::profile::READ_V1, caller) => self.read_profile(caller, &mut transfer),
+            (dcpu32_os_abi::profile::READ_BATCH, SERVER) => self.read_profile_batch(&mut transfer),
+            (dcpu32_os_abi::profile::MODULE_LOAD | dcpu32_os_abi::profile::MODULE_UNLOAD | dcpu32_os_abi::profile::MODULE_INFO, caller) =>
+                self.profile_module(caller, frame.regs[EX], &mut transfer),
+            (dcpu32_os_abi::READ_USER_WORDS, caller) => {
+                let mut bytes = [0; 16];
+                let Some(output) = bytes.get_mut(..frame.regs[B] as usize) else {
+                    return self.tasks[caller].error(EINVAL);
+                };
+                match transfer(BufferOperation::ReadUser { root: frame.root, address: frame.regs[A], output }) {
+                    Ok(()) => {
+                        let words = core::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                        self.tasks[caller].frame.complete(0, 0, words);
+                    }
+                    Err(errno) => self.tasks[caller].error(errno),
+                }
+            }
             (SYSTEM_IDENTITY, caller) => {
                 let task = &mut self.tasks[caller];
                 let address = frame.regs[A];
@@ -1626,7 +1782,7 @@ impl Kernel {
                 }
             }
             (process_abi::PROC_ACCOUNTING, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
-                self.proc_accounting(caller, frame.regs[A], frame.regs[B], &mut transfer);
+                self.proc_accounting(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
             }
             (process_abi::PROC_MAP, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 self.proc_map(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
@@ -1979,7 +2135,7 @@ impl Kernel {
             (RECEIVE_EVENT | process_abi::RECEIVE_PROCESS_EVENT, SERVER) => {
                 use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
                 let interest = frame.regs[B];
-                if interest & !(RECEIVE_UART | RECEIVE_KEYBOARD | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE) != 0
+                if interest & !(RECEIVE_UART | RECEIVE_KEYBOARD | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE | dcpu32_os_abi::RECEIVE_REALTIME_STEP) != 0
                     || interest & RECEIVE_DEADLINE_FIRST != 0 && interest & RECEIVE_DEADLINE == 0
                 {
                     return self.tasks[SERVER].error(EINVAL);
@@ -1992,7 +2148,7 @@ impl Kernel {
                 self.event_deadline_first = interest & RECEIVE_DEADLINE_FIRST != 0;
                 self.event_realtime_deadline = (interest & RECEIVE_REALTIME_DEADLINE != 0)
                     .then(|| u64::from(frame.regs[Y]) | (u64::from(frame.regs[A]) << 32));
-                let mode = Receive::Events { devices: interest & (RECEIVE_UART | RECEIVE_KEYBOARD) };
+                let mode = Receive::Events { devices: interest & (RECEIVE_UART | RECEIVE_KEYBOARD | dcpu32_os_abi::RECEIVE_REALTIME_STEP) };
                 self.receive(SERVER, mode);
             }
             (3, receiver) if self.is_service(receiver) => self.reply(frame.regs[A], frame.payload(), None),
@@ -2081,7 +2237,10 @@ impl Kernel {
                 let [soft, hard] = self.tasks[leader].address_limit;
                 self.tasks[caller].frame.complete(0, 0, [soft, hard, 0, 0]);
             }
-            (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
+            (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.tasks[caller].frame.complete(0, 0, [
+                self.realtime as u32, (self.realtime >> 32) as u32,
+                self.realtime_generation as u32, (self.realtime_generation >> 32) as u32,
+            ]),
             (dcpu32_os_abi::CLOCK_LAST_REALTIME_CHANGE_US, caller) => self.realtime_change_reply(caller),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
                 self.set_realtime(caller, frame.regs[B], frame.regs[C]);
@@ -3190,6 +3349,23 @@ mod tests {
     }
 
     #[test]
+    fn realtime_steps_wake_subscribed_receiver_and_latch_until_next_receive() {
+        use dcpu32_os_abi::{CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, EVENT_REALTIME_STEP, RECEIVE_REALTIME_STEP};
+        let mut kernel = boot();
+        kernel.init_realtime(300);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_REALTIME_STEP, 0, 0, 0]);
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [200, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_REALTIME_STEP, 0, 0]);
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [100, 0, 0, 0]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_REALTIME_STEP, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_REALTIME_STEP, 0, 0]);
+        run(&mut kernel, SERVER, CLOCK_REALTIME_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [100, 0, 2, 0]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_REALTIME_STEP, 0, 0, 0]);
+        assert!(!kernel.tasks[SERVER].runnable());
+    }
+
+    #[test]
     fn realtime_receive_tracks_clock_changes_without_changing_monotonic_deadlines() {
         use dcpu32_os_abi::{CLOCK_SET_REALTIME_US, EVENT_REALTIME_DEADLINE, RECEIVE_REALTIME_DEADLINE};
 
@@ -3366,6 +3542,36 @@ mod tests {
     }
 
     #[test]
+    fn split_exchange_commits_only_after_copy_to_the_distinct_result_buffer() {
+        let mut kernel = boot();
+        let input = 0x60000;
+        let output = 0x62000;
+        let lens = SPLIT_EXCHANGE | (36 << 16) | 12;
+        let mask = dcpu32_os_abi::signal::signal_bit(dcpu32_os_abi::signal::SIGCHLD).unwrap();
+        run(&mut kernel, CLIENT, SIGACTION, dcpu32_os_abi::signal::SIGCHLD as u32, [0x500000, 0, 0, 0x500004]);
+        run(&mut kernel, CLIENT, MASKED_EXCHANGE_BUFFER, mask, [74, lens, input, output]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [74, 12, 0, 36]);
+        kernel.queue_signal(CLIENT, dcpu32_os_abi::signal::SIGCHLD).unwrap();
+        let owner = kernel.tasks[CLIENT].pid;
+        for (op, source, destination, len, result) in [
+            (COPY_FROM_CALLER, input, 0x70000, 12, Ok(())),
+            (COPY_TO_CALLER, 0x70000, output, 24, Err(EFAULT)),
+            (COPY_TO_CALLER, 0x70000, output, 24, Ok(())),
+        ] {
+            kernel.current = SERVER;
+            let mut frame = kernel.tasks[SERVER].frame;
+            frame.complete(op, owner, [0x70000, len, 0, 0]);
+            kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
+                let BufferOperation::Copy(copy) = operation else { panic!("expected buffer copy") };
+                assert_eq!((copy.source, copy.destination, copy.len), (source, destination, len));
+                result
+            });
+            assert_eq!(!kernel.tasks[CLIENT].signals.blocked_child_signal(), op == COPY_TO_CALLER && result.is_ok());
+        }
+    }
+
+    #[test]
     fn signal_retracts_a_masked_exchange_before_the_server_accepts_it() {
         use dcpu32_os_abi::signal::{signal_bit, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGUSR1, SIGUSR2};
 
@@ -3514,6 +3720,24 @@ mod tests {
         assert!(copied);
         assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [1, RECORD_BYTES as u32, 0, 0]);
 
+        let mut full = [0; size_of::<process_abi::ProcessAccounting>()];
+        for (capacity, length) in [(full.len() as u32, full.len()), (4096, full.len()), (0, process_abi::LEGACY_ACCOUNTING_BYTES), (17, 17)] {
+            let mut copied = false;
+            kernel.proc_accounting(ARCHIVE_SLOT, 1, 0x70000, capacity, &mut |op| {
+                match op {
+                    BufferOperation::ProcessPageCounts { output, .. } => *output = [8, 7],
+                    BufferOperation::WriteUser { bytes, .. } => {
+                        assert_eq!(bytes.len(), length);
+                        if length == full.len() { full.copy_from_slice(bytes); }
+                        else { assert_eq!(bytes, &full[..length]); }
+                        copied = true;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            });
+            assert!(copied);
+        }
         kernel.reply_owner[SERVER] = None;
         run(&mut kernel, ARCHIVE_SLOT, SNAPSHOT, 0x70000, request);
         assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], EPERM);
@@ -4295,6 +4519,239 @@ mod tests {
         run(kernel, SERVER, 3, pid, [0, child, 0, 0]);
         assert_eq!(kernel.tasks[slot].state, State::Ready);
         (slot, child)
+    }
+
+    #[test]
+    fn cpu_profile_survives_reap_and_checks_each_sample_destination() {
+        use dcpu32_os_abi::profile::{Sample, ARM, READ, READ_V1, V1_BYTES};
+        let mut k = boot();
+        let (child, pid) = fork(&mut k, CLIENT);
+        run(&mut k, child, ARM, 0, [0; 4]);
+        assert_eq!(k.tasks[child].frame.regs[EX], 0);
+        let mut frame = k.tasks[child].frame;
+        frame.regs[SP] = 0x7ffc;
+        k.current = child;
+        k.profile_interrupt(&frame, 10, |_| panic!("armed before exec"));
+        k.profile.exec(pid, true);
+        for pc in 0..400 {
+            frame.pc = pc * 4;
+            k.profile_interrupt(&frame, 10, |op| {
+                let BufferOperation::ReadUser { root, address, output } = op else { unreachable!() };
+                assert_eq!(root, frame.root);
+                if address == 0x8000 { return Err(EFAULT); }
+                assert_eq!(address, 0x7ffc);
+                output.copy_from_slice(&0x55112233u32.to_le_bytes());
+                Ok(())
+            });
+        }
+        run(&mut k, CLIENT, dcpu32_os_abi::profile::READ_V1, pid, [0x8000, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], EAGAIN);
+        run(&mut k, child, 0, 0, [0; 4]);
+        run(&mut k, CLIENT, WAITPID, pid, [0; 4]);
+        let (new_slot, later) = fork(&mut k, CLIENT);
+        assert_eq!(new_slot, child);
+        assert_ne!(pid, later);
+        run(&mut k, new_slot, READ, pid, [0x8000, 0, 0, 0]);
+        assert_eq!(k.tasks[new_slot].frame.regs[B], ESRCH);
+        run(&mut k, SERVER, READ, pid, [0x8000, 1, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[B], EPERM);
+        let mut late = false;
+        for i in 0..65 {
+            k.tasks[CLIENT].frame.complete(READ_V1, pid, [0x8000, 0, 0, 0]);
+            if i == 0 {
+                k.read_profile(CLIENT, &mut |_| Err(EFAULT));
+                assert_eq!(k.tasks[CLIENT].frame.regs[B], EFAULT);
+                k.tasks[CLIENT].frame.complete(READ_V1, pid, [0x8000, 0, 0, 0]);
+            }
+            k.read_profile(CLIENT, &mut |op| {
+                assert!(i < 64);
+                let BufferOperation::WriteUser { address, bytes, .. } = op else { unreachable!() };
+                assert_eq!(address, 0x8000);
+                let mut sample = Sample::EMPTY;
+                assert_eq!(bytes.len(), V1_BYTES);
+                sample.as_bytes_mut()[..V1_BYTES].copy_from_slice(bytes);
+                assert_eq!((sample.stack_len, sample.stack[0], sample.tid), (1, 0x55112233, pid));
+                assert!(sample.stack[1..].iter().all(|w| *w == 0));
+                late |= sample.pc >= 350 * 4;
+                Ok(())
+            });
+            assert_eq!(k.tasks[CLIENT].frame.payload(), [u32::from(i < 64), 336, 0, 0]);
+        }
+
+        assert!(late);
+        run(&mut k, new_slot, ARM, 0, [0; 4]);
+        assert_eq!(k.tasks[new_slot].frame.regs[EX], 0);
+        k.profile.exec(later, true);
+        k.tasks[new_slot].group_ids = [42; 3];
+        k.check_profile_credentials();
+        k.current = new_slot;
+        k.profile_interrupt(&frame, 100, |_| panic!("credentials changed"));
+        run(&mut k, CLIENT, READ, later, [0x8000, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [0; 4]);
+    }
+
+    #[test]
+    fn profile_batch_keeps_fifo_and_uses_the_authenticated_reader() {
+        use dcpu32_os_abi::profile::{Sample, ATTACH, READ_BATCH, RING, STOP};
+        let mut kernel = boot();
+        let (target, pid) = fork(&mut kernel, CLIENT);
+        run(&mut kernel, CLIENT, ATTACH, pid, [0; 4]);
+        let owner = kernel.tasks[CLIENT].pid;
+        for pc in 1..=20 {
+            kernel.profile_publish(target, Sample { pc, ..Sample::EMPTY });
+        }
+        let start = 0x8000;
+        let call = |kernel: &mut Kernel, caller| {
+            kernel.tasks[SERVER].frame.complete(READ_BATCH, pid, [start, caller, RING.slots(), 0]);
+        };
+        kernel.reply_owner[SERVER] = Some(CLIENT);
+        call(&mut kernel, owner + MAX_TASKS as u32);
+        kernel.read_profile_batch(&mut |_| panic!("wrong client cannot consume records"));
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EPERM);
+
+        call(&mut kernel, owner);
+        let mut writes = 0;
+        kernel.read_profile_batch(&mut |_| {
+            writes += 1;
+            if writes == 2 { Err(EFAULT) } else { Ok(()) }
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EFAULT);
+
+        let mut pc = 1;
+        for count in [RING.slots(), 20 - RING.slots()] {
+            call(&mut kernel, owner);
+            let mut offset = 0;
+            kernel.read_profile_batch(&mut |op| {
+                let BufferOperation::WriteUser { address, bytes, .. } = op else { unreachable!() };
+                assert_eq!(address, start + offset);
+                assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), pc);
+                offset += bytes.len() as u32;
+                pc += 1;
+                Ok(())
+            });
+            assert_eq!(kernel.tasks[SERVER].frame.payload(), [count, 0, 0, 0]);
+        }
+        call(&mut kernel, owner);
+        kernel.read_profile_batch(&mut |_| panic!("empty active stream"));
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EAGAIN);
+        run(&mut kernel, CLIENT, STOP, pid, [0; 4]);
+        kernel.reply_owner[SERVER] = Some(CLIENT);
+        call(&mut kernel, owner);
+        kernel.read_profile_batch(&mut |_| panic!("empty stopped stream"));
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
+    }
+
+    #[test]
+    fn concurrent_collectors_limit_their_own_stack_and_legacy_prefix() {
+        use dcpu32_os_abi::profile::{self, Sample, ATTACH, READ, READ_V1};
+        let mut k = boot();
+        let (target, pid) = fork(&mut k, CLIENT);
+        let (small, _) = fork(&mut k, CLIENT);
+        let (legacy, _) = fork(&mut k, CLIENT);
+        run(&mut k, CLIENT, ATTACH, pid, [0, profile::STACK_WORDS as u32 + 1, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
+        run(&mut k, CLIENT, ATTACH, pid, [0, 512, 0, 0]);
+        run(&mut k, small, ATTACH, pid, [0, 7, 0, 0]);
+        run(&mut k, legacy, ATTACH, pid, [0, 128, 0, 0]);
+        let mut frame = k.tasks[target].frame;
+        frame.regs[SP] = 0x7ffc;
+        k.current = target;
+        k.profile_interrupt(&frame, 99, |op| {
+            let BufferOperation::ReadUser {address, output, ..} = op else { unreachable!() };
+            for (i, dst) in output.chunks_exact_mut(4).enumerate() {
+                dst.copy_from_slice(&(address + 4*i as u32).to_le_bytes());
+            }
+            Ok(())
+        });
+        run(&mut k, target, 0, 0, [0; 4]);
+        for (reader, op, expected) in [(CLIENT, READ, 512usize), (small, READ, 7), (legacy, READ_V1, 64)] {
+            k.tasks[reader].frame.complete(op, pid, [0x8000, 0, 0, 0]);
+            k.read_profile(reader, &mut |op| {
+                let BufferOperation::WriteUser {bytes, ..} = op else { unreachable!() };
+                let mut sample = Sample::EMPTY;
+                assert_eq!(bytes.len(), if reader == legacy { profile::V1_BYTES } else { sample.as_bytes().len() });
+                sample.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+                assert_eq!(sample.stack_len as usize, expected);
+                assert_eq!(sample.stack[expected-1], 0x7ffc + 4*(expected as u32 - 1));
+                assert!(sample.stack[expected..].iter().all(|&word| word == 0));
+                Ok(())
+            });
+            assert_eq!(k.tasks[reader].frame.regs[EX], 0);
+        }
+    }
+
+    #[test]
+    fn cpu_profile_streams_across_fork_exec_and_unload_for_independent_collectors() {
+        use dcpu32_os_abi::profile::{self, Module, Sample, ATTACH, FOLLOW, MODULE_INFO, MODULE_LOAD, MODULE_UNLOAD, READ, STOP};
+        let mut k = boot();
+        let (target, pid) = fork(&mut k, CLIENT);
+        let (sibling, _) = fork(&mut k, CLIENT);
+        let (before_attach, before_pid) = fork(&mut k, target);
+        run(&mut k, CLIENT, ATTACH, pid, [FOLLOW, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut k, sibling, ATTACH, pid, [0; 4]);
+        assert_eq!(k.tasks[sibling].frame.regs[EX], 0);
+        let (child, child_pid) = fork(&mut k, target);
+        let read = |k: &mut Kernel, collector, pid| {
+            let mut record = Sample::EMPTY;
+            k.tasks[collector as usize].frame.complete(READ, pid, [0x8000, 0, 0, 0]);
+            k.read_profile(collector, &mut |op| {
+                let BufferOperation::WriteUser { bytes, .. } = op else { unreachable!() };
+                record.as_bytes_mut().copy_from_slice(bytes);
+                Ok(())
+            });
+            assert_eq!(k.tasks[collector].frame.regs[EX], 0);
+            record
+        };
+        // One reader continuously drains while the other reaches capacity.
+        for pc in 1..160 {
+            k.profile_publish(target, Sample { pc, ..Sample::EMPTY });
+            let sample = read(&mut k, CLIENT, pid);
+            assert_eq!((sample.pid, sample.pc), (pid, pc));
+        }
+        let sample = read(&mut k, sibling, pid);
+        assert_eq!(sample.pc, 1);
+        assert_eq!(k.tasks[sibling].frame.regs[C], 95);
+        k.profile_publish(before_attach, Sample::EMPTY);
+        assert_eq!(read(&mut k, CLIENT, pid).pid, before_pid);
+        k.profile_publish(child, Sample::EMPTY);
+        assert_eq!(read(&mut k, CLIENT, pid).pid, child_pid);
+
+        let module = Module { start: 0x9000, end: 0xa000, bias: 0x9000, ..Module::EMPTY };
+        k.tasks[child].frame.complete(MODULE_LOAD, 0x8000, [0; 4]);
+        k.profile_module(child, MODULE_LOAD, &mut |op| {
+            let BufferOperation::ReadUser { output, .. } = op else { unreachable!() };
+            output.copy_from_slice(module.as_bytes());
+            Ok(())
+        });
+        assert_eq!(k.tasks[child].frame.regs[EX], 0);
+        let old = k.profile_image_id(child);
+        let captured = k.profile_snapshot(child, &k.tasks[child].frame, &mut |_| Err(EFAULT));
+        k.profile_publish(child, captured);
+        run(&mut k, child, MODULE_UNLOAD, module.start, [0; 4]);
+        k.profile.exec(child_pid, true);
+        let captured = read(&mut k, CLIENT, pid);
+        assert_eq!(captured.image_id, old);
+        assert_ne!(k.profile_image_id(child), old);
+        let key = captured.modules[0];
+        assert_ne!(key, 0);
+        k.tasks[CLIENT].frame.complete(MODULE_INFO, pid, [key, 0x8000, 0, 0]);
+        k.profile_module(CLIENT, MODULE_INFO, &mut |op| {
+            let BufferOperation::WriteUser { bytes, .. } = op else { unreachable!() };
+            assert_eq!(bytes, module.as_bytes()); Ok(())
+        });
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+        run(&mut k, sibling, MODULE_INFO, pid, [key, 0x8000, 0, 0]);
+        assert_eq!(k.tasks[sibling].frame.regs[B], ESRCH);
+        k.profile.exec(pid, true);
+        run(&mut k, target, 0, 0, [0; 4]);
+        run(&mut k, CLIENT, READ, pid, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], EAGAIN);
+        run(&mut k, CLIENT, STOP, pid, [0; 4]);
+        run(&mut k, CLIENT, READ, pid, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [0; 4]);
+        run(&mut k, CLIENT, ATTACH, SERVER_PID, [profile::TIMING, 0, 0, 0]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[B], ESRCH); // Services are hidden from process lookup.
     }
 
     fn fork_with_pid_flags(k: &mut Kernel, parent: usize, flags: u32) -> (usize, u32) {
@@ -5607,6 +6064,8 @@ mod tests {
         k.set_boot_names(&[[b'o'; NAME_BYTES]]);
         let (child, pid) = fork(&mut k, CLIENT);
         let (grandchild, _) = fork(&mut k, child);
+        run(&mut k, child, dcpu32_os_abi::profile::ARM, 0, [0; 4]);
+        assert_eq!(k.tasks[child].frame.regs[EX], 0);
         k.tasks[child].frame.regs[9] = 0xfeed;
         run(&mut k, child, 1, SERVER_PID, [88; 4]);
         run(&mut k, SERVER, 2, 0, [0; 4]);
@@ -5677,6 +6136,12 @@ mod tests {
         registers[TP] = NEW_IMAGE.sp - 16;
         registers[SP] = NEW_IMAGE.sp - 32;
         assert_eq!(process.frame.regs, registers);
+        let frame = process.frame;
+        k.current = child;
+        k.profile_interrupt(&frame, 201, |_| panic!("privilege-changing exec sampled"));
+        run(&mut k, CLIENT, dcpu32_os_abi::profile::READ, pid, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.regs[EX], 0);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [0; 4]);
     }
 
     #[test]
@@ -5781,6 +6246,101 @@ mod tests {
             Err(12)
         });
         assert_eq!(k.tasks[worker].frame.regs[B], 12);
+    }
+
+    fn install_test_listener(kernel: &mut Kernel) {
+        kernel.tasks[CLIENT].no_new_privs = true;
+        kernel.install_filter_with_listener(CLIENT,0,8,&mut |op| {
+            let BufferOperation::ReadUser {address,output,..} = op else {unreachable!()};
+            if address == 8 {output.copy_from_slice(&[1,0,0,0,16,0,0,0]);}
+            else {
+                output.copy_from_slice(&[6,0,0,0,0,0,0xc0,0x7f]);
+            }
+            Ok(())
+        }, Some(7)).unwrap();
+    }
+
+    #[test]
+    fn seccomp_notification_is_scoped_to_its_listener_and_only_consumed_after_copyout() {
+        use dcpu32_os_abi::seccomp::*;
+        let mut kernel = boot();
+        install_test_listener(&mut kernel);
+        let viewer = kernel.tasks[SERVER].pid;
+        run(&mut kernel,CLIENT,dcpu32_os_abi::CLOCK_SET_REALTIME_US,0,[100,0,0,0]);
+        let State::SeccompWait {id,received:false,..} = kernel.tasks[CLIENT].state else {panic!()};
+        kernel.listener_call(SERVER,LISTENER_RECV,[7,32,viewer,0],&mut |_|Err(14));
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0],14);
+        kernel.listener_call(SERVER,LISTENER_RECV,[7,32,viewer,0],&mut |op| {
+            let BufferOperation::WriteUser {bytes,..} = op else {unreachable!()};
+            assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()),id);
+            Ok(())
+        });
+        kernel.listener_call(SERVER,LISTENER_VALIDATE,[8,id as u32,0,0],&mut |_|unreachable!());
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0],2);
+        kernel.listener_call(SERVER,LISTENER_VALIDATE,[7,id as u32,0,0],&mut |_|unreachable!());
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX],0);
+        kernel.listener_call(SERVER,LISTENER_CLOSE,[7,0,0,0],&mut |_|unreachable!());
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0],38);
+        assert_eq!(kernel.realtime,0);
+        run(&mut kernel,CLIENT,dcpu32_os_abi::CLOCK_SET_REALTIME_US,0,[100,0,0,0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0],38);
+    }
+
+    #[test]
+    fn signal_interrupt_invalidates_notification_and_preserves_a_restartable_trap() {
+        let mut kernel = boot();
+        use dcpu32_os_abi::seccomp::*;
+        install_test_listener(&mut kernel);
+        run(&mut kernel,CLIENT,dcpu32_os_abi::CLOCK_SET_REALTIME_US,0,[100,0,0,0]);
+        let viewer = kernel.tasks[SERVER].pid;
+        kernel.listener_call(SERVER,LISTENER_RECV,[7,32,viewer,0],&mut |_|Ok(()));
+        let State::SeccompWait {id,received:true,..} = kernel.tasks[CLIENT].state else {panic!()};
+        kernel.queue_signal(CLIENT,dcpu32_os_abi::signal::SIGUSR1).unwrap();
+        assert_eq!(kernel.tasks[CLIENT].state,State::Ready);
+        assert!(matches!(kernel.tasks[CLIENT].interrupted,InterruptedCall::Wait));
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX],dcpu32_os_abi::CLOCK_SET_REALTIME_US);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0],100);
+        kernel.listener_call(SERVER,dcpu32_os_abi::seccomp::LISTENER_VALIDATE,[7,id as u32,0,0],&mut |_|unreachable!());
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0],2);
+    }
+
+    #[test]
+    fn seccomp_kill_thread_retires_only_the_worker_and_reports_its_resources_before_slot_reuse() {
+        let mut kernel = boot();
+        let process = kernel.tasks[CLIENT].pid;
+        let (worker, id) = fork(&mut kernel, CLIENT);
+        let root = kernel.tasks[CLIENT].frame.root;
+        kernel.tasks[worker].process_id = process;
+        kernel.tasks[worker].frame.root = root;
+        kernel.tasks[worker].stack_mapping = Some((vm::START, vm::PAGE_SIZE));
+        kernel.tasks[worker].join = JoinStatus::Detached;
+        kernel.tasks[worker].no_new_privs = true;
+        kernel.install_filter(worker, 0, 8, &mut |operation| {
+            let BufferOperation::ReadUser { address, output, .. } = operation else { unreachable!() };
+            match address {
+                8 => output.copy_from_slice(&[1, 0, 0, 0, 16, 0, 0, 0]),
+                16 => output.copy_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]), // RET KILL_THREAD
+                _ => unreachable!(),
+            }
+            Ok(())
+        }).unwrap();
+        kernel.current = worker;
+        let mut frame = kernel.tasks[worker].frame;
+        frame.complete(dcpu32_os_abi::CLOCK_SET_REALTIME_US, 0, [123, 0, 0, 0]);
+        let mut unmapped = false;
+        kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |r| {
+            assert_eq!((r.operation, r.root, r.address, r.length), (vm::UNMAP, root, vm::START, vm::PAGE_SIZE));
+            unmapped = true;
+            Ok(0)
+        });
+        assert!(unmapped);
+        assert_eq!(kernel.realtime, 0);
+        assert_eq!(kernel.tasks[worker].state, State::Dead);
+        assert!(kernel.tasks[CLIENT].alive());
+        assert_ne!(kernel.free_task().unwrap().0, worker);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [id, dcpu32_os_abi::EVENT_THREAD_EXIT, process, 0]);
+        assert_eq!(kernel.free_task().unwrap().0, worker);
     }
 
     #[test]

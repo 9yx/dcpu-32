@@ -65,6 +65,26 @@ mod tests {
     };
 
     #[test]
+    fn growth_past_a_tmpfs_slot_keeps_holes_zero_and_obeys_seals() {
+        let mut bytes = [0; FILE_BYTES];
+        let mut tmp = TmpFs::new(&mut bytes);
+        let node = tmp.create_unnamed(FileAccess::root(0o600), || 0).unwrap();
+        tmp.file_seals(node, INIT, MFD_ALLOW_SEALING).unwrap();
+        let boundary = FILE_BYTES as u64;
+        assert_eq!(tmp.write(node, boundary - 2, b"abcd", false), Ok((4, boundary + 2)));
+        let mut out = [0xff; 8];
+        assert_eq!(tmp.read(node, boundary - 6, &mut out), Ok(8));
+        assert_eq!(&out, b"\0\0\0\0abcd");
+        tmp.resize(node, boundary - 1, Timespec::default()).unwrap();
+        tmp.allocate(node, boundary + 2).unwrap();
+        tmp.read(node, boundary - 6, &mut out).unwrap();
+        assert_eq!(&out, b"\0\0\0\0a\0\0\0");
+        tmp.file_seals(node, F_ADD_SEALS, F_SEAL_GROW).unwrap();
+        assert_eq!(tmp.write(node, boundary + 2, b"x", false), Err(EPERM));
+        assert!(tmp.release_memfd(node));
+    }
+
+    #[test]
     fn growth_and_exec_seals_apply_at_the_storage_inode() {
         let mut bytes = [0; FILE_BYTES];
         let mut tmp = TmpFs::new(&mut bytes);

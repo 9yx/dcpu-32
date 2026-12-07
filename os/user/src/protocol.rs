@@ -8,6 +8,15 @@ pub type Message = [u32; 4];
 pub(crate) const CANCELLABLE_IO: u32 = 1 << 14;
 /// End a write with its current byte count if cancellation interrupts a retry.
 pub(crate) const IO_WITH_PROGRESS: u32 = 1 << 13;
+/// Recover the semantic operation from the raw trap registers of a profile record.
+pub fn profile_operation(sample: &dcpu32_os_abi::profile::Sample) -> u32 {
+    use dcpu32_os_abi::profile::{EVENT_POSIX, PARTIAL};
+    if sample.event & !PARTIAL == EVENT_POSIX {
+        sample.operation & 0xffff & !(CANCELLABLE_IO | IO_WITH_PROGRESS)
+    } else {
+        sample.operation
+    }
+}
 pub(crate) const WRITE: u32 = 1;
 pub(crate) const GETPID: u32 = 2;
 pub(crate) const CLOSE: u32 = 3;
@@ -132,6 +141,7 @@ pub(crate) const FSYNC: u32 = 73;
 // Exchange: monotonic deadline followed by fd/events entries, returns revents only.
 pub(crate) const POLL: u32 = 74;
 // Select mode uses the same wire data, returning only requested ready bits.
+pub(crate) const POLL_EPOLL: u32 = 1 << 17;
 pub(crate) const POLL_SELECT: u32 = 1 << 16;
 pub(crate) const SOCKETPAIR: u32 = 75;
 pub(crate) const SHUTDOWN: u32 = 76;
@@ -402,3 +412,25 @@ pub(crate) const URING_OP:u32=239;
 
 pub(crate) const BIND_MOUNT: u32 = 240;
 pub(crate) const PIVOT_ROOT: u32 = 241;
+
+pub(crate) const SECCOMP_LISTEN: u32 = 242;
+pub(crate) const SECCOMP_RECV: u32 = 243;
+pub(crate) const SECCOMP_RESPOND: u32 = 244;
+pub(crate) const SECCOMP_ID_VALID: u32 = 245;
+pub(crate) const SECCOMP_ADDFD: u32 = 246;
+
+pub(crate) const LINUX_BPF: u32 = 247;
+
+/// Display name for common POSIX service requests recorded by a tracepoint.
+pub fn request_name(op: u32) -> Option<&'static str> {
+    macro_rules! names {
+        ($($name:ident),+) => {
+            match op { $($name => Some(stringify!($name)),)+ _ => None }
+        };
+    }
+    names!(WRITE, GETPID, CLOSE, DUP, DUP2, READ, OPEN_BEGIN, OPEN_CHUNK, LSEEK,
+        FORK, EXEC_BEGIN, EXEC_PATH, EXEC_ARGS, PIPE, PIPE_WRITE_BEGIN, PIPE_WRITE_CHUNK,
+        PIPE_READ_MORE, READ_BUFFER, FCNTL, DUP3, STAT_BEGIN, STAT_PATH, STAT_FETCH, FSTAT,
+        WRITE_FILE_BUFFER, OPENAT, MKDIRAT, UNLINKAT, FSTATAT_FETCH, POLL, READ_VECTOR,
+        WRITE_VECTOR, GETDENTS, SOCKET_SEND, SOCKET_RECVFROM, SOCKET_CONNECT, LINUX_BPF)
+}

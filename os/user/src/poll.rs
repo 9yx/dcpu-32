@@ -13,6 +13,7 @@ pub const POLLHUP: i16 = 0x010;
 pub const POLLNVAL: i16 = 0x020;
 pub const POLLRDNORM: i16 = 0x040;
 pub const POLLRDBAND: i16 = 0x080;
+pub const POLLRDHUP: i16 = 0x2000;
 pub const POLLWRNORM: i16 = POLLOUT;
 pub const POLLWRBAND: i16 = 0x200;
 
@@ -58,11 +59,24 @@ pub(crate) fn timespec_wait(
     fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>, flags: u32,
 ) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    let duration = match timeout.map(|value| time::to_micros(value, true)).transpose() {
-        Err(EOVERFLOW) => Some(u64::MAX),
-        result => result?,
-    };
-    wait(fds, duration, mask, flags)
+    wait(fds, duration_micros(timeout)?, mask, flags)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn duration_micros(timeout: Option<Timespec>) -> Result<Option<u64>, u32> {
+    match timeout.map(|value| time::to_micros(value, true)).transpose() {
+        Err(EOVERFLOW) => Ok(Some(u64::MAX)),
+        result => result,
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn deadline(duration: Option<u64>) -> Result<u64, u32> {
+    Ok(match duration {
+        None => INFINITE,
+        Some(0) => 0,
+        Some(micros) => time::monotonic_micros()?.saturating_add(micros).min(INFINITE - 1),
+    })
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -72,11 +86,7 @@ fn wait(
     if fds.len() > OPEN_MAX {
         return Err(EINVAL);
     }
-    let deadline = match duration {
-        None => INFINITE,
-        Some(0) => 0,
-        Some(micros) => time::monotonic_micros()?.saturating_add(micros).min(INFINITE - 1),
-    };
+    let deadline = deadline(duration)?;
     let mut wire = [0; WIRE_MAX];
     wire[..HEADER].copy_from_slice(&deadline.to_le_bytes());
     let length = HEADER + fds.len() * ENTRY;

@@ -3,7 +3,7 @@
 use super::WorkingDirectory;
 use crate::{filesystem::Node, EBUSY, EINVAL, ENOSPC};
 
-const SLOTS: usize = 16;
+use crate::allocator::Buffer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Location<K> {
@@ -13,21 +13,38 @@ pub(crate) struct Location<K> {
 
 #[derive(Clone, Copy)]
 struct Mount<K> {
+    serial: u32,
     root: K,
     covered: Option<Location<K>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct MountTree<K> {
+pub(crate) struct MountTree<K: Copy> {
     root: usize,
-    mounts: [Option<Mount<K>>; SLOTS],
+    initial: Mount<K>,
+    mounts: Buffer<Mount<K>>,
 }
 
 impl<K: Copy + Eq> MountTree<K> {
     pub const fn new(root: K) -> Self {
-        let mut mounts = [None; SLOTS];
-        mounts[0] = Some(Mount { root, covered: None });
-        Self { root: 0, mounts }
+        Self { root: 0, initial: Mount { serial: 1, root, covered: None }, mounts: Buffer::new() }
+    }
+
+    fn copy_tree(&self) -> Result<Self, u32> {
+        let mut mounts = Buffer::new();
+        mounts.extend(&self.mounts)?;
+        Ok(Self { root: self.root, initial: self.initial, mounts })
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = &Mount<K>> {
+        core::iter::once(&self.initial).chain(self.mounts.iter())
+    }
+
+    fn node(&self, id: usize) -> Option<&Mount<K>> {
+        if id == 0 { Some(&self.initial) } else { self.mounts.get(id - 1) }
+    }
+
+    fn node_mut(&mut self, id: usize) -> &mut Mount<K> {
+        if id == 0 { &mut self.initial } else { &mut self.mounts[id - 1] }
     }
 
     pub fn root(&self) -> Location<K> {
@@ -35,17 +52,17 @@ impl<K: Copy + Eq> MountTree<K> {
     }
 
     fn mount_root(&self, id: usize) -> Location<K> {
-        Location { mount: id, directory: self.mounts[id].expect("live mount").root }
+        Location { mount: id, directory: self.node(id).expect("live mount").root }
     }
 
     pub fn origin(&self, id: usize) -> Result<(K, Option<Location<K>>), u32> {
-        let mount = self.mounts.get(id).copied().flatten().ok_or(crate::ENOENT)?;
+        let mount = self.node(id).ok_or(crate::ENOENT)?;
         Ok((mount.root, mount.covered))
     }
 
     /// Follow mounts stacked on this directory in this particular mount.
     pub fn enter(&self, mut location: Location<K>) -> Location<K> {
-        while let Some(id) = self.mounts.iter().position(|m| m.is_some_and(|m| m.covered == Some(location))) {
+        while let Some(id) = self.nodes().position(|m| m.covered == Some(location)) {
             location = self.mount_root(id);
         }
         location
@@ -55,7 +72,7 @@ impl<K: Copy + Eq> MountTree<K> {
     /// At the namespace root the walk stays put.
     pub fn parent_origin(&self, mut location: Location<K>) -> Option<Location<K>> {
         loop {
-            let Some(mount) = self.mounts.get(location.mount).copied().flatten() else { return Some(location) };
+            let Some(mount) = self.node(location.mount) else { return Some(location) };
             if location.directory != mount.root {
                 return Some(location);
             }
@@ -66,9 +83,8 @@ impl<K: Copy + Eq> MountTree<K> {
     pub fn bind(&mut self, source: K, target: Location<K>) -> Result<Location<K>, u32> {
         self.origin(target.mount)?;
         let covered = self.enter(target);
-        let id = self.mounts.iter().position(Option::is_none).ok_or(ENOSPC)?;
-        self.mounts[id] = Some(Mount { root: source, covered: Some(covered) });
-        Ok(self.mount_root(id))
+        self.mounts.extend(&[Mount { serial: 0, root: source, covered: Some(covered) }])?;
+        Ok(self.mount_root(self.mounts.len()))
     }
 
     /// Both arguments have already undergone directory lookup, and the caller
@@ -84,10 +100,10 @@ impl<K: Copy + Eq> MountTree<K> {
         }
         let mut ancestor = put_old.mount;
         while ancestor != new_root.mount {
-            ancestor = self.mounts[ancestor].and_then(|m| m.covered).ok_or(EINVAL)?.mount;
+            ancestor = self.node(ancestor).and_then(|m| m.covered).ok_or(EINVAL)?.mount;
         }
-        self.mounts[new_root.mount].as_mut().unwrap().covered = None;
-        self.mounts[self.root].as_mut().unwrap().covered = Some(put_old);
+        self.node_mut(new_root.mount).covered = None;
+        self.node_mut(self.root).covered = Some(put_old);
         self.root = new_root.mount;
         Ok(())
     }
@@ -103,7 +119,7 @@ mod tests {
         let mut parent = MountTree::new(1);
         let jail = parent.bind(20, at(0, 20)).unwrap();
         let same_inode = parent.bind(20, at(0, 30)).unwrap();
-        let mut child = parent;
+        let mut child = parent.copy_tree().unwrap();
         child.pivot(jail, at(jail.mount, 21)).unwrap();
         assert_eq!(child.root(), jail);
         assert_eq!(child.parent_origin(jail), None);
@@ -162,19 +178,19 @@ struct Member {
 pub(crate) struct MountNamespaces {
     members: [Member; dcpu32_os_abi::MAX_TASKS],
     trees: [MountTree<DirectoryId>; GROUPS],
-    anchors: [Option<(DirectoryId, WorkingDirectory)>; SLOTS * 2],
-    pub anchor_count: usize,
+    anchors: Buffer<(DirectoryId, WorkingDirectory)>,
     pub current: usize,
+    next_serial: u32,
 }
 
 impl MountNamespaces {
     pub const fn new() -> Self {
         Self {
             members: [Member { tid: 0, pid: 0, group: 0 }; dcpu32_os_abi::MAX_TASKS],
-            trees: [MountTree::new(BOOT_ROOT); GROUPS],
-            anchors: [None; SLOTS * 2],
-            anchor_count: 0,
+            trees: [const { MountTree::new(BOOT_ROOT) }; GROUPS],
+            anchors: Buffer::new(),
             current: 0,
+            next_serial: 2,
         }
     }
 
@@ -182,15 +198,19 @@ impl MountNamespaces {
         &self.trees[self.current]
     }
 
+    pub fn serial(&self, mount: usize) -> Option<u32> {
+        self.tree().node(mount).map(|node| node.serial)
+    }
+
     pub fn translated(&self) -> bool {
-        self.tree().mounts[1].is_some()
+        !self.tree().mounts.is_empty()
     }
 
     pub fn anchor(&self, id: DirectoryId) -> Result<WorkingDirectory, u32> {
         if id == BOOT_ROOT {
             return Ok(WorkingDirectory::ROOT);
         }
-        self.anchors.iter().flatten().find(|(key, _)| *key == id)
+        self.anchors.iter().find(|(key, _)| *key == id)
             .map(|&(_, dir)| dir).ok_or(crate::EIO)
     }
 
@@ -201,36 +221,39 @@ impl MountNamespaces {
     }
 
     pub fn tmp_pins(&self) -> u32 {
-        if self.anchor_count == 0 { return 0; }
-        self.anchors.iter().flatten().fold(0, |pins, (_, dir)| pins | dir.tmp_pin())
+        self.anchors.iter().fold(0, |pins, (_, dir)| pins | dir.tmp_pin())
     }
 
     /// The caller owns both directory references. Transfer only references
     /// that become new anchors, leaving duplicates for the caller to close.
     pub fn attach(&mut self, bind: bool, dirs: &[WorkingDirectory; 2]) -> Result<[bool; 2], u32> {
         let locations = dirs.map(|dir| Location { mount: dir.mount, directory: DirectoryId::of(dir.node()) });
-        let mut next = self.trees[self.current];
-        if bind {
-            next.bind(locations[0].directory, locations[1])?;
-        } else {
-            next.pivot(locations[0], locations[1])?;
-        }
+        let next = if bind { self.next_serial.checked_add(1).ok_or(crate::EOVERFLOW)? } else { self.next_serial };
         let mut take = [false; 2];
+        let previous = self.anchors.len();
         for i in 0..2 {
             let id = locations[i].directory;
-            take[i] = id != BOOT_ROOT && !self.anchors.iter().flatten().any(|(key, _)| *key == id)
-                && !(i == 1 && locations[0].directory == id);
-        }
-        if self.anchors.iter().filter(|e| e.is_none()).count() < take.iter().filter(|&&b| b).count() {
-            return Err(ENOSPC);
-        }
-        for i in 0..2 {
-            if take[i] {
-                self.anchor_count += 1;
-                *self.anchors.iter_mut().find(|e| e.is_none()).unwrap() = Some((locations[i].directory, dirs[i]));
+            if id != BOOT_ROOT && !self.anchors.iter().any(|(key, _)| *key == id) {
+                if let Err(errno) = self.anchors.extend(&[(id, dirs[i])]) {
+                    self.anchors.truncate(previous);
+                    return Err(errno);
+                }
+                take[i] = true;
             }
         }
-        self.trees[self.current] = next;
+        let tree = &mut self.trees[self.current];
+        let change = if bind {
+            tree.bind(locations[0].directory, locations[1]).map(|location| {
+                tree.node_mut(location.mount).serial = self.next_serial;
+                self.next_serial = next;
+            })
+        } else {
+            tree.pivot(locations[0], locations[1])
+        };
+        if let Err(errno) = change {
+            self.anchors.truncate(previous);
+            return Err(errno);
+        }
         Ok(take)
     }
 
@@ -259,27 +282,38 @@ impl MountNamespaces {
         used
     }
 
-    pub fn release_unused(&mut self, files: &crate::descriptors::OpenFiles) -> [Option<crate::filesystem::RemoteHandle>; SLOTS * 2] {
-        let mut handles = [None; SLOTS * 2];
+    pub fn has_anchors(&self) -> bool { !self.anchors.is_empty() }
+
+    pub fn release_unused(&mut self, files: &crate::descriptors::OpenFiles, cursor: &mut usize)
+        -> Option<crate::filesystem::RemoteHandle>
+    {
         let live = self.live_groups(files);
-        for (i, slot) in self.anchors.iter_mut().enumerate() {
-            let Some((id, dir)) = *slot else { continue };
-            let used = self.trees.iter().zip(live).any(|(tree, live)| live && tree.mounts.iter().flatten().any(|m|
-                m.root == id || m.covered.is_some_and(|point| point.directory == id)
-            ));
-            if !used {
-                *slot = None;
-                self.anchor_count -= 1;
-                handles[i] = dir.remote();
+        while *cursor < self.anchors.len() {
+            let (id, dir) = self.anchors[*cursor];
+            if self.trees.iter().zip(live).any(|(tree, live)| live && tree.nodes().any(|m|
+                m.root == id || m.covered.is_some_and(|point| point.directory == id))) {
+                *cursor += 1;
+            } else {
+                let last = self.anchors.len() - 1;
+                self.anchors.swap(*cursor, last);
+                self.anchors.truncate(last);
+                if let Some(handle) = dir.remote() { return Some(handle); }
             }
         }
-        handles
+        None
     }
 
     pub fn copy_group(&mut self, tid: u32, files: &crate::descriptors::OpenFiles) -> Result<usize, u32> {
         let used = self.live_groups(files);
         let target = (1..GROUPS).find(|&index| !used[index]).ok_or(ENOSPC)?;
-        self.trees[target] = self.trees[self.group(tid)];
+        let mut tree = self.trees[self.group(tid)].copy_tree()?;
+        let count = u32::try_from(tree.mounts.len() + 1).map_err(|_| crate::EOVERFLOW)?;
+        let next = self.next_serial.checked_add(count).ok_or(crate::EOVERFLOW)?;
+        for (mount, serial) in core::iter::once(&mut tree.initial).chain(tree.mounts.iter_mut()).zip(self.next_serial..next) {
+            mount.serial = serial;
+        }
+        self.next_serial = next;
+        self.trees[target] = tree;
         Ok(target)
     }
 

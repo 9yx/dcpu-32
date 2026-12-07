@@ -81,14 +81,48 @@ pub(crate) fn publish_pm_paint(
         }
         pixels.extend(&row[..stride])?;
     }
-    let window = dcpu32_win_user::SessionWindow { process: dcpu32_user::getpid()?, id: hwnd };
-    match publish_child_layer(window, bounds, &pixels) {
-        Err(EBADF) => {
-            control(HgcControl::Graphics)?;
-            publish_child_layer(window, bounds, &pixels)
-        }
-        result => result,
+    let mut header = [0; dcpu32_user::ninep::USER_CHILD_LAYER_HEADER_BYTES];
+    for (field, word) in header.chunks_exact_mut(4).zip([
+        hwnd, bounds.left as u32, bounds.top as u32, bounds.right as u32, bounds.bottom as u32,
+    ]) {
+        field.copy_from_slice(&word.to_le_bytes());
     }
+    publish_pm_pixels(&header, &pixels).or_else(|error| {
+        if error != EBADF { return Err(error); }
+        control(HgcControl::Graphics)?;
+        publish_pm_pixels(&header, &pixels)
+    })
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn publish_pm_pixels(header: &[u8], pixels: &[u8]) -> Result<(), u32> {
+    use dcpu32_user::{getpid, pthread::Mutex, sysmem::{Collection, Constraints}};
+
+    static LOCK: Mutex = Mutex::new();
+    static mut CACHE: Option<(u32, Collection)> = None;
+    let allocate = || Collection::create(
+        Constraints::bytes(HGC_FRAME_BYTES as u32, HGC_FRAME_BYTES as u32), 0);
+    let publish = |buffer: &mut Collection| {
+        buffer.write_range(0, 0, pixels)?;
+        buffer.present_layer(header)
+    };
+    let pid = getpid()?;
+    // The mapping is shared within the process. Each write and its synchronous
+    // publication must finish before another thread can overwrite the buffer.
+    if LOCK.try_lock().is_err() {
+        return publish(&mut allocate()?);
+    }
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(CACHE) };
+    let result = (|| {
+        if cache.as_ref().is_none_or(|(owner, _)| *owner != pid) {
+            *cache = Some((pid, allocate()?));
+        }
+        let result = publish(&mut cache.as_mut().unwrap().1);
+        if result.is_err() { *cache = None; }
+        result
+    })();
+    let _ = LOCK.unlock();
+    result
 }
 
 #[cfg(target_arch = "dcpu32")]

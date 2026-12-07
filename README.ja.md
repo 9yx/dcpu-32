@@ -186,6 +186,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [guest](guest) | SDK と `hello` アプリケーションを含む別個の Cargo ワークスペース |
 | [os/pmgre](os/pmgre/src/lib.rs) | デバイスの色とパレットに対する PMGRE ラスタ操作 |
 | [os/gpi](os/gpi/src/lib.rs) | プレゼンテーション空間 OS/2 1.1 · [例、POSIX と 9P を経由するフレームパス、および起動](os/gpi.ja.md) |
+| [ネイティブ PM デスクトップ](os/pm-desktop.ja.md) | ゲストの 9P セッション用の5つの GUI ツール。起動は `make -C os pm-desktop`。 |
 | [LPT1 への GPI 印刷](os/programs/src/gpi_printer.rs) | POSIX と 9P を介した直接およびバッファ付き IBM 4201 出力 · [HDC のオープンと検証](os/gpi.ja.md#текущее-покрытие) |
 | [GPI 印刷キュー](os/programs/src/bin/gpi-spooler.rs) | 準備完了の IBM_Q_STD ジョブ用ユーザーサービス · [起動とゲスト検証](os/gpi.ja.md#служба-очереди-печати) |
 | [PMWIN.DLL](os/pmwin.ja.md) | ネイティブ Presentation Manager メッセージキュー · POSIX と 9P を介した DLL ロード · `make -C os pmwin-check` |

@@ -339,9 +339,8 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EACCES);
         }
         let (index, stat) = self.mapping_file(slot, FileTarget::Descriptor(fd))?;
-        if self.rings.contains(OpenFile::Filesystem(index)) {
-            if request.length > PAGE_SIZE {return Err(EINVAL)}
-            request.offset=match request.offset {crate::io_uring::SQ_RING | crate::io_uring::CQ_RING => 0, crate::io_uring::SQES => u64::from(PAGE_SIZE), _=>return Err(EINVAL)};
+        if let Some(layout) = self.rings.layout(OpenFile::Filesystem(index)) {
+            request.offset = layout.mapping(request.offset, request.length)?;
         }
         let description = *self.files.file_ref(index);
         let node = description.node;

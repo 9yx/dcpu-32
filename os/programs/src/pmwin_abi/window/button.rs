@@ -392,19 +392,18 @@ fn paint_button(thread: &mut Thread<'_>, hwnd: u32) -> usize {
     let style = style(thread, hwnd);
     let button = state(hwnd, |record| record.unwrap_or_default()).unwrap_or_default();
     if button.drawing { return 0; }
-    let mut storage = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut paint = Paint::cached(&mut storage);
     let mut bounds = RectL::EMPTY;
-    if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0
-        || super::begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
-    if let Some(ps) = paint.try_presentation_space() {
-        if primary(style) == USER {
-            draw_user_button(thread, hwnd, style, button, ps);
-        } else {
-            draw_standard_button(thread, hwnd, style, button, ps, bounds);
+    if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return 0; }
+    if primary(style) == USER {
+        let mut storage = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
+        let mut paint = Paint::cached(&mut storage);
+        if super::begin_paint(thread, hwnd, &mut paint, None) != 0 {
+            draw_user_button(thread, hwnd, style, button, paint.presentation_space());
+            super::end_paint(thread, &mut paint);
         }
+    } else {
+        super::paint_opaque(thread, hwnd, |thread, ps, _| draw_standard_button(thread, hwnd, style, button, ps, bounds));
     }
-    super::end_paint(thread, &mut paint);
     0
 }
 

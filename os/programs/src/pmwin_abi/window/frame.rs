@@ -556,43 +556,35 @@ pub(super) fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
 }
 
 pub(super) fn paint_control(
-    thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool, background: i32,
+    thread: &mut Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool, background: i32,
 ) -> usize {
-    use super::alloc::boxed::Box;
-
     let icon = if iconic {
         super::pointer::query(query_window_ulong(thread, hwnd, ICON_OFFSET))
     } else {
         None
     };
-    let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut paint = dcpu32_win_user::pmwin::Paint::cached(&mut slot);
-    let mut area = RectL::EMPTY;
-    if super::begin_paint(thread, hwnd, &mut paint, Some(&mut area)) != 0 {
-        if let Some(ps) = paint.try_presentation_space() {
-            super::super::fill_rect(Some(ps), Some(&area), background);
-            if iconic {
-                if let Some(icon) = icon {
-                    icon.draw_in(ps, dcpu32_gpi::Rect::new(8, 12, 24, 28), DP_NORMAL);
-                } else {
-                    super::super::fill_rect(Some(ps), Some(&RectL::new(8, 12, 24, 28)), -1);
-                    super::super::fill_rect(Some(ps), Some(&RectL::new(9, 13, 23, 24)), -2);
-                }
-            }
-            if let Some(title) = title {
-                if matches!(background, -22 | -23) { let _ = ps.set_foreground(-16); }
-                let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
-                with_title(title, |text| {
-                    let _ = ps.char_string_at(baseline, None, text);
-                });
-            }
-            if inverted {
-                if iconic { area.top = area.top.min(10); }
-                if area.top > area.bottom { super::super::invert_rect(Some(ps), Some(&area)); }
+    if !super::paint_opaque(thread, hwnd, |_, ps, mut area| {
+        super::super::fill_rect(Some(ps), Some(&area), background);
+        if iconic {
+            if let Some(icon) = icon {
+                icon.draw_in(ps, dcpu32_gpi::Rect::new(8, 12, 24, 28), DP_NORMAL);
+            } else {
+                super::super::fill_rect(Some(ps), Some(&RectL::new(8, 12, 24, 28)), -1);
+                super::super::fill_rect(Some(ps), Some(&RectL::new(9, 13, 23, 24)), -2);
             }
         }
-        super::end_paint(thread, &mut paint);
-    } else {
+        if let Some(title) = title {
+            if matches!(background, -22 | -23) { let _ = ps.set_foreground(-16); }
+            let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
+            with_title(title, |text| {
+                let _ = ps.char_string_at(baseline, None, text);
+            });
+        }
+        if inverted {
+            if iconic { area.top = area.top.min(10); }
+            if area.top > area.bottom { super::super::invert_rect(Some(ps), Some(&area)); }
+        }
+    }) {
         validate_rect(thread, hwnd, None, 0);
     }
     0

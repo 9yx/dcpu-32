@@ -2,7 +2,7 @@
 use super::*;
 use crate::linux_file::{SENDFILE, SPLICE_F_NONBLOCK};
 use crate::poll::{ALWAYS_EVENTS, POLLOUT, READ_EVENTS};
-use crate::{EAGAIN, ENOTCONN, EOPNOTSUPP};
+use crate::{EAGAIN, ENOTCONN, EOPNOTSUPP, O_RSYNC};
 
 #[derive(Clone, Copy)]
 enum Endpoint {
@@ -182,6 +182,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if matches!((source, sink), (Endpoint::Queue(a), Endpoint::Queue(b)) if a == b) {
             return Err(EINVAL);
         }
+        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+        let input_nb = nonblocking || self.files.is_nonblocking(input);
+        let output_nb = nonblocking || self.files.is_nonblocking(output);
+        if let (Endpoint::Queue(from), Endpoint::Queue(to)) = (source, sink) {
+            let (count, wait) = self.files.pipes.splice(from, to, word(8) as usize, input_nb, output_nb)?;
+            self.files.consume_rights(from, count);
+            return Ok((count, wait));
+        }
         let chunk =
             if matches!(source, Endpoint::Network(_)) || matches!(sink, Endpoint::Network(_)) {
                 STREAM_BYTES
@@ -208,16 +216,28 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 len = len.min((i64::MAX as u64 - at).min(usize::MAX as u64) as usize);
             }
         }
-        let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
-        let input_nb = nonblocking || self.files.is_nonblocking(input);
-        let output_nb = nonblocking || self.files.is_nonblocking(output);
+        if let (Endpoint::File(index, file, at), Endpoint::Queue(q)) = (source, sink) {
+            let pipe = self.files.pipes.get(q);
+            // Synchronized reads use the mapping writeback path below. When the
+            // pipe cannot accept bytes, still report EOF before waiting for room.
+            if file.flags & O_RSYNC == 0 && !pipe.write_disconnected()
+                && pipe.queued_bytes() < crate::pipe::CAPACITY
+            {
+                let count = pipe.fill_from(len, |dest| self.fs.read(file.node, at, dest))?;
+                if in_off.is_none() { self.files.file(index).offset = at + count as u64; }
+                return Ok((count, 0));
+            }
+        }
         let buf = &mut self.scratch[..len];
-        let n = match source {
-            Endpoint::File(_, file, at) => self
-                .mapping_writes
-                .read(self.files, self.fs, file, at, buf)?,
-            Endpoint::Queue(q) => match self.files.pipes.get(q).peek(buf, true, input_nb) {
-                Some(result) => result?,
+        let bytes = match source {
+            Endpoint::File(_, file, at) => {
+                let count = self.mapping_writes.read(self.files, self.fs, file, at, buf)?;
+                &buf[..count]
+            }
+            // A wrapped ring can produce a short splice. The unconsumed suffix
+            // remains available at the next call, including after a short write.
+            Endpoint::Queue(q) => match self.files.pipes.get(q).readable_slices(len, true, input_nb) {
+                Some(result) => result?.0,
                 None => return Ok((0, 1)),
             },
             Endpoint::Network(handle) => {
@@ -251,10 +271,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 };
             }
         };
-        if n == 0 {
+        if bytes.is_empty() {
             return Ok((0, 0));
         }
-        let bytes = &buf[..n];
+        let count = bytes.len();
         let written = match sink {
             Endpoint::File(index, file, at) => {
                 let (written, next) =
@@ -266,7 +286,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 }
                 written
             }
-            Endpoint::Queue(q) => match self.files.pipes.get(q).write(bytes, true, true, output_nb)
+            Endpoint::Queue(q) => match self.files.pipes.get(q).write(&buf[..count], true, true, output_nb)
             {
                 Some(result) => result?,
                 None => return Ok((0, 2)),

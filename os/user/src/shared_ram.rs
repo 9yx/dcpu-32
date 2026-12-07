@@ -82,7 +82,8 @@ impl SharedRam {
         SharedExtent { address: (self.base + offset) as u32, bytes: bytes as u32 }
     }
 
-    pub(crate) fn read(&self, offset: usize, output: &mut [u8]) {
+    /// Copy bytes from the shared mapping. The complete range must lie within it.
+    pub fn read(&self, offset: usize, output: &mut [u8]) {
         assert!(offset <= self.bytes && output.len() <= self.bytes - offset);
         unsafe { read_mapped(self.base + offset, output) }
     }

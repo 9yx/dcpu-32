@@ -1,9 +1,19 @@
 //! Linux-compatible readiness APIs backed by the POSIX broker's open file descriptions.
+pub(crate) const EPOLL_BATCH: usize = dcpu32_os_abi::IO_BUFFER_MAX / 12;
+pub const EPOLL_CLOEXEC: u32 = crate::O_CLOEXEC;
 pub const EPOLLIN: u32 = 1;
 pub const EPOLLPRI: u32 = 2;
 pub const EPOLLOUT: u32 = 4;
 pub const EPOLLERR: u32 = 8;
 pub const EPOLLHUP: u32 = 16;
+pub const EPOLLRDNORM: u32 = 0x40;
+pub const EPOLLRDBAND: u32 = 0x80;
+pub const EPOLLWRNORM: u32 = 0x100;
+pub const EPOLLWRBAND: u32 = 0x200;
+pub const EPOLLMSG: u32 = 0x400;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
+pub const EPOLLWAKEUP: u32 = 1 << 29;
 pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLLET: u32 = 1 << 31;
 pub const EPOLL_CTL_ADD: u32 = 1;
@@ -11,6 +21,7 @@ pub const EPOLL_CTL_DEL: u32 = 2;
 pub const EPOLL_CTL_MOD: u32 = 3;
 pub const EFD_SEMAPHORE: u32 = 1;
 pub const TFD_TIMER_ABSTIME: u32 = 1;
+pub const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EpollEvent {
     pub events: u32,
@@ -20,7 +31,7 @@ pub struct EpollEvent {
 mod client {
     use super::*;
     use crate::{
-        poll::{self, PollFd, POLLIN},
+        poll, signal::SigSet,
         protocol::*,
         time::{self, Itimerspec, Timespec},
         transport, EINVAL,
@@ -36,6 +47,9 @@ mod client {
     }
     pub fn signalfd(fd: i32, mask: u32, flags: u32) -> Result<i32, u32> {
         simple([LINUX_SIGNALFD, fd as u32, mask, flags])
+    }
+    pub fn epoll_create(size: i32) -> Result<i32, u32> {
+        if size <= 0 { Err(EINVAL) } else { epoll_create1(0) }
     }
     pub fn epoll_create1(flags: u32) -> Result<i32, u32> {
         simple([LINUX_EPOLL_CREATE, flags, 0, 0])
@@ -80,40 +94,45 @@ mod client {
         timer(fd, 0, None)
     }
     pub fn epoll_wait(ep: i32, events: &mut [EpollEvent], ms: i32) -> Result<usize, u32> {
-        if events.is_empty() {
+        epoll_pwait(ep, events, ms, None)
+    }
+
+    pub fn epoll_pwait(ep: i32, events: &mut [EpollEvent], ms: i32, mask: Option<SigSet>) -> Result<usize, u32> {
+        let duration = (ms >= 0).then(|| ms as u64 * 1000);
+        wait(ep, events, duration, mask)
+    }
+
+    pub fn epoll_pwait2(ep: i32, events: &mut [EpollEvent], timeout: Option<Timespec>, mask: Option<SigSet>) -> Result<usize, u32> {
+        wait(ep, events, poll::duration_micros(timeout)?, mask)
+    }
+
+    fn wait(ep: i32, events: &mut [EpollEvent], duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
+        let mut wire = [0; 12 * EPOLL_BATCH];
+        let count = unsafe { wait_raw(ep, wire.as_mut_ptr(), events.len(), duration, mask)? };
+        for (event, entry) in events.iter_mut().zip(wire[..count * 12].chunks_exact(12)) {
+            event.events = u32::from_le_bytes(entry[..4].try_into().unwrap());
+            event.data = u64::from_le_bytes(entry[4..].try_into().unwrap());
+        }
+        Ok(count)
+    }
+
+    /// The caller grants the broker write access to the packed epoll result array.
+    pub(crate) unsafe fn wait_raw(ep: i32, out: *mut u8, entries: usize, duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
+        use dcpu32_os_abi::signal::RESTART_DEFERRED;
+        crate::pthread::cancellation::pthread_testcancel();
+        if entries == 0 || entries > i32::MAX as usize / 12 {
             return Err(EINVAL);
         }
-        let mut wire = [0; 12 * 32];
-        let bytes = events.len().min(32) * 12;
-        let end = if ms > 0 {
-            time::monotonic_micros()?.saturating_add(ms as u64 * 1000)
-        } else {
-            0
-        };
+        let bytes = entries.min(EPOLL_BATCH) as u32 * 12;
+        let mut request = [0; 12];
+        request[..8].copy_from_slice(&poll::deadline(duration)?.to_le_bytes());
+        request[8..].copy_from_slice(&ep.to_le_bytes());
+        let op = POLL | POLL_EPOLL | CANCELLABLE_IO;
         loop {
-            let count =
-                unsafe { transport::call_buffer(LINUX_EPOLL_FETCH, ep, wire.as_mut_ptr(), bytes) }?;
-            if count != 0 || ms == 0 {
-                if count > bytes / 12 {
-                    return Err(crate::EIO);
-                }
-                for (event, entry) in events.iter_mut().zip(wire[..count * 12].chunks_exact(12)) {
-                    event.events = u32::from_le_bytes(entry[..4].try_into().unwrap());
-                    event.data = u64::from_le_bytes(entry[4..].try_into().unwrap());
-                }
-                return Ok(count);
-            }
-            let left = if ms < 0 {
-                -1
-            } else {
-                let now = time::monotonic_micros()?;
-                if now >= end {
-                    return Ok(0);
-                }
-                (end - now).div_ceil(1000).min(i32::MAX as u64) as i32
-            };
-            if poll::poll(&mut [PollFd::new(ep, POLLIN)], left)? == 0 {
-                return Ok(0);
+            match unsafe { transport::split_exchange(op, &request, out, bytes, mask) } {
+                Err(RESTART_DEFERRED) => continue,
+                Ok(count) if count > bytes as usize / 12 => return Err(crate::EIO),
+                result => return result,
             }
         }
     }

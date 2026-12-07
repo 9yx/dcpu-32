@@ -218,9 +218,14 @@ impl AccessSubject<'_> {
     }
 
     fn capable(self, file: FileAccess, bit: u32) -> bool {
+        self.file_caps(file) & (1 << bit) != 0
+    }
+
+    fn file_caps(self, file: FileAccess) -> u32 {
         match self.authority {
-            Some((tid, check)) => check(tid, file.uid, file.gid, self.real) & (1 << bit) != 0,
-            None => self.uid == 0,
+            Some((tid, check)) => check(tid, file.uid, file.gid, self.real),
+            None if self.uid == 0 => cap::FILE_CAPS,
+            None => 0,
         }
     }
 
@@ -280,8 +285,14 @@ impl AccessSubject<'_> {
         if (file.mode >> shift) & rights == rights {
             return Ok(());
         }
-        if (rights & EXECUTE == 0 || file.mode & S_IFMT == S_IFDIR || file.mode & 0o111 != 0)
-            && self.capable(file, cap::DAC_OVERRIDE) {
+        let caps = self.file_caps(file);
+        let directory = file.mode & S_IFMT == S_IFDIR;
+        if caps & (1 << cap::DAC_READ_SEARCH) != 0
+            && (rights == READ || (directory && rights & WRITE == 0)) {
+            return Ok(());
+        }
+        if (rights & EXECUTE == 0 || directory || file.mode & 0o111 != 0)
+            && caps & (1 << cap::DAC_OVERRIDE) != 0 {
             return Ok(());
         }
         Err(EACCES)

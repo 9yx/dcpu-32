@@ -5,11 +5,6 @@ mod captures;
 mod priority;
 mod references;
 pub use captures::{CaptureError, CaptureMatcher, CaptureRegex};
-#[cfg(not(target_arch = "dcpu32"))]
-mod host_buffer;
-#[cfg(not(target_arch = "dcpu32"))]
-use host_buffer::Buffer;
-#[cfg(target_arch = "dcpu32")]
 use crate::allocator::Buffer;
 
 use super::{Bracket, Syntax, SyntaxError};

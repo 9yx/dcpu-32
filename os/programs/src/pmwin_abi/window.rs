@@ -2681,6 +2681,46 @@ fn paint_surface_matches(thread: &Thread<'_>, hwnd: u32, ps: &dcpu32_gpi::Gpi<'_
         && thread.window_position(hwnd).is_some_and(|position| (position.width, position.height) == (width, height))
 }
 
+/// Paint controls that replace every pixel of their invalid region into a local HPS.
+pub(crate) fn paint_opaque(
+    thread: &mut Thread<'_>, hwnd: u32,
+    draw: impl FnOnce(&mut Thread<'_>, &mut dcpu32_gpi::Gpi<'_>, RectL),
+) -> bool {
+    use dcpu32_gpi::{Gpi, Rgb, device::CachedWindowPs};
+    use alloc::boxed::Box;
+    use dcpu32_user::{allocator::Buffer, ninep::{HGC_HEIGHT, HGC_WIDTH}};
+
+    let mut bounds = RectL::EMPTY;
+    if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return false; }
+    let (width, height) = (bounds.right, bounds.top);
+    let mut pixels = Buffer::new();
+    if (1..=HGC_WIDTH as i32).contains(&width) && (1..=HGC_HEIGHT as i32).contains(&height)
+        && is_child(thread, hwnd, HWND_DESKTOP) != 0
+        && pixels.resize(width as usize * height as usize, 0).is_ok()
+    {
+        if let Ok(ps) = Gpi::new(&mut pixels, width as u32, height as u32, &[Rgb::BLACK, Rgb::WHITE]) {
+            let mut ps = Box::write(Box::new_uninit(), ps);
+            if crate::gpi_window_dc::select_system_font(&mut ps).is_ok() {
+                let mut paint = Paint::new(&mut ps);
+                let mut damage = RectL::EMPTY;
+                if begin_paint(thread, hwnd, &mut paint, Some(&mut damage)) != 0 {
+                    if damage != RectL::EMPTY { draw(thread, paint.presentation_space(), damage); }
+                    end_paint(thread, &mut paint);
+                    return true;
+                }
+            }
+        }
+    }
+
+    let mut slot = Box::write(Box::new_uninit(), CachedWindowPs::default());
+    let mut paint = Paint::cached(&mut slot);
+    let mut damage = RectL::EMPTY;
+    if begin_paint(thread, hwnd, &mut paint, Some(&mut damage)) == 0 { return false; }
+    draw(thread, paint.presentation_space(), damage);
+    end_paint(thread, &mut paint);
+    true
+}
+
 pub(super) extern "C" fn begin_paint(
     thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, output: Option<&mut RectL>,
 ) -> u32 {

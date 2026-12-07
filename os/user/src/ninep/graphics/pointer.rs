@@ -1,3 +1,5 @@
+use core::cell::OnceCell;
+
 use dcpu32_gpi::pointer::{DESKTOP_MASK_BYTES, DESKTOP_POINTER_SIDE, SPTR_ARROW};
 use crate::{EINVAL, EOVERFLOW};
 
@@ -15,6 +17,7 @@ enum Selection {
 
 pub(super) struct DesktopPointer {
     selection: Selection,
+    default_shape: OnceCell<Option<PointerShape>>,
     // Outer None follows the window manager. An explicit None hides the device shape.
     device_shape: Option<Option<PointerShape>>,
     generation: u32,
@@ -22,7 +25,7 @@ pub(super) struct DesktopPointer {
 
 impl DesktopPointer {
     pub(super) const fn new() -> Self {
-        Self { selection: Selection::Default, device_shape: None, generation: 0 }
+        Self { selection: Selection::Default, default_shape: OnceCell::new(), device_shape: None, generation: 0 }
     }
 
     pub(super) fn reset(&mut self) {
@@ -54,7 +57,7 @@ impl DesktopPointer {
     pub(super) fn shape(&self) -> Option<PointerShape> {
         if let Some(shape) = self.device_shape { return shape; }
         match self.selection {
-            Selection::Default => PointerShape::system(SPTR_ARROW),
+            Selection::Default => *self.default_shape.get_or_init(|| PointerShape::system(SPTR_ARROW)),
             Selection::Hidden => None,
             Selection::System(_, shape) | Selection::Application { shape, .. } => Some(shape),
         }

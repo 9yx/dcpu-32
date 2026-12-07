@@ -2,6 +2,9 @@
 use crate::stat::{Stat, Timespec};
 
 pub const STATX_BASIC_STATS: u32 = 0x7ff;
+pub const STATX_BTIME: u32 = 0x800;
+pub const STATX_MNT_ID: u32 = 0x1000;
+pub const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 pub const CLOSE_RANGE_UNSHARE: u32 = 2;
 pub const CLOSE_RANGE_CLOEXEC: u32 = 4;
@@ -45,6 +48,13 @@ pub struct Statx {
 }
 const _: () = assert!(size_of::<Statx>() == 256);
 
+impl Statx {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // The fixed ABI structure has explicit padding initialized by Default.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
+
 impl From<Stat> for Statx {
     fn from(s: Stat) -> Self {
         let major = |d: u32| d >> 16;
@@ -81,19 +91,20 @@ pub fn statx(dirfd: i32, path: &[u8], flags: u32, mask: u32) -> Result<Statx, u3
     {
         return Err(crate::EINVAL);
     }
-    let stat = if path.is_empty() {
-        if flags & AT_EMPTY_PATH == 0 {
-            return Err(crate::ENOENT);
-        }
-        if dirfd == crate::AT_FDCWD {
-            crate::stat(b".")?
-        } else {
-            crate::fstat(dirfd)?
-        }
+    let (op, fd) = if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+        return Err(crate::ENOENT);
+    } else if path.is_empty() && dirfd != crate::AT_FDCWD {
+        (crate::protocol::FSTAT, dirfd)
     } else {
-        crate::fstatat(dirfd, path, flags & nofollow)?
+        crate::client::stage_inspection_path(if path.is_empty() { b"." } else { path })?;
+        (crate::protocol::FSTATAT_FETCH, dirfd)
     };
-    Ok(stat.into())
+    let options = (flags & nofollow) | (mask & (STATX_BTIME | STATX_MNT_ID_UNIQUE));
+    let mut result = Statx::default();
+    unsafe {
+        crate::transport::call_buffer(op | (options << 16), fd, core::ptr::from_mut(&mut result).cast(), size_of::<Statx>())?;
+    }
+    Ok(result)
 }
 
 #[cfg(target_arch = "dcpu32")]

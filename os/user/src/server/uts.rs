@@ -16,6 +16,8 @@ const NS_DEVICE: u32 = u32::MAX - 1;
 
 pub(super) struct UtsNamespaces {
     scratch: [u8; 64],
+    live_networks: u32,
+    checked_epoch: Option<u32>,
     members: [Member; MAX_TASKS],
     // Slot zero also belongs to boot tasks that have not contacted the service.
     names: [[u8; 64]; NAMESPACES],
@@ -32,6 +34,8 @@ impl UtsNamespaces {
         }
         Self {
             scratch: [0; 64],
+            live_networks: 0,
+            checked_epoch: None,
             members: [Member {
                 tid: 0,
                 process: 0,
@@ -53,6 +57,7 @@ impl UtsNamespaces {
         task_slot(tid).and_then(|i| self.members.get(i)).filter(|m| m.tid == tid).map_or(0, |m| m.network)
     }
     fn assign_network(&mut self, tid: u32, pid: u32, group: usize) {
+        self.checked_epoch = None;
         self.assign(tid, pid, self.group(tid));
         self.members[task_slot(tid).unwrap()].network = group;
     }
@@ -109,6 +114,7 @@ impl UtsNamespaces {
         self.assign_network(child, process, self.network(parent));
     }
     pub(super) fn reset(&mut self, process: u32, keep_leader: bool) {
+        self.checked_epoch = None;
         for m in &mut self.members {
             if m.process == process && !(keep_leader && m.tid == process) {
                 *m = Member::default();
@@ -116,6 +122,7 @@ impl UtsNamespaces {
         }
     }
     pub(super) fn exit(&mut self, tid: u32) {
+        self.checked_epoch = None;
         if let Some(slot) = task_slot(tid) {
             if self.members[slot].tid == tid {
                 self.members[slot] = Member::default();
@@ -143,15 +150,34 @@ impl UtsNamespaces {
 
 impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn free_network_group(&self) -> Result<usize, u32> {
+        (1..dcpu32_os_abi::NETWORK_NAMESPACES)
+            .find(|&n| self.uts.live_networks & (1 << n) == 0).ok_or(crate::ENOSPC)
+    }
+
+    pub(super) fn release_unused_networks(&mut self) {
+        let epoch = self.files.release_epoch;
+        let closed = core::mem::take(&mut self.fs.closed_network_file);
+        if self.uts.live_networks == 0 || (!closed && self.uts.checked_epoch == Some(epoch)) { return; }
+        self.uts.checked_epoch = Some(epoch);
+        let mut candidates = self.uts.live_networks;
+        for member in &self.uts.members { candidates &= !(1 << member.network); }
+        if candidates == 0 { return; }
         let mut pinned = [false; dcpu32_os_abi::NETWORK_NAMESPACES];
         self.files.mark_inode_slots(NET_DEVICE, &mut pinned);
-        (1..pinned.len()).find(|&n| !pinned[n] && !self.files.pins_network(n)
-            && !self.uts.members.iter().any(|m| m.tid != 0 && m.network == n)
-            && !self.fs.networks[n].as_ref().is_some_and(|port| port.has_open_files())
-            && !self.network.as_ref().is_some_and(|network| network.namespace_in_use(n)))
-            .ok_or(crate::ENOSPC)
+        while candidates != 0 {
+            let group = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if pinned[group] || self.files.pins_network(group)
+                || self.fs.networks[group].as_ref().is_some_and(|port| port.has_open_files())
+                || self.network.as_ref().is_some_and(|port| port.namespace_in_use(group))
+            { continue; }
+            self.uts.live_networks &= !(1 << group);
+            if let Some(port) = &mut self.network { port.release_namespace(group); }
+        }
     }
+
     pub(super) fn start_network_group(&mut self, tid: u32, pid: u32, group: usize) {
+        self.uts.live_networks |= 1 << group;
         if let Some(network) = &mut self.network { network.reset_namespace(group); }
         if let Some(port) = &mut self.fs.networks[group] { port.reset_connection(); }
         self.uts.assign_network(tid, pid, group);

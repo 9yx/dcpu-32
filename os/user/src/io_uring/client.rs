@@ -7,11 +7,12 @@ use crate::{
     EINVAL,
 };
 pub fn setup(entries: u32, params: &mut Params) -> Result<i32, u32> {
-    if params.flags != 0 || params.resv != [0; 3] {
+    if params.resv != [0; 3] {
         return Err(EINVAL);
     }
-    let layout = Params::layout(entries)?;
-    let mut buffer = Collection::create(Constraints::bytes(8192, 8192), 0)?;
+    let geometry = RingLayout::new(entries, params.cq_entries, params.flags)?;
+    let layout = geometry.params(params.flags);
+    let mut buffer = Collection::create(Constraints::bytes(geometry.bytes(), geometry.bytes()), 0)?;
     for (off, value) in [
         (8, layout.sq_entries - 1),
         (12, layout.sq_entries),
@@ -21,7 +22,9 @@ pub fn setup(entries: u32, params: &mut Params) -> Result<i32, u32> {
         buffer.write_range(0, off, &value.to_le_bytes())?;
     }
     let fd = buffer.open_buffer(Access::ReadWrite)?;
-    if let Err(e) = transport::call_words([URING_BIND, fd as u32, layout.sq_entries, 0]) {
+    if let Err(e) =
+        transport::call_words([URING_BIND, fd as u32, layout.sq_entries, layout.cq_entries])
+    {
         let _ = crate::close(fd);
         return Err(e);
     }
@@ -56,12 +59,12 @@ struct JobSlot {
 // A slot is exclusively claimed before initialization. Its worker releases it
 // after copying its Job; a forked process can reuse its private copy.
 unsafe impl Sync for JobSlot {}
-static JOBS: [JobSlot; 16] = [const {
+static JOBS: [JobSlot; dcpu32_os_abi::MAX_TASKS] = [const {
     JobSlot {
         owner: core::sync::atomic::AtomicU32::new(0),
         job: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
     }
-}; 16];
+}; dcpu32_os_abi::MAX_TASKS];
 fn complete(fd: i32, token: u32, res: i32) -> Result<(), u32> {
     transport::call_words([URING_OP | (1 << 16), fd as u32, token, res as u32]).map(|_| ())
 }
@@ -69,7 +72,9 @@ unsafe extern "C" fn run_job(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_v
     let slot = &JOBS[arg as usize];
     let job = unsafe { (*slot.job.get()).assume_init_read() };
     slot.owner.store(0, core::sync::atomic::Ordering::Release);
-    let res = unsafe { io(&job.sqe) }.map_or_else(|e| -(e as i32), |n| n as i32);
+    let res = transport::call_words([URING_OP | (6 << 16), job.ring as u32, job.token, 0])
+        .and_then(|_| unsafe { io(&job.sqe) })
+        .map_or_else(|e| -(e as i32), |n| n as i32);
     let _ = crate::close(job.sqe.fd);
     let _ = complete(job.ring, job.token, res);
     let _ = crate::close(job.ring);
@@ -119,7 +124,7 @@ pub unsafe fn enter(
         let mut s = Sqe::default();
         let reply = unsafe {
             transport::call_buffer_words(
-                URING_OP | ((submit - done).min(MAX) << 24),
+                URING_OP | (7 << 16) | ((submit - done).min(BATCH_MAX) << 24),
                 fd,
                 (&mut s as *mut Sqe).cast(),
                 64,
@@ -130,7 +135,7 @@ pub unsafe fn enter(
             Err(_) if done > 0 => break,
             Err(e) => return Err(e),
         };
-        let token = batch & 255;
+        let token = batch & 0x00ff_ffff;
         if token == 0 {
             break;
         }
@@ -142,7 +147,7 @@ pub unsafe fn enter(
                 completion?;
             }
         }
-        done += batch >> 8;
+        done += batch >> 24;
     }
     if flags & 1 != 0 || done == 0 {
         let request = [
@@ -182,15 +187,17 @@ pub fn probe(fd: i32, out: &mut [u8], entries: u32) -> Result<(), u32> {
 }
 
 pub fn register_files(fd: i32, files: &[i32]) -> Result<(), u32> {
-    if files.is_empty() || files.len() > 16 {
+    if files.is_empty() {
         return Err(EINVAL);
     }
-    let mut bytes = [0; 64];
-    for (i, file) in files.iter().enumerate() {
-        bytes[i * 4..i * 4 + 4].copy_from_slice(&file.to_le_bytes());
+    if files.len() > crate::descriptors::OPEN_MAX {
+        return Err(crate::EMFILE);
     }
-    transport::call_read_buffer(URING_OP | (4 << 16), fd as u32, &bytes[..files.len() * 4])
-        .map(|_| ())
+    // The guest ABI stores descriptors as native little-endian 32-bit words.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(files.as_ptr().cast(), core::mem::size_of_val(files))
+    };
+    transport::call_read_buffer(URING_OP | (4 << 16), fd as u32, bytes).map(|_| ())
 }
 pub fn unregister_files(fd: i32) -> Result<(), u32> {
     transport::call_words([URING_OP | (5 << 16), fd as u32, 0, 0]).map(|_| ())

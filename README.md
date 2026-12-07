@@ -168,6 +168,7 @@ The guest `MessageBeep` sends a signal via `/dev/speaker`. It sounds when the US
 | [guest](guest) | Separate Cargo workspace with the SDK and the `hello` application |
 | [os/pmgre](os/pmgre/src/lib.rs) | PMGRE raster operations over device color and palette |
 | [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [example, frame path through POSIX and 9P, and startup](os/gpi.md) |
+| [Native PM desktop](os/pm-desktop.md) | Five graphical utilities for the guest 9P session. Run `make -C os pm-desktop`. |
 | [GPI printing on LPT1](os/programs/src/gpi_printer.rs) | Direct and buffered IBM 4201 output via POSIX and 9P · [HDC opening and verification](os/gpi.md#текущее-покрытие) |
 | [GPI print queue](os/programs/src/bin/gpi-spooler.rs) | User service for ready IBM_Q_STD jobs · [startup and guest verification](os/gpi.md#служба-очереди-печати) |
 | [PMWIN.DLL](os/pmwin.md) | Native Presentation Manager message queue · DLL loading via POSIX and 9P · `make -C os pmwin-check` |

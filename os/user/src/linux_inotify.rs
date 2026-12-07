@@ -1,4 +1,5 @@
-//! Inode watches and bounded Linux inotify event streams.
+//! Inode watches and Linux inotify event streams.
+use crate::allocator::Buffer;
 use crate::{EAGAIN, EEXIST, EINVAL, ENOSPC, ENOTDIR};
 pub const IN_ACCESS: u32 = 0x0000_0001;
 pub const IN_MODIFY: u32 = 0x0000_0002;
@@ -51,10 +52,33 @@ const CONTROL_BITS: u32 = IN_MASK_ADD | IN_MASK_CREATE | IN_ONLYDIR | IN_DONT_FO
 
 pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
 pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
+/// Request to the host filesystem's native notification source.
+#[derive(Clone, Copy)]
+pub struct HostWatch {
+    pub op: u32,
+    pub instance: u32,
+    pub wd: i32,
+    pub mask: u32,
+}
+impl HostWatch {
+    pub(crate) const ADD: u32 = 0;
+    pub(crate) const REMOVE: u32 = 1;
+    pub(crate) const READ: u32 = 2;
+    pub(crate) const CLOSE: u32 = 3;
+    pub(crate) fn new(op: u32, instance: usize, wd: i32, mask: u32) -> Self {
+        Self {
+            op,
+            instance: instance as u32,
+            wd,
+            mask,
+        }
+    }
+}
+
 const HEADER: usize = 16;
-const CAPACITY: usize = 4096;
-const WATCHES: usize = 32;
-pub(crate) const INSTANCES: usize = 4;
+// Linux defaults to 16,384 queued events plus one reserved overflow record.
+const MAX_EVENTS: usize = 16_384;
+const INSTANCES: usize = crate::descriptors::LINUX_OBJECTS;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Id(pub u32, pub u64);
 #[derive(Clone, Copy)]
@@ -64,25 +88,49 @@ struct Watch {
     mask: u32,
 }
 pub(crate) struct Instance {
-    watches: [Option<Watch>; WATCHES],
+    watches: Buffer<Option<Watch>>,
     next: i32,
-    bytes: [u8; CAPACITY + HEADER],
+    bytes: Buffer<u8>,
+    queued: usize,
+    head: usize,
     used: usize,
     last: Option<usize>,
     overflow: bool,
+    pub(crate) has_host: bool,
 }
 impl Instance {
-    const fn new() -> Self {
-        Self {
-            watches: [None; WATCHES],
+    fn new() -> Result<Self, u32> {
+        let mut bytes = Buffer::new();
+        bytes.resize(HEADER, 0)?;
+        Ok(Self {
+            watches: Buffer::new(),
             next: 1,
-            bytes: [0; CAPACITY + HEADER],
+            bytes,
+            head: 0,
+            queued: 0,
             used: 0,
             last: None,
             overflow: false,
-        }
+            has_host: false,
+        })
     }
     pub(crate) fn add(&mut self, id: Id, dir: bool, mask: u32) -> Result<i32, u32> {
+        let stored = mask & !CONTROL_BITS;
+        self.install(id, dir, mask, |previous, next| match previous {
+            Some(_) if mask & IN_MASK_CREATE != 0 => Err(EEXIST),
+            Some((wd, old)) if mask & IN_MASK_ADD != 0 => Ok((wd, old | stored)),
+            Some((wd, _)) => Ok((wd, stored)),
+            None => Ok((next, stored)),
+        })
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        id: Id,
+        dir: bool,
+        mask: u32,
+        install: impl FnOnce(Option<(i32, u32)>, i32) -> Result<(i32, u32), u32>,
+    ) -> Result<i32, u32> {
         if mask & !IN_ALL_MASK != 0
             || mask & IN_ALL_EVENTS == 0
             || mask & IN_MASK_CREATE != 0 && mask & IN_MASK_ADD != 0
@@ -92,49 +140,87 @@ impl Instance {
         if mask & IN_ONLYDIR != 0 && !dir {
             return Err(ENOTDIR);
         }
-        let stored = mask & !CONTROL_BITS;
-        if let Some(w) = self.watches.iter_mut().flatten().find(|w| w.id == id) {
-            if mask & IN_MASK_CREATE != 0 {
-                return Err(EEXIST);
-            }
-            w.mask = if mask & IN_MASK_ADD != 0 {
-                stored | w.mask
-            } else {
-                stored
-            };
-            return Ok(w.wd);
-        }
-        let slot = self
+        let existing = self
             .watches
-            .iter_mut()
-            .find(|w| w.is_none())
-            .ok_or(ENOSPC)?;
-        let wd = self.next;
-        self.next = self.next.checked_add(1).ok_or(ENOSPC)?;
-        *slot = Some(Watch {
+            .iter()
+            .position(|w| w.is_some_and(|w| w.id == id));
+        let next = self.next.checked_add(1).ok_or(ENOSPC)?;
+        let slot = if let Some(slot) =
+            existing.or_else(|| self.watches.iter().position(Option::is_none))
+        {
+            slot
+        } else {
+            self.watches.extend(&[None]).map_err(|_| ENOSPC)?;
+            self.watches.len() - 1
+        };
+        let previous = self.watches[slot].map(|w| (w.wd, w.mask));
+        let (wd, effective) = install(previous, self.next)?;
+        if wd == self.next {
+            self.next = next;
+        } else if !previous.is_some_and(|(old, _)| old == wd) {
+            return Err(crate::EIO);
+        }
+        self.watches[slot] = Some(Watch {
             id,
             wd,
-            mask: stored,
+            mask: effective,
         });
         Ok(wd)
     }
+
     pub(crate) fn remove(&mut self, wd: i32) -> Result<(), u32> {
+        self.forget(wd)?;
+        self.enqueue(wd, IN_IGNORED, 0, &[]);
+        Ok(())
+    }
+    pub(crate) fn host_wd(&self, wd: i32) -> bool {
+        self.watches
+            .iter()
+            .flatten()
+            .any(|w| w.wd == wd && crate::ninep::host_export_inode(w.id.0, w.id.1))
+    }
+    pub(crate) fn ingest(&mut self, mut records: &[u8]) -> Result<(), u32> {
+        while !records.is_empty() {
+            let header = records.get(..16).ok_or(crate::EIO)?;
+            let wd = i32::from_le_bytes(header[..4].try_into().unwrap());
+            let mask = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            let cookie = u32::from_le_bytes(header[8..12].try_into().unwrap());
+            let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+            let name = records[16..].get(..len).ok_or(crate::EIO)?;
+            if mask & IN_IGNORED != 0 {
+                let _ = self.forget(wd);
+            }
+            if mask != IN_Q_OVERFLOW || !self.overflow {
+                self.enqueue(
+                    wd,
+                    mask,
+                    cookie,
+                    name.split(|&c| c == 0).next().unwrap_or(&[]),
+                );
+                if mask == IN_Q_OVERFLOW {
+                    self.overflow = true;
+                }
+            }
+            records = &records[16 + len..];
+        }
+        Ok(())
+    }
+    pub(crate) fn forget(&mut self, wd: i32) -> Result<(), u32> {
         let w = self
             .watches
             .iter_mut()
             .find(|w| w.is_some_and(|w| w.wd == wd))
             .ok_or(EINVAL)?;
         *w = None;
-        self.enqueue(wd, IN_IGNORED, 0, &[]);
         Ok(())
     }
+
     fn enqueue(&mut self, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
         let len = if name.is_empty() {
             0
         } else {
             (name.len() + 1).next_multiple_of(HEADER)
         };
-        let end = self.used + HEADER + len;
         if let Some(i) = self.last {
             let b = &self.bytes[i..self.used];
             if b.len() == HEADER + len
@@ -146,13 +232,27 @@ impl Instance {
                 return;
             }
         }
-        if end > CAPACITY && mask != IN_Q_OVERFLOW {
+        // Reclaim consumed storage in batches so short reads stay cheap.
+        if self.head != 0 && self.head >= self.used - self.head {
+            self.bytes.copy_within(self.head..self.used, 0);
+            self.used -= self.head;
+            self.last = self.last.map(|at| at - self.head);
+            self.head = 0;
+        }
+        let end = self.used + HEADER + len;
+        if self.queued >= MAX_EVENTS || (end + HEADER > self.bytes.len()
+            && self.bytes.resize(end + HEADER, 0).is_err())
+        {
             if !self.overflow {
                 self.overflow = true;
-                self.enqueue(-1, IN_Q_OVERFLOW, 0, &[]);
+                self.append(-1, IN_Q_OVERFLOW, 0, &[], 0);
             }
             return;
         }
+        self.append(wd, mask, cookie, name, len);
+    }
+    fn append(&mut self, wd: i32, mask: u32, cookie: u32, name: &[u8], len: usize) {
+        let end = self.used + HEADER + len;
         let b = &mut self.bytes[self.used..end];
         b.fill(0);
         b[..4].copy_from_slice(&wd.to_le_bytes());
@@ -162,47 +262,53 @@ impl Instance {
         b[16..16 + name.len()].copy_from_slice(name);
         self.last = Some(self.used);
         self.used = end;
+        self.queued += 1;
     }
     pub(crate) fn prefix(&self, max: usize) -> Result<&[u8], u32> {
-        if self.used == 0 {
+        if self.queued == 0 {
             return Err(EAGAIN);
         }
-        let mut n = 0;
+        let mut n = self.head;
         while n < self.used {
             let end = n
                 + HEADER
                 + u32::from_le_bytes(self.bytes[n + 12..n + 16].try_into().unwrap()) as usize;
-            if end > max {
+            if end - self.head > max {
                 break;
             }
             n = end;
         }
-        if n == 0 {
+        if n == self.head {
             Err(EINVAL)
         } else {
-            Ok(&self.bytes[..n])
+            Ok(&self.bytes[self.head..n])
         }
     }
     pub(crate) fn consume(&mut self, n: usize) {
-        let mut i = 0;
-        while self.overflow && i < n {
-            if self.bytes[i + 4..i + 8] == IN_Q_OVERFLOW.to_le_bytes() {
+        let end = self.head + n;
+        while self.head < end {
+            let at = self.head;
+            if self.bytes[at + 4..at + 8] == IN_Q_OVERFLOW.to_le_bytes() {
                 self.overflow = false;
             }
-            i += HEADER
-                + u32::from_le_bytes(self.bytes[i + 12..i + 16].try_into().unwrap()) as usize;
+            self.head += HEADER
+                + u32::from_le_bytes(self.bytes[at + 12..at + 16].try_into().unwrap()) as usize;
+            self.queued -= 1;
         }
-        self.bytes.copy_within(n..self.used, 0);
-        self.used -= n;
-        self.last = self.last.and_then(|i| i.checked_sub(n));
+        if self.queued == 0 {
+            self.used = 0;
+            self.head = 0;
+            self.last = None;
+        }
     }
     pub(crate) fn ready(&self) -> bool {
-        self.used != 0
+        self.queued != 0
     }
     fn notify(&mut self, id: Id, mask: u32, cookie: u32, name: &[u8], unlinked: bool) {
         let Some(w) = self.watches.iter().flatten().find(|w| w.id == id).copied() else {
             return;
         };
+        if self.has_host && crate::ninep::host_export_inode(id.0,id.1) { return; }
         if name.len() != 0 && unlinked && w.mask & IN_EXCL_UNLINK != 0 {
             return;
         }
@@ -231,9 +337,10 @@ impl Hub {
     pub(crate) fn next(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
     }
-    pub(crate) fn open(&mut self, n: usize) {
-        self.slots[n] = Some(Instance::new());
+    pub(crate) fn open(&mut self, n: usize) -> Result<(), u32> {
+        self.slots[n] = Some(Instance::new()?);
         self.active += 1;
+        Ok(())
     }
     pub(crate) fn close(&mut self, n: usize) {
         if self.slots[n].take().is_some() {
@@ -287,8 +394,21 @@ pub fn inotify_add_watch(fd: i32, path: &[u8], mask: u32) -> Result<i32, u32> {
 mod tests {
     use super::*;
     #[test]
+    fn failed_native_registration_preserves_descriptor_and_filter() {
+        let mut queue = Instance::new().unwrap();
+        let node = Id(2, 1);
+        assert_eq!(queue.install(node, false, IN_MODIFY, |_, _| Err(ENOSPC)), Err(ENOSPC));
+        assert_eq!(queue.add(node, false, IN_ACCESS), Ok(1));
+        assert_eq!(queue.install(node, false, IN_MODIFY, |_, _| Err(ENOSPC)), Err(ENOSPC));
+        queue.notify(node, IN_MODIFY, 0, &[], false);
+        assert!(!queue.ready());
+        queue.notify(node, IN_ACCESS, 0, &[], false);
+        assert!(queue.ready());
+    }
+
+    #[test]
     fn oneshot_name_and_removal_are_ordered() {
-        let mut i = Instance::new();
+        let mut i = Instance::new().unwrap();
         let id = Id(2, 7);
         assert_eq!(i.add(id, true, IN_CREATE | IN_ONESHOT), Ok(1));
         i.notify(id, IN_CREATE, 0, b"entry", false);
@@ -301,17 +421,39 @@ mod tests {
     }
     #[test]
     fn overflow_and_coalescing_preserve_stream() {
-        let mut i = Instance::new();
+        let mut i = Instance::new().unwrap();
         i.enqueue(1, IN_CREATE, 0, b"x");
         i.enqueue(1, IN_CREATE, 0, b"x");
         assert_eq!(i.used, 32);
-        for n in 0..400 {
-            i.enqueue(1, IN_MOVED_TO, n, &[]);
+        for n in 1..MAX_EVENTS + 2 {
+            i.enqueue(1, IN_MOVED_TO, n as u32, &[]);
         }
-        let all = i.prefix(10000).unwrap();
-        assert_eq!(all.len(), CAPACITY + HEADER);
-        assert_eq!(all[CAPACITY + 4..CAPACITY + 8], IN_Q_OVERFLOW.to_le_bytes());
-        i.consume(CAPACITY + HEADER);
+        let all = i.prefix(usize::MAX).unwrap();
+        let overflow = 32 + (MAX_EVENTS - 1) * HEADER;
+        assert_eq!(all.len(), overflow + HEADER);
+        assert_eq!(all[overflow + 4..overflow + 8], IN_Q_OVERFLOW.to_le_bytes());
+        i.consume(32);
+        i.consume(overflow - 32 + HEADER);
         assert!(!i.overflow);
+        i.enqueue(1, IN_MODIFY, 0, &[]);
+        assert_eq!(i.prefix(HEADER).unwrap()[4..8], IN_MODIFY.to_le_bytes());
+    }
+
+    #[test]
+    fn watches_and_instances_grow_and_recycle() {
+        let mut hub = Hub::new();
+        for n in 0..8 {
+            assert_eq!(hub.next(), Some(n));
+            hub.open(n).unwrap();
+        }
+        let stream = hub.get_mut(7);
+        for n in 1..=128 {
+            assert_eq!(stream.add(Id(1, n), false, IN_ACCESS), Ok(n as i32));
+        }
+        stream.notify(Id(1, 128), IN_ACCESS, 0, &[], false);
+        assert_eq!(stream.prefix(16).unwrap()[..4], 128i32.to_le_bytes());
+        hub.close(7);
+        hub.open(7).unwrap();
+        assert!(!hub.get(7).ready());
     }
 }

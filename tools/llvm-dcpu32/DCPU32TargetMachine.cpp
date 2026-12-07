@@ -1,4 +1,5 @@
 #include "DCPU32TargetMachine.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -56,6 +57,17 @@ void DCPU32Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
     Info.setLibcallImpl(RuntimeLibcallsInfo::getLibcallFromImpl(Impl), Impl);
 }
 
+namespace {
+class DCPU32ObjectFile final : public TargetLoweringObjectFileELF {
+public:
+  void Initialize(MCContext &Ctx, const TargetMachine &TM) override {
+    TargetLoweringObjectFileELF::Initialize(Ctx, TM);
+    // FDE addresses use the same ABS32 relocation as all DCPU data pointers.
+    FDECFIEncoding = dwarf::DW_EH_PE_absptr;
+  }
+};
+} // namespace
+
 DCPU32TargetMachine::DCPU32TargetMachine(const Target &T, const Triple &TT,
                                          StringRef CPU, StringRef FS,
                                          const TargetOptions &Options,
@@ -65,7 +77,7 @@ DCPU32TargetMachine::DCPU32TargetMachine(const Target &T, const Triple &TT,
     : CodeGenTargetMachineImpl(T, "e-m:e-p:32:32-i64:64-n32-S128", TT, CPU, FS,
                                Options, RM.value_or(Reloc::Static),
                                CM.value_or(CodeModel::Small), OL),
-      ObjectFile(std::make_unique<TargetLoweringObjectFileELF>()),
+      ObjectFile(std::make_unique<DCPU32ObjectFile>()),
       Subtarget(TT, CPU.empty() ? "generic" : CPU, FS, *this) {
   if (getRelocationModel() != Reloc::Static ||
       getCodeModel() != CodeModel::Small || JIT)

@@ -15,8 +15,7 @@ impl<T: Copy> Buffer<T> {
         Self { data: NonNull::dangling(), len: 0, capacity: 0 }
     }
 
-    pub fn extend(&mut self, items: &[T]) -> Result<(), u32> {
-        let end = self.len.checked_add(items.len()).ok_or(ENOMEM)?;
+    fn reserve_len(&mut self, end: usize) -> Result<(), u32> {
         if end > self.capacity {
             let capacity = end.max(8).checked_next_power_of_two().unwrap_or(end);
             let layout = Layout::array::<T>(capacity).map_err(|_| ENOMEM)?;
@@ -25,6 +24,21 @@ impl<T: Copy> Buffer<T> {
             self.data = NonNull::new(grown.cast()).ok_or(ENOMEM)?;
             self.capacity = capacity;
         }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, len: usize, value: T) -> Result<(), u32> {
+        self.reserve_len(len)?;
+        for i in self.len..len {
+            unsafe { self.data.as_ptr().add(i).write(value) };
+        }
+        self.len = len;
+        Ok(())
+    }
+
+    pub fn extend(&mut self, items: &[T]) -> Result<(), u32> {
+        let end = self.len.checked_add(items.len()).ok_or(ENOMEM)?;
+        self.reserve_len(end)?;
         // Only the new tail is written before becoming visible as a slice.
         unsafe { self.data.as_ptr().add(self.len).copy_from_nonoverlapping(items.as_ptr(), items.len()) };
         self.len = end;

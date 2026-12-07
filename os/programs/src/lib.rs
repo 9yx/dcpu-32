@@ -54,6 +54,8 @@ pub mod gpi_files;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 mod pmwin_abi;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
+pub mod pm_apps;
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 mod pmwin_semaphore;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub use pmwin_semaphore::FsrSemaphore;

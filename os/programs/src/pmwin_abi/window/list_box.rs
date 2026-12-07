@@ -461,10 +461,7 @@ fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
     let id = if owner != 0 { query_window_ushort(thread, hwnd, -1) } else { 0 };
     let enabled = is_window_enabled(thread, hwnd) != 0;
 
-    let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut painting = Paint::cached(&mut slot);
-    if begin_paint(thread, hwnd, &mut painting, None) == 0 { return 0; }
-    if let Some(ps) = painting.try_presentation_space() {
+    let draw = |thread: &mut Thread<'_>, ps: &mut dcpu32_gpi::Gpi<'_>| {
         fill_rect(Some(ps), Some(&layout.bounds), WINDOW);
         draw_border(thread, Some(ps), Some(&layout.bounds), 1, 1, WINDOW_FRAME, WINDOW, 0);
         let area = layout.items;
@@ -495,8 +492,16 @@ fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
                 let _ = ps.restore(saved);
             }
         }
+    };
+    if owner_draw {
+        let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
+        let mut painting = Paint::cached(&mut slot);
+        if begin_paint(thread, hwnd, &mut painting, None) == 0 { return 0; }
+        draw(thread, painting.presentation_space());
+        end_paint(thread, &mut painting);
+    } else {
+        super::paint_opaque(thread, hwnd, |thread, ps, _| draw(thread, ps));
     }
-    end_paint(thread, &mut painting);
     0
 }
 

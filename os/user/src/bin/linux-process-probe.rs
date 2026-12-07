@@ -357,6 +357,39 @@ fn join_user_namespace() {
     write(1, b"Linux setns user ok\n").unwrap();
 }
 
+fn large_user_map() {
+    use dcpu32_user::{exit, fork, pipe, read, EINVAL};
+    let (ready, announce) = pipe().unwrap();
+    let (wait, release) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        unshare(dcpu32_user::linux_process::CLONE_NEWUSER).unwrap();
+        write(announce, b"r").unwrap();
+        read(wait, &mut [0]).unwrap();
+        dcpu32_user::setuid(339).unwrap();
+        assert_eq!(dcpu32_user::getuid(), Ok(339));
+        exit(0);
+    }
+    read(ready, &mut [0]).unwrap();
+    let mut path = [0; 48];
+    let len = unsafe { dcpu32_user::ffi::snprintf(path.as_mut_ptr().cast(), path.len(), c"/proc/%u/uid_map".as_ptr(), child) };
+    let path = &path[..len as usize];
+    let mut map = [0; 4096];
+    let mut end = 0;
+    for id in 0..340u32 {
+        let n = unsafe { dcpu32_user::ffi::snprintf(map[end..].as_mut_ptr().cast(), map.len() - end, c"%u %u 1\n".as_ptr(), id, id) };
+        assert!(n > 0);
+        end += n as usize;
+    }
+    let extra = b"340 340 1\n";
+    map[end..end + extra.len()].copy_from_slice(extra);
+    assert_eq!(write_user_map(path, &map[..end + extra.len()]), Err(EINVAL));
+    assert_eq!(write_user_map(path, &map[..end]), Ok(end));
+    write(release, b"r").unwrap();
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    for fd in [ready, announce, wait, release] { close(fd).unwrap(); }
+}
+
 fn private_user_namespace() {
     use dcpu32_user::{fchown, open_mode, O_CREAT, O_RDWR};
     for (name, id) in [(b"/tmp/userns-owned".as_slice(), 1000), (b"/tmp/userns-foreign", 0)] {
@@ -544,7 +577,9 @@ fn pivot_mount_tree() {
         unshare(CLONE_NEWNS).unwrap();
         mkdir(b"/tmp/newroot", 0o755).unwrap();
         mkdir(b"/tmp/newroot/old", 0o755).unwrap();
-        bind_mount(b"/tmp/newroot", b"/tmp/newroot").unwrap();
+        for _ in 0..20 {
+            bind_mount(b"/tmp/newroot", b"/tmp/newroot").unwrap();
+        }
         symlink(b"/old/etc/passwd", b"/tmp/newroot/passwd").unwrap();
         pivot_root(b"/tmp/newroot", b"/tmp/newroot/old").unwrap();
         let mut cwd = [0; 64];
@@ -564,6 +599,7 @@ fn pivot_mount_tree() {
 fn run() -> i32 {
     pid_namespace_file();
     pidfd_namespace_for_children();
+    large_user_map();
     private_user_namespace();
     join_user_namespace();
     pivot_mount_tree();

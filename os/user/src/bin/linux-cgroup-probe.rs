@@ -110,6 +110,11 @@ fn panic(i: &core::panic::PanicInfo) -> ! {
     let _ = writeln!(Errout, "linux-cgroup: {i}");
     exit(127)
 }
+fn sibling_path(index: usize) -> Text {
+    let mut name = Text::new();
+    write!(name, "sibling{index}").unwrap();
+    path(ROOT, name.bytes())
+}
 fn run() {
     let mut mounts=[0;dcpu32_user::statvfs::MOUNT_POINTS_MAX];
     assert!(dcpu32_user::mount_points(&mut mounts).unwrap().split(|&c|c==0).any(|p|p==ROOT));
@@ -117,6 +122,11 @@ fn run() {
         .bytes()
         .starts_with(b"cpu memory"));
     set(ROOT, b"cgroup.subtree_control", b"+cpu +memory");
+    // Keep siblings live so that FAMILY's CPU and page charges use a slot
+    // above both the former 16-group limit and the first bitmap word.
+    for index in 0..34 {
+        mkdir(sibling_path(index).bytes(), 0o755).unwrap();
+    }
     mkdir(FAMILY, 0o755).unwrap();
     set(FAMILY, b"cgroup.subtree_control", b"+cpu +memory");
     mkdir(A, 0o755).unwrap();
@@ -184,4 +194,7 @@ fn run() {
     rmdir(A).unwrap();
     rmdir(B).unwrap();
     rmdir(FAMILY).unwrap();
+    for index in 0..34 {
+        rmdir(sibling_path(index).bytes()).unwrap();
+    }
 }

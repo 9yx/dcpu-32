@@ -7,7 +7,7 @@ use crate::session_calls::{USER_BASE_COVERAGE_LIMIT, USER_CLIENT_BOUNDS_RECORD_B
 use crate::{EINVAL, ENOMEM, ENOSPC, EPERM};
 #[cfg(test)]
 use crate::{EBADF, EBUSY, EOVERFLOW};
-use crate::{SharedRam, sysmem::{Layout, MONO1}};
+use crate::{SharedRam, sysmem::{BYTES, Layout, MONO1}};
 
 pub const USER_CHILD_LAYER_HEADER_BYTES: usize = 20;
 pub const USER_CHILD_LAYER_MASKED_HEADER_BYTES: usize = 24;
@@ -259,6 +259,23 @@ impl ChildLayers {
         Ok((window, Some(Surface { owner, window, bounds, masked, pm: pm_bounds.is_some() })))
     }
 
+    pub(super) fn pm_damage(&self, owner: u32, header: &[u8], windows: &SessionWindows) -> Option<[i32; 4]> {
+        if !self.pm_output && self.visible_base.is_none() { return None; }
+        let (_, patch) = Self::surface(owner, header, windows).ok()?;
+        let patch = patch.filter(|surface| surface.pm)?;
+        let [_, _, width, height] = windows.pm_desktop_surface(owner, patch.window)?;
+        let canvas = Surface { bounds: [0, 0, width, height], ..patch };
+        let placed = Self::place_pm_surface(canvas, windows)?;
+        let same_size = self.surfaces[..self.surface_end].iter().flatten()
+            .any(|old| old.pm && old.window == patch.window && old.bounds == canvas.bounds);
+        if !same_size { return Some(placed.bounds); }
+        let [x, y] = placed.origin;
+        let [left, top, right, bottom] = patch.bounds;
+        let offset = |value: i32, origin: i64| (i64::from(value) + origin)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        Some(intersect(placed.bounds, [offset(left, x), offset(top, y), offset(right, x), offset(bottom, y)]))
+    }
+
     pub(super) fn submit(
         &mut self, owner: u32, header: &[u8], ram: &SharedRam, layout: Layout,
         windows: &SessionWindows,
@@ -267,13 +284,13 @@ impl ChildLayers {
         let Some(surface) = surface else {
             return Ok(self.remove_window(window));
         };
-        if layout.format != MONO1 || layout.width != (surface.bounds[2] - surface.bounds[0]) as u32
-            || layout.height != (surface.bounds[3] - surface.bounds[1]) as u32
-            || layout.stride as usize != surface.stride()
-            || layout.count != if surface.masked { 2 } else { 1 }
-        {
-            return Err(EINVAL);
-        }
+        let packed_pm = surface.pm && layout.format == BYTES && layout.count == 1
+            && layout.frame_bytes as usize >= surface.len();
+        let image = layout.format == MONO1 && layout.width == (surface.bounds[2] - surface.bounds[0]) as u32
+            && layout.height == (surface.bounds[3] - surface.bounds[1]) as u32
+            && layout.stride as usize == surface.stride()
+            && layout.count == if surface.masked { 2 } else { 1 };
+        if !packed_pm && !image { return Err(EINVAL); }
         if surface.pm && windows.pm_output_locked(window) {
             return Ok(false);
         }
@@ -296,9 +313,7 @@ impl ChildLayers {
                 ram.read(offset, &mut row[..surface.stride()]);
                 let start = y as usize * canvas.stride();
                 let target = &mut self.pixels[slot][start..start + canvas.stride()];
-                for x in left..right {
-                    write_bit(target, x as usize, bit_is_set(&row, (x - left) as usize));
-                }
+                copy_bits(target, left as usize, &row, 0, (right - left) as usize);
             }
             self.install_surface(slot, canvas);
             self.pm_output = true;
@@ -386,15 +401,19 @@ impl ChildLayers {
 
         // Every allowed pel reaches the current screen, including transient
         // drawing above another window's retained surface.
+        let first = span_left.max(0).min(HGC_WIDTH as i32) as usize / 8;
+        let end = (span_right.max(0).min(HGC_WIDTH as i32) as usize).div_ceil(8);
         let mut row = [0; HGC_STRIDE];
-        display.read_visible_row(row_number, &mut row);
+        let bytes = &mut row[..end - first];
+        display.read_visible_span(row_number, first, bytes);
         for (index, &pel) in input.iter().enumerate() {
             let column = x + index as i32;
             if visible(column) {
-                write_bit(&mut row, column.saturating_add(ox) as usize, pel != 0);
+                let bit = column.saturating_add(ox) as usize - first * 8;
+                write_bit(bytes, bit, pel != 0);
             }
         }
-        display.write_visible_row(row_number, &row);
+        display.write_visible_span(row_number, first, bytes);
         Ok(())
     }
 
@@ -705,6 +724,12 @@ impl ChildLayers {
     }
 
     pub(super) fn present(&self, windows: &SessionWindows, display: &mut impl FrameSink) {
+        self.present_region(windows, display, None);
+    }
+
+    pub(super) fn present_region(&self, windows: &SessionWindows, display: &mut impl FrameSink, damage: Option<[i32; 4]>) {
+        let [x0, y0, x1, y1] = damage.unwrap_or(SCREEN);
+        if x0 >= x1 || y0 >= y1 { return; }
         let base = self.visible_base.map(|index| &self.base[index]);
         if base.is_none() && !self.pm_output { return }
         let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); FOREIGN_LAYER_LIMIT];
@@ -734,7 +759,7 @@ impl ChildLayers {
                 count += 1;
             }
         }
-        if count == 0 && pm_count == 0 {
+        if count == 0 && pm_count == 0 && damage.is_none() {
             if let Some(base) = base {
                 display.stage(0, base);
                 display.present();
@@ -767,11 +792,10 @@ impl ChildLayers {
             }
         }
         let mut row = [0; HGC_STRIDE];
-        for y in 0..HGC_HEIGHT {
-            let start = y * HGC_STRIDE;
+        for y in y0..y1 {
+            let start = y as usize * HGC_STRIDE;
             row.copy_from_slice(base.map_or(&[0; HGC_STRIDE][..], |frame| &frame[start..start + HGC_STRIDE]));
             for &(_, _, slot, root, [left, top, right, bottom], ancestor_masks) in &order[..count] {
-                let y = y as i32;
                 if !(top..bottom).contains(&y) {
                     continue;
                 }
@@ -783,7 +807,7 @@ impl ChildLayers {
                     let ancestor = self.surfaces[slot].filter(|_| ancestor_masks & (1 << slot) != 0)?;
                     ancestor.coverage_row(&self.pixels[slot], y).map(|row| (ancestor.bounds[0], row))
                 });
-                for x in left..right {
+                for x in left.max(x0)..right.min(x1) {
                     if windows.top_level_at(x, y) != Some(root) {
                         continue;
                     }
@@ -803,18 +827,72 @@ impl ChildLayers {
             for &(slot, placed) in &pm_order[..pm_count] {
                 let [source_left, source_top] = placed.origin;
                 let [left, top, right, bottom] = placed.bounds;
-                let y = y as i32;
                 if !(top..bottom).contains(&y) { continue; }
                 let surface = self.surfaces[slot].unwrap();
                 let start = (i64::from(y) - source_top) as usize * surface.stride();
                 let source = &self.pixels[slot][start..start + surface.stride()];
-                for x in left..right {
-                    write_bit(&mut row, x as usize, bit_is_set(source, (i64::from(x) - source_left) as usize));
+                let (left, right) = (left.max(x0), right.min(x1));
+                if left < right {
+                    copy_bits(&mut row, left as usize, source, (i64::from(left) - source_left) as usize,
+                        (right - left) as usize);
                 }
             }
-            display.stage(start, &row);
+            if damage.is_none() {
+                display.stage(start, &row);
+            } else {
+                let first = x0 as usize / 8;
+                let end = (x1 as usize).div_ceil(8);
+                for index in [first, end - 1].into_iter().take(if end - first == 1 { 1 } else { 2 }) {
+                    let left = (x0 as usize).saturating_sub(index * 8).min(8);
+                    let right = (x1 as usize).saturating_sub(index * 8).min(8);
+                    let mask = ((0xffu16 >> left) & (0xffu16 << (8 - right))) as u8;
+                    if mask != 0xff {
+                        let mut previous = [0];
+                        display.read_visible_span(y as usize, index, &mut previous);
+                        row[index] = (row[index] & mask) | (previous[0] & !mask);
+                    }
+                }
+                display.write_visible_span(y as usize, first, &row[first..end]);
+            }
         }
-        display.present();
+        if damage.is_none() { display.present(); }
+    }
+}
+
+fn copy_bits(target: &mut [u8], mut dst: usize, source: &[u8], mut src: usize, count: usize) {
+    let end = dst + count;
+    while dst < end && dst % 8 != 0 {
+        write_bit(target, dst, bit_is_set(source, src));
+        dst += 1;
+        src += 1;
+    }
+    let bytes = (end - dst) / 8;
+    if bytes != 0 {
+        let target = &mut target[dst / 8..dst / 8 + bytes];
+        let source = &source[src / 8..];
+        let shift = src % 8;
+        if shift == 0 {
+            target.copy_from_slice(&source[..bytes]);
+        } else {
+            // Shift four bytes of pixels at once, carrying bits from the byte after each word.
+            let (words, tail) = target.as_chunks_mut::<4>();
+            let (source_words, _) = source[..bytes].as_chunks::<4>();
+            for (index, (word, input)) in words.iter_mut().zip(source_words).enumerate() {
+                let carry = u32::from(source[(index + 1) * 4]) >> (8 - shift);
+                *word = ((u32::from_be_bytes(*input) << shift) | carry).to_be_bytes();
+            }
+            let start = 4 * words.len();
+            for (byte, pair) in tail.iter_mut().zip(source[start..=bytes].windows(2)) {
+                *byte = (pair[0] << shift) | (pair[1] >> (8 - shift));
+            }
+        }
+    }
+    dst += 8 * bytes;
+    src += 8 * bytes;
+    while dst < end {
+        write_bit(target, dst, bit_is_set(source, src));
+        dst += 1;
+        src += 1;
     }
 }
 
@@ -845,4 +923,24 @@ fn empty([left, top, right, bottom]: [i32; 4]) -> bool {
 
 fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+
+#[cfg(test)]
+#[test]
+fn pm_packed_copy_preserves_neighbouring_pels() {
+    let source = [0x36, 0x8e, 0x5c, 0xbb, 0xe7, 0x41, 0xa2, 0x56, 0x18];
+    for start in 0..8 {
+        for first in 0..8 {
+            for length in 0..=64 {
+                let mut actual = [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa];
+                let mut expected = actual;
+                for bit in 0..length {
+                    write_bit(&mut expected, first + bit, bit_is_set(&source, start + bit));
+                }
+                copy_bits(&mut actual, first, &source, start, length);
+                assert_eq!(actual, expected, "source {start}, target {first}, length {length}");
+            }
+        }
+    }
 }

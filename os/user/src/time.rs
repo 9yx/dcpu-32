@@ -222,6 +222,17 @@ pub fn realtime_micros() -> Result<u64, u32> {
     clock_micros(CLOCK_REALTIME)
 }
 
+/// Read a coherent time and clock-step generation for absolute realtime timers.
+pub(crate) fn realtime_sample() -> Result<(u64, u64), u32> {
+    let reply = crate::transport::invoke(CLOCK_REALTIME_US, 0, [0; 4]);
+    let [lo, hi, epoch_lo, epoch_hi] = reply.words;
+    if reply.status == 0 {
+        Ok((words_to_micros(lo, hi), words_to_micros(epoch_lo, epoch_hi)))
+    } else {
+        Err(errno(lo))
+    }
+}
+
 fn clock_micros(clock: i32) -> Result<u64, u32> {
     if let Some((id, kind)) = cpu_clock_target(clock) {
         return cpu_clock_micros(id, kind).map(|(micros, _)| micros).map_err(clock_error);

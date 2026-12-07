@@ -67,8 +67,8 @@ impl PacketRead {
                 };
                 buffer[..prefix].fill(0);
                 if name_len != 0 {
-                    if record.is_some_and(|packet| packet.netlink) {
-                        let address = crate::netlink::Address::KERNEL.bytes();
+                    if let Some(address) = record.and_then(|packet| packet.netlink) {
+                        let address = address.bytes();
                         buffer[0] = address.len() as u8;
                         buffer[1..1+address.len()].copy_from_slice(&address);
                     } else if let Some(address) = record.and_then(|packet| packet.source) {

@@ -4,9 +4,11 @@
 #define SYS_eventfd2 19
 #define SYS_epoll_create1 20
 #define SYS_epoll_ctl 21
+#define SYS_epoll_pwait 22
 #define SYS_inotify_init1 26
 #define SYS_inotify_add_watch 27
 #define SYS_inotify_rm_watch 28
+#define SYS_ioctl 29
 #define SYS_mount 40
 #define SYS_pivot_root 41
 #define SYS_close 57
@@ -22,6 +24,7 @@
 #define SYS_seccomp 277
 #define SYS_getrandom 278
 #define SYS_memfd_create 279
+#define SYS_bpf 280
 #define SYS_statx 291
 #define SYS_pidfd_send_signal 424
 #define SYS_io_uring_setup 425
@@ -29,4 +32,5 @@
 #define SYS_io_uring_register 427
 #define SYS_pidfd_open 434
 #define SYS_close_range 436
+#define SYS_epoll_pwait2 441
 #endif

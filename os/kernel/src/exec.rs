@@ -95,6 +95,8 @@ pub(super) fn load(
     let mut previous_end: u32 = 0;
     let mut previous_flags = 0;
     let mut entry_found = false;
+    let mut image = dcpu32_os_abi::process::ImageBounds::EMPTY;
+    let mut hash = dcpu32_os_abi::profile::ImageHash::new();
     let mut program_header = [0; PROGRAM_HEADER_BYTES];
     for position in header.table.step_by(PROGRAM_HEADER_BYTES) {
         read(position, &mut program_header)?;
@@ -123,14 +125,18 @@ pub(super) fn load(
         {
             return Err(EINVAL);
         }
+        image.include(va, va + file_size, flags & 1 != 0);
         previous_end = end;
         previous_flags = flags;
         if flags & 1 != 0 && pc >= va && file_size >= 4 && pc <= va + file_size - 4 {
             entry_found = true;
         }
         let pte_flags = 0x11 | ((flags & 4) >> 1) | ((flags & 2) << 1) | ((flags & 1) << 3);
+        if flags & 1 != 0 { hash.segment(va, file_size); }
         dest.region(va, size, file_size, pte_flags, |position, bytes| {
-            read(offset + position, bytes)
+            read(offset + position, bytes)?;
+            if flags & 1 != 0 { hash.update(bytes); }
+            Ok(())
         })?;
     }
     if !entry_found {
@@ -144,9 +150,13 @@ pub(super) fn load(
     })?;
     let argv = &args[EXEC_ARG_HEADER_BYTES..EXEC_ARG_HEADER_BYTES + argument_bytes];
     let mut arguments = LaunchArguments::capture(argv);
-    if !argv.is_empty() {
-        arguments.range = [word(&launch, START_HEADER_BYTES), argument_bytes as u32];
-    }
+    let string_bytes = args.len() - EXEC_ARG_HEADER_BYTES;
+    let text = STACK_TOP + (launch_size - string_bytes) as u32;
+    arguments.range = [text, argument_bytes as u32];
+    arguments.env_bytes = (string_bytes - argument_bytes) as u32;
+    arguments.stack_start = STACK_TOP;
+    arguments.image = image;
+    arguments.image_hash = hash.finish();
     Ok((pc, arguments))
 }
 

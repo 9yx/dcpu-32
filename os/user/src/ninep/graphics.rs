@@ -1,5 +1,7 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
+extern crate alloc;
+
 use core::num::NonZeroU32;
 mod pointer;
 mod hit_test;
@@ -407,6 +409,9 @@ pub trait FrameSink {
     fn graphics_mode(&self) -> bool;
     fn set_graphics_mode(&mut self, graphics: bool);
 
+    /// Changed monochrome bounds as [first byte, first row, byte end, row end].
+    fn take_output_damage(&mut self) -> Option<[usize; 4]> { None }
+
     fn mouse_present(&self) -> bool {
         false
     }
@@ -414,9 +419,29 @@ pub trait FrameSink {
     fn set_pointer_managed(&mut self, _managed: bool) {}
 }
 
+struct PmColorFrame {
+    ram: crate::SharedRam,
+    layout: crate::sysmem::Layout,
+    previous: alloc::vec::Vec<u8>,
+    initialized: bool,
+}
+
 /// A color scanout consumes a sysmem allocation directly through the board DMA aperture.
 pub trait ColorScanout {
     fn present(&mut self, layout: crate::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32>;
+    /// Upload an XRGB8888 overlay source and show it, or hide the plane when
+    /// `source` is `None`.
+    fn overlay(
+        &mut self,
+        _plane: u32,
+        _source: Option<(&crate::SharedRam, crate::sysmem::Layout, u32)>,
+        _src: [u32; 4],
+        _dst: [i32; 2],
+        _size: [u32; 2],
+        _opacity: u8,
+    ) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
     fn release(&mut self);
 }
 
@@ -469,6 +494,7 @@ pub struct GraphicsExport<'a, D> {
     color: Option<&'a mut dyn ColorScanout>,
     color_allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
     color_lease: Option<u32>,
+    pm_color: Option<PmColorFrame>,
     fonts: Option<FontSession<'a>>,
     gpi_fonts: Option<FontSession<'a>>,
     messages: Option<MessageControl<'a>>,
@@ -916,7 +942,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             gre_registrations: [None; dcpu32_os_abi::MAX_TASKS],
             next_gre_registration: 1,
             gre_segments: None,
-            color: None, color_allocate: None, color_lease: None,
+            color: None, color_allocate: None, color_lease: None, pm_color: None,
             fonts: None,
             gpi_fonts: None,
             messages: None,
@@ -1136,6 +1162,75 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.redraw_child_layers(false);
     }
 
+    /// Present the final monochrome composition through the optional GPU.
+    /// The client-owned color scanout has priority while its lease is open.
+    pub fn present_pm_color(&mut self) -> Result<(), u32> {
+        use crate::sysmem::{Constraints, XRGB8888};
+
+        let dirty = self.display.take_output_damage();
+        if self.color_lease.is_some() { return Ok(()); }
+        if !self.pm_initialized || !self.display.graphics_mode() {
+            self.release_pm_color();
+            return Ok(());
+        }
+        let (Some(sink), Some(allocate)) = (self.color.as_mut(), self.color_allocate) else { return Ok(()); };
+        if self.pm_color.is_none() {
+            let constraints = Constraints::exact(XRGB8888, HGC_WIDTH as u32, HGC_HEIGHT as u32, 1);
+            let layout = constraints.negotiate(constraints)?;
+            let mut previous = alloc::vec::Vec::new();
+            previous.try_reserve_exact(HGC_FRAME_BYTES).map_err(|_| crate::ENOMEM)?;
+            previous.resize(HGC_FRAME_BYTES, 0);
+            self.pm_color = Some(PmColorFrame { ram: allocate(layout.bytes as usize)?, layout, previous, initialized: false });
+        }
+        let frame = self.pm_color.as_mut().unwrap();
+        let [x0, y0, x1, y1] = if !frame.initialized {
+            [0, 0, HGC_STRIDE, HGC_HEIGHT]
+        } else if let Some(bounds) = dirty {
+            bounds
+        } else {
+            return Ok(());
+        };
+        let mut row = [0; HGC_STRIDE];
+        let mut pixels = [0; HGC_WIDTH * 4];
+        let (mut left, mut top, mut right, mut bottom) = (HGC_STRIDE, HGC_HEIGHT, 0, 0);
+        for y in y0..y1 {
+            self.display.read_visible_span(y, x0, &mut row[x0..x1]);
+            let old = &mut frame.previous[y * HGC_STRIDE..(y + 1) * HGC_STRIDE];
+            let (first, last) = if frame.initialized {
+                if row[x0..x1] == old[x0..x1] { continue; }
+                let first = (x0..x1).find(|&index| row[index] != old[index]).unwrap();
+                let last = (first..x1).rfind(|&index| row[index] != old[index]).unwrap() + 1;
+                (first, last)
+            } else {
+                (x0, x1)
+            };
+            for (byte, octet) in row[first..last].iter().zip(pixels.chunks_exact_mut(32)) {
+                for (bit, pixel) in octet.chunks_exact_mut(4).enumerate() {
+                    let light = if byte & (0x80 >> bit) != 0 { 0xff } else { 0 };
+                    pixel.copy_from_slice(&[light, light, light, 0]);
+                }
+            }
+            frame.ram.write(y * frame.layout.stride as usize + first * 32, &pixels[..(last - first) * 32]);
+            old[first..last].copy_from_slice(&row[first..last]);
+            (left, top, right, bottom) = (left.min(first), top.min(y), right.max(last), bottom.max(y + 1));
+        }
+        if top < bottom {
+            let result = sink.present(frame.layout, [
+                (left * 8) as u32, top as u32, ((right - left) * 8) as u32, (bottom - top) as u32,
+            ]);
+            frame.initialized = result.is_ok();
+            result?;
+        }
+        Ok(())
+    }
+
+    fn release_pm_color(&mut self) {
+        if self.pm_color.is_some() {
+            if let Some(sink) = self.color.as_mut() { sink.release(); }
+            self.pm_color = None;
+        }
+    }
+
     fn present_color(&mut self, id: u32, index: u32, rect: [u32;4]) -> Result<(), u32> {
         if self.color_lease != Some(id) { return Err(EACCES); }
         let (_, layout, _) = self.standard.video_buffers.as_ref().ok_or(ENOENT)?.frame(id, index)?;
@@ -1143,6 +1238,60 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if w == 0 || h == 0 || w > layout.width || h > layout.height
             || x > layout.width - w || y > layout.height - h { return Err(EINVAL); }
         self.color.as_mut().ok_or(ENOENT)?.present(layout, rect)
+    }
+
+    /// The primary lease alone may drive overlay planes, and only for its own
+    /// authenticated owner's buffers. Every check runs before any guest read.
+    fn present_overlay(
+        &mut self,
+        id: u32,
+        plane: u32,
+        index: u32,
+        source_id: u32,
+        src: [u32; 4],
+        dst: [i32; 2],
+        size: [u32; 2],
+        opacity: u8,
+    ) -> Result<(), u32> {
+        use crate::sysmem;
+        if self.color_lease != Some(id) { return Err(EACCES); }
+        let buffers = self.standard.video_buffers.as_ref().ok_or(ENOENT)?;
+        let primary = buffers.owner(id)?;
+        let (owner, ram, layout) = buffers.layer(source_id)?;
+        if owner != primary || owner == 0 { return Err(EACCES); }
+        let [x, y, width, height] = src;
+        let [dst_w, dst_h] = size;
+        if plane >= 4
+            || layout.format != sysmem::XRGB8888
+            || layout.count == 0
+            || index >= layout.count
+            || layout.stride % 4 != 0
+            || layout.width > layout.stride / 4
+            || layout.stride.checked_mul(layout.height) != Some(layout.frame_bytes)
+            || width == 0
+            || height == 0
+            || width > 512
+            || height > 512
+            || x.checked_add(width).is_none_or(|right| right > layout.width)
+            || y.checked_add(height).is_none_or(|bottom| bottom > layout.height)
+            || dst_w == 0
+            || dst_h == 0
+        {
+            return Err(EINVAL);
+        }
+        self.color.as_mut().ok_or(crate::ENOTSUP)?.overlay(
+            plane,
+            Some((ram, layout, index)),
+            src,
+            dst,
+            size,
+            opacity,
+        )
+    }
+
+    fn hide_overlay(&mut self, id: u32, plane: u32) -> Result<(), u32> {
+        if self.color_lease != Some(id) { return Err(EACCES); }
+        self.color.as_mut().ok_or(crate::ENOTSUP)?.overlay(plane, None, [0; 4], [0; 2], [0; 2], 0)
     }
 
     fn present_sysmem(&mut self, id: u32, index: u32) -> Result<(), u32> {
@@ -3937,7 +4086,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     return Err(EBUSY);
                 }
                 let id = self.standard.sysmem()?.open_control(process, usage)?;
-                if usage == crate::sysmem::GPU_SCANOUT { self.color_lease = Some(id); }
+                if usage == crate::sysmem::GPU_SCANOUT {
+                    self.release_pm_color();
+                    self.color_lease = Some(id);
+                }
                 if scanout {
                     self.scanout = Some(id);
                     self.writer_process = Some(process);
@@ -5007,9 +5159,11 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     }
                 }
                 let (owner, ram, layout) = self.standard.video_buffers.as_ref().ok_or(ENOENT)?.layer(id)?;
-                let changed = self.child_layers.as_mut().ok_or(ENOENT)?
-                    .submit(owner, header, ram, layout, &self.windows)?;
-                if changed { self.redraw_child_layers(true); }
+                let layers = self.child_layers.as_mut().ok_or(ENOENT)?;
+                let damage = layers.pm_damage(owner, header, &self.windows);
+                if layers.submit(owner, header, ram, layout, &self.windows)? {
+                    layers.present_region(&self.windows, &mut self.display, damage);
+                }
                 return Ok(bytes.len());
             }
         }
@@ -5036,6 +5190,18 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     && offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
                     let [index, x, y, width, height] = sysmem::words(fields)?;
                     self.present_color(id, index, [x, y, width, height])?;
+                }
+                Some((&sysmem::PRESENT_OVERLAY, fields)) if usage == sysmem::GPU_SCANOUT
+                    && offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    let [plane, source, index, x, y, w, h, dx, dy, dw, dh, opacity] = sysmem::words(fields)?;
+                    let opacity = u8::try_from(opacity).map_err(|_| EINVAL)?;
+                    self.present_overlay(id, plane, index, source, [x, y, w, h],
+                        [dx as i32, dy as i32], [dw, dh], opacity)?;
+                }
+                Some((&sysmem::HIDE_OVERLAY, fields)) if usage == sysmem::GPU_SCANOUT
+                    && offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    let [plane] = sysmem::words(fields)?;
+                    self.hide_overlay(id, plane)?;
                 }
                 _ => return Err(EINVAL),
             }
@@ -6605,6 +6771,27 @@ mod tests {
             export.close(control);
         }
         assert_eq!(visible.get().0, 0x40);
+
+        let cached = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemControl), O_RDWR, 10).unwrap();
+        let mut request = [0; sysmem::CREATE_BYTES];
+        request[0] = sysmem::CREATE;
+        sysmem::encode(&mut request[1..], &[0, 16, 16, 1, 1, 1, 1, sysmem::BYTES, 1]);
+        export.write(cached, 0, &request).unwrap();
+        let mut info = [0; sysmem::INFO_BYTES];
+        export.read(cached, sysmem::CREATE_BYTES as u64, &mut info).unwrap();
+        let [id, ..] = sysmem::words::<9>(&info).unwrap();
+        let buffer = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemBuffer(id)), O_RDWR, 10).unwrap();
+        for (right, bits, expected) in [(3, 0x80, 0x60), (4, 0x00, 0x40)] {
+            export.write(buffer, 0, &[bits]).unwrap();
+            let mut present = [0; 21];
+            present[0] = sysmem::PRESENT_LAYER;
+            sysmem::encode(&mut present[1..], &[front, 2, 0, right, 1]);
+            assert_eq!(export.write(cached, (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64, &present), Ok(21));
+            assert_eq!(visible.get().0, expected);
+        }
+        export.close(buffer);
+        export.close(cached);
+
         export.write(queue, 0, &position(front, 0, 1, 4)).unwrap();
         assert_eq!(visible.get().0, 0x80);
         export.write(queue, 0, &position(front, -1, 1, 3)).unwrap();

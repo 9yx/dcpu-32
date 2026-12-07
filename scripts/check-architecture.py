@@ -16,7 +16,7 @@ host_packages = {
     "dcpu32-vt510-window": {"dcpu32-vt510", "sdl3"},
     "dcpu32-vt510-tty": {"dcpu32-vt510", "crossterm"},
     "dcpu32": {"dcpu32-vt510", "dcpu32-vt510-window", "dcpu32-vt510-tty", "dcpu32-domain", "dcpu32-application", "dcpu32-adapters", "sdl3"},
-    "dcpu32-rust": {"dcpu32-elf"},
+    "dcpu32-rust": {"dcpu32-elf", "addr2line", "gimli"},
 }
 
 def check(workspace, expected, *features):

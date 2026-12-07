@@ -19,7 +19,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator, chdir, close, lstat, open, read, read_dir, rename, unlink,
+    allocator::Allocator, chdir, close, link, lstat, open, read, read_dir, rename, unlink,
     dirent::{DirEntry, DT_FORCE_TYPE, DT_REG},
     ninep::GPI_FONT_CATALOG_PATH,
     select::{select, Timeval},
@@ -37,15 +37,16 @@ const NAME: &[u8] = b"gpi-spooler";
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();
-    let (directory, once) = match (args.next(), args.next(), args.next()) {
-        (Some(b"--once"), Some(directory), None) => (directory, true),
-        (Some(directory), None, None) if !directory.starts_with(b"-") => (directory, false),
+    let (directory, once, desktop) = match (args.next(), args.next(), args.next()) {
+        (Some(b"--once"), Some(directory), None) => (directory, true, false),
+        (Some(b"--desktop-once"), Some(directory), None) => (directory, true, true),
+        (Some(directory), None, None) if !directory.starts_with(b"-") => (directory, false, false),
         _ => {
-            diagnostic(NAME, b"", b"usage: gpi-spooler [--once] queue-directory");
+            diagnostic(NAME, b"", b"usage: gpi-spooler [--once | --desktop-once] queue-directory");
             return 2;
         }
     };
-    match chdir(directory).and_then(|()| process_queue(once)) {
+    match chdir(directory).and_then(|()| process_queue(once, desktop)) {
         Ok(failed) => i32::from(failed),
         Err(_) => {
             diagnostic(NAME, directory, b"cannot service print queue");
@@ -54,7 +55,7 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 }
 
-fn process_queue(once: bool) -> Result<bool, u32> {
+fn process_queue(once: bool, desktop: bool) -> Result<bool, u32> {
     let mut pels = vec![0; IBM4201_PAGE_PELS];
     let mut encoded = vec![0; IBM4201_PAGE_BYTES];
     let mut failed = false;
@@ -93,7 +94,13 @@ fn process_queue(once: bool) -> Result<bool, u32> {
                 FileError::BufferTooSmall => b"job exceeds available storage. File retained",
                 FileError::Graphics(_) => b"printing failed. File retained",
             };
-            diagnostic(NAME, &claimed, reason);
+            let mut retained = *b".failed-XXXXXX";
+            retained[8..].copy_from_slice(&claimed[10..]);
+            if desktop && link(&claimed, &retained).and_then(|()| unlink(&claimed)).is_ok() {
+                diagnostic(NAME, &retained, reason);
+            } else {
+                diagnostic(NAME, &claimed, reason);
+            }
         } else if unlink(&claimed).is_err() {
             failed = true;
             diagnostic(NAME, &claimed, b"printed. Cannot remove claimed file");

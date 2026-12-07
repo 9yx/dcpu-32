@@ -6,6 +6,7 @@
 #define CLOCK_BOOTTIME 7
 #endif
 #define TFD_TIMER_ABSTIME 1
+#define TFD_TIMER_CANCEL_ON_SET 2
 #define TFD_CLOEXEC O_CLOEXEC
 #define TFD_NONBLOCK O_NONBLOCK
 #ifdef __cplusplus

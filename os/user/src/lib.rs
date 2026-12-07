@@ -16,7 +16,6 @@ mod services;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod hosts;
 pub mod archive;
-#[cfg(any(target_arch = "dcpu32", test))]
 pub mod allocator;
 #[cfg(target_arch = "dcpu32")]
 mod atfork;
@@ -101,6 +100,13 @@ pub mod io_uring;
 pub mod linux_inotify;
 mod linux_counter;
 mod linux_epoll;
+mod ebpf_objects;
+#[cfg(target_arch = "dcpu32")]
+pub mod cpu_profile;
+#[cfg(any(test, target_arch = "dcpu32"))]
+#[path = "cpu_profile/wire.rs"]
+mod cpu_profile_wire;
+mod ebpf_vm;
 pub mod process;
 pub mod linux_process;
 #[cfg(target_arch = "dcpu32")]
@@ -143,7 +149,7 @@ pub use shared_ram::SharedRam;
 pub mod sysmem;
 mod tmpfs;
 pub use tmpfs::{SharedExtent, SharedTmpRam, TMPFS_BYTES};
-pub use protocol::Message;
+pub use protocol::{request_name, Message};
 pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;
 pub const EACCES: u32 = 13;

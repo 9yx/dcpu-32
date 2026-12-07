@@ -93,8 +93,44 @@ impl Reply<'_> {
         self.bytes[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
         self.push(&[0; 3][..align(len) - len])
     }
+    fn link(&mut self, iface: &Interface, identity: InterfaceInfo, mtu: usize, loopback: Option<bool>, flags: u16) -> Result<(), u32> {
+        let index = identity.index();
+        let mut info = [0; 16];
+        let (kind, state_flags): (u16, u32) = match loopback {
+            Some(true) => (772, 0x10049), Some(false) => (772, 8), None => (1, 0x1043),
+        };
+        info[2..4].copy_from_slice(&kind.to_le_bytes());
+        info[4..8].copy_from_slice(&index.to_le_bytes());
+        info[8..12].copy_from_slice(&state_flags.to_le_bytes());
+        let mut name = [0; 16];
+        name[..identity.name().len()].copy_from_slice(identity.name());
+        self.msg(RTM_NEWLINK, flags, &info, |r| {
+            r.attr(3, &name[..identity.name().len() + 1])?;
+            r.attr(4, &(mtu as u32).to_le_bytes())?;
+            if loopback.is_some() { r.attr(1, &[0; 6])?; } else { r.attr(1, iface.hardware_addr().as_bytes())?; }
+            r.attr(16, &[if loopback == Some(false) { 2 } else { 6 }])
+        })
+    }
+    fn address(&mut self, kind: u16, index: u32, cidr: IpCidr, flags: u16) -> Result<(), u32> {
+        let address = cidr.address();
+        let mut info = [0; 8];
+        info[0] = family(address);
+        info[1] = cidr.prefix_len();
+        info[2] = 0x80;
+        info[3] = if matches!(address,IpAddress::Ipv6(a) if a.is_unicast_link_local()) {
+            253
+        } else {
+            0
+        };
+        info[4..8].copy_from_slice(&index.to_le_bytes());
+        self.msg(kind, flags, &info, |r| {
+            r.ip_attr(1, address)?;
+            r.ip_attr(2, address)
+        })
+    }
     fn route(
         &mut self,
+        kind: u16,
         index: u32,
         cidr: IpCidr,
         gateway: Option<IpAddress>,
@@ -107,7 +143,7 @@ impl Reply<'_> {
         body[5] = if gateway.is_some() { 4 } else { 2 };
         body[6] = if gateway.is_some() { 0 } else { 253 };
         body[7] = 1;
-        self.msg(RTM_NEWROUTE, flags, &body, |r| {
+        self.msg(kind, flags, &body, |r| {
             if cidr.prefix_len() != 0 {
                 r.ip_attr(1, cidr.address())?;
             }
@@ -167,7 +203,10 @@ pub(super) fn exchange(
     if request.len() < 24 {
         return Err(EINVAL);
     }
-    let admin = u32_at(request, 0) != 0;
+    let mode = u32_at(request, 0);
+    if mode & !(1 | ROUTE_NOTIFY) != 0 { return Err(EINVAL); }
+    let admin = mode & 1 != 0;
+    let (prefix, payload) = reply.split_at_mut_checked(if mode & ROUTE_NOTIFY != 0 { ROUTE_REPLY_PREFIX } else { 0 }).ok_or(ENOBUFS)?;
     let port = u32_at(request, 4);
     let h = &request[8..];
     let n = u32_at(h, 0) as usize;
@@ -183,11 +222,13 @@ pub(super) fn exchange(
     let multi = if dump { NLM_F_MULTI } else { 0 };
     let index = identity.index();
     let mut r = Reply {
-        bytes: reply,
+        bytes: payload,
         end: 0,
         seq: u32_at(h, 8),
         port,
     };
+    enum Change { Link, Address(IpCidr), Route(IpCidr, IpAddress) }
+    let mut change = None;
     let action = (|| {
         if flags & NLM_F_REQUEST == 0 {
             return Err(EINVAL);
@@ -198,30 +239,16 @@ pub(super) fn exchange(
                 if !dump && (body.len() < 16 || u32_at(body, 4) != index) {
                     return Err(ENODEV);
                 }
-                let mut info = [0; 16];
-                let (kind, flags): (u16, u32) = match *loopback {
-                    Some(true) => (772, 0x10049), Some(false) => (772, 8), None => (1, 0x1043),
-                };
-                info[2..4].copy_from_slice(&kind.to_le_bytes());
-                info[4..8].copy_from_slice(&index.to_le_bytes());
-                info[8..12].copy_from_slice(&flags.to_le_bytes());
-                let mut name = [0; 16];
-                name[..identity.name().len()].copy_from_slice(identity.name());
-                r.msg(RTM_NEWLINK, multi, &info, |r| {
-                    r.attr(3, &name[..identity.name().len() + 1])?;
-                    r.attr(4, &(mtu as u32).to_le_bytes())?;
-                    if loopback.is_some() { r.attr(1, &[0; 6])?; } else { r.attr(1, iface.hardware_addr().as_bytes())?; }
-                    r.attr(16, &[if *loopback == Some(false) { 2 } else { 6 }])
-                })?;
+                r.link(iface, identity, mtu, *loopback, multi)?;
             }
             RTM_NEWLINK if loopback.is_some() => {
                 if !admin { return Err(EPERM); }
                 if body.len() < 16 { return Err(EINVAL); }
                 if u32_at(body, 4) != index { return Err(ENODEV); }
                 supported_attrs(&body[16..], &[])?;
-                let change = u32_at(body, 12);
-                if change & !1 != 0 { return Err(EOPNOTSUPP); }
-                if change & 1 != 0 {
+                let change_mask = u32_at(body, 12);
+                if change_mask & !1 != 0 { return Err(EOPNOTSUPP); }
+                if change_mask & 1 != 0 {
                     let up = u32_at(body, 8) & 1 != 0;
                     if up && *loopback == Some(false) {
                         let defaults = [
@@ -242,6 +269,7 @@ pub(super) fn exchange(
                         result?;
                         sessions.set_listen_addresses(iface.ip_addrs());
                     }
+                    if *loopback != Some(up) { change = Some(Change::Link); }
                     *loopback = Some(up);
                 }
             }
@@ -251,20 +279,7 @@ pub(super) fn exchange(
                     if fam != 0 && fam != family(address) {
                         continue;
                     }
-                    let mut info = [0; 8];
-                    info[0] = family(address);
-                    info[1] = cidr.prefix_len();
-                    info[2] = 0x80;
-                    info[3] = if matches!(address,IpAddress::Ipv6(a) if a.is_unicast_link_local()) {
-                        253
-                    } else {
-                        0
-                    };
-                    info[4..8].copy_from_slice(&index.to_le_bytes());
-                    r.msg(RTM_NEWADDR, multi, &info, |r| {
-                        r.ip_attr(1, address)?;
-                        r.ip_attr(2, address)
-                    })?;
+                    r.address(RTM_NEWADDR, index, *cidr, multi)?;
                 }
             }
             RTM_NEWADDR | RTM_DELADDR => {
@@ -314,6 +329,7 @@ pub(super) fn exchange(
                     _ => return Err(dcpu32_user::EADDRNOTAVAIL),
                 }
                 result?;
+                change = Some(Change::Address(cidr));
                 sessions.set_listen_addresses(iface.ip_addrs());
             }
             RTM_GETROUTE if !dump => {
@@ -335,12 +351,12 @@ pub(super) fn exchange(
                         return Err(dcpu32_user::ENETUNREACH);
                     }
                 }
-                r.route(index, host, best, 0)?;
+                r.route(RTM_NEWROUTE, index, host, best, 0)?;
             }
             RTM_GETROUTE if dump => {
                 for cidr in iface.ip_addrs() {
                     if fam == 0 || fam == family(cidr.address()) {
-                        r.route(index, network(*cidr), None, multi)?;
+                        r.route(RTM_NEWROUTE, index, network(*cidr), None, multi)?;
                     }
                 }
                 let mut result = Ok(());
@@ -348,7 +364,7 @@ pub(super) fn exchange(
                     for row in routes.iter() {
                         if fam == 0 || fam == family(row.cidr.address()) {
                             result = result.and_then(|_| {
-                                r.route(index, row.cidr, Some(row.via_router), multi)
+                                r.route(RTM_NEWROUTE, index, row.cidr, Some(row.via_router), multi)
                             });
                         }
                     }
@@ -410,6 +426,7 @@ pub(super) fn exchange(
                             if via.is_some_and(|g| g != rows[i].via_router) {
                                 return Err(ESRCH);
                             }
+                            change = Some(Change::Route(cidr, rows[i].via_router));
                             rows.remove(i);
                             return Ok(());
                         }
@@ -430,6 +447,7 @@ pub(super) fn exchange(
                             }
                             rows.push(route).map_err(|_| ENOBUFS)?;
                         }
+                        change = Some(Change::Route(cidr, route.via_router));
                         Ok(())
                     })();
                 });
@@ -460,5 +478,26 @@ pub(super) fn exchange(
             r.push(if code == 0 { &h[..16] } else { h })
         })?;
     }
-    Ok(r.end)
+    if !prefix.is_empty() {
+        prefix[..4].copy_from_slice(&(r.end as u32).to_le_bytes());
+        r.seq = 0;
+        r.port = 0;
+        let group = match change {
+            Some(Change::Link) => {
+                r.link(iface, identity, mtu, *loopback, 0)?;
+                RTMGRP_LINK
+            }
+            Some(Change::Address(cidr)) => {
+                r.address(kind, index, cidr, 0)?;
+                if family(cidr.address()) == 2 { RTMGRP_IPV4_IFADDR } else { RTMGRP_IPV6_IFADDR }
+            }
+            Some(Change::Route(cidr, gateway)) => {
+                r.route(kind, index, cidr, Some(gateway), 0)?;
+                if family(cidr.address()) == 2 { RTMGRP_IPV4_ROUTE } else { RTMGRP_IPV6_ROUTE }
+            }
+            None => 0,
+        };
+        prefix[4..].copy_from_slice(&group.to_le_bytes());
+    }
+    Ok(prefix.len() + r.end)
 }

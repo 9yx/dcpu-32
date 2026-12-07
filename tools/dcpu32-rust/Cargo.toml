@@ -8,4 +8,6 @@ rust-version = "1.89"
 description = "Ahead-of-time Rust application builder for DCPU32-ELF1"
 
 [dependencies]
+addr2line = { version = "0.25", default-features = false, features = ["std"] }
 dcpu32-elf = { path = "../../crates/elf" }
+gimli = { version = "0.32", default-features = false, features = ["read", "std"] }

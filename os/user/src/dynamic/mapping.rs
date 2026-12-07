@@ -62,6 +62,7 @@ pub struct Library {
     image: Mapping,
     source: Mapping,
     bias: u32,
+    registered: Option<u32>,
 }
 
 impl Library {
@@ -78,7 +79,7 @@ impl Library {
         if library.needed()?.next().is_some() {
             return Err(Error::Unsupported);
         }
-        library.link(|name, defined| if defined { None } else { resolve(name) })?;
+        library.link(path, |name, defined| if defined { None } else { resolve(name) })?;
         Ok(library)
     }
 
@@ -102,14 +103,14 @@ impl Library {
                 staging[start..start + data.len()].copy_from_slice(data);
             }
         }
-        Ok(Self { image, source, bias })
+        Ok(Self { image, source, bias, registered: None })
     }
 
     pub(super) fn needed(&self) -> Result<impl Iterator<Item = Result<&[u8], Error>>, Error> {
         Ok(Image::parse(self.source.bytes())?.needed())
     }
 
-    pub(super) fn link(&mut self, resolve: impl FnMut(&[u8], bool) -> Option<u32>) -> Result<(), Error> {
+    pub(super) fn link(&mut self, path: &[u8], resolve: impl FnMut(&[u8], bool) -> Option<u32>) -> Result<(), Error> {
         let elf = Image::parse(self.source.bytes())?;
         let image = &mut self.image;
         let padding = (self.bias.wrapping_add(elf.start) - image.pointer as u32) as usize;
@@ -132,6 +133,18 @@ impl Library {
             previous = end;
         }
         image.protect(previous, length - previous, PROT_NONE)?;
+        // Publish the exact relocated image, including loads that precede attach.
+        use dcpu32_os_abi::profile::{image_hash, Module, MODULE_LOAD};
+        if let Some(image_hash) = image_hash(self.source.bytes()) {
+            let start = self.bias.wrapping_add(elf.start);
+            let mut module = Module { start, end: self.bias.wrapping_add(elf.end),
+                bias: self.bias, image_hash, ..Module::EMPTY };
+            let mut canonical = [0; crate::PATH_MAX];
+            let path = crate::realpath(path, &mut canonical).unwrap_or(path);
+            if path.len() < module.path.len() { module.path[..path.len()].copy_from_slice(path); }
+            let result = crate::transport::invoke(MODULE_LOAD, core::ptr::addr_of!(module) as u32, [0; 4]);
+            if result.status == 0 { self.registered = Some(start); }
+        }
         Ok(())
     }
 
@@ -143,5 +156,14 @@ impl Library {
     /// address requires the caller to know the symbol's type and lifetime.
     pub fn symbol(&self, name: &[u8]) -> Result<Option<*mut u8>, Error> {
         Image::parse(self.source.bytes())?.lookup(name, self.bias).map(|result| result.map(|address| address as *mut u8))
+    }
+}
+
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        if let Some(start) = self.registered {
+            crate::transport::invoke(dcpu32_os_abi::profile::MODULE_UNLOAD, start, [0; 4]);
+        }
     }
 }

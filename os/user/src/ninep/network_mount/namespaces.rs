@@ -3,23 +3,25 @@
 use super::*;
 
 const GROUPS: usize = dcpu32_os_abi::NETWORK_NAMESPACES;
-const _: () = assert!(GROUPS * CONNECTIONS <= 32);
+// The broker readiness and close masks name open sockets, independently of namespace.
+const HANDLES: usize = u32::BITS as usize;
 
 pub struct NetworkNamespaces<'a> {
-    mounts: [NetworkMount<'a>; GROUPS],
+    mounts: &'a mut [NetworkMount<'a>; GROUPS],
+    handles: [Option<(usize, u8)>; HANDLES],
     selected: usize,
     renew: fn(usize),
+    release: fn(usize),
 }
 
 impl<'a> NetworkNamespaces<'a> {
-    pub const fn new(mounts: [NetworkMount<'a>; GROUPS], renew: fn(usize)) -> Self {
-        Self { mounts, selected: 0, renew }
+    pub const fn new(mounts: &'a mut [NetworkMount<'a>; GROUPS], renew: fn(usize), release: fn(usize)) -> Self {
+        Self { mounts, handles: [None; HANDLES], selected: 0, renew, release }
     }
 
     fn owner(&mut self, handle: u8) -> Result<(&mut NetworkMount<'a>, u8), u32> {
-        let handle = usize::from(handle);
-        let mount = self.mounts.get_mut(handle / CONNECTIONS).ok_or(EBADF)?;
-        Ok((mount, (handle % CONNECTIONS) as u8))
+        let (group, local) = self.handles.get(handle as usize).copied().flatten().ok_or(EBADF)?;
+        Ok((&mut self.mounts[group], local))
     }
 }
 
@@ -39,6 +41,8 @@ impl NetworkPort for NetworkNamespaces<'_> {
         (self.renew)(group);
     }
 
+    fn release_namespace(&mut self, group: usize) { (self.release)(group); }
+
     fn route_in_namespace(&mut self, group: usize, request: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
         self.mounts.get_mut(group).ok_or(ENODEV)?.route(request, reply)
     }
@@ -52,22 +56,29 @@ impl NetworkPort for NetworkNamespaces<'_> {
     }
 
     fn open(&mut self, kind: InternetSocket) -> Result<u8, u32> {
+        let handle = self.handles.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
         let local = self.mounts[self.selected].open(kind)?;
-        Ok((self.selected * CONNECTIONS) as u8 + local)
+        self.handles[handle] = Some((self.selected, local));
+        Ok(handle as u8)
     }
 
     fn kind(&self, handle: u8) -> Result<InternetSocket, u32> {
-        let handle = usize::from(handle);
-        self.mounts.get(handle / CONNECTIONS).ok_or(EBADF)?.kind((handle % CONNECTIONS) as u8)
+        let (group, local) = self.handles.get(handle as usize).copied().flatten().ok_or(EBADF)?;
+        self.mounts[group].kind(local)
     }
 
     fn close(&mut self, handle: u8) {
-        if let Ok((mount, local)) = self.owner(handle) { mount.close(local); }
+        if let Some((group, local)) = self.handles.get_mut(handle as usize).and_then(Option::take) {
+            self.mounts[group].close(local);
+        }
     }
 
     fn accept(&mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddr) -> Result<(), u32>) -> Result<u8, u32> {
-        let (mount, local) = self.owner(listener)?;
-        Ok(listener - local + mount.accept(local, deliver_peer)?)
+        let (group, listener) = self.handles.get(listener as usize).copied().flatten().ok_or(EBADF)?;
+        let handle = self.handles.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
+        let local = self.mounts[group].accept(listener, deliver_peer)?;
+        self.handles[handle] = Some((group, local));
+        Ok(handle as u8)
     }
 
     fn receive(

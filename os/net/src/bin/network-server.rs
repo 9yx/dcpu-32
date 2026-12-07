@@ -6,6 +6,11 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
+    extern crate alloc;
+    use alloc::{alloc::{alloc, dealloc, Layout}, vec::Vec};
+    use core::ptr::NonNull;
+    #[global_allocator]
+    static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
     use dcpu32_net::{ethernet::{virtio::VirtioEthernet, PioEthernet}, ninep::{TcpExport, UdpBuffers, BUFFER_BYTES, SESSIONS, UDP_SESSIONS}};
     use dcpu32_user::{
         copy_from_caller, copy_to_caller,
@@ -48,12 +53,46 @@ mod guest {
 
     type FileConnection = Connection<dcpu32_net::ninep::Node>;
     const fn file_connection() -> FileConnection { FileConnection::new(FRAME_BYTES as u32, 96).with_held_fids() }
-    static mut FILE_CONNECTIONS: [FileConnection; dcpu32_os_abi::NETWORK_NAMESPACES] =
-        [const { file_connection() }; dcpu32_os_abi::NETWORK_NAMESPACES];
-
+    static mut ROOT_FILES: FileConnection = file_connection();
     type PrivateSession = Session<TcpExport<'static, dcpu32_net::loopback::Loopback>>;
-    static mut PRIVATE_STORAGE: [PrivateStorage; PRIVATE] = [const { PrivateStorage::NEW }; PRIVATE];
-    static mut PRIVATE_SESSIONS: [Option<(u32, PrivateSession)>; PRIVATE] = [const { None }; PRIVATE];
+
+    // The empty template contains only packet buffers and unused socket slots.
+    // Copy it directly into the allocation to avoid a large temporary on the
+    // service stack. No code ever borrows this template mutably.
+    static mut EMPTY_STORAGE: PrivateStorage = PrivateStorage::NEW;
+    struct SocketMemory(NonNull<PrivateStorage>);
+    impl SocketMemory {
+        fn allocate() -> Result<Self, u32> {
+            let raw = unsafe { alloc(Layout::new::<PrivateStorage>()) };
+            let ptr = NonNull::new(raw.cast::<PrivateStorage>()).ok_or(dcpu32_user::ENOMEM)?;
+            unsafe { ptr.as_ptr().copy_from_nonoverlapping(core::ptr::addr_of!(EMPTY_STORAGE), 1); }
+            Ok(Self(ptr))
+        }
+    }
+    impl Drop for SocketMemory {
+        fn drop(&mut self) {
+            unsafe {
+                self.0.as_ptr().drop_in_place();
+                dealloc(self.0.as_ptr().cast(), Layout::new::<PrivateStorage>());
+            }
+        }
+    }
+
+    struct PrivateStack {
+        origin: u32,
+        session: PrivateSession,
+        files: FileConnection,
+        // The session borrows heap storage at a stable address. Rust drops
+        // fields in declaration order, so its borrows end before deallocation.
+        _storage: SocketMemory,
+    }
+    impl PrivateStack {
+        fn create(origin: u32, now: u64) -> Result<Self, u32> {
+            let storage = SocketMemory::allocate()?;
+            let session = new_namespace(unsafe { &mut *storage.0.as_ptr() }, now)?;
+            Ok(Self { origin, session, files: file_connection(), _storage: storage })
+        }
+    }
 
     fn new_namespace(storage: &'static mut PrivateStorage, now: u64) -> Result<PrivateSession, u32> {
         let mut link = dcpu32_net::loopback::Loopback::new();
@@ -125,16 +164,14 @@ mod guest {
             .with_udp(udp)
             .with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
-        // The network service is single-threaded. A slot drops its previous
-        // session before lending the corresponding socket storage again.
-        let private = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_SESSIONS) };
-        let files = unsafe { &mut *core::ptr::addr_of_mut!(FILE_CONNECTIONS) };
+        let mut private: [Vec<PrivateStack>; PRIVATE] = [const { Vec::new() }; PRIVATE];
+        let files = unsafe { &mut *core::ptr::addr_of_mut!(ROOT_FILES) };
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];
         loop {
             let Ok(now) = monotonic_micros() else { return 1; };
             session.tree_mut().poll(instant(now));
-            for (_, ns) in private.iter_mut().flatten() { ns.tree_mut().poll(instant(now)); }
+            for ns in private.iter_mut().flatten() { ns.session.tree_mut().poll(instant(now)); }
             let (caller, request, origin, process, capacity) = match receive_event_until(
                 false, Some(now.saturating_add(POLL_INTERVAL_US)),
             ) {
@@ -144,6 +181,20 @@ mod guest {
                 Some(_) => return 1,
                 None => return 0,
             };
+            if request == 1 && capacity == 1 && caller == dcpu32_os_abi::SERVER_PID {
+                if let Some(group) = dcpu32_os_abi::network_namespace_group(origin) {
+                    let mut frame = [0xff];
+                    let result = copy_from_caller(caller, &mut frame).and_then(|_| {
+                        if frame[0] != dcpu32_os_abi::NETWORK_RELEASE_FRAME { return Err(EINVAL); }
+                        let slot = &mut private[group - 1];
+                        if slot.first().is_some_and(|ns| ns.origin == origin) { *slot = Vec::new(); }
+                        copy_to_caller(caller, &frame)?;
+                        Ok(1)
+                    });
+                    if !reply(caller, result.map_or_else(|e| [e, 0, 0, 0], |n| [0, n, 0, 0])) { return 1; }
+                    continue;
+                }
+            }
             let result = input.get_mut(..request)
                 .filter(|_| capacity >= MIN_MSIZE && request <= capacity)
                 .ok_or(EINVAL)
@@ -153,17 +204,16 @@ mod guest {
                     let stack = if file { origin & !0x4000_0000 } else { origin };
                     let length = if let Some(group) = dcpu32_os_abi::network_namespace_group(stack) {
                         let slot = &mut private[group - 1];
-                        if !slot.as_ref().is_some_and(|(origin, _)| *origin == stack) {
-                            *slot = None;
-                            let storage = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_STORAGE[group - 1]) };
-                            *slot = Some((stack, new_namespace(storage, now)?));
-                            files[group] = file_connection();
+                        if !slot.first().is_some_and(|ns| ns.origin == stack) {
+                            slot.clear();
+                            slot.try_reserve(1).map_err(|_| dcpu32_user::ENOMEM)?;
+                            slot.push(PrivateStack::create(stack, now)?);
                         }
-                        let session = &mut slot.as_mut().unwrap().1;
-                        if file { files[group].handle(session.tree_mut(), frame, &mut output, process) }
-                        else { session.handle_for_process(frame, &mut output, dcpu32_os_abi::SERVER_PID) }
+                        let ns = &mut slot[0];
+                        if file { ns.files.handle(ns.session.tree_mut(), frame, &mut output, process) }
+                        else { ns.session.handle_for_process(frame, &mut output, dcpu32_os_abi::SERVER_PID) }
                     } else if file {
-                        files[0].handle(session.tree_mut(), frame, &mut output, process)
+                        files.handle(session.tree_mut(), frame, &mut output, process)
                     } else { session.handle_for_process(frame, &mut output, origin) }.map_err(|_| EIO)?;
                     let response = output.get(..length).filter(|_| length <= capacity).ok_or(EIO)?;
                     copy_to_caller(caller, response)?;

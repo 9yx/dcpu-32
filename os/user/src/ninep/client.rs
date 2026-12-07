@@ -145,6 +145,30 @@ impl DirectoryProgress {
     }
 }
 
+pub trait FrameExchange {
+    fn exchange(&mut self, frame: &mut [u8], request: usize) -> Result<usize, u32>;
+}
+
+impl<F: FnMut(&mut [u8], usize) -> Result<usize, u32>> FrameExchange for F {
+    fn exchange(&mut self, frame: &mut [u8], request: usize) -> Result<usize, u32> {
+        self(frame, request)
+    }
+}
+
+pub(super) enum MountExchange {
+    Direct(fn(&mut [u8], usize) -> Result<usize, u32>),
+    Namespace(usize, fn(usize, &mut [u8], usize) -> Result<usize, u32>),
+}
+
+impl FrameExchange for MountExchange {
+    fn exchange(&mut self, frame: &mut [u8], request: usize) -> Result<usize, u32> {
+        match self {
+            Self::Direct(send) => send(frame, request),
+            Self::Namespace(group, send) => send(*group, frame, request),
+        }
+    }
+}
+
 /// The transport replaces the specified request prefix with a reply. A
 /// completed exchange, including an error, must leave no request in flight.
 pub struct Client<'a, F> {
@@ -168,6 +192,9 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     pub const fn new(buffer: &'a mut [u8], exchange: F) -> Self {
         Self::with_state(buffer, exchange, ClientState::NEW)
     }
+}
+
+impl<'a, F: FrameExchange> Client<'a, F> {
 
     pub(super) const fn with_state(buffer: &'a mut [u8], exchange: F, state: ClientState) -> Self {
         Self { buffer, exchange, state }
@@ -293,6 +320,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
             out.u64(attributes::BASIC)
         })?;
         attributes::decode(reply, device)
+    }
+
+    pub(crate) fn getattr_birth(&mut self, fid: Fid, device: u32) -> Result<(Qid, Stat, Option<crate::stat::Timespec>), u32> {
+        let reply = self.request(wire::TGETATTR, |out| {
+            out.u32(fid.0)?;
+            out.u64(attributes::BASIC | attributes::BTIME)
+        })?;
+        attributes::decode_extended(reply, device)
     }
 
     pub(crate) fn pty_read_state(&mut self, file: Opened) -> Result<Option<crate::pty::PtyReadState>, u32> {
@@ -629,6 +664,29 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::empty(reply)
     }
 
+    pub(super) fn host_watch(
+        &mut self,
+        fid: Fid,
+        watch: crate::linux_inotify::HostWatch,
+        output: &mut [u8],
+    ) -> Result<usize, u32> {
+        let mut reply = self.request(wire::THOSTWATCH, |out| {
+            out.u32(fid.0)?;
+            out.u32(watch.op)?;
+            out.u32(watch.instance)?;
+            out.u32(watch.wd as u32)?;
+            out.u32(watch.mask)?;
+            out.u32(output.len() as u32)
+        })?;
+        let n = reply.u32().ok_or(EPROTO)? as usize;
+        let bytes = reply.take(n).ok_or(EPROTO)?;
+        if !reply.done() {
+            return Err(EPROTO);
+        }
+        output.get_mut(..n).ok_or(EPROTO)?.copy_from_slice(bytes);
+        Ok(n)
+    }
+
     pub(super) fn seek_region(&mut self, file: Opened, offset: u64, whence: u32) -> Result<Option<u64>, u32> {
         let mut reply = match self.request(wire::TSEEK, |out| {
             out.u32(file.fid.0)?;
@@ -843,7 +901,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         encode(&mut body).ok_or(EOVERFLOW)?;
         let size = body.len();
         let size = wire::header(buffer, kind, tag, size);
-        let reply_len = (self.exchange)(buffer, size)?;
+        let reply_len = self.exchange.exchange(buffer, size)?;
         let mut frame = Frame::decode(buffer.get(..reply_len).ok_or(EPROTO)?).ok_or(EPROTO)?;
         if frame.tag != tag {
             return Err(EPROTO);
@@ -872,7 +930,7 @@ mod walk_tests {
     fn walk_rejects_an_oversize_reply_before_sending() {
         let mut buffer = [0; MIN_MSIZE];
         let state = ClientState { msize: MIN_MSIZE, ..ClientState::NEW };
-        let mut client = Client::with_state(&mut buffer, |_, _| Err(EIO), state);
+        let mut client = Client::with_state(&mut buffer, |_: &mut [u8], _: usize| Err(EIO), state);
         assert!(matches!(client.walk(Fid(0), &[b"a", b"b"]), Err(EOVERFLOW)));
         assert_eq!(client.state().next_fid, 0);
         assert!(matches!(client.walk(Fid(0), &[b"a"]), Err(EIO)));

@@ -298,6 +298,7 @@ fn shutdown_directions(direction: &str) -> Result<(bool, bool), u32> {
 fn event_bytes(ready: Readiness) -> [u8; 2] {
     let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
         | (if ready.write { POLLOUT } else { 0 })
+        | (if ready.read_hangup { dcpu32_user::poll::POLLRDHUP } else { 0 })
         | (if ready.hangup { POLLHUP } else { 0 })
         | (if ready.error { POLLERR } else { 0 });
     flags.to_le_bytes()

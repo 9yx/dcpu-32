@@ -31,9 +31,9 @@ typedef struct {
     int si_signo;
     int si_code;
     int si_errno;
-    pid_t si_pid;
-    uid_t si_uid;
-    void *si_addr;
+    union { pid_t si_pid; int si_syscall; };
+    union { uid_t si_uid; unsigned si_arch; };
+    union { void *si_addr; void *si_call_addr; };
     int si_status;
     union sigval si_value;
 } siginfo_t;
@@ -83,6 +83,7 @@ typedef struct ucontext {
 #define SIGRTMIN 25
 #define SIGRTMAX 32
 #define SIGSYS 33
+#define SYS_SECCOMP 1
 #define SIG2STR_MAX 8
 
 #define CLD_EXITED 1

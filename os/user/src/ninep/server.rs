@@ -32,6 +32,7 @@ pub trait Tree {
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32>;
     fn qid(&self, node: Self::Node) -> Qid;
     fn stat(&self, node: Self::Node) -> Stat;
+    fn birth_time(&self, _node: Self::Node) -> Option<crate::stat::Timespec> { None }
     /// Fetch link counts that require I/O only when requested by the client.
     fn link_count(&mut self, _node: Self::Node) -> Result<Option<u32>, u32> {
         Ok(None)
@@ -42,6 +43,15 @@ pub trait Tree {
     fn stat_open(&self, node: Self::Node, _io_node: Self::Node) -> Result<Stat, u32> {
         self.getattr(node)
     }
+    fn host_watch(
+        &mut self,
+        _node: Self::Node,
+        _watch: crate::linux_inotify::HostWatch,
+        _output: &mut [u8],
+    ) -> Result<usize, u32> {
+        Err(crate::EOPNOTSUPP)
+    }
+
     fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
         crate::filesystem::seek_dense(self.getattr(node)?, offset, whence)
     }
@@ -656,7 +666,8 @@ impl<N: Copy> Connection<N> {
                         stat.st_nlink = links;
                     }
                 }
-                attributes::encode(payload, mask, tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
+                let birth = if mask & attributes::BTIME != 0 { tree.birth_time(entry.node) } else { None };
+                attributes::encode(payload, mask, tree.qid(entry.node), stat, birth).ok_or(EOVERFLOW)?
             }
             wire::TGETPAGES if self.local_page_grants => {
                 let fid = body.u32().ok_or(EINVAL)?;
@@ -825,6 +836,22 @@ impl<N: Copy> Connection<N> {
                 let (_, io_node) = entry.opened.ok_or(EBADF)?;
                 tree.sync(io_node, data_only != 0)?;
                 0
+            }
+            wire::THOSTWATCH => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let watch = crate::linux_inotify::HostWatch {
+                    op: body.u32().ok_or(EINVAL)?,
+                    instance: body.u32().ok_or(EINVAL)?,
+                    wd: body.u32().ok_or(EINVAL)? as i32,
+                    mask: body.u32().ok_or(EINVAL)?,
+                };
+                let count = body.u32().ok_or(EINVAL)? as usize;
+                if !body.done() { return Err(EINVAL); }
+                let capacity = count.min(payload.len() - 4);
+                let n = tree.host_watch(self.entry(fid)?.node, watch, &mut payload[4..4 + capacity])?;
+                if n > capacity { return Err(EIO); }
+                payload[..4].copy_from_slice(&(n as u32).to_le_bytes());
+                4 + n
             }
             wire::TSEEK => {
                 let fid = body.u32().ok_or(EINVAL)?;

@@ -53,7 +53,8 @@ pub mod id_map {
     pub const UID: u32 = 0;
     pub const GID: u32 = 1;
     pub const SETGROUPS: u32 = 2;
-    pub const MAX_EXTENTS: usize = 5;
+    /// Linux 4.16+ limit. The complete text write must also fit below PAGE_SIZE.
+    pub const MAX_EXTENTS: usize = 340;
 }
 /// Archive service: read a visible process's live argv bytes at the given offset.
 pub const PROC_CMDLINE: u32 = 243;
@@ -69,8 +70,35 @@ pub struct MapBacking {
     pub offset_high: u32,
 }
 
+/// File-backed ELF program ranges for the Linux process stat record.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageBounds {
+    pub code_start: u32,
+    pub code_end: u32,
+    pub data_start: u32,
+    pub data_end: u32,
+}
+
+impl ImageBounds {
+    pub const EMPTY: Self = Self { code_start: 0, code_end: 0, data_start: 0, data_end: 0 };
+
+    /// Both loaders supply validated guest addresses; page zero is reserved.
+    pub fn include(&mut self, start: u32, file_end: u32, executable: bool) {
+        if executable {
+            if self.code_start == 0 || start < self.code_start { self.code_start = start; }
+            self.code_end = self.code_end.max(file_end);
+        }
+        self.data_start = self.data_start.max(start);
+        self.data_end = self.data_end.max(file_end);
+    }
+}
+
 /// Read process resource accounting for the authenticated 9P client.
 pub const PROC_ACCOUNTING: u32 = 245;
+/// Older archive servers omit the capacity and receive the prefix through argv.
+pub const LEGACY_ACCOUNTING_BYTES: usize = core::mem::offset_of!(ProcessAccounting, env_bytes);
+const _: () = assert!(LEGACY_ACCOUNTING_BYTES == 96);
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -87,10 +115,16 @@ pub struct ProcessAccounting {
     pub exit_code: u32,
     pub signal_masks: [u32; 4],
     pub argv: [u32; 2],
+    pub env_bytes: u32,
+    pub stack_start: u32,
+    pub image: ImageBounds,
+    pub minor_faults: [u32; 2],
+    pub task_flags: u32,
+    pub wchan: u32,
 }
 
 // All fields are fixed-width integers. Verify the wire layout has no padding.
-const _: () = assert!(core::mem::size_of::<ProcessAccounting>() == 96);
+const _: () = assert!(core::mem::size_of::<ProcessAccounting>() == 136);
 pub const REPLY_CREDENTIALS: u32 = 69;
 pub const READ_ARGUMENTS: u32 = 70;
 /// Return the current task's process ID in B.

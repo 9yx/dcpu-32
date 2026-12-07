@@ -7,9 +7,10 @@ pub const VERSION_3: u32 = 0x20080522;
 
 pub const CHOWN: u32 = 0;
 pub const DAC_OVERRIDE: u32 = 1;
+pub const DAC_READ_SEARCH: u32 = 2;
 pub const FOWNER: u32 = 3;
 pub const FSETID: u32 = 4;
-pub const FILE_CAPS: u32 = (1 << CHOWN) | (1 << DAC_OVERRIDE) | (1 << FOWNER) | (1 << FSETID);
+pub const FILE_CAPS: u32 = (1 << CHOWN) | (1 << DAC_OVERRIDE) | (1 << DAC_READ_SEARCH) | (1 << FOWNER) | (1 << FSETID);
 pub const KILL: u32 = 5;
 pub const SETGID: u32 = 6;
 pub const SETUID: u32 = 7;
@@ -21,6 +22,7 @@ pub const SYS_ADMIN: u32 = 21;
 pub const SYS_NICE: u32 = 23;
 pub const SYS_RESOURCE: u32 = 24;
 pub const SYS_TIME: u32 = 25;
+pub const MKNOD: u32 = 27;
 pub const SUPPORTED: u64 = FILE_CAPS as u64 | 1 << KILL
     | 1 << SETGID | 1 << SETUID | 1 << SETFCAP
     | 1 << SETPCAP
@@ -29,7 +31,7 @@ pub const SUPPORTED: u64 = FILE_CAPS as u64 | 1 << KILL
     | 1 << SYS_ADMIN
     | 1 << SYS_NICE
     | 1 << SYS_RESOURCE
-    | 1 << SYS_TIME;
+    | 1 << SYS_TIME | 1 << MKNOD;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]

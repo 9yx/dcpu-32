@@ -118,10 +118,51 @@ impl Gpi<'_> {
             return Ok(());
         }
         let pel = self.surface.pel_for(self.resolve(color)?);
+        if self.fill_indexed_rectangle(rect, pel) {
+            return Ok(());
+        }
         self.draw_window(|ps| {
             ps.draw_device_rectangle(rect, |surface, index, _| surface.store_pel(index, pel));
             Ok(())
         })
+    }
+
+    fn fill_indexed_rectangle(&mut self, rect: Rect, pel: u8) -> bool {
+        #[cfg(feature = "pm-paint")]
+        if self.surface.window.is_some() {
+            return false;
+        }
+        if self.surface.selected_bitmap.is_some() || self.surface.printer.is_some()
+            || self.picking.is_some() || self.direct_pick.is_some()
+            || self.state.region.is_some() || self.state.clip_path.is_some()
+            || self.state.device_limits.is_some()
+        {
+            return false;
+        }
+        if !self.display_enabled {
+            return true;
+        }
+        let Some(bounds) = self.drawable_bounds().intersection(rect) else { return true; };
+        let raster = self.surface.raster_bounds();
+        let stride = self.surface.width as usize;
+        let pixels = &mut self.surface.pixels;
+        let mut fill = |part: Rect| {
+            let Some(part) = bounds.intersection(part) else { return; };
+            let start = (raster.top - part.top) as usize * stride;
+            let end = (raster.top - part.bottom) as usize * stride;
+            let left = (part.left - raster.left) as usize;
+            let right = (part.right - raster.left) as usize;
+            for row in pixels[start..end].chunks_exact_mut(stride) {
+                row[left..right].fill(pel);
+            }
+        };
+        #[cfg(feature = "pm-paint")]
+        if let Some(damage) = self.paint_damage_clip.as_deref() {
+            damage.rectangles().for_each(fill);
+            return true;
+        }
+        fill(bounds);
+        true
     }
 
     /// Complement the stored device pels inside a half-open device rectangle.
@@ -1273,6 +1314,31 @@ impl crate::DeviceContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pm-paint")]
+    #[test]
+    fn indexed_fill_matches_per_pixel_fill_for_disjoint_paint_damage() {
+        use crate::region::Region;
+
+        let mut fast_pixels = [0; 9 * 7];
+        let mut slow_pixels = fast_pixels;
+        let damage = Region::from_rects(&[Rect::new(-1, 0, 3, 2), Rect::new(0, 3, 6, 5)]).unwrap();
+        let region = Region::from_rects(&[Rect::new(-9, -9, 9, 9)]).unwrap();
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let mut fast = Gpi::new(&mut fast_pixels, 9, 7, &colors).unwrap();
+        let mut slow = Gpi::new(&mut slow_pixels, 9, 7, &colors).unwrap();
+        for ps in [&mut fast, &mut slow] {
+            ps.surface.set_dc_origin(Point::new(2, 1)).unwrap();
+            ps.set_clip(Rect::new(-1, 1, 5, 6)).unwrap();
+            ps.set_paint_damage_clip(Some(alloc::boxed::Box::new(damage.clone())));
+        }
+        slow.set_clip_region(Some(&region));
+        let rect = Rect::new(-2, -1, 4, 7);
+        fast.fill_device_rectangle(rect, -2).unwrap();
+        slow.fill_device_rectangle(rect, -2).unwrap();
+        assert_eq!(fast.pixels(), slow.pixels());
+        assert_eq!(fast.pixels().iter().filter(|&&pel| pel == 1).count(), 12);
+    }
+
     use super::*;
 
     #[test]

@@ -16,5 +16,6 @@ pub(crate) struct Readiness {
     pub read: bool,
     pub write: bool,
     pub hangup: bool,
+    pub read_hangup: bool,
     pub error: bool,
 }

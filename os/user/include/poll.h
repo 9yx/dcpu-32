@@ -20,6 +20,7 @@ struct pollfd {
 #define POLLNVAL   0x020
 #define POLLRDNORM 0x040
 #define POLLRDBAND 0x080
+#define POLLRDHUP 0x2000
 #define POLLWRNORM POLLOUT
 #define POLLWRBAND 0x200
 

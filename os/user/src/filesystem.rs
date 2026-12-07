@@ -72,23 +72,23 @@ pub(crate) enum OpenTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct RemoteHandle(u8);
+pub struct RemoteHandle(u16);
 
 impl RemoteHandle {
     /// Allocate a local index in the mount's bounded table of open files.
     pub const fn new(index: usize) -> Self {
         assert!(index < u32::BITS as usize);
-        Self(index as u8)
+        Self(index as u16)
     }
 
     pub const fn index(self) -> usize {
         self.0 as usize % u32::BITS as usize
     }
 
-    fn in_mount(self, mount: usize) -> Self { Self((mount * 32 + self.index()) as u8) }
+    fn in_mount(self, mount: usize) -> Self { Self((mount * 32 + self.index()) as u16) }
 
     fn devices(self) -> Self {
-        Self(self.0 | u32::BITS as u8)
+        Self(self.0 | u32::BITS as u16)
     }
 
     pub(crate) fn mount(self) -> usize {
@@ -303,6 +303,15 @@ pub trait ArchivePort {
     fn allocate(&mut self, _handle: RemoteHandle, _range: core::ops::Range<u64>) -> Result<(), u32> {
         Err(crate::EOPNOTSUPP)
     }
+    fn host_watch(
+        &mut self,
+        _object: Option<(RemoteObject<'_>, u64)>,
+        _watch: crate::linux_inotify::HostWatch,
+        _output: &mut [u8],
+    ) -> Result<usize, u32> {
+        Err(crate::EOPNOTSUPP)
+    }
+
     fn supports_allocation(&mut self, _object: RemoteObject<'_>) -> Result<bool, u32> {
         Ok(false)
     }
@@ -370,6 +379,9 @@ pub trait ArchivePort {
 /// The POSIX namespace owns permissions and open offsets. This port owns
 /// inode identity, directory mutations, and file bytes.
 pub trait TemporaryPort {
+    fn stat_birth(&mut self, node: TmpNode) -> Result<(Stat, Option<crate::stat::Timespec>), u32>;
+
+    fn release_memfd(&mut self, node: TmpNode) -> Result<bool, u32>;
     fn shared_extent(&mut self, _node: TmpNode) -> Result<SharedExtent, u32> {
         Err(crate::ENOTSUP)
     }
@@ -425,6 +437,12 @@ pub trait TemporaryPort {
 }
 
 impl TemporaryPort for TmpFs<'_> {
+    fn release_memfd(&mut self, node: TmpNode) -> Result<bool, u32> {
+        Ok(TmpFs::release_memfd(self, node))
+    }
+    fn stat_birth(&mut self, node: TmpNode) -> Result<(Stat, Option<crate::stat::Timespec>), u32> {
+        Ok((TmpFs::stat(self, node), self.birth_time(node)))
+    }
     fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
         TmpFs::file_seals(self, node, op, arg)
     }
@@ -656,6 +674,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
     devices: Option<&'a mut dyn ArchivePort>,
     pub(crate) networks: [Option<&'a mut dyn ArchivePort>; dcpu32_os_abi::NETWORK_NAMESPACES],
     pub(crate) network_group: usize,
+    pub(crate) closed_network_file: bool,
     device_page_owner: u32,
     pty_events: Option<fn(u32, u32)>,
     pub(crate) console_atime: crate::stat::Timespec,
@@ -686,6 +705,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn path_limit(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, limit: VolumeLimit,
     ) -> Result<u32, u32> {
+        if let Node::Tmp(slot, _) = node {
+            if self.sealable_inodes.get(slot.0).copied().unwrap_or(0) != 0
+                && matches!(limit, VolumeLimit::FileSizeBits | VolumeLimit::AllocationBytes)
+                && self.temp().identity(slot)?.1 == self.sealable_inodes[slot.0]
+            {
+                return Ok(match limit {
+                    VolumeLimit::FileSizeBits => crate::config::signed_file_size_bits(u64::from(
+                        dcpu32_os_abi::vm::END - dcpu32_os_abi::vm::START,
+                    )),
+                    _ => dcpu32_os_abi::vm::PAGE_SIZE,
+                });
+            }
+        }
         let value = match node {
             Node::Tmp(node, _) | Node::TmpDevice(node, _) => node.path_limit(limit),
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
@@ -759,6 +791,83 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(end)
     }
 
+    pub(crate) fn add_notice(
+        &mut self,
+        instance: usize,
+        node: Node,
+        resolved: Option<RemoteObject<'_>>,
+        stat: Stat,
+        mask: u32,
+    ) -> Result<i32, u32> {
+        use crate::linux_inotify::{HostWatch, Id};
+        let id = Id(stat.st_dev, stat.st_ino);
+        if !crate::ninep::host_export_inode(stat.st_dev, stat.st_ino) {
+            return self
+                .notices
+                .get_mut(instance)
+                .add(id, node.is_directory(), mask);
+        }
+        let mount = self.remote.as_deref_mut().ok_or(crate::ENODEV)?;
+        let object = Self::remote_stat_object(node, resolved)?;
+        let queue = self.notices.get_mut(instance);
+        let wd = queue.install(id, node.is_directory(), mask, |_, candidate| {
+            let mut selected = [0; 4];
+            let n = mount.host_watch(
+                Some((object, stat.st_ino)),
+                HostWatch::new(HostWatch::ADD, instance, candidate, mask),
+                &mut selected,
+            )?;
+            if n != selected.len() {
+                return Err(crate::EIO);
+            }
+            Ok((i32::from_le_bytes(selected), mask))
+        })?;
+        queue.has_host = true;
+        Ok(wd)
+    }
+
+    pub(crate) fn remove_notice(&mut self, instance: usize, wd: i32) -> Result<(), u32> {
+        use crate::linux_inotify::HostWatch;
+        if self.notices.get(instance).host_wd(wd) {
+            self.mount(false)?.host_watch(
+                None,
+                HostWatch::new(HostWatch::REMOVE, instance, wd, 0),
+                &mut [],
+            )?;
+            self.notices.get_mut(instance).forget(wd)
+        } else {
+            self.notices.get_mut(instance).remove(wd)
+        }
+    }
+
+    pub(crate) fn close_notice_instance(&mut self, instance: usize) {
+        use crate::linux_inotify::HostWatch;
+        if self.notices.get(instance).has_host {
+            let _ = self.mount(false).and_then(|mount| {
+                mount.host_watch(
+                    None,
+                    HostWatch::new(HostWatch::CLOSE, instance, 0, 0),
+                    &mut [],
+                )
+            });
+        }
+        self.notices.close(instance);
+    }
+
+    pub(crate) fn collect_notices(&mut self, instance: usize) -> Result<(), u32> {
+        use crate::linux_inotify::HostWatch;
+        if !self.notices.get(instance).has_host {
+            return Ok(());
+        }
+        let mut bytes = [0; 1024];
+        let n = self.mount(false)?.host_watch(
+            None,
+            HostWatch::new(HostWatch::READ, instance, 0, 0),
+            &mut bytes,
+        )?;
+        self.notices.get_mut(instance).ingest(&bytes[..n])
+    }
+
     fn remote_stat_object(node: Node, resolved: Option<RemoteObject<'_>>) -> Result<RemoteObject<'_>, u32> {
         match node {
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => Ok(RemoteObject::Open(handle)),
@@ -770,7 +879,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { mounts: crate::pathname::mounts::MountNamespaces::new(), sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, networks: [const { None }; dcpu32_os_abi::NETWORK_NAMESPACES], network_group: 0, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
+        Self { mounts: crate::pathname::mounts::MountNamespaces::new(), sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, networks: [const { None }; dcpu32_os_abi::NETWORK_NAMESPACES], network_group: 0, closed_network_file: false, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
             console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 
@@ -778,7 +887,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.pty_events = Some(deliver);
     }
 
-    pub(crate) const fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
+    pub(crate) fn set_tmpfs(&mut self, ram: &'a mut [u8]) {
         self.tmp = TmpFs::new(ram);
     }
 
@@ -897,6 +1006,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn close_released(&mut self, released: [u32; REMOTE_MOUNTS]) {
         self.close_notices(released);
         for (mount, mut closed) in released.into_iter().enumerate() {
+            if closed == 0 { continue; }
             let Ok(port) = self.mount_at(mount) else { continue; };
             while closed != 0 {
                 let index = closed.trailing_zeros();
@@ -961,6 +1071,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn release_remote(&mut self, handle: RemoteHandle) {
+        self.closed_network_file |= handle.mount() > 2;
         if let Ok(port) = self.mount_at(handle.mount()) {
             port.close(handle);
         }
@@ -1001,6 +1112,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Err(error) => return Err(error),
         };
         Ok(ResolvedEntry::Child { parent: Node::temporary(parent), name, node })
+    }
+
+    pub(crate) fn release_memfds(&mut self, mut unused: u32) {
+        while unused != 0 {
+            let index = unused.trailing_zeros() as usize;
+            unused &= unused - 1;
+            if self.sealable_inodes[index] != 0 && self.temp().release_memfd(TmpNode(index)) == Ok(true) {
+                self.sealable_inodes[index] = 0;
+            }
+        }
     }
 
     pub(crate) fn is_memfd(&self,node:Node,ino:u64)->bool{
@@ -1330,13 +1451,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn make_device_inner(
         &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
-        device: u32, live: impl Fn() -> u32,
+        device: u32, authorized: bool, live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let kind = mode & S_IFMT;
         if !matches!(kind, S_IFBLK | S_IFCHR) || mode & !(S_IFMT | 0o7777) != 0 {
             return Err(EINVAL);
         }
-        if !credentials.privileged() {
+        if !authorized {
             return Err(EPERM);
         }
         let (node, parent, directory, name) = found.parts();
@@ -1809,6 +1930,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
         }
         Ok(mode)
+    }
+
+    pub(crate) fn stat_birth(&mut self, node: Node, requested: bool) -> Result<(Stat, Option<crate::stat::Timespec>), u32> {
+        if requested {
+            if let Node::Tmp(tmp, _) | Node::TmpDevice(tmp, _) = node {
+                return self.temp().stat_birth(tmp);
+            }
+        }
+        Ok((self.stat(node)?, None))
     }
 
     pub(crate) fn stat(&mut self, node: Node) -> Result<Stat, u32> {

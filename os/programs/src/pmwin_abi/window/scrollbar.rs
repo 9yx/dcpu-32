@@ -1,11 +1,11 @@
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Paint, RectL, Thread, WindowParams, HWND_DESKTOP, QW_OWNER, WM_CHAR,
+    ClassInfo, CreateWindow, RectL, Thread, WindowParams, HWND_DESKTOP, QW_OWNER, WM_CHAR,
     WM_CREATE, WM_DESTROY, WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS,
     WM_SETWINDOWPARAMS, WM_SHOW, WM_TIMER, WPM_CBCTLDATA, WPM_CCHTEXT, WPM_CTLDATA, WPM_PRESPARAMS, WPM_TEXT,
 };
 
 use super::{
-    alloc::boxed::Box, begin_paint, enable_window, end_paint, invalidate_rect, is_window_enabled,
+    enable_window, invalidate_rect, is_window_enabled,
     query_capture, query_sys_value, query_window, query_window_rect, query_window_ulong,
     query_window_ushort, set_capture, WINDOWS,
 };
@@ -296,18 +296,14 @@ fn interact(thread: &mut Thread<'_>, hwnd: u32, message: u32, point: usize) -> u
 }
 
 #[inline(never)]
-fn paint(thread: &Thread<'_>, hwnd: u32) {
+fn paint(thread: &mut Thread<'_>, hwnd: u32) {
     let Some(bar) = with_bar(hwnd, |bar| *bar) else { return; };
     let style = query_window_ulong(thread, hwnd, -2);
     let enabled = is_window_enabled(thread, hwnd) != 0;
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return; }
     let layout = Layout::new(bounds, style, bar);
-    let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut paint = Paint::cached(&mut slot);
-    if begin_paint(thread, hwnd, &mut paint, None) == 0 { return; }
-    if let Some(ps) = paint.try_presentation_space() {
-        if let Some(colors) = super::system_colors() { ps.set_system_colors(colors); }
+    super::paint_opaque(thread, hwnd, |_, ps, _| {
         let mut fill = |rect, color| { let _ = ps.fill_device_rectangle(device_rect(rect), color); };
         fill(bounds, -25);
         let pressed = match bar.press {
@@ -336,8 +332,7 @@ fn paint(thread: &Thread<'_>, hwnd: u32) {
                     if enabled { -19 } else { -24 });
             }
         }
-    }
-    end_paint(thread, &mut paint);
+    });
 }
 
 pub(in crate::pmwin_abi) extern "C" fn procedure(

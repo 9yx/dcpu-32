@@ -26,34 +26,69 @@ impl Group {
         used: 0,
     };
 }
+const WORDS: usize = GROUPS.div_ceil(u32::BITS as usize);
+#[derive(Clone, Copy)]
+struct Slots {
+    words: [u32; WORDS],
+    count: usize,
+}
+
+impl Slots {
+    const EMPTY: Self = Self { words: [0; WORDS], count: 0 };
+    fn contains(&self, slot: usize) -> bool {
+        self.words[slot / 32] & (1 << (slot % 32)) != 0
+    }
+
+    const fn set(&mut self, slot: usize, present: bool) {
+        let bit = 1 << (slot % 32);
+        if (self.words[slot / 32] & bit != 0) == present { return; }
+        if present {
+            self.count += 1;
+            self.words[slot / 32] |= bit;
+        } else {
+            self.count -= 1;
+            self.words[slot / 32] &= !bit;
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = usize> {
+        self.words.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            core::iter::from_fn(move || {
+                if bits == 0 { return None; }
+                let index = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word * 32 + index)
+            })
+        })
+    }
+}
 pub(super) struct Groups {
     groups: [Group; GROUPS],
-    live: u32,
-    limited: u32,
+    live: Slots,
+    limited: Slots,
     next: u32,
 }
 impl Groups {
     pub(super) const fn new() -> Self {
         Self {
             groups: [Group::EMPTY; GROUPS],
-            live: 1,
-            limited: 0,
+            live: { let mut slots = Slots::EMPTY; slots.set(0, true); slots },
+            limited: Slots::EMPTY,
             next: 0,
         }
     }
     fn resolve(&self, id: u32) -> Result<usize, u32> {
         let i = id as usize % GROUPS;
-        if self.live & (1 << i) != 0 && self.groups[i].id == id {
+        if self.live.contains(i) && self.groups[i].id == id {
             Ok(i)
         } else {
             Err(2)
         }
     }
     fn join(&mut self, parent: usize) -> Result<(usize, u32), u32> {
-        let i = (!self.live).trailing_zeros() as usize;
-        if i >= GROUPS {
-            return Err(28);
-        }
+        let i = self.live.words.iter().enumerate().find_map(|(w, bits)| {
+            (*bits != u32::MAX).then(|| w * 32 + bits.trailing_ones() as usize)
+        }).ok_or(28u32)?;
         self.next = self.next.checked_add(GROUPS as u32).ok_or(75u32)?;
         let id = self.next + i as u32;
         self.groups[i] = Group {
@@ -61,11 +96,11 @@ impl Groups {
             parent: parent as u8,
             ..Group::EMPTY
         };
-        self.live |= 1 << i;
+        self.live.set(i, true);
         Ok((i, id))
     }
     pub(super) fn timed(&self) -> bool {
-        self.limited != 0
+        self.limited.count != 0
     }
     fn ancestors(&self, mut i: usize, mut f: impl FnMut(&Group)) {
         while i != 0 {
@@ -75,7 +110,7 @@ impl Groups {
         }
     }
     pub(super) fn left(&self, i: u8) -> u32 {
-        if i == 0 || self.limited == 0 {
+        if i == 0 || !self.timed() {
             return MAX;
         }
         let mut n = MAX;
@@ -83,10 +118,8 @@ impl Groups {
         n
     }
     pub(super) fn refresh(&mut self, now: u64) {
-        let mut bits = self.limited;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
+        if !self.timed() { return; }
+        for i in self.limited.iter() {
             let g = &mut self.groups[i];
             if now >= g.end {
                 let p = u64::from(g.period);
@@ -111,11 +144,9 @@ impl Groups {
         }
     }
     pub(super) fn deadline(&self, now: u64) -> Option<u64> {
-        let mut bits = self.limited;
+        if !self.timed() { return None; }
         let mut earliest = None;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
+        for i in self.limited.iter() {
             let g = self.groups[i];
             if g.left == 0 {
                 let d = g.end.saturating_sub(now).max(1);
@@ -182,7 +213,7 @@ impl Kernel {
                         arg: 0,
                         output: &mut out,
                     }) {
-                        self.groups.live &= !(1 << slot);
+                        self.groups.live.set(slot, false);
                         return Err(e);
                     }
                     out[0] = id;
@@ -192,7 +223,7 @@ impl Kernel {
                         return Err(16);
                     }
                     if (1..GROUPS).any(|s| {
-                        self.groups.live & (1 << s) != 0
+                        self.groups.live.contains(s)
                             && self.groups.groups[s].parent as usize == i
                     }) || self
                         .tasks
@@ -208,8 +239,8 @@ impl Kernel {
                         arg: 0,
                         output: &mut out,
                     })?;
-                    self.groups.live &= !(1 << i);
-                    self.groups.limited &= !(1 << i);
+                    self.groups.live.set(i, false);
+                    self.groups.limited.set(i, false);
                 }
                 MOVE => {
                     let slot = if a == 0 {
@@ -249,11 +280,7 @@ impl Kernel {
                     g.period = b;
                     g.left = a;
                     g.end = self.clock_elapsed.saturating_add(b as u64);
-                    if a == MAX {
-                        self.groups.limited &= !(1 << i)
-                    } else {
-                        self.groups.limited |= 1 << i
-                    }
+                    self.groups.limited.set(i, a != MAX);
                 }
                 CPU_GET => {
                     let g = self.groups.groups[i];
@@ -286,12 +313,37 @@ impl Kernel {
 mod tests {
     use super::*;
     #[test]
+    fn all_owner_slots_reuse_with_fresh_ids_and_independent_cpu_limits() {
+        let mut groups = Groups::new();
+        let mut last = 0;
+        for i in 1..GROUPS {
+            let (slot, id) = groups.join(0).unwrap();
+            assert_eq!(i, slot);
+            assert_eq!(groups.resolve(id), Ok(i));
+            last = id;
+        }
+        assert_eq!(groups.join(0), Err(28));
+        let high = GROUPS - 1;
+        groups.groups[high].left = 1234;
+        groups.groups[high].quota = 1234;
+        groups.limited.set(high, true);
+        groups.charge(high as u8, 1234);
+        assert_eq!(groups.left(high as u8), 0);
+        assert_eq!(groups.left(1), MAX);
+        groups.refresh(500_000);
+        assert_eq!(groups.left(high as u8), 1234);
+        groups.live.set(high, false);
+        groups.limited.set(high, false);
+        assert_eq!(groups.join(0).unwrap().0, high);
+        assert!(groups.resolve(last).is_err());
+    }
+    #[test]
     fn nested_siblings_share_one_budget_and_expiry_reopens_period() {
         let mut groups = Groups::new();
         let (parent, _) = groups.join(0).unwrap();
         let (a, _) = groups.join(parent).unwrap();
         let (b, _) = groups.join(parent).unwrap();
-        groups.limited = 1 << parent;
+        groups.limited.set(parent, true);
         let g = &mut groups.groups[parent];
         g.quota = 1100;
         g.left = 1100;

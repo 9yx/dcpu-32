@@ -384,6 +384,7 @@ impl<'a> Sessions<'a> {
         Self::filter(entry);
         let hangup = entry.receive_closed && entry.send_closed;
         Ok(Readiness {
+            read_hangup: entry.receive_closed,
             read: entry.receive_closed || !entry.receive.is_empty(),
             write: !hangup && (entry.send_closed || sockets.get::<Socket>(entry.socket).can_send()),
             hangup,

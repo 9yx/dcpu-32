@@ -202,17 +202,14 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
     }
 }
 
-fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
+fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
     let style = query_window_ulong(thread, hwnd, -2);
     if !matches!(kind(style), 0..=SS_SYSICON) {
         return frame::paint_control(thread, hwnd, Some(hwnd), false, false, -14);
     }
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return 0; }
-    let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut paint = Paint::cached(&mut slot);
-    if begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
-    if let Some(ps) = paint.try_presentation_space() {
+    let draw = |thread: &Thread<'_>, ps: &mut Gpi<'_>| {
         match kind(style) {
             SS_ICON | SS_BITMAP | SS_SYSICON => {
                 fill_rect(Some(ps), Some(&bounds), SYSCLR_WINDOW);
@@ -245,8 +242,18 @@ fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
                 with_title(hwnd, |text| text_lines(thread, ps, bounds, text, flags));
             }
         }
+    };
+    if matches!(kind(style), SS_ICON | SS_BITMAP | SS_SYSICON | SS_FGNDRECT | SS_BKGNDRECT)
+        || (kind(style) == SS_TEXT && style & DT_ERASERECT != 0)
+    {
+        super::paint_opaque(thread, hwnd, |thread, ps, _| draw(thread, ps));
+    } else {
+        let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
+        let mut paint = Paint::cached(&mut slot);
+        if begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
+        draw(thread, paint.presentation_space());
+        end_paint(thread, &mut paint);
     }
-    end_paint(thread, &mut paint);
     0
 }
 

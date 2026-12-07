@@ -5,6 +5,7 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/MC/MCDwarf.h"
 #include <iterator>
 
 using namespace llvm;
@@ -46,6 +47,12 @@ void DCPU32FrameLowering::determineCalleeSaves(MachineFunction &MF,
     SavedRegs.set(DCPU32::L);
 }
 
+static void cfi(MachineFunction &MF, MachineBasicBlock &MBB,
+                MachineBasicBlock::iterator At, const MCCFIInstruction &Rule) {
+  BuildMI(MBB, At, DebugLoc(), instructions(MF).get(TargetOpcode::CFI_INSTRUCTION))
+      .addCFIIndex(MF.addFrameInst(Rule));
+}
+
 void DCPU32FrameLowering::emitPrologue(MachineFunction &MF,
                                        MachineBasicBlock &MBB) const {
   const auto &MFI = MF.getFrameInfo();
@@ -57,10 +64,22 @@ void DCPU32FrameLowering::emitPrologue(MachineFunction &MF,
     TII.addOffset(MBB, Save, DebugLoc(), DCPU32::SP, DCPU32::SP, -Size,
                   MachineInstr::FrameSetup);
 
-  if (hasFP(MF))
+  if (MF.needsFrameMoves()) {
+    cfi(MF, MBB, Save, MCCFIInstruction::cfiDefCfaOffset(nullptr, MFI.getStackSize()));
+    for (auto Store = Save; Store != Body;) {
+      const auto &MI = *Store++;
+      const unsigned Reg = MF.getSubtarget().getRegisterInfo()->getDwarfRegNum(MI.getOperand(0).getReg(), false);
+      const int FI = MI.getOperand(1).getIndex();
+      cfi(MF, MBB, Store, MCCFIInstruction::createOffset(nullptr, Reg, MFI.getObjectOffset(FI)));
+    }
+  }
+  if (hasFP(MF)) {
     BuildMI(MBB, Body, DebugLoc(), TII.get(DCPU32::MOV), DCPU32::R10)
         .addReg(DCPU32::SP)
         .setMIFlag(MachineInstr::FrameSetup);
+    if (MF.needsFrameMoves())
+      cfi(MF, MBB, Body, MCCFIInstruction::createDefCfaRegister(nullptr, 10));
+  }
   // R10 records the post-allocation SP before alignment, keeping incoming
   // arguments and saved registers reachable at their fixed ABI offsets.
   if (realignsStack(MF)) {
@@ -85,17 +104,35 @@ void DCPU32FrameLowering::emitEpilogue(MachineFunction &MF,
   const auto &MFI = MF.getFrameInfo();
   const auto &TII = instructions(MF);
   auto Ret = MBB.getFirstTerminator();
+  // Reloads immediately precede the terminator. Keep the body rule intact
+  // for later blocks in machine layout, even with multiple return sites.
+  auto Restore = std::prev(Ret, MFI.getCalleeSavedInfo().size());
+  const bool CFI = MF.needsFrameMoves();
+  if (CFI)
+    cfi(MF, MBB, Restore, MCCFIInstruction::createRememberState(nullptr));
   if (hasFP(MF)) {
-    // PEI put the LDWs immediately before the terminator. Re-establish their
-    // base before reloading R10 itself.
-    auto Restore = std::prev(Ret, MFI.getCalleeSavedInfo().size());
     BuildMI(MBB, Restore, DebugLoc(), TII.get(DCPU32::MOV), DCPU32::SP)
         .addReg(DCPU32::R10)
         .setMIFlag(MachineInstr::FrameDestroy);
+    if (CFI)
+      cfi(MF, MBB, Restore, MCCFIInstruction::createDefCfaRegister(nullptr, 15));
+  }
+  if (CFI) {
+    for (auto Load = Restore; Load != Ret;) {
+      const auto &MI = *Load++;
+      const unsigned Reg = MF.getSubtarget().getRegisterInfo()->getDwarfRegNum(MI.getOperand(0).getReg(), false);
+      cfi(MF, MBB, Load, MCCFIInstruction::createSameValue(nullptr, Reg));
+    }
   }
   if (int64_t Size = MFI.getStackSize())
     TII.addOffset(MBB, Ret, DebugLoc(), DCPU32::SP, DCPU32::SP, Size,
                   MachineInstr::FrameDestroy);
+  if (CFI) {
+    cfi(MF, MBB, Ret, MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
+    // The streamer closes this CFI state after the last terminator byte.
+    // Machine IR forbids inserting a non-terminator after RET.
+    Ret->setFlag(MachineInstr::FrameDestroy);
+  }
 }
 
 StackOffset

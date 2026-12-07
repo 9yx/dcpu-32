@@ -97,7 +97,7 @@ impl<'a, A: Tree> BootTrees<'a, A> {
     }
 
     pub const fn with_clock(mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) -> Self {
-        self.tmp = self.tmp.with_clock(clock);
+        self.tmp.set_clock(clock);
         self
     }
 
@@ -232,12 +232,33 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         qid
     }
 
+    fn birth_time(&self, node: Self::Node) -> Option<crate::stat::Timespec> {
+        visit!(ref self, node, birth_time)
+    }
+
     fn stat(&self, node: Self::Node) -> Stat {
         visit!(ref self, node, stat)
     }
 
     fn link_count(&mut self, node: Self::Node) -> Result<Option<u32>, u32> {
         visit!(self, node, link_count)
+    }
+
+    fn host_watch(
+        &mut self,
+        node: Self::Node,
+        watch: crate::linux_inotify::HostWatch,
+        output: &mut [u8],
+    ) -> Result<usize, u32> {
+        let target = match node {
+            BootNode::Host(n) => n,
+            _ if watch.op != crate::linux_inotify::HostWatch::ADD => HostNode::ROOT,
+            _ => return Err(crate::EXDEV),
+        };
+        self.host
+            .as_mut()
+            .ok_or(crate::ENODEV)?
+            .host_watch(target, watch, output)
     }
 
     fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {

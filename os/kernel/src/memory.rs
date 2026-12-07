@@ -1277,6 +1277,7 @@ mod tests {
         write(6 * PAGE - 2, &args[..2]);
         write(7 * PAGE, &args[2..]);
         let first = unsafe { memory.prepare_exec_in(base, req) }.unwrap();
+        assert_eq!(Some(first.arguments.image_hash), dcpu32_os_abi::profile::image_hash(&file));
         assert_eq!(first.pc, 0x4100);
         assert_eq!(first.sp, 0x8000_0000);
         assert_eq!(first.arguments.as_bytes(), b"init\0");

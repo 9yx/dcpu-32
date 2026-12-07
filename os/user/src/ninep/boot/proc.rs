@@ -569,6 +569,8 @@ fn render_stat(output: &mut impl Write, row: ProcessStatus, usage: dcpu32_os_abi
     field[4..9].copy_from_slice(&[row.parent.into(), row.pgid.into(), row.sid.into(),
                                   usage.terminal.into(), usage.foreground.into()]);
     let ticks = |micros: u64| (micros / (1_000_000 / CLK_TCK as u64)) as i64;
+    field[9] = usage.task_flags.into();
+    field[10..12].copy_from_slice(&usage.minor_faults.map(i64::from));
     field[14..18].copy_from_slice(&usage.cpu_micros.map(ticks));
     field[18] = if usage.policy == 0 { 20 + i64::from(row.nice) } else { -1 - i64::from(usage.rt_priority) };
     field[19] = row.nice.into();
@@ -577,12 +579,20 @@ fn render_stat(output: &mut impl Write, row: ProcessStatus, usage: dcpu32_os_abi
     field[23] = i64::from(usage.mapped_pages) * i64::from(PAGE_SIZE);
     field[24] = usage.resident_pages.into();
     field[25] = RLIM_INFINITY.into();
-    field[31..35].copy_from_slice(&usage.signal_masks.map(i64::from));
+    field[26] = usage.image.code_start.into();
+    field[27] = usage.image.code_end.into();
+    field[45] = usage.image.data_start.into();
+    field[46] = usage.image.data_end.into();
+    field[28] = usage.stack_start.into();
+    field[31..35].copy_from_slice(&usage.signal_masks.map(|bits| i64::from(bits & 0x7fff_ffff)));
+    field[35] = usage.wchan.into();
     field[38] = SIGCHLD.into();
     field[40] = usage.rt_priority.into();
     field[41] = usage.policy.into();
     field[48] = usage.argv[0].into();
     field[49] = field[48] + i64::from(usage.argv[1]);
+    field[50] = field[49];
+    field[51] = field[50] + i64::from(usage.env_bytes);
     field[52] = usage.exit_code.into();
     for value in &field[4..] { write!(output, " {value}")?; }
     writeln!(output)

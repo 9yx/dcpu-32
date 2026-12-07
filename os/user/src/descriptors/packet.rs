@@ -53,17 +53,18 @@ struct Packet {
     source: Option<UnixAddress>,
     rights: Option<RightSet>,
     len: usize,
+    groups: u32,
     bytes: [u8; DATAGRAM_MAX],
 }
 
 impl Packet {
-    const EMPTY: Self = Self { source: None, rights: None, len: 0, bytes: [0; DATAGRAM_MAX] };
+    const EMPTY: Self = Self { source: None, rights: None, len: 0, groups: 0, bytes: [0; DATAGRAM_MAX] };
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PacketRecord<'a> {
     pub(crate) source: Option<UnixAddress>,
-    pub(crate) netlink: bool,
+    pub(crate) netlink: Option<crate::netlink::Address>,
     pub(crate) bytes: &'a [u8],
     pub(crate) rights: Option<&'a RightSet>,
 }
@@ -212,6 +213,7 @@ impl OpenFiles {
         let local = self.sockets[sender.slot].as_ref().unwrap();
         source.write_closed || receiver.read_closed || !receiver.allows_sender(sender)
             || (local.kind == SocketKind::SeqPacket && local.has_error())
+            || self.sockets[target.slot].as_ref().unwrap().bpf_filter.is_some()
             || self.packet_space(receiver)
     }
 
@@ -257,24 +259,61 @@ impl OpenFiles {
         if receiver.read_closed {
             return Some(Err(EPIPE));
         }
-        if !self.packet_space(receiver) {
+        let full = !self.packet_space(receiver);
+        let mut accepted=bytes.len();
+        if let Some(filter)=self.socket(target.slot).bpf_filter {
+            let limit=self.linux_id(filter).and_then(|id|self.run_bpf(id,bytes,Default::default())).unwrap_or(0);
+            if limit==0{return Some(Ok(bytes.len()));}
+            accepted=accepted.min(limit as usize);
+        }
+        if full {
             return nonblocking.then_some(Err(EAGAIN));
         }
         let source = self.sockets[sender.slot].as_ref().unwrap().binding.map(|(_, address)| address);
         if let Some(rights) = rights {
             self.retain_queued_rights(rights);
         }
+        self.enqueue_packet(target, &bytes[..accepted], source, rights.copied(), 0);
+        Some(Ok(bytes.len()))
+    }
+
+    fn enqueue_packet(
+        &mut self, target: PacketSocketId, bytes: &[u8], source: Option<UnixAddress>,
+        rights: Option<RightSet>, groups: u32,
+    ) {
         let slot = self.packets.used.trailing_ones() as usize;
         let packet = &mut self.packets.packets[slot];
         packet.source = source;
-        packet.rights = rights.copied();
+        packet.rights = rights;
         packet.len = bytes.len();
+        packet.groups = groups;
         packet.bytes[..packet.len].copy_from_slice(bytes);
         self.packets.used |= 1 << slot;
         let receiver = self.sockets[target.slot].as_mut().unwrap().packet.as_mut().unwrap();
         receiver.inbox[receiver.count] = slot as u8;
         receiver.count += 1;
-        Some(Ok(packet.len))
+    }
+
+    pub(crate) fn notify_route(
+        &mut self, namespace: usize, group: u32, bytes: &[u8], reserved: Option<PacketSocketId>,
+    ) {
+        for index in 0..self.sockets.len() {
+            let Some(socket) = self.sockets[index].as_ref() else { continue; };
+            if socket.netlink.is_none() || socket.network_group != namespace || socket.netlink_groups & group == 0 {
+                continue;
+            }
+            let Some(packet) = socket.packet else { continue; };
+            if packet.read_closed { continue; }
+            let reserved_inbox = usize::from(reserved == Some(packet.id));
+            let reserved_pool = usize::from(reserved.is_some());
+            if bytes.len() > DATAGRAM_MAX || packet.count + reserved_inbox >= INBOX_LIMIT
+                || self.packets.used.count_ones() as usize + reserved_pool >= PACKETS
+            {
+                self.socket(index).connect_error = Some((crate::ENOBUFS, true));
+                continue;
+            }
+            self.enqueue_packet(packet.id, bytes, None, None, group);
+        }
     }
 
     pub(crate) fn packet_receive_ready(&self, socket: PacketSocketId, nonblocking: bool) -> bool {
@@ -290,6 +329,10 @@ impl OpenFiles {
         let Some(endpoint) = self.packet(socket).copied() else { return Some(Err(ENOTCONN)); };
         let local = self.socket(socket.slot);
         let sequenced = local.kind == SocketKind::SeqPacket;
+        if local.netlink.is_some() {
+            let errno = local.take_error();
+            if errno != 0 { return Some(Err(errno)); }
+        }
         if sequenced {
             let errno = local.take_error();
             if errno != 0 {
@@ -302,7 +345,8 @@ impl OpenFiles {
         if endpoint.count != 0 {
             let packet = &self.packets.packets[endpoint.inbox[0] as usize];
             return Some(Ok(Some(PacketRecord {
-                netlink: self.sockets[socket.slot].as_ref().is_some_and(|s| s.netlink.is_some()),
+                netlink: self.sockets[socket.slot].as_ref().and_then(|s| s.netlink)
+                    .map(|_| crate::netlink::Address { port: 0, groups: packet.groups }),
                 source: packet.source, bytes: &packet.bytes[..packet.len], rights: packet.rights.as_ref(),
             })));
         }
@@ -361,6 +405,9 @@ impl OpenFiles {
         };
         let sequenced = local.kind == SocketKind::SeqPacket;
         let read_closed = endpoint.read_closed || (sequenced && endpoint.is_connected() && self.packet_read_closed(endpoint));
+        if read_closed {
+            events |= crate::poll::POLLRDHUP;
+        }
         if endpoint.count != 0 || read_closed {
             events |= READ_EVENTS;
         }

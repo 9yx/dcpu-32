@@ -148,6 +148,7 @@ pub trait NetworkPort {
     fn select_namespace(&mut self, _group: usize) {}
     fn namespace_in_use(&self, _group: usize) -> bool { false }
     fn reset_namespace(&mut self, _group: usize) {}
+    fn release_namespace(&mut self, _group: usize) {}
     fn route_in_namespace(&mut self, _group: usize, request: &[u8], reply: &mut [u8]) -> Result<usize, u32> {
         self.route(request, reply)
     }

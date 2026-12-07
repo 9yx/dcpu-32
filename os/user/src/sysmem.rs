@@ -18,6 +18,8 @@ pub const GPU_HEIGHT: u32 = 1440;
 pub const GPU_FRAME_ADDRESS: u32 = dcpu32_os_abi::vm::GPU_FRAME_START;
 pub const GPU_MAX_BYTES: u32 = dcpu32_os_abi::vm::GPU_DMA_END - GPU_FRAME_ADDRESS;
 pub(crate) const PRESENT_RECT: u8 = 4;
+pub(crate) const PRESENT_OVERLAY: u8 = 11;
+pub(crate) const HIDE_OVERLAY: u8 = 12;
 
 pub const MAX_COLLECTION_BYTES: u32 = 8 * 1024 * 1024;
 pub(crate) const CREATE: u8 = 1;
@@ -278,6 +280,11 @@ mod client {
 
     impl Collection {
         pub fn create(constraints: Constraints, usage: u32) -> Result<Self, u32> {
+            Self::create_with_access(constraints, usage, Access::ReadWrite)
+        }
+
+        /// Allocate a collection and choose the protection of this mapping.
+        pub fn create_with_access(constraints: Constraints, usage: u32, access: Access) -> Result<Self, u32> {
             let path = match usage { HGC_SCANOUT => SCANOUT_CONTROL, GPU_SCANOUT => GPU_CONTROL, 0 => CONTROL, _ => return Err(EINVAL) };
             let control = Fd(open(path, O_RDWR | O_CLOEXEC)?);
             let mut request = [0; CREATE_BYTES];
@@ -285,7 +292,6 @@ mod client {
             encode(&mut request[1..5], &[usage]);
             encode(&mut request[5..], &constraints_words(constraints));
             send(&control, &request)?;
-            let access = Access::ReadWrite;
             let (id, layout, mapping) = map_response(&control, usage, access)?;
             Ok(Self { control, id, mapping, layout, access })
         }
@@ -361,6 +367,35 @@ mod client {
             let length = 1 + header.len();
             if write(self.control.0, &packet[..length])? != length { return Err(EIO); }
             Ok(())
+        }
+
+        /// Show an XRGB8888 source buffer on hardware overlay `plane` (0..=3),
+        /// scaled and positioned in physical pixels. `opacity` is global alpha.
+        pub fn present_overlay(
+            &self,
+            plane: u32,
+            source: &Collection,
+            index: u32,
+            src: [u32; 4],
+            dst: [i32; 2],
+            size: [u32; 2],
+            opacity: u8,
+        ) -> Result<(), u32> {
+            let mut packet = [0; 1 + 12 * 4];
+            packet[0] = PRESENT_OVERLAY;
+            encode(&mut packet[1..], &[
+                plane, source.id, index, src[0], src[1], src[2], src[3],
+                dst[0] as u32, dst[1] as u32, size[0], size[1], u32::from(opacity),
+            ]);
+            send(&self.control, &packet)
+        }
+
+        /// Hide hardware overlay `plane` (0..=3).
+        pub fn hide_overlay(&self, plane: u32) -> Result<(), u32> {
+            let mut packet = [0; 5];
+            packet[0] = HIDE_OVERLAY;
+            encode(&mut packet[1..], &[plane]);
+            send(&self.control, &packet)
         }
     }
 

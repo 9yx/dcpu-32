@@ -5,6 +5,9 @@
 struct sockaddr_nl { sa_family_t nl_family; uint16_t nl_pad; uint32_t nl_pid, nl_groups; };
 struct nlmsghdr { uint32_t nlmsg_len; uint16_t nlmsg_type, nlmsg_flags; uint32_t nlmsg_seq, nlmsg_pid; };
 struct nlmsgerr { int error; struct nlmsghdr msg; };
+#define SOL_NETLINK 270
+#define NETLINK_ADD_MEMBERSHIP 1
+#define NETLINK_DROP_MEMBERSHIP 2
 #define NETLINK_ROUTE 0
 #define NLMSG_NOOP 1
 #define NLMSG_ERROR 2

@@ -26,7 +26,7 @@ pub(crate) struct FifoEnd {
 }
 
 pub(crate) struct Pipe {
-    data: [u8; CAPACITY],
+    data: crate::allocator::Buffer<u8>,
     head: usize,
     len: usize,
     readers: usize,
@@ -39,7 +39,7 @@ pub(crate) struct Pipe {
 
 impl Pipe {
     const EMPTY: Self = Self {
-        data: [0; CAPACITY],
+        data: crate::allocator::Buffer::new(),
         head: 0,
         len: 0,
         readers: 0,
@@ -52,7 +52,10 @@ impl Pipe {
 
     /// Byte storage for a device that owns its endpoint lifetime separately.
     pub(crate) const fn device_stream() -> Self {
-        Self { readers: 1, writers: 1, ..Self::EMPTY }
+        let mut pipe = Self::EMPTY;
+        pipe.readers = 1;
+        pipe.writers = 1;
+        pipe
     }
 
     fn unused(&self) -> bool {
@@ -121,15 +124,26 @@ impl Pipe {
     }
 
     pub(crate) fn peek(&self, out: &mut [u8], wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
-        let n = match self.readable_count(out.len(), wait, nonblocking)? {
-            Ok(0) => return Some(Ok(0)),
+        let (first, second) = match self.readable_slices(out.len(), wait, nonblocking)? {
+            Ok(slices) => slices,
+            Err(error) => return Some(Err(error)),
+        };
+        let count = first.len() + second.len();
+        out[..first.len()].copy_from_slice(first);
+        out[first.len()..count].copy_from_slice(second);
+        Some(Ok(count))
+    }
+
+    pub(crate) fn readable_slices(&self, limit: usize, wait: bool, nonblocking: bool)
+        -> Option<Result<(&[u8], &[u8]), u32>>
+    {
+        let count = match self.readable_count(limit, wait, nonblocking)? {
+            Ok(0) => return Some(Ok((&[], &[]))),
             Ok(count) => count,
             Err(errno) => return Some(Err(errno)),
         };
-        let first = n.min(CAPACITY - self.head);
-        out[..first].copy_from_slice(&self.data[self.head..self.head + first]);
-        out[first..n].copy_from_slice(&self.data[..n - first]);
-        Some(Ok(n))
+        let first = count.min(CAPACITY - self.head);
+        Some(Ok((&self.data[self.head..self.head + first], &self.data[..count - first])))
     }
 
     pub(crate) fn readable_count(&self, limit: usize, wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
@@ -149,6 +163,19 @@ impl Pipe {
 
     pub(crate) fn queued_bytes(&self) -> usize {
         self.len
+    }
+
+    /// Reserve one contiguous span and publish only bytes returned by the reader.
+    pub(crate) fn fill_from(&mut self, limit: usize, read: impl FnOnce(&mut [u8]) -> Result<usize, u32>)
+        -> Result<usize, u32>
+    {
+        if self.data.is_empty() { self.data.resize(CAPACITY, 0)?; }
+        let tail = (self.head + self.len) % CAPACITY;
+        let space = limit.min(CAPACITY - self.len).min(CAPACITY - tail);
+        let count = read(&mut self.data[tail..tail + space])?;
+        if count > space { return Err(crate::EIO); }
+        self.len += count;
+        Ok(count)
     }
 
     pub(crate) fn writable_count(&self, len: usize, large: bool, stream: bool, nonblocking: bool)
@@ -177,6 +204,9 @@ impl Pipe {
             Ok(count) => count,
             Err(errno) => return Some(Err(errno)),
         };
+        if self.data.is_empty() {
+            if let Err(errno) = self.data.resize(CAPACITY, 0) { return Some(Err(errno)); }
+        }
         let data = &data[..count];
         let tail = (self.head + self.len) % CAPACITY;
         let first = data.len().min(CAPACITY - tail);
@@ -268,6 +298,7 @@ impl Pipes {
         let write = output.poll_events(End::Write);
         let read_closed = input.read_closed() || input.write_closed();
         let write_closed = output.read_closed() || output.write_closed();
+        let read = if read_closed { read | crate::poll::POLLRDHUP } else { read };
         if read_closed && write_closed {
             read | (write & !POLLOUT) | POLLHUP
         } else {
@@ -284,6 +315,39 @@ impl Pipes {
         &mut self.0[index]
     }
 
+    /// Return the count and which endpoint should wake a blocking splice.
+    /// A complete queue into an empty peer transfers the allocation itself.
+    pub(crate) fn splice(&mut self, from: usize, to: usize, size: usize, input_nb: bool, output_nb: bool)
+        -> Result<(usize, u32), u32>
+    {
+        let [src, dst] = self.0.get_disjoint_mut([from, to]).map_err(|_| crate::EINVAL)?;
+        if size == 0 || src.shut[End::Read as usize] { return Ok((0, 0)); }
+        if src.len == 0 {
+            if src.write_closed() { return Ok((0, 0)); }
+            return if input_nb { Err(EAGAIN) } else { Ok((0, 1)) };
+        }
+        if dst.write_disconnected() { return Err(EPIPE); }
+        let count = size.min(src.len).min(CAPACITY - dst.len);
+        if count == 0 {
+            return if output_nb { Err(EAGAIN) } else { Ok((0, 2)) };
+        }
+        if count == src.len && dst.len == 0 {
+            core::mem::swap(&mut src.data, &mut dst.data);
+            dst.head = src.head;
+            dst.len = count;
+            src.head = 0;
+            src.len = 0;
+        } else {
+            let first = count.min(CAPACITY - src.head);
+            dst.write(&src.data[src.head..src.head + first], true, true, true).unwrap()?;
+            if first < count {
+                dst.write(&src.data[..count - first], true, true, true).unwrap()?;
+            }
+            src.consume(count);
+        }
+        Ok((count, 0))
+    }
+
     pub(crate) fn retain(&mut self, index: usize, end: End) {
         *self.get(index).refs(end) += 1;
     }
@@ -292,7 +356,7 @@ impl Pipes {
         let pipe = self.get(index);
         *pipe.refs(end) -= 1;
         if pipe.readers == 0 && pipe.writers == 0 {
-            pipe.fifo = None;
+            *pipe = Pipe::EMPTY;
         }
     }
 }
@@ -300,6 +364,44 @@ impl Pipes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filling_a_pipe_publishes_only_successfully_read_bytes() {
+        let mut pipe = Pipe::device_stream();
+        assert_eq!(pipe.fill_from(4, |out| {
+            out.copy_from_slice(b"none");
+            Err(crate::EIO)
+        }), Err(crate::EIO));
+        assert_eq!(pipe.queued_bytes(), 0);
+        assert_eq!(pipe.fill_from(4, |_| Ok(5)), Err(crate::EIO));
+        assert_eq!(pipe.fill_from(4, |out| {
+            out[..2].copy_from_slice(b"ok");
+            Ok(2)
+        }), Ok(2));
+        let mut bytes = [0; 4];
+        assert_eq!(pipe.read(&mut bytes, false, false), Some(Ok(2)));
+        assert_eq!(&bytes, b"ok\0\0");
+    }
+
+    #[test]
+    fn splice_moves_a_wrapped_queue_and_preserves_partial_suffixes() {
+        let mut pipes = Pipes::new();
+        let a = pipes.create(true).unwrap();
+        let b = pipes.create(true).unwrap();
+        let pipe = pipes.get(a);
+        pipe.write(&[7; CAPACITY - 1], true, true, true).unwrap().unwrap();
+        pipe.consume(CAPACITY - 1);
+        pipe.write(b"abcd", true, true, true).unwrap().unwrap();
+        let allocation = pipe.data.as_ptr();
+        assert_eq!(pipes.splice(a, b, 4, true, true), Ok((4, 0)));
+        assert_eq!(pipes.get(b).data.as_ptr(), allocation);
+        assert_eq!(pipes.splice(b, a, 3, true, true), Ok((3, 0)));
+        let mut bytes = [0; 3];
+        assert_eq!(pipes.get(a).peek(&mut bytes, true, true), Some(Ok(3)));
+        assert_eq!(&bytes, b"abc");
+        assert_eq!(pipes.get(b).peek(&mut bytes, true, true), Some(Ok(1)));
+        assert_eq!(bytes[0], b'd');
+    }
 
     #[test]
     fn socket_pair_allocation_returns_the_first_queue_when_the_second_is_unavailable() {

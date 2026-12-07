@@ -5,6 +5,7 @@ use crate::{
     archive::BlockDevice,
     descriptors::{OpenFile, OPEN_MAX},
     pipe::End,
+    protocol::{POLL_EPOLL, POLL_SELECT},
     poll::{PollFd, ALWAYS_EVENTS, ENTRY, HEADER, INFINITE, POLLERR, POLLHUP, POLLNVAL, POLLOUT, POLLPRI,
            READ_EVENTS, WIRE_MAX},
     EAGAIN, EBADF, EINVAL, Message,
@@ -17,12 +18,13 @@ pub(super) struct PollRequest {
     network_probe: Option<u64>,
     count: usize,
     select: bool,
+    pub(super) epoll: Option<(usize, OpenFile, usize)>, // pinned instance, open file, output bytes
     fds: [PollFd; OPEN_MAX],
 }
 
 impl PollRequest {
     pub(super) const fn new() -> Self {
-        Self { caller: 0, process: 0, deadline: 0, network_probe: None, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
+        Self { caller: 0, process: 0, deadline: 0, network_probe: None, count: 0, select: false, epoll: None, fds: [PollFd::new(-1, 0); OPEN_MAX] }
     }
 
     pub(super) fn entries(&self) -> &[PollFd] {
@@ -32,10 +34,17 @@ impl PollRequest {
 
 impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn begin_poll(
-        &mut self, slot: usize, process_slot: usize, caller: u32, len: usize, select: bool, mut put: impl FnMut(u8),
+        &mut self, slot: usize, process_slot: usize, caller: u32, request: Message, mut put: impl FnMut(u8),
         mut get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
-        if !(HEADER..=WIRE_MAX).contains(&len) || (len - HEADER) % ENTRY != 0 {
+        let len = request[1] as usize;
+        let select = request[0] & POLL_SELECT != 0;
+        let epoll = request[0] & POLL_EPOLL != 0;
+        if epoll {
+            if len != 12 || request[3] < 12 || select {
+                return Some([EINVAL, 0, 0, 0]);
+            }
+        } else if !(HEADER..=WIRE_MAX).contains(&len) || (len - HEADER) % ENTRY != 0 {
             return Some([EINVAL, 0, 0, 0]);
         }
         let process = &self.processes[process_slot];
@@ -47,9 +56,20 @@ impl<D: BlockDevice> Server<'_, D> {
         if let Err(errno) = (self.copy_input)(caller, &mut wire[..len]) {
             return Some([errno, 0, 0, 0]);
         }
+        if epoll {
+            let fd = u32::from_le_bytes(wire[8..12].try_into().unwrap());
+            let ep = match self.ep_index(process_slot, fd) {
+                Ok(ep) => ep,
+                Err(errno) => return Some([errno, 0, 0, 0]),
+            };
+            let file = process.descriptors.get(fd).unwrap();
+            self.files.retain(file);
+            self.polls[slot].epoll = Some((ep, file, request[3] as usize));
+            self.polls[slot].fds[0] = PollFd::new(fd as i32, crate::poll::POLLIN);
+        }
         let poll = &mut self.polls[slot];
         poll.deadline = u64::from_le_bytes(wire[..HEADER].try_into().unwrap());
-        poll.count = count;
+        poll.count = if epoll { 1 } else { count };
         poll.select = select;
         let mut terminal = false;
         for (item, entry) in poll.fds.iter_mut().zip(wire[HEADER..len].chunks_exact(ENTRY)) {
@@ -88,6 +108,9 @@ impl<D: BlockDevice> Server<'_, D> {
         let waiting = self.poll_waiters & bit != 0;
         self.poll_waiters &= !bit;
         self.terminal_pollers &= !bit;
+        if let Some((_, file, _)) = self.polls[slot].epoll.take() {
+            self.files.release_io(file);
+        }
         self.polls[slot].caller = 0;
         self.polls[slot].process = 0;
         self.polls[slot].network_probe = None;
@@ -171,6 +194,29 @@ impl<D: BlockDevice> Server<'_, D> {
             return Some([EBADF, 0, 0, 0]);
         };
         let deadline = poll.deadline;
+        if let Some((ep, _, capacity)) = poll.epoll {
+            let caller = poll.caller;
+            let result = match self.deliver_epoll(ep, caller, capacity) {
+                Ok(0) if deadline == INFINITE => return None,
+                Ok(0) => {
+                    let clock = if deadline == 0 { Ok(0) } else { *now.get_or_insert_with(self.poll_clock) };
+                    match clock {
+                        Ok(time) if time < deadline => return None,
+                        Ok(_) => Ok(0),
+                        Err(errno) => Err(errno),
+                    }
+                }
+                result => result,
+            };
+            if result == Err(EAGAIN) && self.poll_waiters & bit != 0 {
+                return None;
+            }
+            self.clear_poll(slot);
+            return Some(match result {
+                Ok(count) => [0, count, 0, 0],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
         let select = poll.select;
         let terminal_write = if self.terminal.output_stopped() { 0 } else { POLLOUT };
         let extras = if select { 0 } else { ALWAYS_EVENTS };

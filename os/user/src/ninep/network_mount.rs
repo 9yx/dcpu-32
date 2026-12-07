@@ -15,6 +15,7 @@ const UDP_RECORD_BYTES: usize = IPV6_HEADER + IPV4_UDP_PAYLOAD_MAX;
 
 const CONNECTIONS: usize = 4;
 
+use super::client::{ClientState, MountExchange};
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
 #[derive(Clone, Copy)]
@@ -62,7 +63,7 @@ fn transport(socket: InternetSocket) -> &'static [u8] {
 }
 
 pub struct NetworkMount<'a> {
-    client: Client<'a, Exchange>,
+    client: Client<'a, MountExchange>,
     root: Option<Fid>,
     identity: Option<InterfaceInfo>,
     connections: [Option<Connection>; CONNECTIONS],
@@ -72,7 +73,15 @@ pub struct NetworkMount<'a> {
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, identity: None, connections: [None; CONNECTIONS], pending: [None; CONNECTIONS], received: [[0; UDP_RECORD_BYTES]; CONNECTIONS] }
+        Self::with_exchange(frame, MountExchange::Direct(exchange))
+    }
+
+    pub const fn namespace(frame: &'a mut [u8], exchange: fn(usize, &mut [u8], usize) -> Result<usize, u32>, group: usize) -> Self {
+        Self::with_exchange(frame, MountExchange::Namespace(group, exchange))
+    }
+
+    const fn with_exchange(frame: &'a mut [u8], transport: MountExchange) -> Self {
+        Self { client: Client::with_state(frame, transport, ClientState::NEW), root: None, identity: None, connections: [None; CONNECTIONS], pending: [None; CONNECTIONS], received: [[0; UDP_RECORD_BYTES]; CONNECTIONS] }
     }
 
     fn scoped_address(&self, handle: u8, address: SocketAddr) -> Result<SocketAddr, u32> {

@@ -105,7 +105,17 @@ fn run() -> i32 {
     let alias = dup(input).unwrap();
     let stat = linux::statx(input, b"", AT_EMPTY_PATH, u32::MAX >> 1).unwrap();
     assert_eq!(stat.stx_size, 26);
-    assert_eq!(stat.stx_mask, linux::STATX_BASIC_STATS);
+    assert_eq!(stat.stx_mask, linux::STATX_BASIC_STATS | linux::STATX_BTIME | linux::STATX_MNT_ID_UNIQUE);
+    let named = linux::statx(AT_FDCWD, path, 0, linux::STATX_BTIME | linux::STATX_MNT_ID_UNIQUE).unwrap();
+    assert_eq!((named.stx_btime, named.stx_mnt_id), (stat.stx_btime, stat.stx_mnt_id));
+    let dir = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    let relative = linux::statx(dir, b"linux-file", 0, linux::STATX_BTIME | linux::STATX_MNT_ID).unwrap();
+    assert_eq!(relative.stx_btime, stat.stx_btime);
+    assert_ne!(relative.stx_mask & linux::STATX_MNT_ID, 0);
+    close(dir).unwrap();
+    let root = linux::statx(AT_FDCWD, b"/", 0, linux::STATX_BTIME | linux::STATX_MNT_ID_UNIQUE).unwrap();
+    assert_eq!(root.stx_mask & linux::STATX_BTIME, 0);
+    assert_ne!(root.stx_mnt_id, stat.stx_mnt_id);
     assert_eq!(stat.stx_ino, fstat(input).unwrap().st_ino);
     assert_eq!(linux::statx(AT_FDCWD, path, 0x6000, 0).err(), Some(EINVAL));
     assert_eq!(linux::statx(AT_FDCWD, path, 0, 1 << 31).err(), Some(EINVAL));
@@ -202,9 +212,44 @@ fn run() -> i32 {
     for fd in [input, alias, out, a, b, c, d, rx, tx] {
         close(fd).unwrap();
     }
+    test_statx_mounts();
     test_memfd();
     os::write(1, b"Linux file interfaces ok\n").unwrap();
     0
+}
+
+fn test_statx_mounts() {
+    use linux::{statx, STATX_MNT_ID_UNIQUE as id};
+    mkdir(b"/tmp/stat-source", 0o700).unwrap();
+    mkdir(b"/tmp/stat-alias", 0o700).unwrap();
+    let name = b"/tmp/stat-source/item";
+    let fd = open_mode(name, O_CREAT | O_RDWR, 0o600).unwrap();
+    let original = statx(fd, b"", AT_EMPTY_PATH, id).unwrap();
+    let directory = open(b"/tmp/stat-source", O_RDONLY | O_DIRECTORY).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        os::linux_process::unshare(os::linux_process::CLONE_NEWNS).unwrap();
+        let inherited = statx(fd, b"", AT_EMPTY_PATH, id).unwrap();
+        assert_eq!(inherited.stx_mnt_id, original.stx_mnt_id);
+        let relative = statx(directory, b"item", 0, id).unwrap();
+        assert_eq!(relative.stx_mnt_id, inherited.stx_mnt_id);
+        let relative_fd = openat(directory, b"item", O_RDONLY, 0).unwrap();
+        assert_eq!(statx(relative_fd, b"", AT_EMPTY_PATH, id).unwrap().stx_mnt_id, inherited.stx_mnt_id);
+        let source = statx(AT_FDCWD, name, 0, id).unwrap();
+        assert_ne!(source.stx_mnt_id, original.stx_mnt_id);
+        bind_mount(b"/tmp/stat-source", b"/tmp/stat-alias").unwrap();
+        let bound = open(b"/tmp/stat-alias/item", O_RDONLY).unwrap();
+        let alias = statx(bound, b"", AT_EMPTY_PATH, id).unwrap();
+        assert_eq!(source.stx_ino, alias.stx_ino);
+        assert_ne!(source.stx_mnt_id, alias.stx_mnt_id);
+        os::exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(fd).unwrap();
+    close(directory).unwrap();
+    unlink(name).unwrap();
+    rmdir(b"/tmp/stat-alias").unwrap();
+    rmdir(b"/tmp/stat-source").unwrap();
 }
 
 fn test_memfd() {
@@ -227,6 +272,21 @@ fn test_memfd() {
         vm::mmap(core::ptr::null_mut(), 4096, protection, visibility, fd, 0)
     };
     let writer = map(rw, MAP_SHARED).unwrap();
+    // Grow with an active writable alias and access both sides of the old slot boundary.
+    let boundary = 64 * 1024;
+    assert_eq!(pwrite(fd, b"abcd", boundary - 2), Ok(4));
+    let mut across = [0xffu8; 8];
+    assert_eq!(pread(alias, &mut across, boundary - 6), Ok(8));
+    assert_eq!(&across, b"\0\0\0\0abcd");
+    let tail = unsafe {
+        vm::mmap(core::ptr::null_mut(), 4096, rw, MAP_SHARED, fd, boundary)
+    }.unwrap();
+    assert_eq!(unsafe { tail.read_volatile() }, b'c');
+    unsafe { tail.write_volatile(19); }
+    assert_eq!(pread(fd, &mut across[..1], boundary), Ok(1));
+    assert_eq!(across[0], 19);
+    unsafe { vm::munmap(tail, 4096) }.unwrap();
+    ftruncate(fd, 4096).unwrap();
     assert_eq!(fcntl(alias, F_ADD_SEALS, F_SEAL_WRITE), Err(EBUSY));
     let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE;
     assert_eq!(fcntl(fd, F_ADD_SEALS, seals), Ok(0));

@@ -101,7 +101,16 @@ struct AcceptRequest {
     flags: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ProcessTrace {
+    slot: usize,
+    program_id: u32,
+    uid: u32,
+    gid: u32,
+}
+
 struct ProcessFiles {
+    trace: Option<ProcessTrace>,
     image:Option<Node>,
     pid: u32,
     alive: bool,
@@ -114,6 +123,7 @@ struct ProcessFiles {
 impl ProcessFiles {
     const fn new() -> Self {
         Self {
+            trace: None,
             image:None,
             pid: 0,
             alive: false,
@@ -477,7 +487,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub const fn with_tmpfs(mut self, ram: &'a mut [u8]) -> Self {
+    pub fn with_tmpfs(mut self, ram: &'a mut [u8]) -> Self {
         self.fs.set_tmpfs(ram);
         self
     }
@@ -663,8 +673,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         self.restore_fds();
         self.restore_fs();
-        if self.fs.mounts.anchor_count != 0 && matches!(request[0], BIND_MOUNT | PIVOT_ROOT | UTS_SETNS | UTS_UNSHARE | CLOSE) {
-            for handle in self.fs.mounts.release_unused(&self.files).into_iter().flatten() {
+        if self.fs.mounts.has_anchors() && matches!(request[0], BIND_MOUNT | PIVOT_ROOT | UTS_SETNS | UTS_UNSHARE | CLOSE) {
+            let mut cursor = 0;
+            while let Some(handle) = self.fs.mounts.release_unused(&self.files, &mut cursor) {
                 self.fs.release_remote(handle);
             }
         }
@@ -691,6 +702,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.sweep_rings();
         self.files.collect_socket_rights();
         self.close_released_files();
+        self.release_unused_networks();
     }
 
     fn close_released_files(&mut self) {
@@ -699,6 +711,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let _ = control(0, [dcpu32_os_abi::terminal::HANGUP, id, 0, 0]);
         });
         self.files.drain_closed_tmp(|i| self.fs.close_tmp_notice(i));
+        let released = core::mem::take(&mut self.files.released_tmp_nodes);
+        if released != 0 {
+            self.fs.release_memfds(released & !self.files.tmp_pins());
+        }
         self.fs.close_released(self.files.take_closed_remote());
         let mut closed = self.files.take_closed_network();
         if let Some(network) = &mut self.network {
@@ -797,6 +813,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if process.pid != process_id {
             return Some([EINVAL, 0, 0, 0]);
         }
+        if let Some(trace) = process.trace {
+            if trace.uid != process.credentials.user.effective || trace.gid != process.credentials.group.effective
+                || !self.files.trace_request(trace.slot, trace.program_id, process_id, caller, operation)
+            {
+                process.trace = None;
+            }
+        }
+        if matches!(operation, SECCOMP_LISTEN | SECCOMP_RECV | SECCOMP_RESPOND | SECCOMP_ID_VALID | SECCOMP_ADDFD) {
+            return match self.seccomp_request(slot, caller, request) {
+                Ok(Some(v)) => Some([0,v,0,0]), Ok(None) => None, Err(e) => Some([e,0,0,0]),
+            };
+        }
         if matches!(operation, URING_BIND | URING_OP) {
             return match self.uring_request(slot,caller,request) { Ok(Some(v))=>Some([0,v,0,0]),Ok(None)=>None,Err(e)=>Some([e,0,0,0]) };
         }
@@ -825,7 +853,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 |error| [error, 0, 0, 0], |length| [0, length, 0, 0],
             ));
         }
-        if (LINUX_EVENTFD..=LINUX_EPOLL_FETCH).contains(&operation) || matches!(operation,INOTIFY_INIT|INOTIFY_ADD|INOTIFY_REMOVE) {
+        if (LINUX_EVENTFD..=LINUX_EPOLL_FETCH).contains(&operation) || matches!(operation,LINUX_BPF|INOTIFY_INIT|INOTIFY_ADD|INOTIFY_REMOVE) {
             return Some(self.linux_request(slot,caller,request).map_or_else(|e|[e,0,0,0],|v|[0,v,0,0]));
         }
         let fd = request[1];
@@ -860,8 +888,31 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
+        if operation==SOCKET_SETOPT && request[0]>>16==crate::socket::SOL_SOCKET as u32 &&
+            matches!(request[2] as i32,crate::socket::SO_ATTACH_BPF|crate::socket::SO_DETACH_BPF) {
+            let result=(|| {
+                let index=process.descriptors.socket_index(fd)?;
+                let socket=self.files.socket(index);
+                if socket.internet.is_some() || socket.netlink.is_some() || socket.kind==crate::socket::SocketKind::Stream {
+                    return Err(crate::EOPNOTSUPP);
+                }
+                let old=socket.bpf_filter;
+                let new=if request[2] as i32==crate::socket::SO_ATTACH_BPF {
+                    let file=process.descriptors.get(request[3])?;
+                    let id=self.files.linux_id(file).ok_or(EINVAL)?;
+                    if !matches!(&self.files.bpf[id],Some(crate::ebpf_objects::Object::Program(p)) if p.kind == crate::ebpf_objects::SOCKET_FILTER){return Err(EINVAL);}
+                    self.files.retain(file);
+                    Some(file)
+                }else{old.ok_or(crate::ENOENT)?;None};
+                self.files.socket(index).bpf_filter=new;
+                if let Some(file)=old {self.files.release_io(file);}
+                Ok(())
+            })();
+            return Some(result.map_or_else(|e|[e,0,0,0],|()|[0;4]));
+        }
         let route_op = matches!(operation, WRITE | WRITE_FILE_BUFFER | WRITE_VECTOR | SOCKET_SEND
-            | SOCKET_SENDTO | SOCKET_BIND | SOCKET_CONNECT | SOCKET_NAME | SOCKET_PEER);
+            | SOCKET_SENDTO | SOCKET_BIND | SOCKET_CONNECT | SOCKET_NAME | SOCKET_PEER)
+            || (operation == SOCKET_SETOPT && request[0] >> 16 == crate::netlink::SOL_NETLINK as u32);
         let route = if route_op || operation == SOCKET_RECVFROM {
             process.descriptors.socket_index(fd).ok().filter(|&i| self.files.socket(i).netlink.is_some())
         } else { None };
@@ -1055,8 +1106,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             });
         }
         if operation == POLL {
-            let select = request[0] & POLL_SELECT != 0;
-            return self.begin_poll(endpoint_slot, slot, caller, request[1] as usize, select, put, || get(false));
+            return self.begin_poll(endpoint_slot, slot, caller, request, put, || get(false));
         }
         let copy_input = self.copy_input;
         let copy_output = self.copy_caller;
@@ -1553,35 +1603,37 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.uts.inherit(caller,child,process); self.fs.mounts.inherit(caller, child, process);
             })),
             THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
-            THREAD_EXIT => Some(exit(caller, first).map(|()| {
-                self.cancel_linux(caller);
-                if let Some(queues) = &mut self.named_queues {
-                    queues.thread_exited(caller);
-                }
-                self.exit_fd_member(caller, process);
-                self.exit_fs_member(caller,process);
-                if caller!=process {self.uts.exit(caller); self.fs.mounts.exit(caller);}
-                if let Some(slot) = task_slot(caller) {
-                    if self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(caller)) {
-                        self.pending_io &= !(1 << slot);
-                    }
-                    if self.has_pending_poll(caller) {
-                        self.clear_poll(slot);
-                    }
-                    let transfer = &mut self.transfers[slot];
-                    if transfer.endpoint == caller {
-                        transfer.reset(&mut self.fs, &mut self.files);
-                        self.pending_fifo &= !(1 << slot);
-                        self.pending_io &= !(1 << slot);
-                        self.terminal_drainers &= !(1 << slot);
-                        self.terminal_writers &= !(1 << slot);
-                        self.terminal_waiters &= !(1 << slot);
-                        self.terminal_reads[slot].release(&mut self.files);
-                        self.finish_file_releases();
-                    }
-                }
-            })),
+            THREAD_EXIT => Some(exit(caller, first).map(|()| self.thread_exited(caller, process))),
             _ => None,
+        }
+    }
+
+    pub fn thread_exited(&mut self, caller: u32, process: u32) {
+        self.cancel_linux(caller);
+        if let Some(queues) = &mut self.named_queues {
+            queues.thread_exited(caller);
+        }
+        self.exit_fd_member(caller, process);
+        self.exit_fs_member(caller,process);
+        if caller!=process {self.uts.exit(caller); self.fs.mounts.exit(caller);}
+        if let Some(slot) = task_slot(caller) {
+            if self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(caller)) {
+                self.pending_io &= !(1 << slot);
+            }
+            if self.has_pending_poll(caller) {
+                self.clear_poll(slot);
+            }
+            let transfer = &mut self.transfers[slot];
+            if transfer.endpoint == caller {
+                transfer.reset(&mut self.fs, &mut self.files);
+                self.pending_fifo &= !(1 << slot);
+                self.pending_io &= !(1 << slot);
+                self.terminal_drainers &= !(1 << slot);
+                self.terminal_writers &= !(1 << slot);
+                self.terminal_waiters &= !(1 << slot);
+                self.terminal_reads[slot].release(&mut self.files);
+                self.finish_file_releases();
+            }
         }
     }
 
@@ -1621,6 +1673,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let process = &mut self.processes[slot];
             if process.pid == pid {
+                process.trace = None;
                 process.alive = false;
                 if let Some(h)=process.image.take().and_then(Node::remote_handle){self.fs.release_remote(h);}
                 process.descriptors.close_all(&mut self.files);
@@ -2249,6 +2302,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         self.uts.inherit(caller,child,child); self.fs.mounts.inherit(caller, child, child);
         if let Some(h)=core::mem::replace(&mut old.image,image).and_then(Node::remote_handle){self.fs.release_remote(h);}
+        old.trace = None;
         old.pid = child;
         old.alive = true;
         old.descriptors = descriptors;
@@ -2521,6 +2575,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     self.chunk(caller, op, fd as usize, &bytes[..count])
                 }
             }
+            op @ (FSTAT | FSTATAT_FETCH) if hi as usize == size_of::<crate::linux_file::Statx>() =>
+                self.statx(caller, op, fd, count as u32),
             op @ (STAT_FETCH | FSTAT | FSTATAT_FETCH) if hi as usize == STAT_BYTES => {
                 let metadata = match op {
                     FSTAT if header == op => self.fstat(fd),
@@ -2825,7 +2881,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             })?;
             *self.fifo_wait = opened.waiting;
             if let Ok(OpenFile::Filesystem(index)) = self.descriptors.get(opened.fd) {
-                self.files.file(index).mount = mount;
+                let file = self.files.file(index);
+                file.mount = mount;
+                file.mount_serial = self.fs.mounts.serial(mount);
             }
             self.attach_uts(opened.fd);
             self.attach_pty(caller, opened.fd, flags);
@@ -2893,6 +2951,47 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         *self.shared_exec_prepared = Some(caller);
         self.credentials.after_exec(file);
         self.exec.reset(self.fs);
+    }
+
+    fn statx(&mut self, caller: u32, op: u32, fd: u32, flags: u32) -> Result<u32, u32> {
+        use crate::linux_file::{Statx, STATX_BTIME, STATX_MNT_ID, STATX_MNT_ID_UNIQUE};
+        if flags & !(AT_SYMLINK_NOFOLLOW | STATX_BTIME | STATX_MNT_ID_UNIQUE) != 0 { return Err(EINVAL); }
+        let birth_requested = flags & STATX_BTIME != 0;
+        let (mut stat, birth, mount) = if op == FSTAT {
+            match self.descriptors.get(fd)? {
+                OpenFile::Filesystem(index) => {
+                    let file = self.files.file_ref(index);
+                    let (stat, birth) = self.fs.stat_birth(file.node, birth_requested)?;
+                    (stat, birth, file.mount_serial)
+                }
+                _ => (self.fstat(fd)?, None, None),
+            }
+        } else {
+            let base = self.take_at_base(fd as i32)?;
+            let link = if flags & AT_SYMLINK_NOFOLLOW != 0 { FinalLink::NoFollow } else { FinalLink::Follow };
+            self.pathname.take_entry(&base, self.fs, self.credentials, link, |fs, entry| {
+                let mount = entry.mount_serial(&base, &fs.mounts);
+                let (stat, birth) = fs.stat_birth(entry.existing()?, birth_requested)?;
+                Ok((self.uts.stat(stat, &fs.mounts), birth, mount))
+            })?
+        };
+        let device = stat.st_dev;
+        let [uid, gid, _] = (self.translate_ids)(caller, 2, [stat.st_uid, stat.st_gid, 0])?;
+        stat.st_uid = uid;
+        stat.st_gid = gid;
+        let mut result = Statx::from(stat);
+        if let Some(birth) = birth {
+            result.stx_btime = birth;
+            result.stx_mask |= STATX_BTIME;
+        }
+        if let Some(serial) = mount {
+            // Each namespace mount can also expose the built-in filesystem
+            // mounts. Bind mounts and cloned namespaces have their own serial.
+            result.stx_mnt_id = (u64::from(serial) << 32) | u64::from(device);
+            result.stx_mask |= if flags & STATX_MNT_ID_UNIQUE != 0 { STATX_MNT_ID_UNIQUE } else { STATX_MNT_ID };
+        }
+        (self.copy_caller)(caller, result.bytes())?;
+        Ok(0)
     }
 
     fn stat_at(&mut self, dirfd: i32, flags: u32) -> Result<Stat, u32> {
@@ -3081,12 +3180,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     None
                 };
                 let mut mount = base.directory.mount;
+                let mut serial = None;
                 let opened = self.descriptors.open(first, self.files, |files, description| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
                         if typed_memory.is_some() && !file_mapping::typed_ram(found.existing()?) {
                             return Err(ENOENT);
                         }
                         mount = found.mount(&base);
+                        serial = found.mount_serial(&base, &fs.mounts);
                         fs.open(Some(description), found, self.credentials, first,
                                 if typed_memory.is_some() { 0 } else { second }, || files.tmp_pins() | self.process_pins,
                                 || open_terminal(self.terminal_control, self.terminal_session, caller))
@@ -3096,6 +3197,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 if let Ok(OpenFile::Filesystem(index)) = self.descriptors.get(opened.fd) {
                     let file = self.files.file(index);
                     file.mount = mount;
+                    file.mount_serial = serial;
                     file.typed_memory = typed_memory;
                 }
                 self.attach_uts(opened.fd);
@@ -3119,8 +3221,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             }
             MKNOD_DEVICE_AT => {
+                let authorized = !self.credentials.private_user_namespace && (self.capability_check)(
+                    caller, dcpu32_os_abi::capability::MKNOD, self.credentials.user.effective);
                 pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
-                    fs.make_device(found, self.credentials, first, second,
+                    fs.make_device(found, self.credentials, first, second, authorized,
                         || self.files.tmp_pins() | self.process_pins).map(|()| 0)
                 })
             }
@@ -3428,7 +3532,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }
         };
-        Ok(SearchBase { directory: directory.in_mount(description.mount), search_authorized })
+        Ok(SearchBase { directory: directory.in_mount(description.mount), search_authorized, mount_serial: description.mount_serial })
     }
 
     fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {

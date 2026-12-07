@@ -47,19 +47,18 @@ impl IdMap {
     pub(super) fn install(&mut self, parent: &Self, requested: &[Extent]) -> Result<(), u32> {
         if self.len != 0 { return Err(EPERM); }
         if requested.is_empty() || requested.len() > EXTENTS { return Err(EINVAL); }
-        let mut map = Self::EMPTY;
-        for &e in requested {
+        // Keep the published length zero until every translated extent is valid.
+        for (i, &e) in requested.iter().enumerate() {
             if e.count == 0 || e.inside.checked_add(e.count).is_none() || e.outside.checked_add(e.count).is_none() {
                 return Err(EINVAL);
             }
             let outside = parent.translate(e.outside, e.count, true).ok_or(EPERM)?;
             let overlaps = |first: u32, old: u32, length: u32| first < old + length && old < first + e.count;
-            if map.extents[..map.len].iter().any(|old| overlaps(e.inside, old.inside, old.count)
+            if self.extents[..i].iter().any(|old| overlaps(e.inside, old.inside, old.count)
                 || overlaps(outside, old.outside, old.count)) { return Err(EINVAL); }
-            map.extents[map.len] = Extent { outside, ..e };
-            map.len += 1;
+            self.extents[i] = Extent { outside, ..e };
         }
-        *self = map;
+        self.len = requested.len();
         Ok(())
     }
 }
@@ -284,7 +283,8 @@ impl Kernel {
         if file.target == 0 || (file.opener.namespace != file.target && file.opener.namespace != ns.parent)
             || !file.opener.capable(&self.user_namespaces, file.target, cap::SYS_ADMIN) { return Err(EPERM); }
         let group = file.kind == abi::GID;
-        let parent = self.user_namespaces[ns.parent as usize].maps[file.kind as usize];
+        let parent_index = ns.parent as usize;
+        let parent = &self.user_namespaces[parent_index].maps[file.kind as usize];
         if !group && requested.iter().any(|e| e.outside == 0) {
             let can_map_root = if file.opener.namespace == file.target { ns.creator_setfcap }
                 else { file.opener.capable(&self.user_namespaces, ns.parent, cap::SETFCAP) };
@@ -296,7 +296,8 @@ impl Kernel {
         let cap = if group { cap::SETGID } else { cap::SETUID };
         if !own && !(writer.capable(&self.user_namespaces, ns.parent, cap)
             && file.opener.capable(&self.user_namespaces, ns.parent, cap)) { return Err(EPERM); }
-        self.user_namespaces[file.target as usize].maps[file.kind as usize].install(&parent, requested)
+        let [child, parent] = self.user_namespaces.get_disjoint_mut([file.target as usize, parent_index]).map_err(|_| EINVAL)?;
+        child.maps[file.kind as usize].install(&parent.maps[file.kind as usize], requested)
     }
 
     pub(super) fn proc_map_file(&mut self, caller: usize, id: u32, [op, arg, count, _]: [u32; 4],
@@ -335,15 +336,20 @@ impl Kernel {
                         }
                     } else {
                         if count == 0 || count as usize > EXTENTS { return Err(EINVAL); }
-                        let mut bytes = [0; EXTENTS * 12];
-                        let bytes = &mut bytes[..count as usize * 12];
-                        transfer(BufferOperation::ReadUser { root: self.tasks[caller].frame.root, address: arg, output: bytes })?;
                         let mut ranges = [Extent::EMPTY; EXTENTS];
-                        for (e, row) in ranges.iter_mut().zip(bytes.chunks_exact(12)) {
-                            let word = |n: usize| u32::from_le_bytes(row[n..n + 4].try_into().unwrap());
-                            *e = Extent { inside: word(0), outside: word(4), count: word(8) };
+                        let ranges = &mut ranges[..count as usize];
+                        let mut address = arg;
+                        for chunk in ranges.chunks_mut(32) {
+                            let mut bytes = [0; 32 * 12];
+                            let bytes = &mut bytes[..chunk.len() * 12];
+                            transfer(BufferOperation::ReadUser { root: self.tasks[caller].frame.root, address, output: bytes })?;
+                            for (extent, row) in chunk.iter_mut().zip(bytes.chunks_exact(12)) {
+                                let word = |n: usize| u32::from_le_bytes(row[n..n + 4].try_into().unwrap());
+                                *extent = Extent { inside: word(0), outside: word(4), count: word(8) };
+                            }
+                            address = address.checked_add(bytes.len() as u32).ok_or(super::EFAULT)?;
                         }
-                        self.install_map(file, Authority::from_task(&self.tasks[viewer]), &ranges[..count as usize])?;
+                        self.install_map(file, Authority::from_task(&self.tasks[viewer]), ranges)?;
                     }
                     Ok([0; 4])
                 }

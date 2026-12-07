@@ -66,7 +66,7 @@ pub const SIGXFSZ: i32 = 23;
 pub const SIGWINCH: i32 = 24;
 pub const SIGRTMIN: i32 = 25;
 pub const SIGRTMAX: i32 = 32;
-/// Synchronous seccomp termination reason in the wait status.
+/// Synchronous seccomp signal, outside the asynchronous delivery mask.
 pub const SIGSYS: i32 = 33;
 pub const SIGQUEUE_MAX: usize = 32;
 
@@ -82,6 +82,7 @@ pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
 pub const SI_MESGQ: i32 = -3;
 pub const SI_ASYNCIO: i32 = -4;
+pub const SYS_SECCOMP: i32 = 1;
 pub const SI_KERNEL: i32 = 128;
 pub const ILL_ILLOPC: i32 = 1;
 pub const ILL_PRVOPC: i32 = 5;

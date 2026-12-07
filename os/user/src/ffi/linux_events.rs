@@ -5,6 +5,15 @@ use core::ffi::c_int;
 fn result(r: Result<i32, u32>) -> i32 {
     r.unwrap_or_else(|e| failure(e as i32) as i32)
 }
+fn read_words<T>(pointer: *const T, bytes: u32) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::READ_USER_WORDS, pointer as u32, [bytes, 0, 0, 0]);
+    if reply.status == 0 { Ok(reply.words) } else { Err(reply.words[0]) }
+}
+
+fn read_mask(mask: *const crate::signal::SigSet) -> Result<Option<u32>, u32> {
+    (!mask.is_null()).then(|| read_words(mask, 4).map(|w| w[0])).transpose()
+}
+
 #[no_mangle]
 pub extern "C" fn eventfd(init: u32, flags: c_int) -> c_int {
     result(api::eventfd(init, flags as u32))
@@ -85,11 +94,7 @@ pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
 }
 #[no_mangle]
 pub extern "C" fn epoll_create(size: c_int) -> c_int {
-    if size <= 0 {
-        failure(EINVAL as i32) as i32
-    } else {
-        epoll_create1(0)
-    }
+    result(api::epoll_create(size))
 }
 #[repr(C, packed)]
 pub struct Event {
@@ -98,16 +103,15 @@ pub struct Event {
 }
 #[no_mangle]
 pub unsafe extern "C" fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, e: *const Event) -> c_int {
-    let event = if e.is_null() || op as u32 == api::EPOLL_CTL_DEL {
-        None
-    } else {
-        let e = unsafe { e.read_unaligned() };
-        Some(api::EpollEvent {
-            events: e.events,
-            data: e.data,
-        })
-    };
-    result(api::epoll_ctl(ep, op as u32, fd, event).map(|_| 0))
+    result((|| {
+        let event = if e.is_null() || op as u32 == api::EPOLL_CTL_DEL {
+            None
+        } else {
+            let [events, lo, hi, _] = read_words(e, 12)?;
+            Some(api::EpollEvent { events, data: u64::from(lo) | (u64::from(hi) << 32) })
+        };
+        api::epoll_ctl(ep, op as u32, fd, event).map(|_| 0)
+    })())
 }
 #[no_mangle]
 pub unsafe extern "C" fn epoll_wait(
@@ -116,26 +120,54 @@ pub unsafe extern "C" fn epoll_wait(
     max: c_int,
     timeout: c_int,
 ) -> c_int {
-    if max <= 0 {
-        return failure(EINVAL as i32) as i32;
+    unsafe { epoll_pwait(ep, out, max, timeout, core::ptr::null()) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_pwait(
+    ep: c_int, out: *mut Event, max: c_int, timeout: c_int, mask: *const crate::signal::SigSet,
+) -> c_int {
+    let duration = (timeout >= 0).then(|| timeout as u64 * 1000);
+    result(read_mask(mask).and_then(|mask| unsafe { wait_events(ep, out, max, duration, mask) }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn epoll_pwait2(
+    ep: c_int, out: *mut Event, max: c_int, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet,
+) -> c_int {
+    unsafe { wait_timespec(ep, out, max, timeout, mask, false) }
+}
+
+pub(super) unsafe fn wait_timespec(
+    ep: c_int, out: *mut Event, max: c_int, timeout: *const crate::time::Timespec,
+    mask: *const crate::signal::SigSet, kernel_time64: bool,
+) -> c_int {
+    result((|| {
+        let timeout = if timeout.is_null() {
+            None
+        } else {
+            let [lo, hi, ns, upper] = read_words(timeout, 16)?;
+            if kernel_time64 && upper != 0 {
+                return Err(EINVAL);
+            }
+            Some(crate::time::Timespec::new((u64::from(lo) | (u64::from(hi) << 32)) as i64, ns as i32))
+        };
+        let duration = crate::poll::duration_micros(timeout)?;
+        unsafe { wait_events(ep, out, max, duration, read_mask(mask)?) }
+    })())
+}
+
+unsafe fn wait_events(
+    ep: c_int, out: *mut Event, max: c_int, duration: Option<u64>, mask: Option<crate::signal::SigSet>,
+) -> Result<c_int, u32> {
+    if max <= 0 || max > c_int::MAX / 12 {
+        return Err(EINVAL);
     }
     if out.is_null() {
-        return failure(EFAULT as i32) as i32;
+        return Err(EFAULT as u32);
     }
-    let mut events = [api::EpollEvent::default(); 32];
-    result(
-        api::epoll_wait(ep, &mut events[..(max as usize).min(32)], timeout).map(|n| {
-            for (i, e) in events[..n].iter().enumerate() {
-                unsafe {
-                    out.add(i).write_unaligned(Event {
-                        events: e.events,
-                        data: e.data,
-                    });
-                }
-            }
-            n as i32
-        }),
-    )
+    unsafe { api::wait_raw(ep, out.cast(), max as usize, duration, mask) }.map(|n| n as i32)
 }
 
 #[no_mangle]

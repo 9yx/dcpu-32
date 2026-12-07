@@ -1,4 +1,4 @@
-//! Bounded epoll interest tables kept in static storage.
+//! Epoll interest tables with fallible, on-demand watch storage.
 //!
 //! The broker owns epoll descriptor lifetime, wait queues and the readiness of
 //! the underlying files. This module only keeps the registration rules, so they
@@ -9,34 +9,22 @@
 //! distinct registrations, and a recycled number never inherits the state of
 //! the previous file.
 
+use crate::allocator::Buffer;
 use crate::descriptors::OpenFile;
-use crate::{EBADF, EEXIST, EINVAL, ENOENT, ENOSPC};
+use crate::{EBADF, EEXIST, EINVAL, ENOENT};
 
-/// Maximum number of epoll instances, indexed by the broker's epoll number.
-pub(crate) const EPOLL_MAX: usize = 8;
-/// Maximum number of registrations in one epoll instance.
-pub(crate) const INTEREST_MAX: usize = crate::descriptors::OPEN_MAX;
+pub(crate) use crate::descriptors::LINUX_OBJECTS as EPOLL_MAX;
+// Linux permits up to four edges between nested epoll instances.
+const MAX_NESTED_EDGES: u8 = 4;
 /// Size of one serialized `epoll_event` on the wire.
 pub(crate) const EVENT: usize = 12;
 
-pub(crate) const EPOLL_CTL_ADD: u32 = 1;
-pub(crate) const EPOLL_CTL_DEL: u32 = 2;
-pub(crate) const EPOLL_CTL_MOD: u32 = 3;
-
-pub(crate) const EPOLLIN: u32 = 0x001;
-pub(crate) const EPOLLPRI: u32 = 0x002;
-pub(crate) const EPOLLOUT: u32 = 0x004;
-pub(crate) const EPOLLERR: u32 = 0x008;
-pub(crate) const EPOLLHUP: u32 = 0x010;
-pub(crate) const EPOLLNVAL: u32 = 0x020;
-pub(crate) const EPOLLET: u32 = 1 << 31;
-pub(crate) const EPOLLONESHOT: u32 = 1 << 30;
-
-/// Events reported regardless of the requested mask.
+use crate::linux_events::*;
+const EPOLLNVAL: u32 = 0x020;
 const ALWAYS: u32 = EPOLLERR | EPOLLHUP | EPOLLNVAL;
-/// Events a caller may ask for.
-const REQUESTABLE: u32 =
-    EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT;
+const EXCLUSIVE_MASK: u32 = EPOLLEXCLUSIVE | EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLWAKEUP;
+const REQUESTABLE: u32 = EXCLUSIVE_MASK | EPOLLPRI | EPOLLONESHOT | EPOLLRDHUP
+    | EPOLLRDNORM | EPOLLRDBAND | EPOLLWRNORM | EPOLLWRBAND | EPOLLMSG;
 
 #[derive(Clone, Copy)]
 struct Registration {
@@ -51,25 +39,28 @@ struct Registration {
     /// Set for edge-triggered entries while the level is held, so the same
     /// edge is not queued twice.
     last_ready: u32,
+    /// Exclusive edges consumed by a sleeping waiter on this observation.
+    claimed: u32,
+    /// Levels whose wakeup was consumed by another exclusive watcher.
+    suppressed: u32,
     /// Set for one-shot entries after the event has been delivered.
     disarmed: bool,
 }
 
-#[derive(Clone, Copy)]
 struct Instance {
     /// `None` marks a free slot.
     open: bool,
     /// Next registration to inspect first, so level-triggered entries are
     /// reported in turn across waits.
     cursor: usize,
-    entries: [Option<Registration>; INTEREST_MAX],
+    entries: Buffer<Option<Registration>>,
 }
 
 impl Instance {
     const EMPTY: Self = Self {
         open: false,
         cursor: 0,
-        entries: [None; INTEREST_MAX],
+        entries: Buffer::new(),
     };
 
     fn position(&self, fd: u32, file: OpenFile) -> Option<usize> {
@@ -86,8 +77,12 @@ pub(crate) struct Epolls {
 impl Epolls {
     pub(crate) const fn new() -> Self {
         Self {
-            instances: [Instance::EMPTY; EPOLL_MAX],
+            instances: [const { Instance::EMPTY }; EPOLL_MAX],
         }
+    }
+
+    pub(crate) fn vacant(&self) -> Option<usize> {
+        self.instances.iter().position(|instance| !instance.open)
     }
 
     /// Mark epoll instance `ep` as open. The broker calls this when it creates
@@ -115,35 +110,43 @@ impl Epolls {
         let slot = instance.position(fd, file);
         match op {
             EPOLL_CTL_ADD => {
-                if events & !REQUESTABLE != 0 {
+                if events & !REQUESTABLE != 0 || (events & EPOLLEXCLUSIVE != 0 && events & !EXCLUSIVE_MASK != 0) {
                     return Err(EINVAL);
                 }
                 if slot.is_some() {
                     return Err(EEXIST);
                 }
-                let free = instance
-                    .entries
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or(ENOSPC)?;
+                let free = match instance.entries.iter().position(Option::is_none) {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = instance.entries.len();
+                        instance.entries.extend(&[None])?;
+                        slot
+                    }
+                };
                 instance.entries[free] = Some(Registration {
                     fd,
                     file,
                     events,
                     data,
                     pending: 0,
-                    last_ready: 0,
+                    last_ready: u32::MAX,
+                    suppressed: 0,
+                    claimed: 0,
                     disarmed: false,
                 });
                 Ok(())
             }
             EPOLL_CTL_MOD => {
-                if events & !REQUESTABLE != 0 {
+                if events & (!REQUESTABLE | EPOLLEXCLUSIVE) != 0 {
                     return Err(EINVAL);
                 }
                 let entry = instance.entries[slot.ok_or(ENOENT)?]
                     .as_mut()
                     .expect("slot is occupied");
+                if entry.events & EPOLLEXCLUSIVE != 0 {
+                    return Err(EINVAL);
+                }
                 entry.events = events;
                 entry.data = data;
                 // A modified entry starts a fresh interest: an edge-triggered
@@ -167,8 +170,10 @@ impl Epolls {
     /// epoll instance index and the watched open file, and returns the
     /// readiness mask of the file, or `None` when the open file is dead, in
     /// which case the registration is dropped.
-    pub(crate) fn observe(&mut self, mut sample: impl FnMut(usize, OpenFile) -> Option<u32>) {
-        for (index, instance) in self.instances.iter_mut().enumerate() {
+    pub(crate) fn observe(&mut self, waiting: &[bool; EPOLL_MAX], mut sample: impl FnMut(usize, OpenFile) -> Option<u32>) {
+        for index in 0..self.instances.len() {
+            let (prior, rest) = self.instances.split_at_mut(index);
+            let instance = &mut rest[0];
             if !instance.open {
                 continue;
             }
@@ -179,12 +184,31 @@ impl Epolls {
                     continue;
                 };
                 let level = readiness & (registration.events | ALWAYS);
+                // ADD polls the current level independently, even if an earlier
+                // exclusive registration already consumed a wakeup.
+                let initial = registration.last_ready == u32::MAX;
+                let mut raised = if initial { level } else { level & !registration.last_ready };
+                if registration.events & EPOLLEXCLUSIVE != 0 {
+                    registration.claimed = 0;
+                    registration.suppressed &= level;
+                    if !initial && raised != 0 {
+                        for other in prior.iter().flat_map(|ep| ep.entries.iter().flatten()) {
+                            if other.file == registration.file {
+                                registration.suppressed |= other.claimed & raised;
+                            }
+                        }
+                        raised &= !registration.suppressed;
+                        if waiting[index] {
+                            registration.claimed = raised;
+                        }
+                    }
+                }
                 registration.pending = if registration.disarmed {
                     0
                 } else if registration.events & EPOLLET != 0 {
-                    (registration.pending & level) | (level & !registration.last_ready)
+                    (registration.pending & level) | raised
                 } else {
-                    level
+                    level & !registration.suppressed
                 };
                 registration.last_ready = level;
             }
@@ -203,57 +227,49 @@ impl Epolls {
         })
     }
 
-    /// Serialize the reportable events of `ep` as 12-byte little-endian
-    /// entries and return the number of events written. Level-triggered
-    /// entries are collected in rotation, starting after the last one.
-    pub(crate) fn collect(&mut self, ep: usize, out: &mut [u8]) -> usize {
-        let Some(instance) = self.instances.get_mut(ep) else {
-            return 0;
-        };
-        if !instance.open {
-            return 0;
-        }
-        let mut count = 0;
-        let first = instance.cursor;
-        for step in 0..INTEREST_MAX {
-            if (count + 1) * EVENT > out.len() {
-                break;
-            }
-            let slot = (first + step) % INTEREST_MAX;
-            let Some(registration) = instance.entries[slot].as_mut() else {
-                continue;
-            };
-            if registration.pending == 0 {
-                continue;
-            }
-            let start = count * EVENT;
-            out[start..start + 4].copy_from_slice(&registration.pending.to_le_bytes());
-            out[start + 4..start + EVENT].copy_from_slice(&registration.data.to_le_bytes());
-            registration.pending = 0;
-            instance.cursor = (slot + 1) % INTEREST_MAX;
-            if registration.events & EPOLLONESHOT != 0 {
-                registration.disarmed = true;
-            }
-            count += 1;
-        }
-        count
+    #[cfg(test)]
+    fn collect(&mut self, ep: usize, out: &mut [u8]) -> usize {
+        self.deliver(ep, out, |_| Ok(())).unwrap()
     }
 
+    /// Consume events and advance the rotation only after a successful copy.
     pub(crate) fn deliver(
         &mut self,
         ep: usize,
         out: &mut [u8],
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32> {
-        let before = self.instances[ep];
-        let n = self.collect(ep, out);
-        if n > 0 {
-            if let Err(e) = copy(&out[..n * EVENT]) {
-                self.instances[ep] = before;
-                return Err(e);
+        let instance = self.instance_mut(ep)?;
+        let slots = instance.entries.len();
+        let first = instance.cursor;
+        let mut count = 0;
+        let mut scanned = 0;
+        for offset in 0..slots {
+            if count == out.len() / EVENT {
+                break;
             }
+            let slot = (first + offset) % slots;
+            let Some(reg) = instance.entries[slot].as_ref().filter(|reg| reg.pending != 0) else {
+                continue;
+            };
+            let start = count * EVENT;
+            out[start..start + 4].copy_from_slice(&reg.pending.to_le_bytes());
+            out[start + 4..start + EVENT].copy_from_slice(&reg.data.to_le_bytes());
+            count += 1;
+            scanned = offset + 1;
         }
-        Ok(n)
+        if count > 0 {
+            copy(&out[..count * EVENT])?;
+            for offset in 0..scanned {
+                let slot = (first + offset) % slots;
+                if let Some(reg) = instance.entries[slot].as_mut().filter(|reg| reg.pending != 0) {
+                    reg.pending = 0;
+                    reg.disarmed |= reg.events & EPOLLONESHOT != 0;
+                }
+            }
+            instance.cursor = (first + scanned) % slots;
+        }
+        Ok(count)
     }
 
     /// Release epoll instance `ep` and all of its registrations.
@@ -275,48 +291,30 @@ impl Epolls {
         self.instances.iter().any(|instance| instance.open)
     }
 
-    /// Whether registering `target` in `ep` would create a cycle. The walk
-    /// starts at `target` and follows the nested epoll registrations of each
-    /// visited instance, looking for `ep`.
-    pub(crate) fn would_cycle(
+    /// Compute the longest nested path including the proposed edge. A cycle
+    /// keeps increasing the path length until it too exceeds the Linux limit.
+    pub(crate) fn invalid_nesting(
         &self,
         ep: usize,
         target: usize,
         which: impl Fn(OpenFile) -> Option<usize>,
     ) -> bool {
-        if ep == target {
-            return true;
-        }
-        if ep >= EPOLL_MAX || target >= EPOLL_MAX {
-            return false;
-        }
-        let mut seen = [false; EPOLL_MAX];
-        let mut pending = [0usize; EPOLL_MAX];
-        let mut top = 0;
-        seen[target] = true;
-        pending[top] = target;
-        top += 1;
-        while top > 0 {
-            top -= 1;
-            let current = pending[top];
-            let Some(instance) = self.instances.get(current) else {
-                continue;
-            };
-            if !instance.open {
-                continue;
-            }
-            for entry in instance.entries.iter().flatten() {
-                let Some(next) = which(entry.file) else {
-                    continue;
-                };
-                if next == ep {
+        let mut depth = [0u8; EPOLL_MAX];
+        for _ in 0..=MAX_NESTED_EDGES {
+            let previous = depth;
+            for (index, instance) in self.instances.iter().enumerate().filter(|(_, ep)| ep.open) {
+                for child in instance.entries.iter().flatten().filter_map(|reg| which(reg.file)) {
+                    depth[index] = depth[index].max(1 + previous[child]);
+                }
+                if index == ep {
+                    depth[index] = depth[index].max(1 + previous[target]);
+                }
+                if depth[index] > MAX_NESTED_EDGES {
                     return true;
                 }
-                if next < EPOLL_MAX && !seen[next] && top < EPOLL_MAX {
-                    seen[next] = true;
-                    pending[top] = next;
-                    top += 1;
-                }
+            }
+            if depth == previous {
+                break;
             }
         }
         false
@@ -339,7 +337,7 @@ mod tests {
     use self::std::vec::Vec;
     use super::*;
     use crate::descriptors::OPEN_MAX;
-    use crate::{EBADF, EEXIST, EINVAL, ENOENT, ENOSPC};
+    use crate::{EBADF, EEXIST, EINVAL, ENOENT};
 
     const CONSOLE: OpenFile = OpenFile::Console(0, crate::pipe::End::Read);
     const PIPE: OpenFile = OpenFile::Pipe(1, crate::pipe::End::Read);
@@ -407,6 +405,54 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_control_rules() {
+        let mut ep = Epolls::new();
+        ep.open(0);
+        for invalid in [EPOLLPRI, EPOLLONESHOT, EPOLLRDHUP, EPOLLRDNORM] {
+            assert_eq!(ep.control(0, EPOLL_CTL_ADD, 4, PIPE, EPOLLEXCLUSIVE | invalid, 0), Err(EINVAL));
+        }
+        ep.control(0, EPOLL_CTL_ADD, 4, PIPE, EXCLUSIVE_MASK, 0).unwrap();
+        assert_eq!(ep.control(0, EPOLL_CTL_MOD, 4, PIPE, EPOLLIN, 0), Err(EINVAL));
+        ep.control(0, EPOLL_CTL_DEL, 4, PIPE, u32::MAX, 0).unwrap();
+        ep.control(0, EPOLL_CTL_ADD, 4, PIPE, EPOLLIN, 0).unwrap();
+        assert_eq!(ep.control(0, EPOLL_CTL_MOD, 4, PIPE, EPOLLEXCLUSIVE, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn exclusive_wakes_sleepers_and_preserves_levels_and_edges() {
+        for mode in [0, EPOLLET] {
+            let mut ep = Epolls::new();
+            for index in 0..4 {
+                ep.open(index);
+                let flags = if index == 3 { mode } else { mode | EPOLLEXCLUSIVE };
+                ep.control(index, EPOLL_CTL_ADD, 4, PIPE, flags | EPOLLIN, 0).unwrap();
+            }
+            let mut waiting = [false; EPOLL_MAX];
+            waiting[1] = true;
+            waiting[2] = true;
+            ep.observe(&waiting, |_, _| Some(0));
+            ep.observe(&waiting, |_, _| Some(EPOLLIN));
+            // Instance 0 receives the event but has no sleeper. Instance 1
+            // consumes the exclusive wakeup. Instance 3 always receives it.
+            for index in [0, 1, 3] {
+                assert_eq!(events(&mut ep, index), [(EPOLLIN, 0)]);
+            }
+            assert!(!ep.ready(2));
+            ep.observe(&waiting, |_, _| Some(EPOLLIN));
+            assert_eq!(ep.ready(1), mode == 0);
+            assert!(!ep.ready(2));
+            // ADD already-ready source to a previously suppressed instance.
+            ep.control(2, EPOLL_CTL_ADD, 5, PIPE, mode | EPOLLEXCLUSIVE | EPOLLIN, 5).unwrap();
+            ep.observe(&waiting, |_, _| Some(EPOLLIN));
+            assert_eq!(events(&mut ep, 2), [(EPOLLIN, 5)]);
+            ep.observe(&waiting, |_, _| Some(0));
+            waiting[1] = false;
+            ep.observe(&waiting, |_, _| Some(EPOLLIN));
+            assert!(ep.ready(2));
+        }
+    }
+
+    #[test]
     fn level_triggered_reports_every_wait() {
         let mut epolls = opened();
         let source = Source {
@@ -414,10 +460,10 @@ mod tests {
             pipe: None,
             socket: None,
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert!(epolls.ready(0));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 0)]);
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 0)]);
     }
 
@@ -432,17 +478,17 @@ mod tests {
             pipe: None,
             socket: None,
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 7)]);
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), []);
         source.set(CONSOLE, Some(0));
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), []);
         source.set(CONSOLE, Some(EPOLLIN));
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 7)]);
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), []);
     }
 
@@ -458,14 +504,14 @@ mod tests {
             1,
         )
         .unwrap();
-        ep.observe(|_, _| Some(EPOLLOUT));
+        ep.observe(&[false; EPOLL_MAX], |_, _| Some(EPOLLOUT));
         assert_eq!(events(&mut ep, 0), [(EPOLLOUT, 1)]);
-        ep.observe(|_, _| Some(EPOLLIN | EPOLLOUT));
+        ep.observe(&[false; EPOLL_MAX], |_, _| Some(EPOLLIN | EPOLLOUT));
         assert_eq!(events(&mut ep, 0), [(EPOLLIN, 1)]);
         ep.control(0, EPOLL_CTL_MOD, 0, CONSOLE, EPOLLIN, 1)
             .unwrap();
-        ep.observe(|_, _| Some(EPOLLIN));
-        ep.observe(|_, _| Some(0));
+        ep.observe(&[false; EPOLL_MAX], |_, _| Some(EPOLLIN));
+        ep.observe(&[false; EPOLL_MAX], |_, _| Some(0));
         assert!(!ep.ready(0));
     }
 
@@ -480,16 +526,16 @@ mod tests {
             pipe: None,
             socket: None,
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 1)]);
         assert!(!epolls.ready(0));
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert!(!epolls.ready(0));
         assert_eq!(events(&mut epolls, 0), []);
         epolls
             .control(0, EPOLL_CTL_MOD, 0, CONSOLE, EPOLLIN | EPOLLONESHOT, 2)
             .unwrap();
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 2)]);
     }
 
@@ -516,7 +562,7 @@ mod tests {
             pipe: None,
             socket: Some(EPOLLIN),
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 2)]);
     }
 
@@ -539,7 +585,7 @@ mod tests {
             pipe: None,
             socket: Some(EPOLLIN),
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 2)]);
     }
 
@@ -547,13 +593,13 @@ mod tests {
     fn dead_open_file_is_dropped_and_can_be_readded() {
         let mut epolls = opened();
         let mut source = Source::at(None);
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert!(!epolls.ready(0));
         epolls
             .control(0, EPOLL_CTL_ADD, 0, CONSOLE, EPOLLIN, 9)
             .unwrap();
         source.set(CONSOLE, Some(EPOLLIN));
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLIN, 9)]);
     }
 
@@ -582,23 +628,37 @@ mod tests {
     }
 
     #[test]
-    fn table_is_bounded() {
-        let mut epolls = opened();
-        for fd in 1..OPEN_MAX as u32 {
-            epolls
-                .control(0, EPOLL_CTL_ADD, fd, SOCKET, EPOLLIN, 0)
-                .unwrap();
+    fn instances_share_the_broker_object_limit_and_grow_watches_independently() {
+        let mut epolls = Epolls::new();
+        for index in 0..EPOLL_MAX {
+            assert_eq!(epolls.vacant(), Some(index));
+            epolls.open(index);
+            for fd in 0..OPEN_MAX as u32 {
+                epolls.control(index, EPOLL_CTL_ADD, fd, SOCKET, EPOLLIN, 0).unwrap();
+            }
+            // A recycled descriptor can also register a distinct open file.
+            epolls.control(index, EPOLL_CTL_ADD, 0, PIPE, EPOLLIN, 1).unwrap();
         }
-        assert_eq!(
-            epolls.control(0, EPOLL_CTL_ADD, 99, PIPE, EPOLLIN, 0),
-            Err(ENOSPC)
-        );
-        let source = Source::at(Some(EPOLLIN));
-        epolls.observe(sample(&source));
-        let mut out = [0u8; 4];
-        assert_eq!(epolls.collect(0, &mut out), 0);
-        let mut out = [0u8; INTEREST_MAX * EVENT];
-        assert_eq!(epolls.collect(0, &mut out), INTEREST_MAX);
+        assert_eq!(epolls.vacant(), None);
+        epolls.observe(&[false; EPOLL_MAX], sample(&Source::at(Some(EPOLLIN))));
+        let mut out = [0u8; (OPEN_MAX + 1) * EVENT];
+        for index in 0..EPOLL_MAX {
+            assert_eq!(epolls.collect(index, &mut out), OPEN_MAX + 1);
+        }
+        epolls.close(9);
+        assert_eq!(epolls.vacant(), Some(9));
+    }
+
+    #[test]
+    fn nesting_depth_includes_both_sides_of_the_new_edge() {
+        let mut epolls = Epolls::new();
+        let which = |file| match file { OpenFile::Socket(i) => Some(i), _ => None };
+        for index in 0..6 { epolls.open(index); }
+        for (parent, child) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
+            epolls.control(parent, EPOLL_CTL_ADD, 0, OpenFile::Socket(child), EPOLLIN, 0).unwrap();
+        }
+        assert!(!epolls.invalid_nesting(1, 3, which));
+        assert!(epolls.invalid_nesting(2, 3, which));
     }
 
     #[test]
@@ -626,7 +686,7 @@ mod tests {
             pipe: None,
             socket: None,
         };
-        epolls.observe(sample(&source));
+        epolls.observe(&[false; EPOLL_MAX], sample(&source));
         assert_eq!(events(&mut epolls, 0), [(EPOLLHUP, 0)]);
     }
 
@@ -647,10 +707,10 @@ mod tests {
             OpenFile::Pipe(..) => Some(1),
             _ => None,
         };
-        assert!(epolls.would_cycle(0, 0, which));
-        assert!(epolls.would_cycle(0, 1, which));
-        assert!(!epolls.would_cycle(1, 0, which));
+        assert!(epolls.invalid_nesting(0, 0, which));
+        assert!(epolls.invalid_nesting(0, 1, which));
+        assert!(!epolls.invalid_nesting(1, 0, which));
         epolls.control(1, EPOLL_CTL_DEL, 0, CONSOLE, 0, 0).unwrap();
-        assert!(!epolls.would_cycle(0, 1, which));
+        assert!(!epolls.invalid_nesting(0, 1, which));
     }
 }

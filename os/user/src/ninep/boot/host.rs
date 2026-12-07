@@ -80,6 +80,16 @@ impl<'a> HostShare<'a> {
         })
     }
 
+    pub(super) fn host_watch(
+        &mut self,
+        node: HostNode,
+        watch: crate::linux_inotify::HostWatch,
+        output: &mut [u8],
+    ) -> Result<usize, u32> {
+        let fid = self.held(node)?.fid;
+        self.client.get_mut().host_watch(fid, watch, output)
+    }
+
     fn held(&self, node: HostNode) -> Result<Held, u32> {
         match node {
             HostNode::Parent => Err(EISDIR),

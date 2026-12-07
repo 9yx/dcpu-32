@@ -1,5 +1,6 @@
 //! Unified cgroup directories are named by the archive service. The kernel
 //! authenticates the calling process and owns membership and resource limits.
+use crate::allocator::Buffer;
 use super::{Create, DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
     dirent::{DT_DIR, DT_REG},
@@ -40,7 +41,8 @@ impl Entry {
 }
 pub(super) struct CgroupExport {
     control: Option<Control>,
-    entries: [Option<Entry>; GROUPS],
+    root: Entry,
+    entries: Buffer<Option<Entry>>,
 }
 const NAMES: [&[u8]; 7] = [
     b"cgroup.procs",
@@ -85,11 +87,10 @@ fn limit(t: &mut Text, n: u32, m: u64) {
 }
 impl CgroupExport {
     pub(super) const fn new() -> Self {
-        let mut entries = [None; GROUPS];
-        entries[0] = Some(Entry::ROOT);
         Self {
             control: None,
-            entries,
+            root: Entry::ROOT,
+            entries: Buffer::new(),
         }
     }
     pub(super) fn install(&mut self, c: Control) {
@@ -102,10 +103,8 @@ impl CgroupExport {
         self.control.ok_or(ENOENT)?(op, id, a, b)
     }
     fn entry(&self, id: u32) -> Result<&Entry, u32> {
-        self.entries[id as usize % GROUPS]
-            .as_ref()
-            .filter(|e| e.id == id)
-            .ok_or(ENOENT)
+        if id == 0 { return Ok(&self.root); }
+        self.entries.iter().flatten().find(|e| e.id == id).ok_or(ENOENT)
     }
     fn available(&self, g: &Entry) -> Result<u8, u32> {
         if g.id == 0 {
@@ -239,7 +238,12 @@ impl CgroupExport {
                 }
             }
         }
-        self.entries[id as usize % GROUPS].as_mut().unwrap().enabled = set;
+        let group = if id == 0 {
+            &mut self.root
+        } else {
+            self.entries.iter_mut().flatten().find(|e| e.id == id).ok_or(ENOENT)?
+        };
+        group.enabled = set;
         Ok(())
     }
 }
@@ -312,7 +316,7 @@ impl Tree for CgroupExport {
             blocks_free: 0,
             blocks_available: 0,
             files: GROUPS as u64,
-            files_free: self.entries.iter().filter(|e| e.is_none()).count() as u64,
+            files_free: (GROUPS - 1 - self.entries.iter().flatten().count()) as u64,
             id: CGROUP_DEVICE as u64,
             name_max: 63,
         })
@@ -423,6 +427,14 @@ impl Tree for CgroupExport {
         if NAMES.contains(&r.name) || self.child(id, r.name).is_some() {
             return Err(EEXIST);
         }
+        let slot = if let Some(slot) = self.entries.iter().position(Option::is_none) {
+            slot
+        } else {
+            if self.entries.len() >= GROUPS - 1 { return Err(crate::ENOSPC); }
+            let slot = self.entries.len();
+            self.entries.extend(&[None])?;
+            slot
+        };
         let new = self.call(CREATE, id, 0, 0)?[0];
         let mut e = Entry {
             id: new,
@@ -431,7 +443,7 @@ impl Tree for CgroupExport {
             ..Entry::ROOT
         };
         e.name[..r.name.len()].copy_from_slice(r.name);
-        self.entries[new as usize % GROUPS] = Some(e);
+        self.entries[slot] = Some(e);
         Ok(Group(new))
     }
     fn unlink(&mut self, n: CgroupNode, name: &[u8], dir: bool) -> Result<(), u32> {
@@ -442,7 +454,8 @@ impl Tree for CgroupExport {
             return Err(EISDIR);
         }
         self.call(REMOVE, child, 0, 0)?;
-        self.entries[child as usize % GROUPS] = None;
+        let entry = self.entries.iter_mut().find(|e| e.is_some_and(|e| e.id == child)).ok_or(ENOENT)?;
+        *entry = None;
         Ok(())
     }
     fn visit_directory(

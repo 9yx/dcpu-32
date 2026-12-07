@@ -1,6 +1,7 @@
 class DCPUReg<string name, bits<4> encoding> : Register<name> {
   let Namespace = "DCPU32";
   let HWEncoding{3-0} = encoding;
+  let DwarfNumbers = [!cast<int>(encoding)];
 }
 def A    : DCPUReg<"A", 0>;
 def B    : DCPUReg<"B", 1>;

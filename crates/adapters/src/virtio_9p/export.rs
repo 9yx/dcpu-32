@@ -1,5 +1,6 @@
 //! Each fid pins a file identity. O_PATH opens no special file for I/O.
 //! An open of /proc/self/fd/N reopens that identity after checking its type.
+mod notices;
 use super::{string, Input};
 use rustix::fs::{openat, Dir, Mode, OFlags};
 use std::{
@@ -71,6 +72,7 @@ struct Fid {
 }
 
 pub(super) struct Export {
+    notices: notices::Notices,
     root: Arc<Node>,
     fids: BTreeMap<u32, Fid>,
     identities: BTreeMap<(u64, u64), u64>,
@@ -92,6 +94,7 @@ impl Export {
             return Err(io::Error::from_raw_os_error(20));
         }
         Ok(Self {
+            notices: Default::default(),
             root: Arc::new(Node {
                 file,
                 parent: None,
@@ -103,6 +106,7 @@ impl Export {
     }
 
     pub fn reset(&mut self) {
+        self.notices = Default::default();
         self.fids.clear();
         self.identities.clear();
     }
@@ -195,6 +199,7 @@ impl Export {
         }
 
         let entry = self.fids.get_mut(&fid).ok_or(EBADF)?;
+        if kind == 244 { return self.notices.request(&entry.node.file, input, capacity); }
         let meta = entry.node.file.metadata().map_err(errno)?;
         match kind {
             12 => {

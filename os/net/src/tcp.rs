@@ -575,6 +575,7 @@ impl<'a> Sessions<'a> {
         let hangup = matches!(socket.state(), State::Closing | State::LastAck | State::TimeWait | State::Closed)
             || (entry.receive_closed && !socket.may_send());
         Ok(Readiness {
+            read_hangup: entry.receive_closed || matches!(socket.state(), State::CloseWait | State::LastAck | State::Closing | State::TimeWait | State::Closed),
             read: entry.receive_closed || socket.can_recv() || !socket.may_recv(),
             write: !hangup && (socket.can_send() || !socket.may_send()),
             hangup,

@@ -555,9 +555,9 @@ mod cgroup_tests {
     fn hierarchical_limit_counts_physical_page_once_until_last_unmap() {
         let mut pool = FramePool::new();
         pool.configure(PAGE, PAGE * 16);
-        let family = 1;
-        let a = 2;
-        let b = 3;
+        let family = 200;
+        let a = 240;
+        let b = 255;
         for (group, parent) in [(family, 0), (a, family), (b, family)] {
             pool.cgroup_memory(CREATE, group, parent, 0).unwrap();
         }

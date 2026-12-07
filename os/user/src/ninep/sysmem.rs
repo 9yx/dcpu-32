@@ -318,6 +318,11 @@ impl VideoBuffers {
         Ok((lease.owner, &buffer.ram, buffer.layout))
     }
 
+    pub(super) fn owner(&self, id: u32) -> Result<u32, u32> {
+        let owner = self.lease(id)?.owner;
+        if owner == 0 { Err(EACCES) } else { Ok(owner) }
+    }
+
     pub(super) fn close(&mut self, id: u32, control: bool) {
         if let Ok(lease) = self.lease_mut(id) {
             if control {

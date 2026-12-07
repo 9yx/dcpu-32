@@ -27,37 +27,48 @@ const NETWORK_GROUPS: usize = dcpu32_os_abi::NETWORK_NAMESPACES;
 static NETWORK_GENERATIONS: [AtomicU32; NETWORK_GROUPS] = [const { AtomicU32::new(0) }; NETWORK_GROUPS];
 static mut NETWORK_FRAMES: [[u8; 1536]; NETWORK_GROUPS] = [[0; 1536]; NETWORK_GROUPS];
 
-fn private_exchange<const GROUP: usize>(frame: &mut [u8], request: usize) -> Result<usize, u32> {
-    exchange_network_namespace(frame, request, GROUP, NETWORK_GENERATIONS[GROUP].load(Relaxed))
+fn socket_exchange(group: usize, frame: &mut [u8], request: usize) -> Result<usize, u32> {
+    if group == 0 { return exchange_network_broker(frame, request); }
+    exchange_network_namespace(frame, request, group, NETWORK_GENERATIONS[group].load(Relaxed))
 }
 
 fn renew_network(group: usize) {
     NETWORK_GENERATIONS[group].fetch_add(1, Relaxed);
 }
 
-static mut NETWORK: NetworkNamespaces<'static> = {
-    let [root, first, second, third] = unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAMES) };
-    NetworkNamespaces::new([
-        NetworkMount::new(root, exchange_network_broker),
-        NetworkMount::new(first, private_exchange::<1>),
-        NetworkMount::new(second, private_exchange::<2>),
-        NetworkMount::new(third, private_exchange::<3>),
-    ], renew_network)
-};
-
-static mut NET_FILE_FRAMES: [[u8; 1536]; NETWORK_GROUPS] = [[0; 1536]; NETWORK_GROUPS];
-fn exchange_files<const GROUP: usize>(frame: &mut [u8], request: usize) -> Result<usize, u32> {
-    dcpu32_user::exchange_network_files(frame, request, GROUP, NETWORK_GENERATIONS[GROUP].load(Relaxed))
+fn release_network(group: usize) {
+    let mut frame = [dcpu32_os_abi::NETWORK_RELEASE_FRAME];
+    let _ = exchange_network_namespace(&mut frame, 1, group, NETWORK_GENERATIONS[group].load(Relaxed));
 }
-static mut NET_FILES: [ArchiveMount<'static>; NETWORK_GROUPS] = {
-    let [a, b, c, d] = unsafe { &mut *core::ptr::addr_of_mut!(NET_FILE_FRAMES) };
-    [
-        ArchiveMount::network(a, exchange_files::<0>, 0),
-        ArchiveMount::network(b, exchange_files::<1>, 1),
-        ArchiveMount::network(c, exchange_files::<2>, 2),
-        ArchiveMount::network(d, exchange_files::<3>, 3),
-    ]
-};
+
+fn exchange_files(group: usize, frame: &mut [u8], request: usize) -> Result<usize, u32> {
+    dcpu32_user::exchange_network_files(frame, request, group, NETWORK_GENERATIONS[group].load(Relaxed))
+}
+
+use core::mem::MaybeUninit;
+static mut NET_FILE_FRAMES: [[u8; 1536]; NETWORK_GROUPS] = [[0; 1536]; NETWORK_GROUPS];
+static mut SOCKET_MOUNTS: MaybeUninit<[NetworkMount<'static>; NETWORK_GROUPS]> = MaybeUninit::uninit();
+static mut FILE_MOUNTS: MaybeUninit<[ArchiveMount<'static>; NETWORK_GROUPS]> = MaybeUninit::uninit();
+static mut NETWORK: MaybeUninit<NetworkNamespaces<'static>> = MaybeUninit::uninit();
+
+// Only the POSIX server entry point calls this, once. Initialize one mount
+// at a time in its final location rather than copying all mounts on the stack.
+unsafe fn network_clients() -> (&'static mut NetworkNamespaces<'static>, &'static mut [ArchiveMount<'static>; NETWORK_GROUPS]) {
+    unsafe {
+        let sockets = &mut *core::ptr::addr_of_mut!(SOCKET_MOUNTS);
+        let files = &mut *core::ptr::addr_of_mut!(FILE_MOUNTS);
+        let socket_frames = &mut *core::ptr::addr_of_mut!(NETWORK_FRAMES);
+        let file_frames = &mut *core::ptr::addr_of_mut!(NET_FILE_FRAMES);
+        for (i, (socket, file)) in socket_frames.iter_mut().zip(file_frames).enumerate() {
+            sockets.as_mut_ptr().cast::<NetworkMount>().add(i).write(NetworkMount::namespace(socket, socket_exchange, i));
+            files.as_mut_ptr().cast::<ArchiveMount>().add(i).write(ArchiveMount::network(file, exchange_files, i));
+        }
+        let network = (&mut *core::ptr::addr_of_mut!(NETWORK)).write(
+            NetworkNamespaces::new(sockets.assume_init_mut(), renew_network, release_network)
+        );
+        (network, files.assume_init_mut())
+    }
+}
 
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()
@@ -266,11 +277,11 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 }
 
 pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
-    let files = unsafe { &mut *core::ptr::addr_of_mut!(NET_FILES) };
+    let (network, files) = unsafe { network_clients() };
     if files[0].connect().is_ok() {
         server.install_network_files(files.each_mut().map(|mount| mount as &mut dyn dcpu32_user::server::ArchivePort));
     }
-    server.install_network(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK) });
+    server.install_network(network);
     server.install_message_queues(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUES) });
     server.install_semaphore_sets(unsafe { &mut *core::ptr::addr_of_mut!(SEMAPHORE_SETS) });
     server.install_shared_memory(unsafe { &mut *core::ptr::addr_of_mut!(SHARED_MEMORY) });
@@ -380,6 +391,18 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                     }
                 }
             }
+            ServerEvent::SeccompLog { tid, syscall, dropped } => {
+                struct Console;
+                impl core::fmt::Write for Console {
+                    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                        text.bytes().for_each(put);
+                        Ok(())
+                    }
+                }
+                use core::fmt::Write;
+                let _ = writeln!(Console, "seccomp audit tid={tid} syscall={syscall} dropped={dropped}");
+            }
+            ServerEvent::ThreadExit(tid, pid) => server.thread_exited(tid, pid),
             ServerEvent::Exit(pid) => {
                 server.process_exited(pid);
                 reset_graphics(pid);
@@ -398,7 +421,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 }
             }
             ServerEvent::Deadline if wait_for_mapping_batch => server.flush_active_mapping_writes(),
-            ServerEvent::TerminalRecheck | ServerEvent::Deadline | ServerEvent::RealtimeDeadline => (),
+            ServerEvent::SeccompNotification | ServerEvent::TerminalRecheck | ServerEvent::Deadline | ServerEvent::RealtimeDeadline | ServerEvent::RealtimeStep => (),
         }
         if !server.take_terminal_signal().is_none_or(terminal_signal) {
             return 1;

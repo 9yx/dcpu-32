@@ -35,7 +35,8 @@ mod iconv;
 mod integer;
 mod linux_process;
 mod prctl;
-pub use prctl::{prctl, seccomp};
+pub use prctl::{ioctl, prctl, seccomp};
+mod bpf;
 mod syscall;
 pub use syscall::syscall;
 mod capability;
@@ -1070,6 +1071,15 @@ pub unsafe extern "C" fn setsockopt(
     use crate::{select::Timeval, socket::{IPPROTO_IP, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP,
         IPPROTO_IPV6, IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY,
         SO_BROADCAST, SO_REUSEADDR, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if level==SOL_SOCKET && option==crate::socket::SO_DETACH_BPF {
+        return status_result(crate::socket::setsockopt(fd,level,option,0));
+    }
+    if level==SOL_SOCKET && option==crate::socket::SO_ATTACH_BPF {
+        if length<4{return failure(crate::EINVAL as i32) as c_int;}
+        let reply=crate::transport::invoke(dcpu32_os_abi::READ_USER_WORDS,value as u32,[4,0,0,0]);
+        if reply.status!=0{return failure(reply.words[0] as i32) as c_int;}
+        return status_result(crate::socket::setsockopt(fd,level,option,reply.words[0] as i32));
+    }
     if level == IPPROTO_IP && matches!(option, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) {
         if value.is_null() { return failure(EFAULT) as c_int; }
         if (length as usize) < crate::protocol::IPV4_MEMBERSHIP_BYTES {
@@ -1089,7 +1099,8 @@ pub unsafe extern "C" fn setsockopt(
         return status_result(crate::socket::set_ipv6_membership(fd, option, address.into(), index));
     }
     if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)
-        | (SOL_SOCKET, SO_BROADCAST | SO_REUSEADDR))
+        | (SOL_SOCKET, SO_BROADCAST | SO_REUSEADDR)
+        | (crate::netlink::SOL_NETLINK, crate::netlink::NETLINK_ADD_MEMBERSHIP | crate::netlink::NETLINK_DROP_MEMBERSHIP))
     {
         if value.is_null() { return failure(EFAULT) as c_int; }
         if (length as usize) < core::mem::size_of::<c_int>() { return failure(crate::EINVAL as c_int) as c_int; }

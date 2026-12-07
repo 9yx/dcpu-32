@@ -2,7 +2,7 @@
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ARCHIVE_SLOT, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
-    ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
+    ImageBounds, ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
     PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, SNAPSHOT_PROCFS_LOCAL, LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
     SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
@@ -132,7 +132,7 @@ fn process_detail(task: &Task) -> ProcessDetail {
         State::Zombie(_) | State::Dead | State::ThreadExited(_) | State::ForkPending => WaitChannel::None,
         _ if task.stopped => WaitChannel::Stop,
         State::Ready => WaitChannel::None,
-        State::Sending | State::Receiving(_) | State::AwaitingReply => WaitChannel::Ipc,
+        State::Sending | State::Receiving(_) | State::AwaitingReply | State::SeccompWait { .. } => WaitChannel::Ipc,
         State::DeferredReply { .. } => WaitChannel::Deferred,
         State::WaitingForUart => WaitChannel::Uart,
         State::WaitingChild(..) | State::WaitingJoin(_) => WaitChannel::Child,
@@ -148,11 +148,15 @@ fn process_detail(task: &Task) -> ProcessDetail {
 pub struct LaunchArguments {
     bytes: [u8; ARGUMENT_BYTES],
     pub(crate) range: [u32; 2],
+    pub(crate) env_bytes: u32,
+    pub(crate) stack_start: u32,
+    pub(crate) image: ImageBounds,
+    pub(crate) image_hash: [u32; 2],
     len: usize,
 }
 
 impl LaunchArguments {
-    pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], range: [0; 2], len: 0 };
+    pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], range: [0; 2], env_bytes: 0, stack_start: 0, image: ImageBounds::EMPTY, image_hash: [0; 2], len: 0 };
 
     pub(crate) fn capture(bytes: &[u8]) -> Self {
         let mut arguments = Self::EMPTY;
@@ -222,17 +226,17 @@ impl Kernel {
         task.frame.complete(0, 0, [bytes.len() as u32, 0, 0, 0]);
     }
 
-    pub(super) fn proc_accounting(&mut self, caller: usize, pid: u32, address: u32,
+    pub(super) fn proc_accounting(&mut self, caller: usize, pid: u32, address: u32, capacity: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         use dcpu32_os_abi::process::ProcessAccounting;
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
             let slot = self.proc_target(viewer, pid)?;
             let task = &self.tasks[slot];
-            let reader = self.tasks[viewer].user_ids.effective;
             if !listed(task) || !visible_to(task, &self.tasks[viewer]) { return Err(ESRCH); }
             let mut pages = [0; 2];
-            if !matches!(task.state, State::Zombie(_)) {
+            let live_image = !matches!(task.state, State::Zombie(_));
+            if live_image {
                 transfer(BufferOperation::ProcessPageCounts { root: task.frame.root, output: &mut pages })?;
             }
             let session = task.membership.session;
@@ -242,21 +246,37 @@ impl Kernel {
             } else if session == CONSOLE_SESSION && self.tasks[0].alive() {
                 (2, self.visible_job_id(viewer, self.foreground_group) as i32)
             } else { (0, -1) };
-            let argv = if self.tasks[viewer].initial_root() || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
-                self.arguments[slot].launch.range
-            } else { [0; 2] };
+            let permitted = self.may_read_namespace(viewer, slot, task.group_ids[2], true);
+            let (argv, env_bytes, stack_start, image) = if live_image && permitted {
+                let launch = &self.arguments[slot].launch;
+                (launch.range, launch.env_bytes, launch.stack_start, launch.image)
+            } else {
+                // Linux distinguishes inaccessible executable bounds (1) from a task without an mm (0).
+                let hidden = u32::from(live_image);
+                ([0; 2], 0, 0, ImageBounds { code_start: hidden, code_end: hidden, ..ImageBounds::EMPTY })
+            };
+            let threads = self.tasks[..self.slot_end].iter().filter(|t| t.process_id == pid && t.alive()).count().max(1) as u32;
+            // The authenticated reader is servicing its own read across the 9P IPC chain.
+            let wchan = u32::from(permitted && threads == 1 && viewer != slot && !task.runnable());
+            let mut task_flags = 0;
+            if !task.executed && (task.parent != 0 || task.adopted) { task_flags |= 0x40; } // PF_FORKNOEXEC
+            if let State::Zombie(status) = task.state {
+                task_flags |= 0x04; // PF_EXITING
+                if matches!(status, ChildStatus::Killed(_)) { task_flags |= 0x400; } // PF_SIGNALED
+            }
             let record = ProcessAccounting {
-                cpu_micros: task.cpu_times.counters(), start_micros: task.started_us,
+                cpu_micros: task.cpu_times.counters(), minor_faults: task.cpu_times.faults(), start_micros: task.started_us,
                 mapped_pages: pages[0], resident_pages: pages[1],
-                threads: self.tasks[..self.slot_end].iter().filter(|t| t.process_id == pid && t.alive()).count().max(1) as u32,
+                threads, wchan, task_flags,
                 terminal, foreground, rt_priority: u32::from(task.scheduling.priority),
                 policy: task.scheduling.policy as u32,
-                exit_code: if let State::Zombie(status) = task.state { status.encoded() } else { 0 },
-                signal_masks: task.signals.process_masks(), argv,
+                exit_code: match task.state { State::Zombie(status) if permitted => status.encoded(), _ => 0 },
+                signal_masks: task.signals.process_masks(), argv, env_bytes, stack_start, image,
             };
             // ProcessAccounting has no padding and the guest uses this same ABI.
             let bytes = unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&record).cast(), core::mem::size_of_val(&record)) };
-            transfer(BufferOperation::WriteUser { root: self.tasks[caller].frame.root, address, bytes })
+            let capacity = if capacity == 0 { dcpu32_os_abi::process::LEGACY_ACCOUNTING_BYTES } else { capacity as usize };
+            transfer(BufferOperation::WriteUser { root: self.tasks[caller].frame.root, address, bytes: &bytes[..capacity.min(bytes.len())] })
         })();
         match result {
             Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),

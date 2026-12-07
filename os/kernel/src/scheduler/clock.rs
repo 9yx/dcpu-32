@@ -249,6 +249,9 @@ impl Kernel {
         if self.realtime != next {
             self.last_realtime_change = Some((self.realtime, next));
             self.realtime = next;
+            self.realtime_generation = self.realtime_generation.wrapping_add(1);
+            self.realtime_step_pending = true;
+            self.wake_posix_receiver();
         }
         self.sample_clock(self.clock_raw);
         self.tasks[slot].frame.complete(0, 0, [0; 4]);

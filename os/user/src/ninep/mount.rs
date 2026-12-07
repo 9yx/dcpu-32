@@ -20,10 +20,11 @@ use crate::{
     O_RDONLY, O_WRONLY,
 };
 
+use super::client::{ClientState, MountExchange};
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
 fn lookup_attributes(
-    client: &mut Client<'_, Exchange>, fid: Fid, device: u32, metadata: LookupMetadata,
+    client: &mut Client<'_, MountExchange>, fid: Fid, device: u32, metadata: LookupMetadata,
 ) -> Result<(Qid, Stat), u32> {
     match metadata {
         LookupMetadata::Full => client.getattr(fid, device),
@@ -57,7 +58,7 @@ enum Directory {
 }
 
 pub struct ArchiveMount<'a> {
-    pub(super) client: Client<'a, Exchange>,
+    pub(super) client: Client<'a, MountExchange>,
     pub(super) tmp: Option<TmpMount>,
     root: Option<Fid>,
     root_qid: Option<Qid>,
@@ -71,8 +72,12 @@ pub struct ArchiveMount<'a> {
 
 impl<'a> ArchiveMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
+        Self::with_exchange(frame, MountExchange::Direct(exchange))
+    }
+
+    const fn with_exchange(frame: &'a mut [u8], transport: MountExchange) -> Self {
         Self {
-            client: Client::new(frame, exchange),
+            client: Client::with_state(frame, transport, ClientState::NEW),
             root: None,
             root_qid: None,
             mutable_root: false,
@@ -85,8 +90,8 @@ impl<'a> ArchiveMount<'a> {
         }
     }
 
-    pub const fn network(frame: &'a mut [u8], exchange: Exchange, group: usize) -> Self {
-        let mut mount = Self::new(frame, exchange);
+    pub const fn network(frame: &'a mut [u8], exchange: fn(usize, &mut [u8], usize) -> Result<usize, u32>, group: usize) -> Self {
+        let mut mount = Self::with_exchange(frame, MountExchange::Namespace(group, exchange));
         mount.device = crate::filesystem::NETWORK_DEVICE + group as u32;
         mount
     }
@@ -168,7 +173,7 @@ impl<'a> ArchiveMount<'a> {
         }
     }
 
-    pub(super) fn copy_link(client: &mut Client<'_, Exchange>, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
+    pub(super) fn copy_link(client: &mut Client<'_, MountExchange>, fid: Fid, output: &mut [u8]) -> Result<usize, u32> {
         let target = client.link_target(fid)?;
         if target.len() >= PATH_MAX { return Err(crate::ERANGE); }
         let count = output.len().min(target.len());
@@ -179,7 +184,7 @@ impl<'a> ArchiveMount<'a> {
     fn with_fid<T>(
         &mut self,
         path: &[u8],
-        use_fid: impl FnOnce(&mut Client<'a, Exchange>, Fid) -> Result<T, u32>,
+        use_fid: impl FnOnce(&mut Client<'a, MountExchange>, Fid) -> Result<T, u32>,
     ) -> Result<T, u32> {
         let fid = self.walk(path)?;
         let result = use_fid(&mut self.client, fid);
@@ -349,7 +354,7 @@ impl<'a> ArchiveMount<'a> {
     }
 
     fn with_object<T>(
-        &mut self, object: RemoteObject<'_>, use_fid: impl FnOnce(&mut Client<'a, Exchange>, Fid) -> Result<T, u32>,
+        &mut self, object: RemoteObject<'_>, use_fid: impl FnOnce(&mut Client<'a, MountExchange>, Fid) -> Result<T, u32>,
     ) -> Result<T, u32> {
         match object {
             RemoteObject::Open(handle) => {
@@ -532,6 +537,25 @@ impl ArchivePort for ArchiveMount<'_> {
         let dir=(stat.st_mode&S_IFMT==S_IFDIR).then_some(Directory::Anchor(held));
         self.open_walked(slot,held,stat,flags,dir)
     }
+    fn host_watch(
+        &mut self,
+        object: Option<(RemoteObject<'_>, u64)>,
+        watch: crate::linux_inotify::HostWatch,
+        output: &mut [u8],
+    ) -> Result<usize, u32> {
+        if let Some((object, expected)) = object {
+            self.with_object(object, |client, fid| {
+                if client.getattr_access(fid)?.0.path != expected {
+                    return Err(crate::EAGAIN);
+                }
+                client.host_watch(fid, watch, output)
+            })
+        } else {
+            let fid = self.root()?;
+            self.client.host_watch(fid, watch, output)
+        }
+    }
+
     fn proc_mapping(&mut self, lease: u32, file: crate::filesystem::MapFileIdentity, name: &[u8]) -> Result<(), u32> {
         self.root()?;
         self.client.proc_mapping(lease, file, name)

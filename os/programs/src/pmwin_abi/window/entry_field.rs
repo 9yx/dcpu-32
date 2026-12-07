@@ -4,7 +4,7 @@ use dcpu32_gpi::Gpi;
 use dcpu32_user::allocator::Buffer;
 use dcpu32_user::ninep::pm_queue::SV_INSERTMODE;
 use dcpu32_win_user::pmwin::{
-    ClassInfo, ClipboardBuffer, ClipboardInput, ClipboardOutput, CreateWindow, Paint, RectL, Thread,
+    ClassInfo, ClipboardBuffer, ClipboardInput, ClipboardOutput, CreateWindow, RectL, Thread,
     WindowParams, CFI_POINTER, CURSOR_FLASH, CURSOR_FRAME, CURSOR_SETPOS, DT_VCENTER, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
     WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_SETFOCUS, WM_SETWINDOWPARAMS,
     WM_SHOW, WM_SIZE, WPM_TEXT,
@@ -12,7 +12,7 @@ use dcpu32_win_user::pmwin::{
 use dcpu32_win_user::Point;
 
 use super::{
-    alloc::boxed::Box, begin_paint, create_cursor, destroy_cursor, dialog, end_paint, frame,
+    create_cursor, destroy_cursor, dialog, frame,
     invalidate_rect, is_window_enabled, is_window_visible, query_capture, query_focus, query_sys_value, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus, set_window_bits,
     set_sys_value, show_cursor, WINDOWS,
@@ -524,21 +524,17 @@ fn text_origin(style: u32, width: i32, length: usize, cell: i32) -> i32 {
 }
 
 #[inline(never)]
-fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
+fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
     let style = query_window_ulong(thread, hwnd, -2);
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return 0; }
-    let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut painting = Paint::cached(&mut slot);
-    if begin_paint(thread, hwnd, &mut painting, None) == 0 { return 0; }
-    if let Some(ps) = painting.try_presentation_space() {
+    super::paint_opaque(thread, hwnd, |thread, ps, _| {
         fill_rect(Some(ps), Some(&bounds), WINDOW);
         if style & ES_MARGIN != 0 {
             draw_border(thread, Some(ps), Some(&bounds), 1, 1, WINDOW_FRAME, WINDOW, 0);
         }
         with_entry(hwnd, |field, text| paint_text(thread, ps, bounds, style, field, text));
-    }
-    end_paint(thread, &mut painting);
+    });
     update_caret(thread, hwnd, style);
     0
 }

@@ -14,7 +14,10 @@
 //! | 5 | LO10 | `(S + A) & 0x3ff`, low 10 bits |
 //!
 //! The finished image is serialized and validated through
-//! `dcpu32_elf::{Segment, executable, Image, LoadOptions}`.
+//! `dcpu32_elf::{Segment, executable, Image, LoadOptions}`. With
+//! `--profile-symbols`, static executables also describe their executable segment
+//! in `.text` and carry non-loadable function symbol and string tables.
+//! `--strip-all` suppresses these tables.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -25,6 +28,8 @@ use std::{
 use dcpu32_elf::{self as elf, Image, LoadOptions, Segment};
 mod dynamic;
 mod program_exports;
+mod symbols;
+mod profile_debug;
 
 use dcpu32_elf::PROGRAM_BASE as BASE;
 const PAGE: u32 = 4096;
@@ -76,6 +81,10 @@ pub struct LinkOptions {
     pub export_dynamic: bool,
     pub export_symbols: Vec<String>,
     pub undefined: Vec<String>,
+    /// Emit non-allocatable `.symtab`/`.strtab` for static executables.
+    pub profile_symbols: bool,
+    pub strip: bool,
+    pub strip_debug: bool,
     pub runtime: Option<PathBuf>,
 }
 
@@ -91,6 +100,9 @@ impl Default for LinkOptions {
             export_dynamic: false,
             export_symbols: Vec::new(),
             undefined: Vec::new(),
+            profile_symbols: false,
+            strip: false,
+            strip_debug: false,
             runtime: None,
         }
     }
@@ -105,12 +117,13 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
     if options.shared && (options.export_dynamic || !options.export_symbols.is_empty()) {
         return Err("program export options require an executable".into());
     }
+    let debug = options.profile_symbols && !options.strip && !options.strip_debug;
     let runtime = options
         .runtime
         .as_ref()
         .map(|path| {
             let file = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            Object::parse(&file).map_err(|e| format!("{}: {e}", path.display()))
+            Object::parse(&file, debug).map_err(|e| format!("{}: {e}", path.display()))
         })
         .transpose()?;
     // Older runtimes use byte loops in the shared .text section.
@@ -162,7 +175,7 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
                 crate::archive::members(&file).map_err(|e| format!("{}: {e}", path.display()))?
             {
                 let mut object =
-                    Object::parse(bytes).map_err(|e| format!("{}({name}): {e}", path.display()))?;
+                    Object::parse(bytes, debug).map_err(|e| format!("{}({name}): {e}", path.display()))?;
                 if compiler_builtins && !optimized.is_empty() {
                     // Keep the normal provider search for application symbols.
                     // Treat a portable weak definition as a reference instead.
@@ -182,7 +195,7 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
                 });
             }
         } else {
-            let object = Object::parse(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+            let object = Object::parse(&file, debug).map_err(|e| format!("{}: {e}", path.display()))?;
             members.push(Member {
                 object,
                 eager: true,
@@ -314,6 +327,7 @@ fn c_string(table: &[u8], offset: usize, what: &str) -> Result<String, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Debug,
     Text,
     Rodata,
     Data,
@@ -323,6 +337,7 @@ enum Kind {
 impl Kind {
     fn flags(self) -> u32 {
         match self {
+            Kind::Debug => 0,
             Kind::Text => PF_R | PF_X,
             Kind::Rodata => PF_R,
             Kind::Data | Kind::Bss => PF_R | PF_W,
@@ -403,7 +418,7 @@ impl Object {
         self.symbols.iter().filter(|sym| self.defines(sym))
     }
 
-    fn parse(file: &[u8]) -> Result<Self, String> {
+    fn parse(file: &[u8], keep_debug: bool) -> Result<Self, String> {
         let header = file.get(..52).ok_or("truncated ELF header")?;
         if &header[..9] != b"\x7fELF\x01\x01\x01\x00\x00" {
             return Err("expected a little-endian ELF32 object".into());
@@ -456,9 +471,8 @@ impl Object {
             match ty {
                 SHT_NULL | SHT_STRTAB => {}
                 SHT_NOBITS | SHT_PROGBITS => {
-                    if flags & SHF_ALLOC == 0 {
-                        continue;
-                    }
+                    let debug = keep_debug && flags & SHF_ALLOC == 0 && name.starts_with(".debug_") && ty == SHT_PROGBITS;
+                    if flags & SHF_ALLOC == 0 && !debug { continue; }
                     if align > 1 && !align.is_power_of_two() {
                         return Err(format!("section {name} has invalid alignment {align}"));
                     }
@@ -469,10 +483,10 @@ impl Object {
                     };
                     section_map[index] = Some(sections.len());
                     sections.push(Section {
-                        live: true,
+                        live: !debug,
                         retain: flags & 0x200000 != 0,
                         group: None,
-                        kind: classify(&name, flags, ty)?,
+                        kind: if debug { Kind::Debug } else { classify(&name, flags, ty)? },
                         size,
                         name,
                         addr: 0,
@@ -938,9 +952,22 @@ fn finish(
         if options.forbid_text_relocations && tables.has_text_relocations() {
             return Err("read-only dynamic relocations are forbidden by -z text".into());
         }
-        return tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref(), needed);
+        let mut file = tables.finish(segments, align_up(cursor, PAGE)?, alignment, options.soname.as_deref(), needed)?;
+        if options.profile_symbols && !options.strip {
+            let functions = symbols::functions(objects, address)?;
+            profile_debug::add_dynamic_functions(&mut file, &functions)?;
+            if !options.strip_debug { profile_debug::write(&mut file, objects, defs)?; }
+        }
+        return Ok(file);
     }
-    let file = elf::executable(start, &segments)?;
+    let mut file = elf::executable(start, &segments)?;
+    if options.profile_symbols && !options.strip {
+        let functions = symbols::functions(objects, address)?;
+        let text = &segments[0]; // Entry validation requires executable text.
+        let offset = word(&file, 52 + 4);
+        symbols::write(&mut file, text.va, offset, text.file.len() as u32, &functions)?;
+        if !options.strip_debug { profile_debug::write(&mut file, objects, defs)?; }
+    }
     Image::parse(&file)
         .and_then(|i| i.validate(&LoadOptions::new(0x8000_0000)))
         .map_err(|e| format!("invalid linked image: {e}"))?;
@@ -1035,9 +1062,64 @@ mod tests {
     }
 
     #[test]
+    fn profile_symbols_add_function_symtab_and_keep_segments() {
+        let function = |name: &str, value: u32, size: u32| Symbol {
+            name: name.into(), bind: STB_GLOBAL, kind: 2, visibility: 0,
+            shndx: 1, value, size,
+        };
+        let mut objects = vec![Object {
+            sections: vec![Section {
+                live: true, retain: false, group: None, addr: 0, name: ".text".into(),
+                kind: Kind::Text, align: 4, size: 8, data: vec![0; 8],
+            }],
+            groups: vec![],
+            section_map: vec![None, Some(0)],
+            symbols: vec![function("_start", 0, 4), function("helper", 4, 4)],
+            relocations: vec![],
+        }];
+        let defs = resolve_globals(&objects).unwrap();
+        let plain = finish(&mut objects, &LinkOptions::default(), &defs, &[]).unwrap();
+        let mut options = LinkOptions::default();
+        options.profile_symbols = true;
+        let profiled = finish(&mut objects, &options, &defs, &[]).unwrap();
+        assert_eq!(half(&plain, 48), 0);
+        assert_eq!(&profiled[52 + 32..plain.len()], &plain[52 + 32..]);
+        let image = Image::parse(&profiled).unwrap();
+        image.validate(&LoadOptions::new(0x8000_0000)).unwrap();
+        let shnum = half(&profiled, 48) as usize;
+        let shoff = word(&profiled, 32) as usize;
+        let header = |i: usize| -> [u32; 10] {
+            std::array::from_fn(|f| word(&profiled, shoff + i * 40 + f * 4))
+        };
+        let names = region(&profiled, header(half(&profiled, 50) as usize)[4],
+            header(half(&profiled, 50) as usize)[5]).unwrap();
+        let symtab = (1..shnum).find(|&i| header(i)[1] == SHT_SYMTAB).unwrap();
+        let [name, _, flags, addr, offset, size, link, info, align, entsize] = header(symtab);
+        assert_eq!(c_string(names, name as usize, "section").unwrap(), ".symtab");
+        assert_eq!((flags, addr, align, entsize), (0, 0, 4, 16));
+        assert_eq!(header(link as usize)[1], SHT_STRTAB);
+        assert_eq!(info, 1);
+        let strtab = region(&profiled, header(link as usize)[4], header(link as usize)[5]).unwrap();
+        let entries: Vec<_> = region(&profiled, offset, size).unwrap().chunks_exact(16).collect();
+        assert_eq!(entries.len(), 3);
+        for (entry, expected) in entries[1..].iter().zip([("_start", 0), ("helper", 4)]) {
+            assert_eq!(c_string(strtab, word(entry, 0) as usize, "symbol").unwrap(), expected.0);
+            assert_eq!(word(entry, 4), BASE + expected.1);
+            assert_eq!(word(entry, 8), 4);
+            assert_eq!(entry[12], (STB_GLOBAL << 4) | 2);
+            assert_eq!(half(entry, 14), 1);
+        }
+        let text = header(1);
+        assert_eq!((text[1], text[3], text[5]), (SHT_PROGBITS, BASE, 8));
+        options.strip = true;
+        let stripped = finish(&mut objects, &options, &defs, &[]).unwrap();
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
     fn foreign_and_truncated_objects_are_rejected() {
         let executable = elf::executable(BASE, &[]).unwrap();
-        assert!(Object::parse(&executable).err().unwrap().contains("ET_REL"));
-        assert!(Object::parse(&[0; 16]).is_err());
+        assert!(Object::parse(&executable, false).err().unwrap().contains("ET_REL"));
+        assert!(Object::parse(&[0; 16], false).is_err());
     }
 }

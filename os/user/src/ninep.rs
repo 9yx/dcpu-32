@@ -198,6 +198,9 @@ pub use pty::{PtyExport, PtyNode};
 pub use server::{Connection, Create, HandleError, Session, Tree};
 pub use terminal::TerminalConnection;
 pub use tmpfs::TmpExport;
+pub(crate) fn host_export_inode(dev: u32, inode: u64) -> bool {
+    dev == boot::HOST_DEVICE && inode & boot::HOST_QID != 0 && inode != boot::HOST_QID * 2 - 1
+}
 pub use wire::{DirectoryEntry, Qid, StatFs, MIN_MSIZE};
 
 const READ_PADDING: usize = wire::READ_HEADER.next_multiple_of(4) - wire::READ_HEADER;

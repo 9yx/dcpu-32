@@ -246,6 +246,9 @@ impl ArchiveMount<'_> {
 }
 
 impl TemporaryPort for ArchiveMount<'_> {
+    fn release_memfd(&mut self, node: TmpNode) -> Result<bool, u32> {
+        self.release_unlinked_tmp(node)
+    }
     fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
         let fid = self.fids(node)?.anchor;
         self.client.file_seals(fid, op, arg)
@@ -258,9 +261,8 @@ impl TemporaryPort for ArchiveMount<'_> {
             other => other?,
         };
         use dcpu32_os_abi::vm::{END, PAGE_SIZE, START};
-        let slot_bytes = crate::tmpfs::FILE_BYTES as u32;
-        if extent.address % PAGE_SIZE != 0 || extent.address < START
-            || extent.address > END - slot_bytes || extent.bytes > slot_bytes
+        if extent.address % PAGE_SIZE != 0 || ((extent.address != 0 || extent.bytes != 0)
+            && (extent.address < START || extent.address >= END || extent.bytes > END - extent.address))
         {
             return Err(EPROTO);
         }
@@ -399,6 +401,13 @@ impl TemporaryPort for ArchiveMount<'_> {
 
     fn identity(&mut self,node:TmpNode)->Result<(u32,u64),u32>{
         Ok((DEVICE,self.fids(node)?.qid.path & !TMP_QID))
+    }
+
+    fn stat_birth(&mut self, node: TmpNode) -> Result<(Stat, Option<crate::stat::Timespec>), u32> {
+        let fid = self.fids(node)?.anchor;
+        let (_, mut stat, birth) = self.client.getattr_birth(fid, DEVICE)?;
+        stat.st_ino &= !TMP_QID;
+        Ok((stat, birth))
     }
 
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> {

@@ -44,6 +44,13 @@ fn run() -> i32 {
         dcpu32_user::fchown(fd, 1001, 1002).unwrap();
         dcpu32_user::fchmod(fd, 0).unwrap();
         dcpu32_user::close(dcpu32_user::open(path, dcpu32_user::O_RDONLY).unwrap()).unwrap();
+        data[0].effective &= !(1 << dcpu32_os_abi::capability::DAC_OVERRIDE);
+        assert_eq!(capset(&mut header, data.as_ptr()), 0);
+        dcpu32_user::close(dcpu32_user::open(path, dcpu32_user::O_RDONLY).unwrap()).unwrap();
+        assert_eq!(dcpu32_user::open(path, dcpu32_user::O_WRONLY), Err(dcpu32_user::EACCES));
+        data[0].effective &= !(1 << dcpu32_os_abi::capability::MKNOD);
+        assert_eq!(capset(&mut header, data.as_ptr()), 0);
+        assert_eq!(dcpu32_user::mknod(b"/tmp/cap-denied-device", dcpu32_user::stat::S_IFCHR | 0o600, 0), Err(EPERM));
         data[0].effective &= !dcpu32_os_abi::capability::FILE_CAPS;
         assert_eq!(capset(&mut header, data.as_ptr()), 0);
         assert_eq!(dcpu32_user::open(path, dcpu32_user::O_RDONLY), Err(dcpu32_user::EACCES));

@@ -1,3 +1,5 @@
+#include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/MC/MCDwarf.h"
 #include "DCPU32MCForms.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -99,12 +101,25 @@ public:
     return true;
   }
 };
+// Standalone llvm-mc must agree with code generation on FDE encoding.
+class ObjectFileInfo final : public MCObjectFileInfo {
+public:
+  ObjectFileInfo(MCContext &Ctx, bool PIC, bool Large) {
+    initMCObjectFileInfo(Ctx, PIC, Large);
+    FDECFIEncoding = dwarf::DW_EH_PE_absptr;
+  }
+};
 class AsmInfo final : public MCAsmInfoELF {
 public:
   explicit AsmInfo(const MCTargetOptions &Opts) : MCAsmInfoELF(Opts) {
     CodePointerSize = CalleeSaveStackSlotSize = MinInstAlignment = 4;
     MaxInstLength = 8;
     CommentString = ";";
+    SupportsDebugInformation = true;
+    UsesCFIWithoutEH = true;
+    addInitialFrameState(MCCFIInstruction::cfiDefCfa(nullptr, 15, 0));
+    addInitialFrameState(MCCFIInstruction::createSameValue(nullptr, 14));
+    addInitialFrameState(MCCFIInstruction::createSameValue(nullptr, 10));
     ExceptionsType = ExceptionHandling::None;
   }
 };
@@ -235,6 +250,7 @@ public:
 };
 } // namespace
 void llvm::registerDCPU32MC(Target &T) {
+  RegisterMCObjectFileInfo<ObjectFileInfo> ObjectInfo(T);
   TargetRegistry::RegisterMCInstrInfo(T, []() -> MCInstrInfo * {
     auto *I = new MCInstrInfo();
     InitDCPU32MCInstrInfo(I);

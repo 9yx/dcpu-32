@@ -7,6 +7,8 @@ pub mod cgroup;
 pub mod elf;
 pub mod process;
 pub mod process_control;
+pub mod profile;
+pub mod shared_ring;
 pub mod seccomp;
 pub mod signal;
 pub mod sync;
@@ -39,6 +41,12 @@ pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
 pub const BOOT_CLIENT_START: u32 = process::BOOT_NAMES + (MAX_BOOT_TASKS * process::NAME_BYTES) as u32;
 /// Virtual start and byte length of the boot client's argv text (excluding envp).
 pub const BOOT_CLIENT_ARGV: u32 = BOOT_CLIENT_START + 4;
+/// Length of the environment text immediately following the boot argv text.
+pub const BOOT_CLIENT_ENV_BYTES: u32 = BOOT_CLIENT_ARGV + 8;
+/// Image bounds for each initial task, in boot slot order.
+pub const BOOT_IMAGE_BOUNDS: u32 = BOOT_CLIENT_ENV_BYTES + 4;
+pub const BOOT_IMAGE_HASHES: u32 = BOOT_IMAGE_BOUNDS + (MAX_BOOT_TASKS * core::mem::size_of::<process::ImageBounds>()) as u32;
+const _: () = assert!(BOOT_IMAGE_HASHES as usize + MAX_BOOT_TASKS * 8 <= BOOT_ARCHIVE_CONFIG as usize);
 pub const BOOT_ARCHIVE: u32 = 1;
 pub const BOOT_GRAPHICS: u32 = 2;
 pub const BOOT_NETWORK: u32 = 4;
@@ -48,9 +56,13 @@ pub const NETWORK_ENDPOINT: u32 = 0x8000_0000;
 pub const NETWORK_BROKER: u32 = u32::MAX;
 /// The POSIX broker labels each private 9P connection with its slot and
 /// generation. A slot may be recycled only after its final socket and handle close.
-pub const NETWORK_NAMESPACES: usize = 4;
+pub const NETWORK_NAMESPACES: usize = MAX_TASKS;
+/// A one-byte private broker exchange retires this generation's 9P sessions.
+pub const NETWORK_RELEASE_FRAME: u8 = 0;
+const NETWORK_SLOT_BITS: u32 = NETWORK_NAMESPACES.ilog2();
+const _: () = assert!(NETWORK_NAMESPACES.is_power_of_two());
 pub fn network_namespace_origin(group: usize, generation: u32) -> u32 {
-    0x8000_0000 | ((generation & 0x07ff_ffff) << 2) | group as u32
+    0x8000_0000 | ((generation << NETWORK_SLOT_BITS) & 0x1fff_ffff) | group as u32
 }
 /// A distinct 9P connection exposes files under the requesting process identity.
 pub fn network_file_origin(group: usize, generation: u32) -> u32 {
@@ -62,10 +74,26 @@ pub fn is_network_file_origin(origin: u32) -> bool {
 }
 
 pub fn network_namespace_group(origin: u32) -> Option<usize> {
-    let group = (origin & 3) as usize;
+    let group = origin as usize & (NETWORK_NAMESPACES - 1);
     (origin >> 30 == 2 && group != 0).then_some(group)
 }
 
+
+#[cfg(test)]
+#[test]
+fn private_network_origins_retain_all_slot_bits_and_connection_classes() {
+    for group in 1..NETWORK_NAMESPACES {
+        for generation in [0, 1, 0xabcde, u32::MAX] {
+            let origin = network_namespace_origin(group, generation);
+            let files = network_file_origin(group, generation);
+            assert_eq!(network_namespace_group(origin), Some(group));
+            assert!(!is_network_file_origin(origin));
+            assert!(is_network_file_origin(files));
+            assert_eq!(network_namespace_group(files & !0x4000_0000), Some(group));
+            assert_ne!(origin, NETWORK_BROKER);
+        }
+    }
+}
 
 pub const fn network_slot(services: u32) -> Option<usize> {
     if services & BOOT_NETWORK == 0 {
@@ -112,6 +140,8 @@ pub const RECEIVE_DEADLINE_FIRST: u32 = 4;
 pub const RECEIVE_KEYBOARD: u32 = 8;
 /// Also wait for an absolute CLOCK_REALTIME deadline in Y (low) and A (high).
 pub const RECEIVE_REALTIME_DEADLINE: u32 = 16;
+/// Wake the receiver when CLOCK_REALTIME changes discontinuously.
+pub const RECEIVE_REALTIME_STEP: u32 = 32;
 /// DEFER_REPLY suppresses SA_RESTART for this request.
 pub const DEFER_INTERRUPTIBLE: u32 = 1;
 /// The receiver can discard this pending request to acknowledge thread cancellation.
@@ -131,6 +161,11 @@ pub const EVENT_FILE_MAPPING_WRITE: u32 = 6;
 /// The graphical keyboard mailbox can be drained by the graphics service.
 pub const EVENT_KEYBOARD: u32 = 7;
 pub const EVENT_REALTIME_DEADLINE: u32 = 8;
+pub const EVENT_REALTIME_STEP: u32 = 9;
+/// Forced thread retirement; B carries the thread ID and X its process ID.
+pub const EVENT_THREAD_EXIT: u32 = 10;
+pub const EVENT_SECCOMP_NOTIFY: u32 = 12;
+pub const EVENT_SECCOMP_LOG: u32 = 11;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
 pub const CALL_READ_BUFFER: u32 = 12;
@@ -158,6 +193,7 @@ pub const CLOCK_MONOTONIC_US: u32 = 33;
 /// B/C hold microseconds. EINTR replies carry the unexpired delay in C/X.
 pub const CLOCK_SLEEP_US: u32 = 34;
 /// Get Unix microseconds in B (low) and C (high).
+/// B/C return realtime microseconds and X/Y the discontinuous clock-step generation.
 pub const CLOCK_REALTIME_US: u32 = 35;
 /// Set the guest's Unix clock from B (low) and C (high). Requires effective UID 0.
 pub const CLOCK_SET_REALTIME_US: u32 = 36;
@@ -166,6 +202,15 @@ pub const CLOCK_SET_REALTIME_US: u32 = 36;
 pub const CLOCK_LAST_REALTIME_CHANGE_US: u32 = 117;
 /// A replaces the process's SIGALRM timer in seconds; B returns the previous time left.
 pub const ALARM: u32 = 39;
+/// Copy up to four words from the calling address space. A holds the user
+/// address, B the byte count; out-of-range addresses return EFAULT.
+pub const READ_USER_WORDS: u32 = 270;
+/// Copy up to 12 bytes from C/X/Y into the calling address space at A.
+pub const WRITE_USER_WORDS: u32 = 271;
+/// Split a POSIX exchange into read and write grants. C packs this flag,
+/// the output capacity in bits 16..30, and the input length in bits 0..15.
+/// X and Y carry the respective input and output addresses.
+pub const SPLIT_EXCHANGE: u32 = 1 << 31;
 /// Interruptible exchange with the POSIX service; A holds a temporary signal mask.
 pub const MASKED_EXCHANGE_BUFFER: u32 = 40;
 /// Interruptible inline POSIX call with a temporary signal mask in A.

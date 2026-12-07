@@ -114,16 +114,15 @@ pub fn link_args(args: Vec<String>) -> Result<(), String> {
             | "--no-as-needed"
             | "--no-undefined"
             | "--no-dynamic-linker"
-            | "--strip-debug"
-            | "--strip-all"
-            | "-s"
-            | "-S"
             | "-O0"
             | "-O1"
             | "-O2"
             | "-O3"
             | "--build-id=none"
             | "--fatal-warnings" => {}
+            "--strip-debug" | "-S" => opts.strip_debug = true,
+            "--strip-all" | "-s" => opts.strip = true,
+            "--profile-symbols" => opts.profile_symbols = true,
             _ if arg.starts_with("--entry=") => opts.entry = arg[8..].into(),
             _ if arg.starts_with("--output=") => output = arg[9..].into(),
             _ if arg.starts_with("--undefined=") => opts.undefined.push(arg[12..].to_owned()),
