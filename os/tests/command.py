@@ -286,6 +286,8 @@ for-expanded=/here-valu?
 for-expanded=4097
 case-lazy=0
 for-positional=4097
+here-count=0
+long-delimiter=$literal
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -421,7 +423,12 @@ PATH=/missing
                                         b'  esac\ndone\n'
                                         b'test ! -e /tmp/unmatched-case; printf "case-lazy=%s\\n" "$?"\n'
                                         b'set -- "$PATTERN" tail\n'
-                                        b'for ITEM; do printf "for-positional=%s\\n" "${#ITEM}"; break; done\n', 0o644),
+                                        b'for ITEM; do printf "for-positional=%s\\n" "${#ITEM}"; break; done\n'
+                                      + b"if false; then\n"
+                                      + b": <<END\n$(pwd >>/tmp/ignored-doc)\nEND\n" * 40
+                                      + b'fi\ntest ! -e /tmp/ignored-doc; printf "here-count=%s\\n" "$?"\n'
+                                      + b"document_fn() { cat 3<<-'" + b"D" * 2048 + b"' <&3; }\n"
+                                      + b"\tlong-delimiter=$literal\n\t" + b"D" * 2048 + b"\ndocument_fn\n", 0o644),
                                      ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line

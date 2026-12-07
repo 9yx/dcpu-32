@@ -2,9 +2,7 @@
 use core::cell::RefCell;
 #[cfg(target_arch = "dcpu32")]
 use super::Fields;
-use super::{comment_end, skip_layout, word_break, Error, Output, Lexer, Word, MAX_LINE, MAX_REDIRECTIONS};
-#[cfg(any(target_arch = "dcpu32", test))]
-use super::Vec;
+use super::{comment_end, skip_layout, word_break, Error, Lexer, Output, Vec, Word};
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -13,7 +11,6 @@ struct Range {
 }
 
 impl Range {
-    const EMPTY: Self = Self { start: 0, end: 0 };
     fn get(self, bytes: &[u8]) -> &[u8] {
         &bytes[self.start..self.end]
     }
@@ -32,18 +29,9 @@ struct Entry {
     delimiter_newline: bool,
 }
 
-impl Entry {
-    const EMPTY: Self = Self {
-        key: 0, scope: 0, delimiter: Range::EMPTY, literal: false, tabs: false,
-        body: None, newline: 0, next: 0, delimiter_newline: false,
-    };
-}
-
 struct Registry {
-    entries: [Entry; MAX_REDIRECTIONS],
-    count: usize,
-    delimiters: [u8; MAX_LINE],
-    used: usize,
+    entries: Vec<Entry>,
+    delimiters: Vec<u8>,
 }
 
 pub(in crate::shell) struct Documents<'a> {
@@ -55,7 +43,7 @@ pub(in crate::shell) struct Documents<'a> {
 impl<'a> Documents<'a> {
     pub(in crate::shell) fn new(source: &'a [u8]) -> Self {
         Self { source, registry: RefCell::new(Registry {
-            entries: [Entry::EMPTY; MAX_REDIRECTIONS], count: 0, delimiters: [0; MAX_LINE], used: 0,
+            entries: Vec::new(), delimiters: Vec::new(),
         }) }
     }
 
@@ -84,29 +72,25 @@ impl<'a> Here<'a> {
     ) -> Result<usize, Error> {
         let key = self.offset(line) + at;
         let mut registry = self.documents.registry.borrow_mut();
-        if registry.entries[..registry.count].iter().any(|entry| entry.key == key) {
+        if registry.entries.iter().any(|entry| entry.key == key) {
             return Ok(key);
         }
-        let start = registry.used;
-        let end = start + delimiter.len();
-        let count = registry.count;
-        if count == registry.entries.len() {
-            return Err(Error::Limit);
-        }
-        registry.delimiters.get_mut(start..end).ok_or(Error::Limit)?.copy_from_slice(delimiter);
-        registry.entries[count] = Entry {
-            key, scope: self.scope, delimiter: Range { start, end },
-            literal, tabs, ..Entry::EMPTY
-        };
-        registry.used = end;
-        registry.count += 1;
+        registry.entries.try_reserve(1).map_err(|_| Error::Limit)?;
+        registry.delimiters.try_reserve(delimiter.len()).map_err(|_| Error::Limit)?;
+        let start = registry.delimiters.len();
+        registry.delimiters.extend_from_slice(delimiter);
+        let end = registry.delimiters.len();
+        registry.entries.push(Entry {
+            key, scope: self.scope, delimiter: Range { start, end }, literal, tabs,
+            body: None, newline: 0, next: 0, delimiter_newline: false,
+        });
         Ok(key)
     }
 
     pub(super) fn end(self, line: &[u8], at: usize) -> Result<(), Error> {
         let end = self.offset(line) + at;
         let registry = self.documents.registry.borrow();
-        if registry.entries[..registry.count].iter().any(|entry| {
+        if registry.entries.iter().any(|entry| {
             entry.scope == self.scope && entry.body.is_none() && entry.key < end
         }) {
             Err(Error::Incomplete)
@@ -122,7 +106,7 @@ impl<'a> Here<'a> {
         let mut registry = self.documents.registry.borrow_mut();
         let mut after = newline;
         let mut another_line = true;
-        for index in 0..registry.count {
+        for index in 0..registry.entries.len() {
             let entry = registry.entries[index];
             if entry.scope != self.scope || entry.key >= newline {
                 continue;
@@ -153,7 +137,7 @@ impl<'a> Here<'a> {
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(in crate::shell) fn body(self, key: usize) -> Option<Body<'a>> {
         let registry = self.documents.registry.borrow();
-        let entry = registry.entries[..registry.count].iter().find(|entry| entry.key == key)?;
+        let entry = registry.entries.iter().find(|entry| entry.key == key)?;
         Some(Body {
             bytes: entry.body?.get(self.documents.source), literal: entry.literal, tabs: entry.tabs,
         })
@@ -167,7 +151,7 @@ impl<'a> Here<'a> {
         let end = start + command.len();
         let registry = self.documents.registry.borrow();
         let mut wrote_separator = false;
-        for entry in &registry.entries[..registry.count] {
+        for entry in &registry.entries {
             if !(start..end).contains(&entry.key) {
                 continue;
             }
