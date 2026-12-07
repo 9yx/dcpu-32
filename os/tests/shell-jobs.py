@@ -393,6 +393,23 @@ def vi_external_editor(master):
     receive(master, lambda data: data.endswith(b"\r\n$ "))
 
 
+def vi_alias_macros(master):
+    os.write(master, b"LC_ALL=C.UTF-8\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, "alias _a='xAé' _b='@a' _c='@d' _d='@c'\n".encode())
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    os.write(master, b"printf '%s\\n' vi-macro-X\x1b@b!\n")
+    receive(master, lambda data: b"\r\nvi-macro-\xc3\xa9!\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"printf '%s\\n' vi-macro-cycle\x1b@c\n")
+    cycle = receive(master, lambda data: b"\r\nvi-macro-cycle\r\n" in data and data.endswith(b"$ "))
+    assert cycle.count(b"\x07") == 1, cycle
+    os.write(master, b"printf '%s\\n' vi-macro-undefined\x1b@z\n")
+    undefined = receive(master, lambda data: b"\r\nvi-macro-undefined\r\n" in data and data.endswith(b"$ "))
+    assert b"\x07" not in undefined, undefined
+    os.write(master, b"unalias _a _b _c _d; unset LC_ALL\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -430,6 +447,7 @@ def vi_editing(master):
     vi_case_toggle(master)
     vi_previous_word(master)
     vi_external_editor(master)
+    vi_alias_macros(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

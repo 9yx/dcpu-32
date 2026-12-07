@@ -21,6 +21,7 @@ enum Mode {
 enum Pending {
     Operator(u8, usize),
     Argument { command: u8, count: usize, operator: Option<u8> },
+    Macro,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +78,7 @@ pub(super) enum Action {
     RepeatSearch(bool),
     Complete(Completion),
     ExternalEditor(Option<usize>),
+    Macro(u8),
 }
 
 pub(super) struct Line<'a> {
@@ -217,6 +219,13 @@ impl<'a> Line<'a> {
             }
             return self.insert(key);
         }
+        if matches!(self.pending, Some(Pending::Macro)) {
+            self.pending = None;
+            return Ok(match key {
+                [letter] if letter.is_ascii_alphabetic() => Action::Macro(*letter),
+                _ => Action::Redraw,
+            });
+        }
         if let Some(Pending::Argument { command, count, operator }) = self.pending {
             self.pending = None;
             if key == b"\x1b" {
@@ -268,6 +277,7 @@ impl<'a> Line<'a> {
             b'j' | b'+' => return Ok(Action::Newer(times)),
             b'G' => return Ok(Action::History(count)),
             b'v' => return Ok(Action::ExternalEditor(count)),
+            b'@' => self.pending = Some(Pending::Macro),
             b'/' => return Ok(Action::Search(Direction::Older)),
             b'?' => return Ok(Action::Search(Direction::Newer)),
             b'n' | b'N' => return Ok(Action::RepeatSearch(key == b'N')),
@@ -722,5 +732,17 @@ mod tests {
         assert_eq!(line.text, ": last новый".as_bytes());
         input(&mut line, &[b"u"]);
         assert_eq!(line.text, b": last");
+    }
+
+    #[test]
+    fn alias_macros_accept_one_portable_letter_in_command_mode() {
+        let mut saved = Saved::default();
+        let mut line = Line::new(CaseMapping::UTF8, &mut saved);
+        input(&mut line, &[b"@", b"x", b"\x1b", b"@"]);
+        assert_eq!(line.key(b"A", b""), Ok(Action::Macro(b'A')));
+        input(&mut line, &[b"@", "é".as_bytes()]);
+        assert_eq!(line.text, b"@x");
+        assert_eq!(line.key(b"x", b""), Ok(Action::Redraw));
+        assert_eq!(line.text, b"@");
     }
 }

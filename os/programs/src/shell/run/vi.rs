@@ -2,7 +2,7 @@
 
 mod completion;
 
-use super::{lookup_pattern_locale, Shell, Vec};
+use super::{alloc::vec::IntoIter, lookup_pattern_locale, Shell, Vec};
 use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Completion, Line, Saved}}};
 use dcpu32_user::{
     encoding::{case::CaseMapping, conversion::LocaleCodeset}, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
@@ -27,14 +27,22 @@ impl ModeGuard {
         Ok(Self { fd, original, editing, active: true })
     }
 
-    fn read_key(&self, shell: &mut Shell<'_>, pending: &mut Option<u8>, multibyte: bool, quoted: bool) -> Result<Option<Key>, u32> {
+    fn read_key(&self, shell: &mut Shell<'_>, keys: &mut KeyInput, multibyte: bool, quoted: bool) -> Result<Option<Key>, u32> {
         if quoted {
             let mut literal = self.editing;
             literal.c_lflag &= !ISIG;
             literal.c_iflag &= !IXON;
             set_modes(self.fd, &literal)?;
         }
-        let result = Key::read(multibyte, pending, || shell.input_byte(self.fd));
+        let result = Key::read(multibyte, &mut keys.pending, || {
+            while let Some(frame) = keys.macros.last_mut() {
+                if let Some(byte) = frame.bytes.next() {
+                    return Ok(Some(byte));
+                }
+                keys.macros.pop();
+            }
+            shell.input_byte(self.fd)
+        });
         if quoted {
             set_modes(self.fd, &self.editing)?;
         }
@@ -68,6 +76,42 @@ fn set_modes(fd: i32, modes: &Termios) -> Result<(), u32> {
 struct Key {
     bytes: [u8; 4],
     len: usize,
+}
+
+// Keep an exhausted frame until its last key has been handled so a
+// recursive expansion at the end of an alias still sees that alias active.
+struct MacroFrame {
+    letter: u8,
+    bytes: IntoIter<u8>,
+}
+
+#[derive(Default)]
+struct KeyInput {
+    pending: Option<u8>,
+    macros: Vec<MacroFrame>,
+    budget: usize,
+}
+
+impl KeyInput {
+    fn expand(&mut self, letter: u8, value: &[u8]) -> Result<bool, u32> {
+        const MAX_MACRO_BYTES: usize = 4096;
+        if value.is_empty() {
+            return Ok(true);
+        }
+        if self.macros.is_empty() {
+            self.budget = MAX_MACRO_BYTES;
+        }
+        if value.len() > self.budget || self.macros.iter().any(|frame| frame.letter == letter) {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(value.len()).map_err(|_| ENOMEM)?;
+        bytes.extend_from_slice(value);
+        self.macros.try_reserve(1).map_err(|_| ENOMEM)?;
+        self.macros.push(MacroFrame { letter, bytes: bytes.into_iter() });
+        self.budget -= value.len();
+        Ok(true)
+    }
 }
 
 enum Input {
@@ -172,10 +216,10 @@ impl Shell<'_> {
         let history_end = self.history.len();
         let mut history_at = history_end;
         let mut draft = Vec::new();
-        let mut pending = None;
+        let mut keys = KeyInput::default();
         let mut quoted = false;
         loop {
-            let Some(key) = modes.read_key(self, &mut pending, line.case.is_utf8(), quoted)? else {
+            let Some(key) = modes.read_key(self, &mut keys, line.case.is_utf8(), quoted)? else {
                 line.accept()?;
                 return Ok((!line.text.is_empty()).then_some(EditedLine::Input(line.text)));
             };
@@ -210,6 +254,13 @@ impl Shell<'_> {
                     write_all(2, b"\x07")?;
                     continue;
                 }
+                Action::Macro(letter) => {
+                    let value = self.aliases.value(&[b'_', letter]).unwrap_or_default();
+                    if !keys.expand(letter, value)? {
+                        write_all(2, b"\x07")?;
+                    }
+                    continue;
+                }
                 Action::Redraw => {
                     if line.modified {
                         history_at = history_end;
@@ -226,7 +277,7 @@ impl Shell<'_> {
                 Action::History(Some(serial)) => self.history.command_index(serial),
                 Action::History(None) => (history_end != 0).then_some(0),
                 Action::Search(direction) => {
-                    let Some(query) = self.read_vi_query(modes, &mut pending, line.case, direction)? else {
+                    let Some(query) = self.read_vi_query(modes, &mut keys, line.case, direction)? else {
                         screen.draw(modes.fd, &line)?;
                         continue;
                     };
@@ -280,7 +331,7 @@ impl Shell<'_> {
     }
 
     fn read_vi_query(
-        &mut self, modes: &ModeGuard, pending: &mut Option<u8>, case: CaseMapping, direction: Direction,
+        &mut self, modes: &ModeGuard, keys: &mut KeyInput, case: CaseMapping, direction: Direction,
     ) -> Result<Option<Vec<u8>>, u32> {
         let delimiter = [direction.delimiter()];
         let mut screen = Screen { prompt: &delimiter, start: 0 };
@@ -290,7 +341,7 @@ impl Shell<'_> {
         write_all(2, b"\n")?;
         write_all(2, &delimiter)?;
         let result = loop {
-            let Some(key) = modes.read_key(self, pending, case.is_utf8(), quoted)? else { break None };
+            let Some(key) = modes.read_key(self, keys, case.is_utf8(), quoted)? else { break None };
             let key = &key.bytes[..key.len];
             if !quoted && key == b"\x1b" {
                 break None;
