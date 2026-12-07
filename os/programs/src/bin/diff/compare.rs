@@ -1,6 +1,7 @@
 //! Compare bytes and share diff formatting between commands.
 use alloc::vec::Vec;
 use dcpu32_user::{
+    calendar::TimeZone,
     encoding::case::CaseMapping,
     ffi::{iswspace, locale_regex_case, select_environment_ctype},
     stat::Timespec,
@@ -38,7 +39,7 @@ pub(super) fn files<'a>(
 
 impl Difference<'_> {
     pub fn write(
-        &self, output: &mut BufferedOutput, format: Format, timezone: &[u8],
+        &self, output: &mut BufferedOutput, format: Format, zone: Option<&TimeZone<'_>>,
         (left, left_stamp): (&[u8], Timespec), (right, right_stamp): (&[u8], Timespec),
     ) -> Result<(), u32> {
         match self {
@@ -50,7 +51,7 @@ impl Difference<'_> {
                 Ok(())
             }
             Self::Text { before, after, edits } => render::write(
-                output, format, timezone,
+                output, format, zone,
                 File { name: left, stamp: left_stamp, lines: before },
                 File { name: right, stamp: right_stamp, lines: after },
                 edits,

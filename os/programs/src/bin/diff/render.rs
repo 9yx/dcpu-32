@@ -1,7 +1,7 @@
 //! Render a sequence of edit regions in the POSIX diff output formats.
 use core::{fmt, fmt::Write, ops::Range};
 use dcpu32_programs::{calendar::LocalTime, calendar_format, io::number};
-use dcpu32_user::{EINVAL, EIO, calendar::format::format_localized, ffi::time_locale, stat::Timespec};
+use dcpu32_user::{EINVAL, EIO, calendar::{TimeZone, format::format_localized}, ffi::time_locale, stat::Timespec};
 use super::{changes::Change, lines::BufferedOutput};
 
 #[derive(Clone, Copy)]
@@ -13,6 +13,12 @@ pub(super) enum Format {
     Unified(usize),
 }
 
+impl Format {
+    pub(super) fn has_header(self) -> bool {
+        matches!(self, Self::Context(_) | Self::Unified(_))
+    }
+}
+
 pub(super) struct File<'a> {
     pub(super) name: &'a [u8],
     pub(super) stamp: Timespec,
@@ -20,7 +26,7 @@ pub(super) struct File<'a> {
 }
 
 pub(super) fn write(
-    output: &mut BufferedOutput, format: Format, timezone: &[u8],
+    output: &mut BufferedOutput, format: Format, zone: Option<&TimeZone<'_>>,
     left: File<'_>, right: File<'_>, changes: &[Change],
 ) -> Result<(), u32> {
     let output = &mut Output(output);
@@ -30,8 +36,8 @@ pub(super) fn write(
         Format::Forward => changes.iter().try_for_each(|change| ed(output, right.lines, change, true)),
         Format::Context(width) | Format::Unified(width) => {
             let unified = matches!(format, Format::Unified(_));
-            header(output, if unified { b"--- " } else { b"*** " }, &left, timezone, unified)?;
-            header(output, if unified { b"+++ " } else { b"--- " }, &right, timezone, unified)?;
+            header(output, if unified { b"--- " } else { b"*** " }, &left, zone, unified)?;
+            header(output, if unified { b"+++ " } else { b"--- " }, &right, zone, unified)?;
             let mut first = 0;
             while first < changes.len() {
                 let mut end = first + 1;
@@ -167,9 +173,9 @@ fn context_side(
 }
 
 fn header(
-    output: &mut Output<'_>, prefix: &[u8], file: &File<'_>, timezone: &[u8], unified: bool,
+    output: &mut Output<'_>, prefix: &[u8], file: &File<'_>, zone: Option<&TimeZone<'_>>, unified: bool,
 ) -> Result<(), u32> {
-    let clock = LocalTime::new(file.stamp.tv_sec, timezone).ok_or(EINVAL)?;
+    let clock = LocalTime::from_zone(file.stamp.tv_sec, zone.ok_or(EINVAL)?).ok_or(EINVAL)?;
     output.bytes(prefix)?;
     output.bytes(file.name)?;
     if unified {

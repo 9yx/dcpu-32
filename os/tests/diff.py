@@ -1,6 +1,7 @@
 """Verify diff edits, presentations and directory handling in both guest profiles."""
 from io import BytesIO
 from pathlib import Path
+from struct import pack
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,8 @@ cases = (
      + b"@@ -1,2 +1,2 @@\n-a\n+A\n b\n@@ -6,2 +6,2 @@\n f\n-g\n+G\n", 1),
     (b"TZ=EST5 diff -u /old /new", utc.replace(b"1970-01-01 00:00:00.000000000 +0000",
                                                     b"1969-12-31 19:00:00.000000000 -0500") + uniform, 1),
+    (b"TZ=:America/Test_EST diff -u /old /new", utc.replace(b"1970-01-01 00:00:00.000000000 +0000",
+                                                            b"1969-12-31 19:00:00.000000000 -0500") + uniform, 1),
     (b"diff -c /old /new", context, 1),
     (b"diff -C1 /old /new", context, 1),
     (b"LC_TIME=ru_RU.UTF-8 diff -c /old /new",
@@ -110,12 +113,16 @@ with TemporaryDirectory() as directory:
     volume = Path(directory) / "diff.ustar"
     events = Path(directory) / "uart.events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for folder in ("bin", "treeA", "treeB", "treeA/common", "treeB/common"):
+        for folder in ("bin", "treeA", "treeB", "treeA/common", "treeB/common",
+                       "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
             entry = tarfile.TarInfo(folder)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
         for name in ("sh", "diff", "printf", "mkdir", "ln", "mkfifo", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        est = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 4)
+        est += pack(">iBB", -18000, 0, 0) + b"EST\0"
+        add(archive, "usr/share/zoneinfo/America/Test_EST", est)
         for name, data in files.items():
             add(archive, name, data)
         add(archive, "checks", b"".join(

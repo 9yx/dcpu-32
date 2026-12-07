@@ -19,11 +19,11 @@ mod elf32;
 
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use dcpu32_programs::{
-    calendar::LocalTime, calendar_format, io::{diagnostic, write_all}, listing,
+    calendar::{LocalTime, resolve_timezone}, calendar_format, io::{diagnostic, write_all}, listing,
     startup::Startup,
 };
 use dcpu32_user::{
-    EINVAL, ENAMETOOLONG, ENOENT, PATH_MAX, getcwd, stat,
+    EINVAL, ENAMETOOLONG, ENOENT, PATH_MAX, calendar::TimeZone, getcwd, stat,
 };
 use ar_archive::{Member, Metadata};
 use object_file::load;
@@ -86,7 +86,13 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if !modifies {
         let timezone = start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or_default();
-        status |= visit(&request, &members, timezone);
+        let mut storage = Vec::new();
+        let zone = if request.operation == Operation::List && request.verbose {
+            resolve_timezone(timezone, &mut storage)
+        } else {
+            None
+        };
+        status |= visit(&request, &members, zone.as_ref());
     }
     status
 }
@@ -244,7 +250,7 @@ fn modify(request: &Request<'_>, members: &mut Vec<Member<'_>>) -> i32 {
     status
 }
 
-fn visit(request: &Request<'_>, members: &[Member<'_>], timezone: &[u8]) -> i32 {
+fn visit(request: &Request<'_>, members: &[Member<'_>], zone: Option<&TimeZone<'_>>) -> i32 {
     let mut status = 0;
     let mut visit_one = |member: &Member<'_>, display: &[u8]| -> Result<(), u32> {
         match request.operation {
@@ -253,7 +259,9 @@ fn visit(request: &Request<'_>, members: &[Member<'_>], timezone: &[u8]) -> i32 
                     let info = member.metadata;
                     let permissions = listing::permissions(info.mode);
                     let mut date = String::new();
-                    if let Some(time) = LocalTime::new(info.mtime, timezone).or_else(|| LocalTime::new(info.mtime, b"UTC0")) {
+                    let time = zone.and_then(|zone| LocalTime::from_zone(info.mtime, zone))
+                        .or_else(|| LocalTime::new(info.mtime, b"UTC0"));
+                    if let Some(time) = time {
                         let _ = calendar_format::format(&mut date, "%b %e %H:%M %Y", &time);
                     }
                     let fields = format!(" {}/{} {} {} ", info.uid, info.gid, member.data.len(), date);

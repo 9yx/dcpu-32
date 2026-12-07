@@ -17,10 +17,10 @@ mod time_locale;
 
 use alloc::vec::Vec;
 use core::{cmp::Ordering, iter::Peekable};
-use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
+use dcpu32_programs::{calendar::resolve_timezone, io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOMEM, EINTR, O_CLOEXEC, O_DIRECTORY,
-    O_RDONLY, PATH_MAX, allocator::Buffer, close, dirent::DirEntry, fstat,
+    O_RDONLY, PATH_MAX, allocator::Buffer, calendar::TimeZone, close, dirent::DirEntry, fstat,
     encoding::case::CaseMapping,
     open, read, read_dir, stat, stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG, Stat, Timespec},
     time::{CLOCK_REALTIME, clock_gettime},
@@ -42,7 +42,6 @@ struct Options<'a> {
     space: bool,
     recursive: bool,
     arguments: Vec<&'a [u8]>,
-    timezone: &'a [u8],
 }
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -60,7 +59,11 @@ fn run(start: &Startup<'_>) -> i32 {
     if matches!(options.format, Format::Context(_)) {
         time_locale::from_environment(start);
     }
+    let timezone = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or_default();
+    let mut storage = Vec::new();
+    let zone = if options.format.has_header() { resolve_timezone(timezone, &mut storage) } else { None };
     let mut diff = Diff {
+        zone,
         ctype: compare::whitespace_locale(options.space),
         options, output: BufferedOutput::new(1),
     };
@@ -81,10 +84,9 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn parse<'a>(start: &'a Startup<'a>) -> Result<(&'a [u8], &'a [u8], Options<'a>), u32> {
-    let timezone = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or(b"");
     let mut args = start.operands().peekable();
     let mut options = Options {
-        format: Format::Normal, space: false, recursive: false, arguments: Vec::new(), timezone,
+        format: Format::Normal, space: false, recursive: false, arguments: Vec::new(),
     };
     while let Some(word) = args.next_if(|word| word.len() > 1 && word[0] == b'-') {
         if word == b"--" {
@@ -128,6 +130,7 @@ fn parse<'a>(start: &'a Startup<'a>) -> Result<(&'a [u8], &'a [u8], Options<'a>)
 
 struct Diff<'a> {
     options: Options<'a>,
+    zone: Option<TimeZone<'a>>,
     ctype: Option<CaseMapping>,
     output: BufferedOutput,
 }
@@ -161,10 +164,10 @@ impl Diff<'_> {
         if nested {
             self.command(left, right)?;
         }
-        let context = matches!(self.options.format, Format::Context(_) | Format::Unified(_))
+        let context = self.options.format.has_header()
             && matches!(difference, Difference::Text { .. });
         difference.write(
-            &mut self.output, self.options.format, self.options.timezone,
+            &mut self.output, self.options.format, self.zone.as_ref(),
             (left, stamp(left, a, context)?), (right, stamp(right, b, context)?),
         )?;
         Ok(true)

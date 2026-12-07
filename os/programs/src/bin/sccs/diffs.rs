@@ -1,8 +1,8 @@
 //! Compare a working copy with an SCCS revision through the shared diff engine.
 use alloc::vec::Vec;
 
-use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::{EINTR, close, dup2, encoding::case::CaseMapping, execvp_iter, exit, fork, pipe, waitpid};
+use dcpu32_programs::{calendar::resolve_timezone, io::{diagnostic, write_all}, startup::Startup};
+use dcpu32_user::{EINTR, calendar::TimeZone, close, dup2, encoding::case::CaseMapping, execvp_iter, exit, fork, pipe, waitpid};
 
 use super::{
     Error, Layout, NAME, compare::{self, Difference}, history::{self, Selection, report::Date},
@@ -15,7 +15,6 @@ struct Options<'a> {
     space: bool,
     identical: bool,
     paginate: bool,
-    timezone: &'a [u8],
 }
 
 pub(super) fn run<'a>(
@@ -25,7 +24,6 @@ pub(super) fn run<'a>(
     let mut options = Options {
         selection: Selection::default(), format: Format::Normal, space: false,
         identical: false, paginate: false,
-        timezone: start.environment_value(c"TZ").map_or(b"".as_slice(), |value| value.to_bytes()),
     };
     while let Some(word) = args.next_if(|word| word.starts_with(b"-") && word.len() > 1) {
         if word == b"--" { break; }
@@ -80,11 +78,17 @@ pub(super) fn run<'a>(
         time_locale::from_environment(start);
     }
     let ctype = compare::whitespace_locale(options.space);
-    pending::visit(layout, &files, |layout, file, _| compare_file(start, layout, file, &options, ctype))
+    let timezone = start.environment_value(c"TZ").map_or(b"".as_slice(), |value| value.to_bytes());
+    let mut storage = Vec::new();
+    let zone = if options.format.has_header() { resolve_timezone(timezone, &mut storage) } else { None };
+    pending::visit(layout, &files, |layout, file, _| {
+        compare_file(start, layout, file, &options, ctype, zone.as_ref())
+    })
 }
 
 fn compare_file(
-    start: &Startup<'_>, layout: Layout<'_>, file: &[u8], options: &Options<'_>, ctype: Option<CaseMapping>,
+    start: &Startup<'_>, layout: Layout<'_>, file: &[u8], options: &Options<'_>,
+    ctype: Option<CaseMapping>, zone: Option<&TimeZone<'_>>,
 ) -> Result<(), Error> {
     let (path, working, module) = layout.paths(file)?;
     let (archive_stat, archive) = snapshot(&path)?;
@@ -104,7 +108,7 @@ fn compare_file(
                 output.append(part)?;
             }
         } else {
-            difference.write(&mut output, options.format, options.timezone,
+            difference.write(&mut output, options.format, zone,
                 (&path, archive_stat.st_mtim), (&working, working_stat.st_mtim))?;
         }
         output.flush()
