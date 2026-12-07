@@ -4,10 +4,10 @@ use core::{ffi::CStr, mem::MaybeUninit};
 use crate::{
     allocator::Buffer,
     client::{directory_position, open_internal as open, openat_internal as openat},
-    chdir, close, dirent::DirEntry, fstat, fstatat, getcwd, read_dir,
+    chdir, close, dirent::DirEntry, fchdir, fstat, fstatat, getcwd, read_dir,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT}, EACCES, EAGAIN, EINVAL, EIO, EMFILE, ENAMETOOLONG,
-    ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX,
+    ENOENT, ENOTDIR, ERANGE, O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, O_SEARCH, PATH_MAX,
 };
 
 pub const FTW_PHYS: u32 = 1;
@@ -110,21 +110,40 @@ fn traverse(
         return Err(ENOENT);
     }
     let mut saved_cwd = [0; PATH_MAX];
-    let cwd = if flags & FTW_CHDIR != 0 { getcwd(&mut saved_cwd)? } else { &[] };
+    let mut anchor = None;
+    let cwd = if flags & FTW_CHDIR != 0 {
+        match getcwd(&mut saved_cwd) {
+            Ok(cwd) if !allow_pair || root.starts_with(b"/") || root.len() < PATH_MAX - cwd.len() - 1 => cwd,
+            Ok(_) | Err(ERANGE | ENAMETOOLONG) if allow_pair => {
+                // Reserve one descriptor for the original directory. FTW_CHDIR
+                // uses at most one traversal descriptor at a time.
+                anchor = Some(Directory(open(b".", O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_CLOFORK)?));
+                &[]
+            }
+            result => result?,
+        }
+    } else {
+        &[]
+    };
     let (path, position) = WalkPath::new(root, cwd)?;
     let mut walker = Walker {
         path, flags, follow_root, root_end: position.end, callback, root_device: 0, keep_descriptor,
         report_unreadable_root,
+        start_fd: anchor.as_ref().map_or(AT_FDCWD, |directory| directory.0),
         allow_long: allow_pair && flags & FTW_CHDIR == 0,
         levels: Buffer::new(), directory: None,
     };
     let result = walker.run(position);
     drop(walker);
-    if !cwd.is_empty() {
-        let restored = chdir(cwd);
-        if result == Ok(0) {
-            restored?;
-        }
+    let restored = if let Some(directory) = anchor {
+        fchdir(directory.0)
+    } else if !cwd.is_empty() {
+        chdir(cwd)
+    } else {
+        Ok(())
+    };
+    if result == Ok(0) {
+        restored?;
     }
     result
 }
@@ -264,6 +283,7 @@ struct Walker<F> {
     callback: F,
     root_device: u32,
     allow_long: bool,
+    start_fd: i32,
     keep_descriptor: bool,
     report_unreadable_root: bool,
     // The active directory is the last level. Its ancestors have saved cookies.
@@ -290,7 +310,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
     }
 
     fn metadata(&self, path: Position, physical: bool) -> Result<(Stat, Visit), u32> {
-        let (directory, start) = self.directory.as_ref().map_or((AT_FDCWD, 0), |dir| (dir.0, path.base));
+        let (directory, start) = self.directory.as_ref().map_or((self.start_fd, 0), |dir| (dir.0, path.base));
         let path = &self.path.bytes[start..path.end];
         let flags = if physical { AT_SYMLINK_NOFOLLOW } else { 0 };
         let result = fstatat(directory, path, flags);
@@ -318,8 +338,15 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
         &mut self, path: Position, info: &Stat, visit: Visit, opened: Option<i32>,
     ) -> Result<Control, u32> {
         if self.flags & FTW_CHDIR != 0 {
-            let parent = if path.base == 0 { b"/" } else { &self.path.bytes[..path.base] };
-            chdir(parent)?;
+            let parent = &self.path.bytes[..path.base];
+            if self.start_fd != AT_FDCWD && !self.path.bytes.starts_with(b"/") {
+                fchdir(self.start_fd)?;
+                if !parent.is_empty() {
+                    chdir(parent)?;
+                }
+            } else {
+                chdir(if parent.is_empty() { b"/" } else { parent })?;
+            }
         }
         self.path.bytes[path.end] = 0;
         // Each component is NUL-free and every position reserves its terminator.
@@ -328,7 +355,7 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
         let target = if let Some(fd) = opened {
             Target::Directory(fd)
         } else {
-            let (directory, start) = self.directory.as_ref().map_or((AT_FDCWD, 0), |dir| (dir.0, path.base));
+            let (directory, start) = self.directory.as_ref().map_or((self.start_fd, 0), |dir| (dir.0, path.base));
             Target::Entry { directory, name: &self.path.bytes[start..path.end] }
         };
         Ok((self.callback)(name, info, visit, location, target))
@@ -341,6 +368,8 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
         }
         let fd = if let Some(parent) = parent {
             openat(parent.0, &self.path.bytes[level.path.base..level.path.end], flags, 0)?
+        } else if self.start_fd != AT_FDCWD {
+            openat(self.start_fd, &self.path.bytes[..level.path.end], flags, 0)?
         } else {
             open(&self.path.bytes[..level.path.end], flags)?
         };

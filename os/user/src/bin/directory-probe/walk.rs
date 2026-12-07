@@ -123,6 +123,7 @@ fn deep_relative_paths() {
     let len = path.len();
     assert_eq!(buffer[len], 0);
     assert_eq!(fstatat(dcpu32_user::AT_FDCWD, b"leaf", 0).unwrap().st_mode & 0o777, 0o640);
+    deep_chdir_walk(directory);
     chdir(b"/").unwrap();
     let parent = directories[directories.len() - 2];
     close(openat(parent, b"after", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap()).unwrap();
@@ -155,6 +156,42 @@ fn deep_relative_paths() {
     }
     close(directories[0]).unwrap();
     rmdir(root).unwrap();
+}
+
+fn deep_chdir_walk(directory: i32) {
+    mkdir(b"branch", 0o755).unwrap();
+    close(open_mode(b"branch/file", O_CREAT | O_EXCL | O_WRONLY, 0o640).unwrap()).unwrap();
+
+    unsafe extern "C" fn stop_in_branch(
+        path: *const c_char, info: *const Stat, visit: c_int, where_: *mut Location,
+    ) -> c_int {
+        let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+        let (expected, base, level, result) = match path {
+            b"branch" => (Visit::Directory, 0, 0, 0),
+            b"branch/file" => (Visit::File, 7, 1, 41),
+            _ => panic!("unexpected callback pathname"),
+        };
+        assert_eq!(visit, expected as c_int);
+        assert_eq!(unsafe { *where_ }, Location { base, level });
+        assert_eq!(stat(&path[base as usize..]).unwrap().st_ino, unsafe { (*info).st_ino });
+        assert_eq!(open(b".", O_SEARCH | O_DIRECTORY), Err(dcpu32_user::EMFILE));
+        result
+    }
+
+    let limit = getrlimit(RLIMIT_NOFILE).unwrap();
+    setrlimit(RLIMIT_NOFILE, Rlimit { rlim_cur: (directory + 3) as u32, ..limit }).unwrap();
+    let result = unsafe { nftw(c"branch".as_ptr(), Some(stop_in_branch), 2, (FTW_CHDIR | FTW_PHYS) as c_int) };
+    assert_eq!(result, 41, "nftw errno {}", unsafe { __dcpu_errno_location().read() });
+    assert_eq!(stat(b".").unwrap().st_ino, fstat(directory).unwrap().st_ino);
+    let spare = open(b".", O_SEARCH | O_DIRECTORY).unwrap();
+    let other = open(b".", O_SEARCH | O_DIRECTORY).unwrap();
+    assert_eq!(spare, directory + 1);
+    assert_eq!(other, directory + 2);
+    close(spare).unwrap();
+    close(other).unwrap();
+    setrlimit(RLIMIT_NOFILE, limit).unwrap();
+    unlinkat(directory, b"branch/file", 0).unwrap();
+    unlinkat(directory, b"branch", AT_REMOVEDIR).unwrap();
 }
 
 fn deep_creation(directory: i32) {
