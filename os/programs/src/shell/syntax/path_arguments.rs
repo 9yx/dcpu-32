@@ -7,7 +7,7 @@ pub(in crate::shell) type PathLookup =
     fn(Pattern<'_>, PatternLocale<'static>, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error>;
 
 fn pattern<'a>(text: &'a [u8], quotes: &'a [u8], word: Word) -> Pattern<'a> {
-    Pattern::new(text, quotes).slice(usize::from(word.start), usize::from(word.end))
+    Pattern::new(text, quotes).slice(word.start, word.end)
 }
 
 pub(super) fn has_patterns(text: &[u8], quotes: &[u8], words: &[Word]) -> bool {
@@ -15,13 +15,13 @@ pub(super) fn has_patterns(text: &[u8], quotes: &[u8], words: &[Word]) -> bool {
 }
 
 pub(super) struct Output<'a> {
-    text: &'a mut [u8],
+    text: super::Output<'a>,
     words: &'a mut Vec<Word>,
     used: usize,
 }
 
 impl<'a> Output<'a> {
-    pub(super) fn new(text: &'a mut [u8], words: &'a mut Vec<Word>) -> Self {
+    pub(super) fn new(text: super::Output<'a>, words: &'a mut Vec<Word>) -> Self {
         Self { text, words, used: 0 }
     }
 
@@ -31,8 +31,8 @@ impl<'a> Output<'a> {
 
     pub(super) fn store(&mut self, value: &[u8]) -> Result<Word, Error> {
         let end = self.used + value.len();
-        self.text.get_mut(self.used..end).ok_or(Error::Limit)?.copy_from_slice(value);
-        let word = Word { start: self.used as u16, end: end as u16 };
+        self.text.write(self.used, value)?;
+        let word = Word { start: self.used, end };
         self.used = end;
         Ok(word)
     }
@@ -59,9 +59,9 @@ impl<'a> Output<'a> {
             } else if self.len() > start + 1 {
                 let paths = &mut self.words[start..];
                 if let Some((sort, codeset, order)) = locale.path_sort {
-                    sort(self.text, paths, codeset, order)?;
+                    sort(self.text.bytes(), paths, codeset, order)?;
                 } else {
-                    sort_paths(self.text, paths, |left, right| {
+                    sort_paths(self.text.bytes(), paths, |left, right| {
                         locale.collation.map_or_else(|| left.cmp(right), |record| {
                             record.compare_bytes(left, right).then_with(|| left.cmp(right))
                         })

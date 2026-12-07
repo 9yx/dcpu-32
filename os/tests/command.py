@@ -277,6 +277,8 @@ long-function
 8193
 14339
 /
+long-words=66000:/here-value:/here-valu?
+2048
 sh: syntax error: unexpected end of input
 invalid=2
 string=0
@@ -393,7 +395,13 @@ PATH=/missing
                                       + b"IFS= read -r LONG </here-value\ncat <<END >/tmp/here-expanded\n"
                                       + b"x" * 8192
                                       + b'${LONG#"x"}$(cd /; pwd >>/tmp/here-once; exec /bin/printf "%2048s" x)'
-                                        b'$((9-2))`cd /; pwd`\nEND\nwc -c </tmp/here-expanded\ncat /tmp/here-once\n', 0o644),
+                                        b'$((9-2))`cd /; pwd`\nEND\nwc -c </tmp/here-expanded\ncat /tmp/here-once\n'
+                                      + b"BIG='" + b"x" * 66000 + b"'\n"
+                                      + b'set -- "$BIG" /here-valu? "/here-valu?"\n'
+                                        b'test "$1" = "$BIG" && /bin/printf "long-words=%s:%s:%s\\n" "${#1}" "$2" "$3"\n'
+                                        b'SMALL=$(exec /bin/printf "%2048s" x)\n'
+                                        b'/bin/printf "%s" "$SMALL" >/tmp/long-argument\n'
+                                        b'wc -c </tmp/long-argument\n', 0o644),
                                      ("here-value", b"x" * 4097 + b"\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
                                      ("tools/-local", br"""read line

@@ -342,7 +342,7 @@ impl Lexer<'_, '_, '_> {
         if self.used == start && !literal {
             return Err(if self.peek().is_none() { Error::Incomplete } else { Error::Syntax });
         }
-        Ok((Word { start: start as u16, end: self.used as u16 }, literal))
+        Ok((Word { start, end: self.used }, literal))
     }
 
     #[cfg(target_arch = "dcpu32")]

@@ -8,7 +8,7 @@ use crate::shell::variables::Bindings;
 
 impl Lexer<'_, '_, '_> {
     pub(super) fn default_parameter(
-        &mut self, key: &[u8], data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
+        &mut self, key: &[u8], data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if depth == MAX_NESTING {

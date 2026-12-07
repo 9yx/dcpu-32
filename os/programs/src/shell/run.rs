@@ -1197,7 +1197,7 @@ impl Shell<'_> {
         if words.len() == 0 {
             return Ok(None);
         }
-        let mut buffer = [0; MAX_LINE];
+        let mut buffer = Vec::new();
         let mut capture_status = None;
         for word in words {
             let mut expansion = self.expansion(true, None, here);
@@ -1216,7 +1216,7 @@ impl Shell<'_> {
         here: Option<Here<'_>>, trace_fd: Option<i32>,
     ) -> Result<Flow, Error> {
         let mut edits = Edits::new();
-        let mut buffer = [0; MAX_LINE];
+        let mut buffer = Vec::new();
         for word in assignments {
             let mut expansion = self.expansion(true, Some(&mut edits), here);
             let (name, value, _) = super::syntax::assignment(word, &mut expansion, &mut buffer)?;

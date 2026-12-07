@@ -40,7 +40,6 @@ pub(super) use conditional::LoopLists;
 pub const MAX_LINE: usize = 1024;
 pub const MAX_STAGES: usize = 6;
 pub(super) const MAX_ARGS: usize = 64;
-const QUOTE_BYTES: usize = MAX_LINE.div_ceil(8);
 const MAX_REDIRECTIONS: usize = 32;
 pub(super) const REDIRECT_FDS: usize = 10;
 
@@ -72,15 +71,15 @@ impl From<WriteError> for Error {
 
 #[derive(Clone, Copy)]
 pub(super) struct Word {
-    start: u16,
-    end: u16,
+    start: usize,
+    end: usize,
 }
 
 impl Word {
     const EMPTY: Self = Self { start: 0, end: 0 };
 
     pub(super) fn get(self, text: &[u8]) -> &[u8] {
-        &text[usize::from(self.start)..usize::from(self.end)]
+        &text[self.start..self.end]
     }
 }
 
@@ -271,8 +270,8 @@ fn validate_input_documents(source: &[u8]) -> Result<(), Error> {
 }
 
 pub struct Pipeline {
-    text: [u8; MAX_LINE],
-    quoted: [u8; QUOTE_BYTES],
+    text: Vec<u8>,
+    quoted: Vec<u8>,
     words: Vec<Word>,
     redirects: [RedirectWord; MAX_REDIRECTIONS],
     assignments: [(usize, usize); MAX_ARGS],
@@ -285,8 +284,8 @@ pub struct Pipeline {
 impl Pipeline {
     pub(super) const fn empty() -> Self {
         Self {
-            text: [0; MAX_LINE],
-            quoted: [0; QUOTE_BYTES],
+            text: Vec::new(),
+            quoted: Vec::new(),
             words: Vec::new(),
             redirects: [RedirectWord::EMPTY; MAX_REDIRECTIONS],
             assignments: [(0, 0); MAX_ARGS],
@@ -351,7 +350,8 @@ impl Pipeline {
     ) -> Result<Boundary, Error> {
         self.len = 0;
         self.words.clear();
-        self.quoted.fill(0);
+        self.text.clear();
+        self.quoted.clear();
         expansion.capture_status = None;
         let mut lexer = Lexer::new(line, 0, expansion, depth);
         lexer.at = here::layout(lexer.expansion.here, line, 0)?;
@@ -418,7 +418,7 @@ impl Pipeline {
             );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
             let token = if let Some(name_len) = assignment {
-                lexer.declaration_assignment(&mut Output::Fixed(&mut self.text), &mut self.quoted, name_len)?
+                lexer.declaration_assignment(&mut Output::Growing(&mut self.text), &mut Output::Growing(&mut self.quoted), name_len)?
             } else if depth != 0 && (lexer.peek() == Some(b')')
                 || (compound && Keyword::at(line, lexer.at).is_some_and(|(word, _)| !word.opens_compound())))
             {
@@ -426,9 +426,9 @@ impl Pipeline {
                 // The enclosing list validates and consumes the delimiter.
                 Token::Boundary(Link::End, lexer.at)
             } else {
-                let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob)
-                    .then_some(self.quoted.as_mut_slice());
-                lexer.next_token(&mut Output::Fixed(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
+                let mut bits = Output::Growing(&mut self.quoted);
+                let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob).then_some(&mut bits);
+                lexer.next_token(&mut Output::Growing(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
             match token {
                 Token::Words | Token::Absent if compound => return Err(Error::Syntax),
@@ -447,11 +447,11 @@ impl Pipeline {
                     let (operand, document) = if matches!(kind, RedirectKind::HereDocument | RedirectKind::HereDocumentTabs) {
                         let here = lexer.expansion.here.ok_or(Error::Unsupported)?;
                         let at = lexer.at;
-                        let (delimiter, literal) = lexer.here_delimiter(&mut Output::Fixed(&mut self.text))?;
+                        let (delimiter, literal) = lexer.here_delimiter(&mut Output::Growing(&mut self.text))?;
                         let key = here.register(line, at, delimiter.get(&self.text), literal, kind == RedirectKind::HereDocumentTabs)?;
                         (delimiter, Some(key))
                     } else {
-                        let Token::Word(operand) = lexer.next_token(&mut Output::Fixed(&mut self.text), None, None, stage.function.1 != 0)? else {
+                        let Token::Word(operand) = lexer.next_token(&mut Output::Growing(&mut self.text), None, None, stage.function.1 != 0)? else {
                             return Err(Error::Syntax);
                         };
                         (operand, None)
@@ -523,9 +523,9 @@ impl Pipeline {
     fn repack_paths(
         &mut self, lookup: PathLookup, locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
-        let mut text = [0; MAX_LINE];
+        let mut text = Vec::new();
         let mut words = Vec::new();
-        let mut output = path_arguments::Output::new(&mut text, &mut words);
+        let mut output = path_arguments::Output::new(Output::Growing(&mut text), &mut words);
         for stage in &mut self.stages[..self.len] {
             let previous = stage.first..stage.end;
             stage.first = output.len();
@@ -672,7 +672,7 @@ impl Fields<'_> {
         if self.keep_empty || end != self.start {
             let args = self.arguments.as_deref_mut().unwrap();
             args.try_reserve(1).map_err(|_| Error::Limit)?;
-            args.push(Word { start: self.start as u16, end: end as u16 });
+            args.push(Word { start: self.start, end });
             self.count += 1;
         }
         self.start = end;
@@ -686,7 +686,7 @@ impl Fields<'_> {
             self.flush(end)?;
             Ok(if self.count == 0 { Token::Absent } else { Token::Words })
         } else if end != self.start || self.keep_empty {
-            Ok(Token::Word(Word { start: self.start as u16, end: end as u16 }))
+            Ok(Token::Word(Word { start: self.start, end }))
         } else {
             Ok(Token::Absent)
         }
@@ -777,23 +777,29 @@ pub(super) fn expand_here(
 
 #[inline(never)]
 fn checked_assignment(source: &[u8], depth: u8, here: Option<Here<'_>>) -> Result<usize, Error> {
-    let mut output = [0; MAX_LINE];
+    let mut output = Vec::new();
     assignment(source, &mut Expansion::syntax_at(depth, here), &mut output).map(|(_, _, end)| end)
 }
 
 pub(super) fn assignment<'a, 'b>(
-    source: &'a [u8], expansion: &mut Expansion<'_>, output: &'b mut [u8],
+    source: &'a [u8], expansion: &mut Expansion<'_>, output: &'b mut Vec<u8>,
 ) -> Result<(&'a [u8], &'b [u8], usize), Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
+    output.clear();
     let mut lexer = Lexer::new(source, end + 1, expansion, 0);
-    lexer.word_until(&mut Output::Fixed(output), None, None, WordMode::ASSIGNMENT)?;
+    lexer.word_until(&mut Output::Growing(output), None, None, WordMode::ASSIGNMENT)?;
     Ok((&source[..end], &output[..lexer.used], lexer.at))
 }
 
-fn mark_quoted(bits: &mut [u8], positions: core::ops::Range<usize>) {
-    for at in positions {
-        bits[at / 8] |= 1 << (at % 8);
+fn mark_quoted(bits: &mut Output<'_>, positions: core::ops::Range<usize>) -> Result<(), Error> {
+    if !positions.is_empty() {
+        let start = positions.start / 8;
+        let bytes = bits.slot(start, positions.end.div_ceil(8) - start)?;
+        for at in positions {
+            bytes[at / 8 - start] |= 1 << (at % 8);
+        }
     }
+    Ok(())
 }
 
 fn word_break(byte: u8) -> bool {
@@ -826,7 +832,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next_token(
-        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>, defer: bool,
+        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut Output<'_>>, defer: bool,
     ) -> Result<Token, Error> {
         if !defer {
             return self.next(data, arguments, quoted);
@@ -839,7 +845,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn next(
-        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, arguments: Option<&mut Vec<Word>>, quoted: Option<&mut Output<'_>>,
     ) -> Result<Token, Error> {
         let mut fd = None;
         if arguments.is_some() {
@@ -891,13 +897,13 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn word(
-        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>, arguments: Option<&mut Vec<Word>>,
     ) -> Result<Token, Error> {
         self.word_until(data, quoted_bits, arguments, WordMode::TOKEN)
     }
 
     fn declaration_assignment(
-        &mut self, data: &mut Output<'_>, quoted: &mut [u8], name_len: usize,
+        &mut self, data: &mut Output<'_>, quoted: &mut Output<'_>, name_len: usize,
     ) -> Result<Token, Error> {
         let start = self.used;
         let end = self.at + name_len + 1;
@@ -906,12 +912,12 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
         self.used += prefix.len();
         self.at = end;
         self.word_until(data, None, None, WordMode::ASSIGNMENT)?;
-        mark_quoted(quoted, start..self.used);
-        Ok(Token::Word(Word { start: start as u16, end: self.used as u16 }))
+        mark_quoted(quoted, start..self.used)?;
+        Ok(Token::Word(Word { start, end: self.used }))
     }
 
     fn word_until(
-        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>, arguments: Option<&mut Vec<Word>>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>, arguments: Option<&mut Vec<Word>>,
         mode: WordMode,
     ) -> Result<Token, Error> {
         let mut fields = Fields { arguments, count: 0, start: self.used, keep_empty: false, whitespace: false };
@@ -921,7 +927,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
 
     #[inline(never)]
     fn append_word(
-        &mut self, data: &mut Output<'_>, mut quoted_bits: Option<&mut [u8]>, fields: &mut Fields<'_>,
+        &mut self, data: &mut Output<'_>, mut quoted_bits: Option<&mut Output<'_>>, fields: &mut Fields<'_>,
         mode: WordMode,
     ) -> Result<bool, Error> {
         let mut quote = 0;
@@ -1006,7 +1012,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                     inherited_content = true;
                 }
                 b'$' if quote != b'\'' => {
-                    let empty_at = self.parameter(data, quoted_bits.as_deref_mut(), fields, quoted, mode.depth)?;
+                    let empty_at = self.parameter(data, quoted_bits.as_mut().map(|bits| &mut **bits), fields, quoted, mode.depth)?;
                     if quote != 0 {
                         quote_empty_at |= empty_at;
                         quote_content |= !empty_at;
@@ -1032,8 +1038,8 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                 inherited_content = true;
             }
             if literal {
-                if let Some(bits) = quoted_bits.as_deref_mut() {
-                    mark_quoted(bits, first_output..self.used);
+                if let Some(bits) = quoted_bits.as_mut().map(|bits| &mut **bits) {
+                    mark_quoted(bits, first_output..self.used)?;
                 }
             }
         }
@@ -1079,7 +1085,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
 
     // Returns true when a double-quoted @ expands to no fields.
     fn parameter(
-        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         if self.line[self.at..] == *b"\\" {
@@ -1584,13 +1590,13 @@ mod tests {
             b"prog".as_slice(), b"/home space/*/", b"/home space/*/x", b"~", b"~",
             b"/usr/home space", b"~unknown", b"~builder", b"mid:~", b"/home space/*/", b"~",
         ]));
-        let mut output = [0; MAX_LINE];
+        let mut output = Vec::new();
         let (_, value, _) = assignment(br#"V=~:~builder/x:"~":p\:~"#, &mut context, &mut output).unwrap();
         assert_eq!(value, b"/home space/*/:/usr/home space/x:~:p:~");
         pipeline.load_single(b"export V=~:~builder/x", &mut context).unwrap();
         let value = pipeline.stages[0].end - 1;
         let word = pipeline.words[value];
-        assert!((usize::from(word.start)..usize::from(word.end))
+        assert!((word.start..word.end)
             .all(|at| pipeline.quoted[at / 8] & (1 << (at % 8)) != 0));
         assert!(pipeline.args(0).eq([b"export".as_slice(), b"V=/home space/*/:/usr/home space/x"]));
     }
@@ -1664,7 +1670,7 @@ mod tests {
         pipeline.load_single(text, &mut context).unwrap();
         assert!(pipeline.args(0).next().is_none());
         assert!(pipeline.assignments(1, text).eq([b"C=next".as_slice()]));
-        let mut output = [0; MAX_LINE];
+        let mut output = Vec::new();
         let (_, value, _) = assignment(b"B=$M", &mut context, &mut output).unwrap();
         assert_eq!(value, b" a , ,b , ");
     }

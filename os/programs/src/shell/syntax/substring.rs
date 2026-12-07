@@ -19,7 +19,7 @@ pub(super) fn parameter_len(bytes: &[u8], braced: bool) -> usize {
 
 impl Lexer<'_, '_, '_> {
     pub(super) fn braced_parameter(
-        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut [u8]>,
+        &mut self, data: &mut Output<'_>, quoted_bits: Option<&mut Output<'_>>,
         fields: &mut Fields<'_>, quoted: bool, depth: u8,
     ) -> Result<bool, Error> {
         self.at += 1; // The opening brace.
@@ -60,25 +60,24 @@ impl Lexer<'_, '_, '_> {
                 let longest = self.peek() == Some(operator);
                 self.at += usize::from(longest);
                 let output_start = self.used;
-                // The quote bitmap is indexed within a bounded word buffer.
+                // Keep temporary pattern bytes out of the expanded word.
                 let mut scratch;
                 let mut pattern_data = match data {
                     Output::Fixed(bytes) => Output::Fixed(bytes),
                     Output::Growing(_) => {
                         scratch = super::Vec::new();
-                        Output::Growing(&mut scratch).slot(0, super::MAX_LINE)?;
                         self.used = 0;
-                        Output::Fixed(&mut scratch)
+                        Output::Growing(&mut scratch)
                     }
                 };
                 let start = self.used;
-                let mut pattern_bits = [0; dcpu32_user::wordexp::MAX_BYTES.div_ceil(8)];
+                let mut pattern_bits = super::Vec::new();
 
                 if self.expansion.nounset {
                     self.expansion.required_scalar(key, &mut value_buffer)?;
                 }
                 // Expand at the end of the output area, then reclaim that space.
-                self.word_until(&mut pattern_data, Some(&mut pattern_bits), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
+                self.word_until(&mut pattern_data, Some(&mut Output::Growing(&mut pattern_bits)), None, WordMode { depth: depth + 1, ..WordMode::TOKEN })?;
                 if self.peek() != Some(b'}') {
                     return Err(Error::Incomplete);
                 }

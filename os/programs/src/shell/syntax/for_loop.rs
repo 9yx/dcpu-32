@@ -111,7 +111,8 @@ impl ForItems {
                     break;
                 }
                 let start = lexer.at;
-                let bits = lookup.map(|_| quoted.as_mut_slice());
+                let mut quote_output = super::Output::Fixed(&mut quoted);
+                let bits = lookup.map(|_| &mut quote_output);
                 lexer.word(&mut super::Output::Fixed(&mut self.text), bits, Some(&mut self.fields))?;
                 if lexer.at == start {
                     return Err(Error::Syntax);
@@ -130,7 +131,7 @@ impl ForItems {
                 let end = used + value.len();
                 let slot = self.text.get_mut(used..end).ok_or(Error::Limit)?;
                 slot.copy_from_slice(value);
-                self.fields.push(Word { start: used as u16, end: end as u16 });
+                self.fields.push(Word { start: used, end });
                 used = end;
             }
         }
@@ -143,7 +144,7 @@ impl ForItems {
     ) -> Result<(), Error> {
         let mut text = [0; ITEM_BYTES];
         let mut fields = Vec::new();
-        let mut output = path_arguments::Output::new(&mut text, &mut fields);
+        let mut output = path_arguments::Output::new(super::Output::Fixed(&mut text), &mut fields);
         output.extend(&self.text, quotes, &self.fields, lookup, locale)?;
         self.text = text;
         self.fields = fields;
