@@ -53,10 +53,6 @@ mod guest {
         }
     }
 
-    pub(crate) fn search_directory(path: &[u8]) -> Result<(), u32> {
-        open_directory(path).map(drop)
-    }
-
     /// Access a descendant path, resolving its parent a component at a time
     /// if the complete name cannot be passed to the filesystem.
     pub fn with_path_at<T>(
@@ -77,7 +73,7 @@ mod guest {
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use guest::{directory_stat, enter_directory, search_directory};
+pub(crate) use guest::{directory_stat, enter_directory};
 #[cfg(target_arch = "dcpu32")]
 pub use guest::with_path_at;
 
@@ -85,7 +81,7 @@ pub use guest::with_path_at;
 /// Reserve the final byte for the pathname terminator.
 pub fn logical_path(
     old: &[u8], path: &[u8], out: &mut [u8],
-    mut searchable: impl FnMut(&[u8]) -> Result<(), u32>,
+    mut require_directory: impl FnMut(&[u8]) -> Result<(), u32>,
 ) -> Result<usize, u32> {
     use dcpu32_user::ENAMETOOLONG;
 
@@ -103,7 +99,7 @@ pub fn logical_path(
         match part {
             b"" | b"." => (),
             b".." => {
-                searchable(&out[..len])?;
+                require_directory(&out[..len])?;
                 len = out[..len].iter().rposition(|&b| b == b'/').unwrap_or(0).max(1);
                 while len > 1 && out[len - 1] == b'/' { len -= 1; }
             }

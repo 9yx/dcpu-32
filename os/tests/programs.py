@@ -357,6 +357,42 @@ printf "fresh=%s\n" "$LINENO"'
         expect(run(image, volume, 190_000_000, "--events", events, ram_mib=32), expected)
 
 
+def check_cd_logical_permissions(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes() for name in ("printf", "id")}
+    script = br"""set -eu
+printf 'uid=%s\n' "$(id -u)"
+cd -L /locked/../tools
+printf 'logical=%s old=%s\n' "$PWD" "$OLDPWD"
+if cd -P /locked/../tools; then exit 7; fi
+if cd -L /locked/child/../..; then exit 8; fi
+if cd -L /tools/../locked; then exit 9; fi
+printf 'kept=%s old=%s\n' "$PWD" "$OLDPWD"
+cd -L /link/../bin
+printf 'symlink=%s old=%s\n' "$PWD" "$OLDPWD"
+CDPATH=/ cd tools
+"""
+    disk(volume, programs, {"cd-permissions": script}, links=(("link", "/locked"),))
+    with tarfile.open(volume, "a", format=tarfile.USTAR_FORMAT) as archive:
+        for name, mode in (("locked", 0), ("locked/child", 0o755)):
+            directory = tarfile.TarInfo(name)
+            directory.type = tarfile.DIRTYPE
+            directory.mode = mode
+            archive.addfile(directory)
+        shell = (bins / "sh").read_bytes()
+        entry = tarfile.TarInfo("bin/sh-euid")
+        entry.size, entry.mode, entry.uid = len(shell), 0o4755, 1001
+        archive.addfile(entry, io.BytesIO(shell))
+    commands = b"/bin/sh-euid /cd-permissions\nexit 0\n"
+    events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+    expected = (b"$ /bin/sh-euid /cd-permissions\nuid=1001\nlogical=/tools old=/\n"
+                b"cd: /locked/../tools: cannot change directory\n"
+                b"cd: /locked/child/../..: cannot change directory\n"
+                b"cd: /tools/../locked: cannot change directory\n"
+                b"kept=/tools old=/\nsymlink=/bin old=/tools\n/tools\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 140_000_000, "--events", events, ram_mib=32), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -728,6 +764,7 @@ exit $?
             check_adjacent_field_splitting(shell_images, volume, temp / "field-splitting.events", args.bins)
             check_shell_lineno(shell_images, volume, temp / "lineno.events", args.bins)
             check_shell_lineno_binding(shell_images, volume, temp / "lineno-binding.events", args.bins)
+            check_cd_logical_permissions(shell_images, volume, temp / "cd-permissions.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2

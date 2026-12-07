@@ -4,11 +4,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use crate::{
     io::{diagnostic, write_all},
-    path::{directory_stat, enter_directory, logical_path, search_directory},
+    path::{directory_stat, enter_directory, logical_path},
     pwd::{physical_path, valid_logical},
 };
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
-use dcpu32_user::{faccessat, AT_EACCESS, AT_FDCWD, CWD_MAX, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, PATH_MAX, X_OK};
+use dcpu32_user::{CWD_MAX, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, PATH_MAX};
 
 use super::variables::{Edits, Variables};
 
@@ -117,7 +117,7 @@ fn canonical(old: &[u8], candidate: &[u8]) -> Result<Vec<u8>, u32> {
     let mut path = Vec::new();
     path.try_reserve_exact(size).map_err(|_| ENOMEM)?;
     path.resize(size, 0);
-    let len = logical_path(old, candidate, &mut path, searchable)?;
+    let len = logical_path(old, candidate, &mut path, require_directory)?;
     path.truncate(len);
     Ok(path)
 }
@@ -161,14 +161,13 @@ fn operand<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Result<(bool, bool, 
     Ok((logical, require_pwd, None))
 }
 
-fn searchable(directory: &[u8]) -> Result<(), u32> {
-    if directory.len() >= PATH_MAX {
-        return search_directory(directory);
-    }
+fn require_directory(directory: &[u8]) -> Result<(), u32> {
+    // The logical path discards this component. Resolve its type without
+    // requiring permission to enter it.
     if directory_stat(directory)?.st_mode & S_IFMT != S_IFDIR {
         return Err(ENOTDIR);
     }
-    faccessat(AT_FDCWD, directory, X_OK, AT_EACCESS)
+    Ok(())
 }
 
 fn select(path: &[u8], cdpath: Option<&[u8]>) -> Result<Option<(Vec<u8>, bool)>, u32> {
