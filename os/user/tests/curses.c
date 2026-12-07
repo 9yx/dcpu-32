@@ -71,10 +71,14 @@ static void check_string_parameters(void) {
 
 static void check_terminfo(void) {
     int status;
+    check(termname() == NULL && longname() == NULL);
+    check(!has_ic() && !has_il());
     check(setenv("TERM", "vt510-test", 1) == 0);
     check(setenv("TERMINFO", "/usr/share/terminfo", 1) == 0);
     check(setupterm(NULL, 1, &status) == OK && status == 1);
     TERMINAL *file = cur_term;
+    check(strcmp(termname(), "vt510-test") == 0 && longname() == NULL);
+    check(has_ic() && has_il());
     check(file != NULL && tigetflag("am") == 1 && tigetflag("bw") == 0);
     check(tigetnum("cols") == 93 && tigetnum("colors") == 8);
     check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
@@ -86,20 +90,29 @@ static void check_terminfo(void) {
 
     check(setupterm("v-invalid", 1, &status) == ERR && status == 0);
     check(cur_term == file && strcmp(tigetstr("clear"), "\033[H\033[02J") == 0);
+    check(strcmp(termname(), "vt510-test") == 0);
     check(setupterm("../vt510-test", 1, &status) == ERR && status == 0);
     const char *old_pfx = tigetstr("pfx");
     const char *old_vpa = tigetstr("vpa");
     check(setupterm("term-wide", 1, &status) == OK && status == 1);
     TERMINAL *wide = cur_term;
     check(wide != file && tigetnum("colors") == 65536);
+    check(strcmp(termname(), "term-wide") == 0 && !has_ic() && has_il());
     const char *text = tiparm(old_pfx, 5, "old");
     check(text != NULL && strcmp(text, "[5:3:old  ]") == 0);
     check(tiparm(old_vpa, 1) == NULL);
     check(set_curterm(file) == wide);
+    check(strcmp(termname(), "vt510-test") == 0 && has_ic() && has_il());
     check(del_curterm(wide) == OK && cur_term == file);
     check(del_curterm(file) == OK && cur_term == NULL);
+    check(termname() == NULL && !has_ic() && !has_il());
+
+    check(setupterm("v-region", 1, &status) == OK && status == 1);
+    check(has_ic() && !has_il());
+    check(del_curterm(cur_term) == OK);
 
     check(setupterm("vt510", 1, &status) == OK && status == 1);
+    check(strcmp(termname(), "vt510") == 0 && !has_ic() && !has_il());
     check(tigetnum("cols") == 80 && strcmp(tigetstr("smkx"), "\033[?1h\033=") == 0);
     check(del_curterm(cur_term) == OK);
 }
@@ -1020,11 +1033,19 @@ void _start(void) {
     check(setenv("TERM", "vt510-test", 1) == 0);
     WINDOW *main_window = initscr();
     check(main_window != NULL && main_window == stdscr && LINES == 24 && COLS == 80);
+    check(strcmp(termname(), "vt510-test") == 0 && strcmp(longname(), "Curses test entry") == 0);
     int status;
     check(setupterm("vt510", 1, &status) == OK && status == 1);
+    check(strcmp(termname(), "vt510") == 0 && strcmp(longname(), "Curses test entry") == 0);
     check(strcmp(tigetstr("civis"), "\033[?25l") == 0 && strcmp(tigetstr("cnorm"), "\033[?25h") == 0);
     check(tigetstr("cvvis") == NULL);
     check(del_curterm(cur_term) == OK);
+    check(strcmp(termname(), "vt510-test") == 0 && has_ic() && has_il());
+    check(tcgetattr(1, &during) == 0);
+    struct termios slower = during;
+    check(cfsetospeed(&slower, B19200) == 0 && tcsetattr(1, TCSANOW, &slower) == 0);
+    check(baudrate() == 19200);
+    check(tcsetattr(1, TCSANOW, &during) == 0);
     check(cbreak() == OK && noecho() == OK);
     check(tcgetattr(0, &during) == 0 && !(during.c_lflag & (ICANON | ECHO)));
     check(move(-1, 0) == ERR);

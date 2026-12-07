@@ -1,9 +1,8 @@
 //! Terminal rendition capabilities and per-window attributes.
 use core::{ffi::{c_int, c_short, c_void}, ptr};
 
-use super::super::terminfo::cur_term;
 use super::{
-    border::LineChars, cells_mut, color::{pair_bits, pair_number, window_pair}, screen, wmove, Window,
+    border::LineChars, cells_mut, color::{pair_bits, pair_number, window_pair}, termattrs::terminal, wmove, Window,
     ATTRIBUTES, A_ALTCHARSET, A_STANDOUT, COLOR_MASK, ERR, OK, RENDITIONS,
 };
 
@@ -142,9 +141,7 @@ pub unsafe extern "C" fn mvwchgat(
 
 #[no_mangle]
 pub unsafe extern "C" fn termattrs() -> u32 {
-    let terminal = unsafe { screen() }.map(|screen| &screen.terminal)
-        .or_else(|| unsafe { cur_term.as_ref() });
-    let Some(terminal) = terminal else {
+    let Some(terminal) = (unsafe { terminal() }) else {
         return 0;
     };
     let supports = |code| terminal.capability(code).is_some_and(|sequence| !sequence.is_empty());

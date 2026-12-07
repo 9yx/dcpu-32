@@ -21,9 +21,10 @@ def wait_for(process, output, marker):
 
 def create_archive(path):
     directory = "usr/share/terminfo"
-    names = b"vt510-test|Curses test entry\0"
+    names = b"test-primary|vt510-test|Curses test entry\0"
     # Use valid VT510 commands with distinguishable encodings.
     capabilities = {
+        3: b"\x1b[%i%p1%d;%p2%dr",            # csr
         5: b"\x1b[H\x1b[02J",                 # clear
         10: b"\x1b[%i%p1%02d;%p2%dH$<1/>",     # cup
         13: b"\x1b[?025l",                  # civis
@@ -36,13 +37,17 @@ def create_archive(path):
         36: b"\x1b[04m",                     # smul
         38: b"\x1b(B",                       # rmacs
         39: b"\x1b[00m",                     # sgr0
+        52: b"\x1b[@",                       # ich1
         61: b"\x1bOZ!",                      # kcud1
         87: b"\x1bOZ",                       # kcuu1
         88: b"\x1b[?01l\x1b>",              # rmkx
         89: b"\x1b[?01h\x1b=",              # smkx
+        105: b"\x1b[%p1%dP",                 # dch
         115: b"%p2%s",                      # pfkey, shared with numeric hpa below
         117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
         127: b"%p1%s",                      # malformed numeric vpa
+        129: b"\x1bD",                       # ind
+        130: b"\x1bM",                       # ri
         146: b"lAkBmCjDqHxV",                 # acsc, non-identity glyph map
         165: b"\r",                           # kent
         225: b"\x1b[34~",                    # kf20
@@ -68,18 +73,26 @@ def create_archive(path):
     prefix = header + names + flags
     prefix += bytes(len(prefix) % 2)
     legacy = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
+    offsets[129] = offsets[130] = -1
+    region_only = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     offsets[5] = len(strings)
     invalid = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
-    wide = struct.pack("<6h", 0o1036, len(names), 0, 14, 0, 0) + names
+    wide_strings = b"\x1b[%p1%dM\0\x1b[%p1%dL\0"
+    wide_offsets = [-1] * 111
+    wide_offsets[106] = 0                    # dl
+    wide_offsets[110] = wide_strings.index(0) + 1  # il
+    wide = struct.pack("<6h", 0o1036, len(names), 0, 14, len(wide_offsets), len(wide_strings)) + names
     wide += bytes(len(wide) % 2)
     wide += struct.pack("<14i", *([-1] * 13), 65536)
+    wide += struct.pack("<111h", *wide_offsets) + wide_strings
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
         for folder in ("usr", "usr/share", directory, f"{directory}/v", f"{directory}/74"):
             entry = tarfile.TarInfo(folder)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
-        for file, data in [("v/vt510-test", legacy), ("v/v-invalid", invalid), ("74/term-wide", wide)]:
+        for file, data in [("v/vt510-test", legacy), ("v/v-region", region_only),
+                           ("v/v-invalid", invalid), ("74/term-wide", wide)]:
             entry = tarfile.TarInfo(f"{directory}/{file}")
             entry.size, entry.mode = len(data), 0o644
             archive.addfile(entry, BytesIO(data))

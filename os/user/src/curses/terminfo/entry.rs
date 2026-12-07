@@ -1,6 +1,7 @@
 use core::ops::Range;
 
 pub const MAX_ENTRY: usize = 32768;
+const HEADER_SIZE: usize = 12;
 
 pub struct Layout {
     flags: Range<usize>,
@@ -28,8 +29,8 @@ impl Layout {
         if !(2..=128).contains(&names) {
             return None;
         }
-        let name_end = 12 + names;
-        let names = bytes.get(12..name_end)?;
+        let name_end = HEADER_SIZE + names;
+        let names = bytes.get(HEADER_SIZE..name_end)?;
         if names.last() != Some(&0) || names[..names.len() - 1].contains(&0) {
             return None;
         }
@@ -54,6 +55,10 @@ impl Layout {
             }
         }
         Some(layout)
+    }
+
+    pub fn names<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[HEADER_SIZE..self.flags.start]
     }
 
     pub fn flag(&self, bytes: &[u8], index: usize) -> bool {
@@ -95,6 +100,7 @@ mod tests {
         ];
         let entry = Layout::parse(&legacy).unwrap();
         assert_eq!(legacy.len(), 26);
+        assert_eq!(entry.names(&legacy), b"vt\0");
         assert!(entry.flag(&legacy, 1));
         assert_eq!(entry.number(&legacy, 0), Some(80));
         assert_eq!(entry.string(&legacy, 0), None);
@@ -102,6 +108,7 @@ mod tests {
 
         let wide = [0x1e, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, b't', 0, 0, 0, 1, 0];
         let entry = Layout::parse(&wide).unwrap();
+        assert_eq!(entry.names(&wide), b"t\0");
         assert!(!entry.flag(&wide, 0));
         assert_eq!(entry.number(&wide, 0), Some(65536));
         assert_eq!(entry.number(&wide, 1), None);

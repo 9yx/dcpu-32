@@ -11,6 +11,7 @@ use super::{entry::{Layout, MAX_ENTRY}, names, padding, parameter::{self, Value}
 use super::super::input::KeyMap;
 
 const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
+const TERMINAL_NAME_CAPACITY: usize = 128;
 
 struct FileEntry {
     bytes: *mut u8,
@@ -38,12 +39,38 @@ enum Description {
 
 pub struct Terminal {
     description: Description,
+    name: [u8; TERMINAL_NAME_CAPACITY],
     parameters: [i32; 26],
     output_fd: c_int,
     next_loaded: *mut Terminal,
 }
 
 impl Terminal {
+    fn new(description: Description, name: &[u8], output_fd: c_int) -> Self {
+        let mut stored_name = [0; TERMINAL_NAME_CAPACITY];
+        stored_name[..name.len()].copy_from_slice(name);
+        Self { description, name: stored_name, parameters: [0; 26], output_fd, next_loaded: ptr::null_mut() }
+    }
+
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub(crate) fn long_name(&self) -> &[u8] {
+        match &self.description {
+            Description::File(file) => {
+                let names = file.layout.names(file.bytes());
+                names.rsplit(|&byte| byte == b'|').next().unwrap_or(names)
+            }
+            Description::Vt510 => b"DEC VT510\0",
+            Description::Dumb => b"Dumb terminal\0",
+        }
+    }
+
+    pub(crate) fn output_baud(&self) -> Option<u32> {
+        output_baud(self.output_fd)
+    }
+
     fn flag(&self, code: &[u8], index: usize) -> bool {
         match &self.description {
             Description::File(file) => file.layout.flag(file.bytes(), index),
@@ -198,7 +225,7 @@ unsafe fn environment(name: &CStr) -> Option<&'static [u8]> {
 }
 
 fn terminal_name(name: &[u8]) -> bool {
-    name.first().is_some_and(u8::is_ascii_alphanumeric) && name.len() < 128
+    name.first().is_some_and(u8::is_ascii_alphanumeric) && name.len() < TERMINAL_NAME_CAPACITY
         && name.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'_' | b'.'))
 }
 
@@ -287,10 +314,7 @@ fn find<'a>(name: &[u8], output_fd: c_int, mut environment: impl FnMut(&CStr) ->
     let mut database_exists = false;
     for directory in directories {
         if let Some(file) = in_directory(directory, name) {
-            return Ok(Terminal {
-                description: Description::File(file), parameters: [0; 26], output_fd,
-                next_loaded: ptr::null_mut(),
-            });
+            return Ok(Terminal::new(Description::File(file), name, output_fd));
         }
         database_exists |= crate::stat(directory).is_ok_and(|stat| {
             stat.st_mode & S_IFMT == crate::stat::S_IFDIR
@@ -301,7 +325,7 @@ fn find<'a>(name: &[u8], output_fd: c_int, mut environment: impl FnMut(&CStr) ->
         b"dumb" => Description::Dumb,
         _ => return Err(if database_exists { 0 } else { -1 }),
     };
-    Ok(Terminal { description, parameters: [0; 26], output_fd, next_loaded: ptr::null_mut() })
+    Ok(Terminal::new(description, name, output_fd))
 }
 
 #[no_mangle]
@@ -527,6 +551,11 @@ unsafe fn expand_parameters(input: &[u8], params: [Value<'_>; 9]) -> *mut c_char
     output.cast()
 }
 
+fn output_baud(fd: c_int) -> Option<u32> {
+    let attrs = crate::tcgetattr(fd).ok()?;
+    crate::termios::baud_rate(crate::termios::cfgetospeed(&attrs))
+}
+
 pub(crate) struct Delay {
     output_fd: c_int,
     flow_control: bool,
@@ -547,9 +576,7 @@ impl Delay {
 
     pub(crate) fn required(&mut self, micros: u32, mandatory: bool) -> bool {
         micros != 0 && (mandatory || (!self.flow_control && self.padding_baud.is_none_or(|minimum| {
-            let speed = self.baud.get_or_insert_with(|| crate::tcgetattr(self.output_fd).ok()
-                .and_then(|attrs| crate::termios::baud_rate(crate::termios::cfgetospeed(&attrs)))
-                .unwrap_or(0));
+            let speed = self.baud.get_or_insert_with(|| output_baud(self.output_fd).unwrap_or(0));
             *speed >= minimum
         })))
     }

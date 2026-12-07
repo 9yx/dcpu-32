@@ -23,6 +23,7 @@ mod mode;
 mod pad;
 mod read;
 mod rendition;
+mod termattrs;
 mod wide;
 mod window;
 pub use border::*;
@@ -34,6 +35,7 @@ pub use mode::*;
 pub use pad::*;
 pub use read::*;
 pub use rendition::*;
+pub use termattrs::*;
 pub use wide::*;
 pub use window::*;
 

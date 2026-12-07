@@ -188,6 +188,11 @@ int mvwchgat(WINDOW *window, int row, int col, int count, attr_t attributes, sho
              const void *options);
 chtype termattrs(void);
 attr_t term_attrs(void);
+char *termname(void);
+char *longname(void);
+int baudrate(void);
+bool has_ic(void);
+bool has_il(void);
 bool has_colors(void);
 bool can_change_color(void);
 int start_color(void);
