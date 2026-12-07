@@ -44,6 +44,8 @@ def create_archive(path):
         225: b"\x1b[34~",                    # kf20
         268: b"\x1b[85~",                    # kf63
         297: b"\x1b[39;49m",                 # op
+        298: b"\x1b]104\x07",                # oc
+        299: b"\x1b]4;%p1%d;rgb:%p2%d/%p3%d/%p4%d\x07",  # initc
         359: b"\x1b[3%p1%dm",                # setaf
         360: b"\x1b[4%p1%dm",                # setab
         361: b"%p2%Pa%p3%Pb%ga%s:%gb%s",    # pfxl with indirect string arguments
@@ -55,8 +57,11 @@ def create_archive(path):
         strings.extend(value + b"\0")
     offsets[8] = offsets[115]               # hpa points to the same entry as pfkey
     numbers = [93, *([-1] * 12), 8, 64]
-    header = struct.pack("<6h", 0o432, len(names), 2, len(numbers), len(offsets), len(strings))
-    prefix = header + names + b"\0\x01"
+    flags = bytearray(30)
+    flags[1] = 1                              # am
+    flags[27] = 1                             # ccc
+    header = struct.pack("<6h", 0o432, len(names), len(flags), len(numbers), len(offsets), len(strings))
+    prefix = header + names + flags
     prefix += bytes(len(prefix) % 2)
     legacy = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     offsets[5] = len(strings)
@@ -81,7 +86,7 @@ for image in images:
     archive = Path(image).with_suffix(".ustar")
     create_archive(archive)
     with subprocess.Popen(
-        [emulator, "run", image, "35000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
+        [emulator, "run", image, "60000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
@@ -98,6 +103,12 @@ for image in images:
             assert b"\x1b[31m\x1b[44mC" in output, output
             assert b"\x1b[32m\x1b[40mW" in output, output
             assert b"\x1b[36m\x1b[43mC" in output, output
+            settings, suspended = output.split(b"PALETTE-ENDWIN", 1)
+            suspended, resumed = suspended.split(b"PALETTE-RESUME", 1)
+            definition = b"\x1b]4;6;rgb:1000/500/0\x07"
+            assert settings.count(definition) == 1, output
+            assert b"\x1b]104\x07" in suspended and definition not in suspended, output
+            assert resumed.count(definition) == 1, output
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
             before_erase, erase = output.split(b"ERASE-BEGIN", 1)
             assert before_erase.count(b"\x1b[02J") == 1 and before_erase.count(b"DCPU-32") == 1, output

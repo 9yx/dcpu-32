@@ -138,6 +138,8 @@ bool can_change_color(void);
 int start_color(void);
 int init_pair(short pair, short foreground, short background);
 int pair_content(short pair, short *foreground, short *background);
+int init_color(short color, short red, short green, short blue);
+int color_content(short color, short *red, short *green, short *blue);
 void wbkgdset(WINDOW *window, chtype background);
 int wbkgd(WINDOW *window, chtype background);
 chtype getbkgd(WINDOW *window);

@@ -1,5 +1,5 @@
 //! Indexed foreground/background pairs for the current terminfo screen.
-use core::{ffi::{c_int, c_short}, fmt, mem::size_of};
+use core::{ffi::{c_int, c_short}, fmt, mem::size_of, slice};
 
 use super::{free, malloc, screen, Output, Terminal, COLOR_MASK, ERR, OK};
 
@@ -38,12 +38,83 @@ pub(super) struct ColorState {
     pairs: *mut Pair,
     count: i32,
     legacy: bool,
+    palette: Option<Palette>,
 }
 
 impl Drop for ColorState {
     fn drop(&mut self) {
         unsafe { free(self.pairs.cast()) };
     }
+}
+
+#[derive(Clone, Copy)]
+struct Rgb(c_short, c_short, c_short);
+
+impl Rgb {
+    fn default_for(index: c_short) -> Self {
+        let intensity = if index < 8 { 680 } else { 1000 };
+        let channel = |mask| if index & mask == 0 { 0 } else { intensity };
+        Self(channel(1), channel(2), channel(4))
+    }
+
+    fn parameters(self, hls: bool) -> (i32, i32, i32) {
+        let (r, g, b) = (i32::from(self.0), i32::from(self.1), i32::from(self.2));
+        if !hls {
+            return (r, g, b);
+        }
+        let low = r.min(g).min(b);
+        let high = r.max(g).max(b);
+        let delta = high - low;
+        let sum = high + low;
+        let lightness = sum / 20;
+        if delta == 0 {
+            return (0, lightness, 0);
+        }
+        let saturation = 100 * delta / if sum < 1000 { sum } else { 2000 - sum };
+        // DEC terminals put blue at zero degrees, red at 120 and green at 240.
+        let hue = if high == r {
+            120 + 60 * (g - b) / delta
+        } else if high == g {
+            240 + 60 * (b - r) / delta
+        } else {
+            360 + 60 * (r - g) / delta
+        };
+        (hue.rem_euclid(360), lightness, saturation)
+    }
+}
+
+struct Palette {
+    entries: *mut Option<Rgb>,
+    count: usize,
+    hls: bool,
+}
+
+impl Palette {
+    fn allocate(count: usize, hls: bool) -> Option<Self> {
+        let entries = malloc(count * size_of::<Option<Rgb>>()).cast::<Option<Rgb>>();
+        if entries.is_null() {
+            return None;
+        }
+        for index in 0..count {
+            unsafe { entries.add(index).write(None) };
+        }
+        Some(Self { entries, count, hls })
+    }
+
+    fn entries(&self) -> &[Option<Rgb>] {
+        unsafe { slice::from_raw_parts(self.entries, self.count) }
+    }
+}
+
+impl Drop for Palette {
+    fn drop(&mut self) {
+        unsafe { free(self.entries.cast()) };
+    }
+}
+
+fn mutable_palette(terminal: &Terminal) -> bool {
+    terminal.boolean_capability(b"ccc")
+        && terminal.capability(b"initc").is_some_and(|sequence| !sequence.is_empty())
 }
 
 fn capabilities(terminal: &Terminal) -> Option<(i32, i32, bool)> {
@@ -73,6 +144,46 @@ impl ColorState {
         (pair != Pair::UNDEFINED).then_some(pair)
     }
 
+    fn terminal_index(&self, index: i32) -> i32 {
+        if self.legacy && index < 16 {
+            // Legacy terminfo orders blue before red.
+            (index & !5) | ((index & 1) << 2) | ((index & 4) >> 2)
+        } else {
+            index
+        }
+    }
+
+    fn emit_color(
+        &self, terminal: &mut Terminal, output: &mut Output, index: i32, rgb: Rgb, hls: bool,
+    ) -> fmt::Result {
+        let (r, g, b) = rgb.parameters(hls);
+        let index = self.terminal_index(index);
+        let mut buffer = [0; 256];
+        let length = terminal.expand_capability(b"initc", [index, r, g, b, 0, 0, 0, 0, 0], &mut buffer)
+            .filter(|&length| length != 0).ok_or(fmt::Error)?;
+        output.capability(&buffer[..length], 1)
+    }
+
+    pub(super) fn restore_defaults(&self, terminal: &Terminal, output: &mut Output) -> fmt::Result {
+        if self.palette.as_ref().is_some_and(|palette| palette.entries().iter().any(Option::is_some)) {
+            output.optional(terminal, b"oc", 1)?;
+        }
+        output.optional(terminal, b"op", 1)
+    }
+
+    pub(super) fn restore_palette(&self, terminal: &mut Terminal) -> fmt::Result {
+        if let Some(palette) = &self.palette {
+            let mut output = Output::new(terminal);
+            for (index, color) in palette.entries().iter().enumerate() {
+                if let Some(rgb) = color {
+                    self.emit_color(terminal, &mut output, index as i32, *rgb, palette.hls)?;
+                }
+            }
+            output.flush()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn emit(
         &self, cell: u32, terminal: &mut Terminal, output: &mut Output, buffer: &mut [u8],
     ) -> Result<bool, fmt::Error> {
@@ -83,11 +194,7 @@ impl ColorState {
         let (foreground, background): (&[u8], &[u8]) =
             if self.legacy { (b"setf", b"setb") } else { (b"setaf", b"setab") };
         for (code, index) in [(foreground, pair.foreground), (background, pair.background)] {
-            let mut index = i32::from(index);
-            if self.legacy && index < 8 {
-                // Legacy terminfo orders blue before red.
-                index = ((index & 1) << 2) | (index & 2) | ((index & 4) >> 2);
-            }
+            let index = self.terminal_index(i32::from(index));
             let length = terminal.expand_capability(code, [index, 0, 0, 0, 0, 0, 0, 0, 0], buffer)
                 .filter(|&length| length != 0).ok_or(fmt::Error)?;
             output.capability(&buffer[..length], 1)?;
@@ -102,8 +209,10 @@ pub unsafe extern "C" fn has_colors() -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn can_change_color() -> bool {
-    false
+pub unsafe extern "C" fn can_change_color() -> bool {
+    unsafe { screen() }.is_some_and(|screen| {
+        capabilities(&screen.terminal).is_some() && mutable_palette(&screen.terminal)
+    })
 }
 
 #[no_mangle]
@@ -117,11 +226,19 @@ pub unsafe extern "C" fn start_color() -> c_int {
     let Some((colors, count, legacy)) = capabilities(&screen.terminal) else {
         return ERR;
     };
+    let palette = if mutable_palette(&screen.terminal) {
+        let Some(palette) = Palette::allocate(colors as usize, screen.terminal.boolean_capability(b"hls")) else {
+            return ERR;
+        };
+        Some(palette)
+    } else {
+        None
+    };
     let pairs = malloc(count as usize * size_of::<Pair>()).cast::<Pair>();
     if pairs.is_null() {
         return ERR;
     }
-    let state = ColorState { pairs, count, legacy };
+    let state = ColorState { pairs, count, legacy, palette };
     unsafe {
         pairs.write(Pair::DEFAULT);
         for index in 1..count as usize {
@@ -129,13 +246,63 @@ pub unsafe extern "C" fn start_color() -> c_int {
         }
     }
     let mut output = Output::new(&screen.terminal);
-    if output.optional(&screen.terminal, b"op", 1).and_then(|_| output.flush()).is_err() {
+    if output.optional(&screen.terminal, b"oc", 1)
+        .and_then(|_| output.optional(&screen.terminal, b"op", 1))
+        .and_then(|_| output.flush()).is_err()
+    {
         return ERR;
     }
     screen.colors = Some(state);
     unsafe {
         COLORS = colors;
         COLOR_PAIRS = count;
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn init_color(index: c_short, r: c_short, g: c_short, b: c_short) -> c_int {
+    if index < 0 || ![r, g, b].into_iter().all(|value| (0..=1000).contains(&value)) {
+        return ERR;
+    }
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let Some(colors) = &screen.colors else {
+        return ERR;
+    };
+    let Some(palette) = colors.palette.as_ref().filter(|palette| (index as usize) < palette.count) else {
+        return ERR;
+    };
+    let rgb = Rgb(r, g, b);
+    if screen.active {
+        let mut output = Output::new(&screen.terminal);
+        if colors.emit_color(&mut screen.terminal, &mut output, i32::from(index), rgb, palette.hls)
+            .and_then(|_| output.flush()).is_err()
+        {
+            return ERR;
+        }
+    }
+    unsafe { palette.entries.add(index as usize).write(Some(rgb)) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn color_content(
+    index: c_short, r: *mut c_short, g: *mut c_short, b: *mut c_short,
+) -> c_int {
+    if index < 0 || i32::from(index) >= unsafe { COLORS } || r.is_null() || g.is_null() || b.is_null() {
+        return ERR;
+    }
+    let Some(colors) = (unsafe { screen() }).and_then(|screen| screen.colors.as_ref()) else {
+        return ERR;
+    };
+    let rgb = colors.palette.as_ref().and_then(|palette| palette.entries()[index as usize])
+        .unwrap_or_else(|| Rgb::default_for(index));
+    unsafe {
+        r.write(rgb.0);
+        g.write(rgb.1);
+        b.write(rgb.2);
     }
     OK
 }

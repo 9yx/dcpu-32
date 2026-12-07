@@ -136,6 +136,10 @@ impl Terminal {
         self.number(code, index)
     }
 
+    pub(crate) fn boolean_capability(&self, code: &[u8]) -> bool {
+        names::FLAGS.iter().position(|&name| name == code).is_some_and(|index| self.flag(code, index))
+    }
+
     pub(crate) fn expand_capability(
         &mut self, code: &[u8], arguments: [i32; 9], output: &mut [u8],
     ) -> Option<usize> {

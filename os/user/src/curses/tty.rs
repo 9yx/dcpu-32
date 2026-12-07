@@ -308,6 +308,14 @@ impl Screen {
                     return Err(crate::EIO);
                 }
             }
+            if let Some(colors) = &self.colors {
+                if colors.restore_palette(&mut self.terminal).is_err() {
+                    let mut output = Output::new(&self.terminal);
+                    let _ = colors.restore_defaults(&self.terminal, &mut output).and_then(|_| output.flush());
+                    let _ = tcsetattr(0, TCSANOW, &self.shell);
+                    return Err(crate::EIO);
+                }
+            }
             self.clear = true;
             self.active = true;
         }
@@ -503,6 +511,9 @@ pub unsafe extern "C" fn endwin() -> c_int {
     let mut output = Output::new(&screen.terminal);
     let cursor = (|| {
         output.optional(&screen.terminal, b"sgr0", 1)?;
+        if let Some(colors) = &screen.colors {
+            colors.restore_defaults(&screen.terminal, &mut output)?;
+        }
         output.cursor(&mut screen.terminal, (rows - 1, 0), &mut [0; 256])?;
         output.write_byte(b'\r')?;
         output.write_byte(b'\n')?;

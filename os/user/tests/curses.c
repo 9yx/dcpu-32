@@ -779,7 +779,7 @@ static void check_window_rendition(void) {
 }
 
 static void check_window_colors(void) {
-    check(has_colors() && !can_change_color() && COLORS == 0 && COLOR_PAIRS == 0);
+    check(has_colors() && COLORS == 0 && COLOR_PAIRS == 0);
     check(init_pair(1, COLOR_RED, COLOR_BLUE) == ERR);
     check(start_color() == OK && COLORS == 8 && COLOR_PAIRS == 64);
     check(init_pair(0, COLOR_RED, COLOR_BLUE) == ERR);
@@ -817,6 +817,33 @@ static void check_window_colors(void) {
     check(pair_content(1, &foreground, &background) == OK);
     check(foreground == COLOR_CYAN && background == COLOR_YELLOW);
     check(delwin(window) == OK);
+}
+
+static void check_terminal_palette(void) {
+    short red, green, blue;
+    check(color_content(COLOR_RED, &red, &green, &blue) == OK);
+    check(red > 0 && green == 0 && blue == 0);
+    check(color_content(COLORS, &red, &green, &blue) == ERR);
+    check(color_content(COLOR_RED, NULL, &green, &blue) == ERR);
+    if (!can_change_color()) {
+        check(init_color(COLOR_CYAN, 1000, 500, 0) == ERR);
+        return;
+    }
+
+    check(init_color(COLORS, 1000, 500, 0) == ERR);
+    check(init_color(COLOR_CYAN, 1000, -1, 0) == ERR);
+    check(init_color(COLOR_CYAN, 1001, 500, 0) == ERR);
+    check(init_color(COLOR_CYAN, 1000, 500, 0) == OK);
+    check(color_content(COLOR_CYAN, &red, &green, &blue) == OK);
+    check(red == 1000 && green == 500 && blue == 0);
+    check(write(1, "PALETTE-ENDWIN", 14) == 14);
+    check(endwin() == OK && isendwin());
+    check(write(1, "PALETTE-RESUME", 14) == 14);
+    check(initscr() == stdscr && !isendwin());
+    check(color_content(COLOR_CYAN, &red, &green, &blue) == OK);
+    check(red == 1000 && green == 500 && blue == 0);
+    check(start_color() == OK);
+    check(doupdate() == OK);
 }
 
 void _start(void) {
@@ -873,6 +900,7 @@ void _start(void) {
     check_window_cell_arrays();
     check_window_rendition();
     check_window_colors();
+    check_terminal_palette();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
