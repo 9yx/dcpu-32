@@ -79,6 +79,12 @@ struct Options<'a> {
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
+    let (_, name) = split_path(start.name().unwrap_or_default());
+    if matches!(name, b"admin" | b"delta" | b"get" | b"prs" | b"rmdel" | b"sact" | b"unget" | b"val") {
+        if !select_credentials(name, false) { return 1; }
+        return execute(start, Layout::DEFAULT, name, args);
+    }
+
     let mut explicit_root = None;
     let mut directory = None;
     let mut real_user = false;
@@ -99,10 +105,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     let Some(command) = args.next() else { return front_usage(); };
-    if (real_user || matches!(command, b"admin" | b"check" | b"clean" | b"create" | b"diffs" | b"fix" | b"info" | b"rmdel" | b"tell")) && drop_effective_credentials().is_err() {
-        diagnostic(NAME, b"", b"cannot switch to real user and group IDs");
-        return 1;
-    }
+    if !select_credentials(command, real_user) { return 1; }
     if command == b"what" { return what::run(args); }
     let project;
     let root = if let Some(root) = explicit_root {
@@ -120,6 +123,12 @@ fn run(start: &Startup<'_>) -> i32 {
         directory: directory.unwrap_or(Layout::DEFAULT.directory),
         configured: !root.is_empty() || directory.is_some(),
     };
+    execute(start, layout, command, args)
+}
+
+fn execute<'a>(
+    start: &Startup<'a>, layout: Layout<'_>, command: &[u8], args: impl Iterator<Item = &'a [u8]>,
+) -> i32 {
     match command {
         b"get" | b"edit" => run_get(start, layout, args, command == b"edit"),
         b"admin" => admin::run(start, layout, args),
@@ -144,6 +153,14 @@ fn run(start: &Startup<'_>) -> i32 {
 fn front_usage() -> i32 {
     diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|clean|create|deledit|delget|delta|diffs|edit|fix|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
     2
+}
+
+fn select_credentials(command: &[u8], real_user: bool) -> bool {
+    if (real_user || matches!(command, b"admin" | b"check" | b"clean" | b"create" | b"diffs" | b"fix" | b"info" | b"rmdel" | b"tell")) && drop_effective_credentials().is_err() {
+        diagnostic(NAME, b"", b"cannot switch to real user and group IDs");
+        return false;
+    }
+    true
 }
 
 fn drop_effective_credentials() -> Result<(), u32> {

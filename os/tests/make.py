@@ -1426,6 +1426,31 @@ $ exit 0
 console: stopped
 """
 
+sccs_commands_script = br"""set -e
+cd /tmp
+echo initial >source
+PROJECTDIR=/missing admin -isource s.history
+test "$(PROJECTDIR=/missing /bin/get -sp s.history)" = initial
+get -es s.history
+case "$(sact s.history)" in '1.1 1.2 '*) ;; *) exit 70 ;; esac
+echo changed >history
+delta -syupdated s.history
+test "$(prs -d ':I:' s.history)" = 1.2
+test "$(sccs get -sp s.history)" = changed
+get -es s.history
+unget -s s.history
+test ! -e p.history
+rmdel -r1.2 s.history
+val s.history
+test "$(get -sp s.history)" = initial
+echo sccs-commands-ok
+"""
+sccs_commands_expected = b"""$ /bin/sh /sccs-commands-checks
+sccs-commands-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_timezone_script = b"""set -e
 cd /tmp
 TZ=Asia/Kathmandu
@@ -2530,6 +2555,11 @@ with TemporaryDirectory() as temporary:
             entry.mode = 0o755
             with Path(path).open("rb") as program:
                 archive.addfile(entry, program)
+        for name in ("admin", "delta", "get", "prs", "rmdel", "sact", "unget", "val"):
+            entry = tarfile.TarInfo(f"bin/{name}")
+            entry.type, entry.linkname = tarfile.SYMTYPE, "sccs"
+            entry.mode = 0o777
+            archive.addfile(entry)
         for name, contents in (
             ("Makefile", rules), ("extra.mk", extra), ("checks", script),
             ("rules/main.mk", outer), ("common.mk", common), ("nested.mk", b"NESTED = nested\n"),
@@ -2555,6 +2585,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-timezone-checks", sccs_timezone_script),
+            ("sccs-commands-checks", sccs_commands_script),
             ("usr/share/zoneinfo/Asia/Kathmandu", kathmandu),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
@@ -2650,6 +2681,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-timezone-checks\nexit 0\n", sccs_timezone_expected),
+        (b"/bin/sh /sccs-commands-checks\nexit 0\n", sccs_commands_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
         (b"/bin/sh /sccs-checkpoint-checks\nexit 0\n", sccs_checkpoint_expected),

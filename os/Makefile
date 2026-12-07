@@ -24,6 +24,7 @@ TEXT_EXTRAS := bc compress uncompress zcat
 SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time bpfprof timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp make sccs
 SHELL_EXES := $(addprefix $(BINS)/,$(SHELL_TOOLS))
+SCCS_COMMANDS := admin delta get prs rmdel sact unget val
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check user-system-menu-check bench-wc c-runtime
 image: boot-direct-binaries image-tool
@@ -90,6 +91,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	install -d -m 700 "$(SHELL_ROOT)/root"; \
 	install -m 755 $(foreach exe,$(SHELL_EXES),"$(exe)") "$(SHELL_ROOT)/bin"; \
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
+	for command in $(SCCS_COMMANDS); do ln -sfn sccs "$(SHELL_ROOT)/bin/$$command"; done; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
 	install -D -m 644 "$(OUT)/primary-equivalences.bin" "$(SHELL_ROOT)/$(PRIMARY_EQUIVALENCES)"; \
@@ -98,7 +100,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
-	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
+	    bin $(addprefix bin/,$(SHELL_TOOLS) $(SCCS_COMMANDS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
 	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES); \
 	if test -n "$$tzdata"; then \
 	    tar --format=ustar --append --hard-dereference --numeric-owner --owner=0 --group=0 --sort=name \
