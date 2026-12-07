@@ -1408,6 +1408,43 @@ static void check_window_copy(void) {
     check_cell(parent, 0, 1, L'A', WA_NORMAL);
     check_cell(parent, 0, 4, L'D', WA_NORMAL);
     check(delwin(child) == OK && delwin(parent) == OK);
+
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    source = newpad(2, 8);
+    target = newpad(2, 8);
+    check(source != NULL && target != NULL);
+    cchar_t glyph, result;
+    check(setcchar(&glyph, L"\u754c\u0301", WA_BOLD, 0, NULL) == OK);
+    check(mvwadd_wch(source, 0, 0, &glyph) == OK && waddch(source, 'c') == OK);
+    check(mvwadd_wch(source, 1, 3, &glyph) == OK);
+    wbkgdset(target, '#');
+    check(copywin(source, target, 0, 1, 0, 1, 0, 2, false) == OK);
+    check(mvwin_wch(target, 0, 0, &result) == OK);
+    check_complex_glyph(&result, L"\u754c\u0301", WA_BOLD);
+    check_cell(target, 0, 2, L'c', WA_NORMAL);
+    check(copywin(source, target, 1, 3, 1, 3, 1, 3, false) == OK);
+    check(mvwin_wch(target, 1, 4, &result) == OK);
+    check_complex_glyph(&result, L"\u754c\u0301", WA_BOLD);
+
+    check(copywin(source, target, 0, 1, 0, 0, 0, 0, false) == OK);
+    check_cell(target, 0, 0, L'#', WA_NORMAL);
+    check_cell(target, 0, 1, L'#', WA_NORMAL);
+    check(copywin(source, target, 1, 3, 1, 7, 1, 7, false) == OK);
+    check_cell(target, 1, 7, L'#', WA_NORMAL);
+
+    check(copywin(source, target, 0, 3, 1, 4, 1, 4, true) == OK);
+    check(mvwin_wch(target, 1, 4, &result) == OK);
+    check_complex_glyph(&result, L"\u754c\u0301", WA_BOLD);
+    check(copywin(source, target, 0, 2, 1, 4, 1, 4, true) == OK);
+    check_cell(target, 1, 3, L'#', WA_NORMAL);
+    check_cell(target, 1, 4, L'c', WA_NORMAL);
+
+    check(copywin(source, source, 0, 1, 0, 4, 0, 5, false) == OK);
+    check(mvwin_wch(source, 0, 4, &result) == OK);
+    check_complex_glyph(&result, L"\u754c\u0301", WA_BOLD);
+    check_cell(source, 0, 5, L'c', WA_NORMAL);
+    check(delwin(source) == OK && delwin(target) == OK);
+    check(setlocale(LC_CTYPE, "C") != NULL);
 }
 
 static void check_window_duplicate(void) {

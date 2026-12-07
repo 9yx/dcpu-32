@@ -1,8 +1,47 @@
 //! Copy rectangular sets of cells without changing window modes or cursor positions.
 use core::{ffi::c_int, slice};
 
-use super::{finish_edit, Window, ERR, OK};
-use super::super::screen::{logical_cell, BLANK_CELL};
+use crate::allocator::Buffer;
+use super::{finish_edit, Cell, Window, ERR, OK};
+use super::super::screen::{clear_split_pairs, logical_cell, BLANK_CELL};
+
+fn copy_line(
+    source: &[Cell], target: &mut [Cell], source_col: usize, target_col: usize, count: usize,
+    source_background: Cell, target_background: Cell, overlay: bool,
+) -> bool {
+    let source_end = source_col + count;
+    let target_end = target_col + count;
+    let extend_left = source_col > 0 && target_col > 0
+        && source[source_col].is_trail() && source[source_col - 1].columns() == 2;
+    let extend_right = source_end < source.len() && target_end < target.len()
+        && source[source_end - 1].columns() == 2 && source[source_end].is_trail();
+    let source = &source[source_col - usize::from(extend_left)..source_end + usize::from(extend_right)];
+    let start = target_col - usize::from(extend_left);
+    let mut col = 0;
+    let mut changed = false;
+    while col < source.len() {
+        let mut cell = logical_cell(source, col, target_background);
+        let clipped = cell != source[col];
+        if overlay && !clipped && cell.same_glyph(&source_background) {
+            col += 1;
+            continue;
+        }
+        if cell.same_glyph(&BLANK_CELL) {
+            cell = cell.with_glyph(target_background);
+        }
+        let width = cell.columns();
+        let left = start + col;
+        let right = left + width;
+        if target[left] != cell || width == 2 && target[left + 1] != source[col + 1] {
+            clear_split_pairs(target, left, right, target_background);
+            target[left] = cell;
+            if width == 2 { target[left + 1] = source[col + 1]; }
+            changed = true;
+        }
+        col += width;
+    }
+    changed
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn copywin(
@@ -20,48 +59,41 @@ pub unsafe extern "C" fn copywin(
     let (Some(rows), Some(cols)) = ((bottom - top).checked_add(1), (right - left).checked_add(1)) else {
         return ERR;
     };
-    let Some((source_grid, source_offset)) = source_window.grid.subgrid(rows, cols, source_row, source_col) else {
+    let Some((_, source_offset)) = source_window.grid.subgrid(rows, cols, source_row, source_col) else {
         return ERR;
     };
-    let Some((target_grid, target_offset)) = target_window.grid.subgrid(rows, cols, top, left) else {
+    let Some((_, target_offset)) = target_window.grid.subgrid(rows, cols, top, left) else {
         return ERR;
     };
-    let source_cells = unsafe { source_window.cells.add(source_offset) };
-    let target_cells = unsafe { target_window.cells.add(target_offset) };
-    let source_background = source_window.grid.background;
-    let target_background = target_window.grid.background;
+    let source_cells = source_window.cells;
+    let target_cells = target_window.cells;
+    let source_grid = source_window.grid;
+    let target_grid = target_window.grid;
+    let (source_row, source_col) = (source_row as usize, source_col as usize);
+    let (top, left, rows, cols) = (top as usize, left as usize, rows as usize, cols as usize);
+    let first = source_col.saturating_sub(1);
+    let last = (source_col + cols + 1).min(source_grid.cols);
+    let mut scratch = Buffer::new();
     let target_window = unsafe { &mut *destination };
 
-    // Overlapping views have the same backing stride. Visit the cells in descending
-    // address order when the destination begins after the source, as in memmove.
-    let reverse = target_cells.addr() > source_cells.addr();
-    let order = |index, len| if reverse { len - 1 - index } else { index };
+    // Visit overlapping rows in memmove order. Save the input row segment before
+    // changing the target, since a glyph can also touch the adjacent columns.
+    let reverse = unsafe { target_cells.add(target_offset).addr() > source_cells.add(source_offset).addr() };
     let mut changed = false;
-    for row in 0..target_grid.rows {
-        let row = order(row, target_grid.rows);
-        let mut row_changed = false;
-        for col in 0..target_grid.cols {
-            let col = order(col, target_grid.cols);
-            let mut cell = {
-                let source = unsafe {
-                    slice::from_raw_parts(source_cells.add(source_grid.offset(row, 0)), source_grid.cols)
-                };
-                logical_cell(source, col, source_background)
-            };
-            if overlay != 0 && cell.same_glyph(&source_background) {
-                continue;
-            }
-            if cell.same_glyph(&BLANK_CELL) {
-                cell = cell.with_glyph(target_background);
-            }
-            let target = unsafe { target_cells.add(target_grid.offset(row, col)) };
-            if unsafe { target.read() } != cell {
-                unsafe { target.write(cell) };
-                row_changed = true;
-            }
-        }
-        if row_changed {
-            target_window.dirty_lines_mut()[top as usize + row] = true;
+    for index in 0..rows {
+        let row = if reverse { rows - 1 - index } else { index };
+        let source = unsafe {
+            slice::from_raw_parts(source_cells.add(source_grid.offset(source_row + row, first)), last - first)
+        };
+        scratch.truncate(0);
+        if scratch.extend(source).is_err() { return ERR; }
+        let target = unsafe {
+            slice::from_raw_parts_mut(target_cells.add(target_grid.offset(top + row, 0)), target_grid.cols)
+        };
+        if copy_line(&scratch, target, source_col - first, left, cols,
+            source_grid.background, target_grid.background, overlay != 0)
+        {
+            target_window.dirty_lines_mut()[top + row] = true;
             changed = true;
         }
     }
