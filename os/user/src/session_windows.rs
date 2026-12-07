@@ -187,6 +187,13 @@ pub enum PmFramePlacement {
     Restore,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PmPlacementAccess {
+    Queue,
+    Owned(u32),
+    Process(u32),
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PmPlacement {
     pub window: u32,
@@ -1687,12 +1694,12 @@ impl SessionWindows {
     pub(crate) fn position_pm_batch(
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
     ) -> Result<(), u32> {
-        self.position_pm_batch_with_icons(queue, batch, [0; 2], [0; 2], None)
+        self.position_pm_batch_with_icons(queue, batch, [0; 2], [0; 2], PmPlacementAccess::Queue)
     }
 
     pub(crate) fn position_pm_batch_with_icons(
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
-        screen: [i32; 2], icon: [i32; 2], owner_process: Option<u32>,
+        screen: [i32; 2], icon: [i32; 2], access: PmPlacementAccess,
     ) -> Result<(), u32> {
         let first = batch.clone().next().ok_or(EINVAL)??;
         let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
@@ -1703,12 +1710,17 @@ impl SessionWindows {
             let slot = self.pm_slot(placement.window).ok_or(ENOENT)?;
             let entry = self.windows[slot].unwrap();
             let window = entry.pm.unwrap();
-            if window.queue != queue && !(owner_process == Some(entry.process) && batch.clone().any(|root| {
-                root.is_ok_and(|root| {
-                    self.pm_queue(root.window) == Some(queue) && self.pm_owned_by(placement.window, root.window)
-                })
-            })) {
-                return Err(EPERM);
+            if window.queue != queue {
+                let allowed = match access {
+                    PmPlacementAccess::Queue => false,
+                    PmPlacementAccess::Owned(process) => entry.process == process && batch.clone().any(|root| {
+                        root.is_ok_and(|root| {
+                            self.pm_queue(root.window) == Some(queue) && self.pm_owned_by(placement.window, root.window)
+                        })
+                    }),
+                    PmPlacementAccess::Process(process) => entry.process == process,
+                };
+                if !allowed { return Err(EPERM); }
             }
             if window.parent != parent || placement.bounds[2] < 0 || placement.bounds[3] < 0 {
                 return Err(EINVAL);
@@ -3839,10 +3851,10 @@ mod tests {
         }));
         assert_eq!(windows.plan_pm_icon_position(first, [640, 350], [32, 32], &[]), Ok([8, 14, 32, 32]));
         assert_eq!(windows.query_pm_data(first, -2, 4), Ok(PM_VISIBLE));
-        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [45, 50], [32, 32], None), Err(ENOSPC));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [45, 50], [32, 32], PmPlacementAccess::Queue), Err(ENOSPC));
         assert_eq!(windows.pm_placement(first), Some((normal, PM_VISIBLE)));
         assert!(windows.pm_visible(child));
-        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [640, 350], [32, 32], None), Ok(()));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [640, 350], [32, 32], PmPlacementAccess::Queue), Ok(()));
         assert_eq!(windows.pm_placement(first), Some(([8, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
         assert_eq!(windows.pm_placement(second), Some(([57, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
         assert!(windows.pm_surface_placement(first).is_some());
@@ -3892,16 +3904,39 @@ mod tests {
         windows.rebind_pm_window(10, owned, 21).unwrap();
         let first = PmPlacement { window: owner, bounds: [20, 30, 40, 50], ..PmPlacement::default() };
         let second = |window| PmPlacement { window, bounds: [1, 2, 3, 4], ..PmPlacement::default() };
-        for (window, scope) in [(unrelated, Some(10)), (foreign, Some(10)), (owned, None)] {
+        for (window, scope) in [(unrelated, PmPlacementAccess::Owned(10)), (foreign, PmPlacementAccess::Owned(10)), (owned, PmPlacementAccess::Queue)] {
             let batch = [Ok(first), Ok(second(window))];
             assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], scope), Err(EPERM));
             assert_eq!(windows.pm_window(owner).unwrap().bounds, [0; 4]);
             assert_eq!(windows.pm_window(window).unwrap().bounds, [0; 4]);
         }
         let batch = [Ok(first), Ok(second(owned))];
-        assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], Some(10)), Ok(()));
+        assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], PmPlacementAccess::Owned(10)), Ok(()));
         assert_eq!(windows.pm_window(owner).unwrap().bounds, first.bounds);
         assert_eq!(windows.pm_window(owned).unwrap().bounds, second(owned).bounds);
+    }
+
+    #[test]
+    fn pm_process_position_batch_validates_every_queue_and_parent_before_commit() {
+        let mut windows = SessionWindows::new();
+        let main = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let second_thread = windows.reserve_pm(10, 21, 1, 0).unwrap();
+        let other_parent = windows.reserve_pm(10, 21, second_thread, 0).unwrap();
+        let foreign = windows.reserve_pm(11, 22, 1, 0).unwrap();
+        let placement = |window| Ok(PmPlacement {
+            window, bounds: [20, 30, 40, 50], ..PmPlacement::default()
+        });
+        let access = PmPlacementAccess::Process(10);
+        for (window, error) in [(foreign, EPERM), (other_parent, EINVAL)] {
+            let batch = [placement(main), placement(second_thread), placement(window)];
+            assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], access), Err(error));
+            assert_eq!(windows.pm_window(main).unwrap().bounds, [0; 4]);
+            assert_eq!(windows.pm_window(second_thread).unwrap().bounds, [0; 4]);
+        }
+        let batch = [placement(main), placement(second_thread)];
+        assert_eq!(windows.position_pm_batch_with_icons(20, batch.into_iter(), [0; 2], [0; 2], access), Ok(()));
+        assert_eq!(windows.pm_window(main).unwrap().bounds, [20, 30, 40, 50]);
+        assert_eq!(windows.pm_window(second_thread).unwrap().bounds, [20, 30, 40, 50]);
     }
 
     #[test]

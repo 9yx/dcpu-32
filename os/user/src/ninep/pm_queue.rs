@@ -162,6 +162,8 @@ pub const REPLY_WINDOW_POSITION: u32 = 136;
 /// Apply one position using the window’s own queue.
 pub const APPLY_WINDOW_POSITION: u32 = 137;
 pub const QUERY_FRAME_ACTIVATION_BEHIND: u32 = 138;
+pub const PREPARE_WINDOW_POSITION: u32 = 139;
+pub const COLLECT_WINDOW_POSITIONS: u32 = 140;
 pub const ACTIVATION_NO_RAISE: u16 = 0x0040;
 pub const ACTIVATION_REPLACE: u16 = 1;
 pub const POINT_HIT_HEADER: usize = 20;
@@ -186,6 +188,7 @@ pub const WINDOW_POS_PAIR_BYTES: usize = 2 * WINDOW_POS_BYTES;
 pub const WINDOW_POS_REQUEST_BYTES: usize = 20 + WINDOW_POS_PAIR_BYTES;
 pub const WINDOW_POS_REPLY_BYTES: usize = 12 + WINDOW_POS_BYTES;
 pub const OWNED_POSITION_BATCH_VERSION: u16 = 2;
+pub const PROCESS_POSITION_BATCH_VERSION: u16 = 3;
 pub const CREATE_CURSOR_BYTES: usize = 48;
 pub const CURSOR_INFO_BYTES: usize = 40;
 pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;

@@ -5965,7 +5965,7 @@ unsafe extern "C" fn receive_owned_frame(argument: *mut core::ffi::c_void) -> *m
         }
         let mut position = WindowPos::default();
         let correct = (probe.query)(&thread, probe.window, Some(&mut position)) == 1
-            && (position.x, position.y, position.width, position.height) == (193, 133, 72, 53);
+            && (position.x, position.y, position.width, position.height) == (195, 134, 74, 55);
         if (probe.rebind)(&thread, probe.window, dcpu32_win_user::pmwin::QWL_HMQ, probe.source) != 1
             || (probe.destroy_queue)(&mut thread, queue) != 1 || !correct
         {
@@ -6145,6 +6145,17 @@ fn check_owned_frame_placement(
     };
     let direct_moved = set(thread, &direct) == 1
         && set(thread, &WindowPos { width: -1, ..direct }) == 0;
+    let separate = set_owner(thread, second, 0) == 1;
+    let mut batch = [
+        WindowPos { flags: SWP_MOVE, x: 50, y: 60, ..change },
+        WindowPos { x: 195, y: 134, width: -1, height: 55, ..direct },
+    ];
+    let old_root = location(thread, first);
+    let rejected_atomically = unsafe { multi(thread, anchor, batch.as_ptr(), 2) } == 0
+        && location(thread, first) == old_root && location(thread, second) == Some((193, 133));
+    batch[1].width = 74;
+    let mixed_moved = unsafe { multi(thread, anchor, batch.as_ptr(), 2) } == 1
+        && location(thread, first) == Some((50, 60)) && location(thread, second) == Some((195, 134));
     if post(thread, second, FRAME_MOVE_COMPLETE, 0, 0) != 1 { return Err(line!()); }
     match dcpu32_user::pthread::thread_join(worker) {
         Ok(0) => (),
@@ -6153,6 +6164,7 @@ fn check_owned_frame_placement(
     }
     for fd in [report, reports] { dcpu32_user::close(fd).map_err(|_| line!())?; }
     if moved != 1 || !direct_moved || !remote_query_matches || !rects_match
+        || !separate || !rejected_atomically || !mixed_moved
         || REMOTE_NOTICE.load(Relaxed) != worker || REMOTE_COMMIT.load(Relaxed) != worker
         || location(thread, third) != Some((288, 183))
     { return Err(line!()); }

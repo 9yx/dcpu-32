@@ -18,6 +18,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
+mod position_call;
 
 pub(super) use frame::owner::transport::receive as receive_window_positions;
 pub(super) mod pointer;
@@ -113,6 +114,8 @@ struct ProcessWindows {
     last_pointer: u32,
     accelerators: alloc::vec::Vec<(u32, dcpu32_user::allocator::Buffer<u8>)>,
     last_accelerator: u32,
+    position_calls: alloc::vec::Vec<position_call::PendingPosition>,
+    last_position_call: u32,
 }
 
 impl ProcessWindows {
@@ -140,6 +143,8 @@ static WINDOWS: WindowRegistry = WindowRegistry {
         last_pointer: 0,
         accelerators: alloc::vec::Vec::new(),
         last_accelerator: 0,
+        position_calls: alloc::vec::Vec::new(),
+        last_position_call: 0,
     }),
 };
 
@@ -164,6 +169,8 @@ impl WindowRegistry {
             for entry in &mut table.procedures { *entry = None; }
             table.pointers.clear();
             table.accelerators.clear();
+            table.position_calls.clear();
+            table.last_position_call = 0;
             table.process = process;
         }
         let result = action(table);
@@ -1548,7 +1555,7 @@ fn create_named_window(
     }
     if position.flags & SWP_SHOW != 0 {
         let previous = WindowPos { flags: SWP_HIDE, ..position };
-        notify_position(thread, position, previous, SWP_SHOW, class.style, 0);
+        notify_position(thread, position, previous, SWP_SHOW, class.style, PositionScope::Local);
     }
     if thread.window_proc(hwnd).is_some() { hwnd } else { 0 }
 }
@@ -1562,7 +1569,7 @@ fn commit_position(thread: &mut Thread<'_>, position: WindowPos, redraw: bool, b
 }
 
 fn notify_position(
-    thread: &mut Thread<'_>, position: WindowPos, previous: WindowPos, changes: u32, style: u32, owner_root: u32,
+    thread: &mut Thread<'_>, position: WindowPos, previous: WindowPos, changes: u32, style: u32, scope: PositionScope,
 ) {
     fn pair(low: i32, high: i32) -> usize {
         (u32::from(low as u16) | (u32::from(high as u16) << 16)) as usize
@@ -1578,8 +1585,8 @@ fn notify_position(
     let local = thread.window_proc(hwnd).is_some();
     if local {
         call_local_window(thread, hwnd, WM_WINDOWPOSCHANGED, positions.as_mut_ptr() as usize, 0);
-    } else if owner_root != 0 {
-        if frame::owner::transport::call(thread, owner_root, hwnd, WM_WINDOWPOSCHANGED, &mut positions).is_none() {
+    } else if scope != PositionScope::Local {
+        if frame::owner::transport::call(thread, scope.root(), hwnd, WM_WINDOWPOSCHANGED, &mut positions).is_none() {
             return;
         }
     } else {
@@ -1603,6 +1610,32 @@ fn notify_position(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionScope {
+    Local,
+    Owned(u32),
+    Process,
+}
+
+impl PositionScope {
+    fn root(self) -> u32 {
+        if let Self::Owned(root) = self { root } else { 0 }
+    }
+
+    fn version(self) -> u16 {
+        match self {
+            Self::Local => 1,
+            Self::Owned(_) => wire::OWNED_POSITION_BATCH_VERSION,
+            Self::Process => wire::PROCESS_POSITION_BATCH_VERSION,
+        }
+    }
+
+    fn current(self, thread: &Thread<'_>, window: u32) -> Option<WindowPos> {
+        if self == Self::Local { current_window_position(thread, window) }
+        else { current_owned_position(thread, window) }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PreparedPosition {
     position: WindowPos,
@@ -1611,10 +1644,14 @@ struct PreparedPosition {
     style: u32,
     redraw: bool,
     frame: wire::PmFramePlacement,
-    owner_root: u32,
+    scope: PositionScope,
 }
 
 impl PreparedPosition {
+    fn adjustment(self) -> WindowPos {
+        WindowPos { flags: self.changed, ..self.position }
+    }
+
     fn behind(self) -> u32 {
         if self.changed & SWP_ZORDER != 0 { self.position.behind } else { 0 }
     }
@@ -1626,7 +1663,7 @@ impl PreparedPosition {
             if (position.width, position.height) != (self.previous.width, self.previous.height) { self.changed |= SWP_SIZE; }
             self.position = position;
         }
-        if self.owner_root != 0 {
+        if self.scope != PositionScope::Local {
             registered_process_window(None, self.position.window, Some(self.position)).is_some()
         } else {
             thread.set_window_position(self.position.window, self.position)
@@ -1635,7 +1672,7 @@ impl PreparedPosition {
 }
 
 fn prepare_position(
-    thread: &mut Thread<'_>, request: &WindowPos, previous: WindowPos, owner_root: u32,
+    thread: &mut Thread<'_>, request: &WindowPos, previous: WindowPos, scope: PositionScope,
 ) -> Option<PreparedPosition> {
     let hwnd = request.window;
     if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW | FRAME_STATE_FLAGS | ACTIVATION_FLAGS) != 0
@@ -1644,9 +1681,10 @@ fn prepare_position(
     {
         return None;
     }
-    let style = match owner_root {
-        0 => thread.window_class_style(hwnd)?,
-        _ => registered_process_window(None, hwnd, None)?.class_style,
+    let style = if scope == PositionScope::Local {
+        thread.window_class_style(hwnd)?
+    } else {
+        registered_process_window(None, hwnd, None)?.class_style
     };
     let proc = thread.window_proc(hwnd);
     let mut change = *request;
@@ -1655,7 +1693,7 @@ fn prepare_position(
             proc(thread, hwnd, WM_ADJUSTWINDOWPOS, core::ptr::from_mut(&mut change) as usize, 0) != 0
         } else {
             let mut positions = [change, previous];
-            let result = frame::owner::transport::call(thread, owner_root, hwnd, WM_ADJUSTWINDOWPOS, &mut positions)?;
+            let result = frame::owner::transport::call(thread, scope.root(), hwnd, WM_ADJUSTWINDOWPOS, &mut positions)?;
             change = positions[0];
             result != 0
         };
@@ -1727,11 +1765,11 @@ fn prepare_position(
                 &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
         } else {
             let mut rects = [old, new].map(frame::owner::transport::from_rect);
-            frame::owner::transport::call(thread, owner_root, hwnd, WM_CALCVALIDRECTS, &mut rects)?;
+            frame::owner::transport::call(thread, scope.root(), hwnd, WM_CALCVALIDRECTS, &mut rects)?;
         }
     }
     Some(PreparedPosition {
-        position, previous, changed: changed | activation, style, redraw: change.flags & SWP_NOREDRAW == 0, frame, owner_root,
+        position, previous, changed: changed | activation, style, redraw: change.flags & SWP_NOREDRAW == 0, frame, scope,
     })
 }
 
@@ -1743,12 +1781,12 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
             .unwrap_or_default();
     }
     let Some(previous) = current_window_position(thread, request.window) else { return 0; };
-    let Some(mut change) = prepare_position(thread, request, previous, 0) else { return 0; };
+    let Some(mut change) = prepare_position(thread, request, previous, PositionScope::Local) else { return 0; };
     if change.changed == 0 { return u32::from(thread.window_proc(request.window).is_some()); }
-    let Ok(saved) = collect_saved_positions(thread, &change) else { return 0; };
+    let Ok(saved) = collect_saved_positions(thread, change.adjustment()) else { return 0; };
     if let Some(saved) = saved {
         let mut batch = dcpu32_user::allocator::Buffer::new();
-        if batch.extend(&[change]).is_err() || !append_saved_positions(thread, change, &saved, &mut batch) {
+        if batch.extend(&[change]).is_err() || !append_saved_positions(thread, change, &saved, &mut batch, false) {
             return 0;
         }
         return apply_prepared_positions(thread, queue, &mut batch);
@@ -1759,7 +1797,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         _ => write_final_positions(thread, queue, core::slice::from_ref(&change)) && change.sync_committed(thread),
     };
     if !committed { return 0; }
-    notify_position(thread, change.position, previous, change.changed, change.style, 0);
+    notify_position(thread, change.position, previous, change.changed, change.style, PositionScope::Local);
     finish_position_activation(thread, &change)
 }
 
@@ -1795,15 +1833,19 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
     if parent == 0 { return 0; }
     let mut originals = [WindowPos::default(); WINDOW_CAPACITY];
     let mut distinct = 0;
+    let mut cross_queue = false;
     for record in records.iter() {
         let hwnd = record.window;
         if originals[..distinct].iter().any(|position| position.window == hwnd) { continue; }
-        if distinct == WINDOW_CAPACITY || thread.window_proc(hwnd).is_none()
-            || query_window(thread, hwnd, QW_PARENT, 0) != parent
+        if distinct == WINDOW_CAPACITY || query_window(thread, hwnd, QW_PARENT, 0) != parent
         {
             return 0;
         }
-        let Some(previous) = current_window_position(thread, hwnd) else { return 0; };
+        let scope = if thread.window_proc(hwnd).is_some() { PositionScope::Local } else {
+            cross_queue = true;
+            PositionScope::Process
+        };
+        let Some(previous) = scope.current(thread, hwnd) else { return 0; };
         originals[distinct] = previous;
         distinct += 1;
     }
@@ -1812,27 +1854,40 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
     for record in records.iter() {
         let Some(&previous) = originals[..distinct].iter().find(|position| position.window == record.window)
         else { return 0; };
-        let Some(prepared) = prepare_position(thread, record, previous, 0) else { return 0; };
+        let prepared = if thread.window_proc(record.window).is_some() {
+            prepare_position(thread, record, previous, PositionScope::Local)
+        } else {
+            prepare_on_window_queue(thread, *record, previous)
+        };
+        let Some(prepared) = prepared else { return 0; };
         if changes.extend(&[prepared]).is_err() { return 0; }
     }
     for index in 0..changes.len() {
         let change = changes[index];
-        let Ok(saved) = collect_saved_positions(thread, &change) else { return 0; };
+        let position = change.adjustment();
+        let saved = if change.scope == PositionScope::Process {
+            position_call::collect(thread, position)
+        } else {
+            collect_saved_positions(thread, position)
+        };
+        let Ok(saved) = saved else { return 0; };
         if let Some(saved) = saved {
-            if !append_saved_positions(thread, change, &saved, &mut changes) { return 0; }
+            if !append_saved_positions(thread, change, &saved, &mut changes, cross_queue) { return 0; }
         }
     }
     apply_prepared_positions(thread, queue, &mut changes)
 }
 
+fn prepare_on_window_queue(thread: &mut Thread<'_>, record: WindowPos, previous: WindowPos) -> Option<PreparedPosition> {
+    let mut prepared = position_call::prepare(thread, record)?;
+    if prepared.previous != previous { return None; }
+    prepared.scope = PositionScope::Process;
+    Some(prepared)
+}
+
 fn apply_prepared_positions(thread: &mut Thread<'_>, queue: (u32, i32), changes: &mut [PreparedPosition]) -> u32 {
     if queue_descriptor(thread) != Some(queue) || changes.iter().any(|change| {
-        let current = if change.owner_root == 0 {
-            current_window_position(thread, change.previous.window)
-        } else {
-            current_owned_position(thread, change.previous.window)
-        };
-        current != Some(change.previous)
+        change.scope.current(thread, change.previous.window) != Some(change.previous)
     }) {
         return 0;
     }
@@ -1841,7 +1896,7 @@ fn apply_prepared_positions(thread: &mut Thread<'_>, queue: (u32, i32), changes:
         if !change.sync_committed(thread) { return 0; }
     }
     for change in changes.iter().filter(|change| change.changed != 0) {
-        notify_position(thread, change.position, change.previous, change.changed, change.style, change.owner_root);
+        notify_position(thread, change.position, change.previous, change.changed, change.style, change.scope);
     }
     let mut result = 1;
     for change in changes { result &= finish_position_activation(thread, change); }
@@ -1855,15 +1910,14 @@ fn finish_position_activation(thread: &mut Thread<'_>, change: &PreparedPosition
 }
 
 fn collect_saved_positions(
-    thread: &mut Thread<'_>, frame: &PreparedPosition,
+    thread: &mut Thread<'_>, position: WindowPos,
 ) -> Result<Option<alloc::vec::Vec<WindowPos>>, ()> {
     use dcpu32_win_user::pmwin::WM_ADJUSTFRAMEPOS;
-    let hwnd = frame.position.window;
+    let hwnd = position.window;
     let adjustments = SWP_MOVE | SWP_SIZE | SWP_SHOW | SWP_HIDE | FRAME_STATE_FLAGS;
-    if frame.changed & adjustments == 0 || frame::class_prefix(thread, hwnd) != *b"#1\0\0" {
+    if position.flags & adjustments == 0 || frame::class_prefix(thread, hwnd) != *b"#1\0\0" {
         return Ok(None);
     }
-    let position = WindowPos { flags: frame.changed, ..frame.position };
     thread.collect_frame_positions_checked(|thread, handle| {
         call_local_window(thread, hwnd, WM_ADJUSTFRAMEPOS, core::ptr::from_ref(&position) as usize, handle as usize);
     })
@@ -1871,7 +1925,7 @@ fn collect_saved_positions(
 
 fn append_saved_positions(
     thread: &mut Thread<'_>, frame: PreparedPosition, saved: &[WindowPos],
-    changes: &mut dcpu32_user::allocator::Buffer<PreparedPosition>,
+    changes: &mut dcpu32_user::allocator::Buffer<PreparedPosition>, cross_queue: bool,
 ) -> bool {
     use dcpu32_win_user::pmwin::QW_PARENT;
 
@@ -1881,16 +1935,18 @@ fn append_saved_positions(
         if record.window == frame.position.window || query_window(thread, record.window, QW_PARENT, 0) != parent {
             return false;
         }
-        let root = frame.position.window;
-        let owner_root = if thread.window_proc(record.window).is_some() { 0 } else { root };
+        let scope = if thread.window_proc(record.window).is_some() { PositionScope::Local }
+            else if cross_queue { PositionScope::Process }
+            else { PositionScope::Owned(frame.position.window) };
         let previous = changes.iter().find(|change| change.position.window == record.window)
-            .map(|change| change.previous).or_else(|| {
-                if owner_root == 0 { current_window_position(thread, record.window) }
-                else { current_owned_position(thread, record.window) }
-            });
-        let Some(change) = previous.and_then(|previous| prepare_position(thread, record, previous, owner_root)) else {
-            return false;
+            .map(|change| change.previous).or_else(|| scope.current(thread, record.window));
+        let Some(previous) = previous else { return false; };
+        let change = if scope == PositionScope::Process {
+            prepare_on_window_queue(thread, *record, previous)
+        } else {
+            prepare_position(thread, record, previous, scope)
         };
+        let Some(change) = change else { return false; };
         if changes.extend(&[change]).is_err() { return false; }
     }
     true
@@ -1909,10 +1965,10 @@ pub(super) unsafe extern "C" fn save_window_pos(
 }
 
 fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[PreparedPosition]) -> bool {
-    let owned = changes.iter().any(|change| change.owner_root != 0);
-    let streaming = owned || changes.len() > wire::POSITION_RECORDS_PER_WRITE;
+    let version = changes.iter().map(|change| change.scope.version()).max().unwrap_or(1);
+    let streaming = version > 1 || changes.len() > wire::POSITION_RECORDS_PER_WRITE;
     if streaming && write_record(queue.1, &wire::window_request(
-        changes.len() as u16, 1 + u16::from(owned), wire::BEGIN_POSITION_BATCH, 0,
+        changes.len() as u16, version, wire::BEGIN_POSITION_BATCH, 0,
     )).is_err() {
         return false;
     }

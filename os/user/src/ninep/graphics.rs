@@ -1889,7 +1889,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.windows.pm_visibility_change(queue)?;
             let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
             let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
-            self.windows.position_pm_batch_with_icons(queue, records.iter().map(Self::decode_pm_placement), screen, icon, None)?;
+            self.windows.position_pm_batch_with_icons(queue, records.iter().map(Self::decode_pm_placement), screen, icon,
+                crate::session_windows::PmPlacementAccess::Queue)?;
             self.redraw_child_layers(false);
             return Ok(bytes.len());
         }
@@ -1917,13 +1918,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
                 let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
                 let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
-                let process = if upload.version == pm_queue::OWNED_POSITION_BATCH_VERSION {
-                    Some(self.pm_queues.owner_for_window_request(queue)?)
-                } else {
-                    None
+                use crate::session_windows::PmPlacementAccess;
+                let access = match upload.version {
+                    pm_queue::OWNED_POSITION_BATCH_VERSION => PmPlacementAccess::Owned(self.pm_queues.owner_for_window_request(queue)?),
+                    pm_queue::PROCESS_POSITION_BATCH_VERSION => PmPlacementAccess::Process(self.pm_queues.owner_for_window_request(queue)?),
+                    _ => PmPlacementAccess::Queue,
                 };
                 self.windows.position_pm_batch_with_icons(
-                    queue, upload.records.records().map(|record| Self::decode_pm_placement(&record)), screen, icon, process,
+                    queue, upload.records.records().map(|record| Self::decode_pm_placement(&record)), screen, icon, access,
                 )?;
                 self.redraw_child_layers(false);
             }
@@ -2116,7 +2118,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
                     let [count, version] = range.as_chunks::<2>().0 else { unreachable!() };
                     let version = u16::from_le_bytes(*version);
-                    if version > pm_queue::OWNED_POSITION_BATCH_VERSION { return Err(EINVAL); }
+                    if version > pm_queue::PROCESS_POSITION_BATCH_VERSION { return Err(EINVAL); }
                     self.pm_queues.begin_position_batch(queue, u16::from_le_bytes(*count), version,
                         self.pm_data_allocate.ok_or(ENOSPC)?)?;
                     return Ok(record.len());
@@ -4569,16 +4571,16 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let [source, operation, window, message, root] = header.as_chunks::<4>().0 else { unreachable!() };
                     if u32::from_le_bytes(*operation) == pm_queue::SEND_WINDOW_POSITIONS {
                         let [source, window, message, root] = [*source, *window, *message, *root].map(u32::from_le_bytes);
-                        if offset != 0 || !matches!(message, 8 | 9 | 0x51 | 0x52 | pm_queue::APPLY_WINDOW_POSITION) {
-                            return Err(EINVAL);
+                        if offset != 0 { return Err(EINVAL); }
+                        match (message, root) {
+                            (8 | 9 | 0x51 | pm_queue::APPLY_WINDOW_POSITION | pm_queue::PREPARE_WINDOW_POSITION
+                                | pm_queue::COLLECT_WINDOW_POSITIONS, 0) if source != 0 => (),
+                            (8 | 9 | 0x51 | 0x52, root) if self.windows.pm_queue(root) == Some(source)
+                                && self.windows.pm_owned_by(window, root) => (),
+                            _ => return Err(EPERM),
                         }
                         let (process, target) = self.resolve_pm_target(slot, source, window)?;
                         if self.calls.sender(slot)?.0 != process { return Err(EPERM); }
-                        if message == pm_queue::APPLY_WINDOW_POSITION {
-                            if source == 0 || root != 0 { return Err(EPERM); }
-                        } else if self.windows.pm_queue(root) != Some(source) || !self.windows.pm_owned_by(window, root) {
-                            return Err(EPERM);
-                        }
                         self.calls.initiate_pm_payload(slot, source, target, SessionMessage {
                             process, window, id: pm_queue::PM_WINDOW_POSITIONS, wparam: message, lparam: 0,
                         }, data)?;
