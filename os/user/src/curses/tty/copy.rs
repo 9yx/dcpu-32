@@ -1,7 +1,8 @@
 //! Copy rectangular sets of cells without changing window modes or cursor positions.
-use core::ffi::c_int;
+use core::{ffi::c_int, slice};
 
-use super::{finish_edit, Window, ERR, OK};
+use super::{finish_edit, Cell, Window, ERR, OK};
+use super::super::screen::logical_cell;
 
 #[no_mangle]
 pub unsafe extern "C" fn copywin(
@@ -41,7 +42,12 @@ pub unsafe extern "C" fn copywin(
         let mut row_changed = false;
         for col in 0..target_grid.cols {
             let col = order(col, target_grid.cols);
-            let mut cell = unsafe { source_cells.add(source_grid.offset(row, col)).read() };
+            let mut cell = {
+                let source = unsafe {
+                    slice::from_raw_parts(source_cells.add(source_grid.offset(row, 0)), source_grid.cols)
+                };
+                logical_cell(source, col, Cell::narrow(u32::from(source_background)))
+            };
             if overlay != 0 && !cell.is_wide() && cell.packed as u8 == source_background {
                 continue;
             }

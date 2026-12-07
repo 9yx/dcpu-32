@@ -78,11 +78,12 @@ fn narrow(cell: u32) -> Option<Cell> {
 
 fn drawn(window: &Window, cell: Option<Cell>, default: u8) -> Cell {
     let mut cell = cell.unwrap_or_else(|| Cell::narrow(u32::from(default) | A_ALTCHARSET));
-    cell.packed = window.styled(cell.packed);
+    cell.packed = window.styled(cell.packed) | (cell.packed & super::WIDTH_MASK);
     window.grid.render_cell(cell)
 }
 
 fn draw_border(window: &mut Window, input: [Option<Cell>; 8]) -> c_int {
+    if input.iter().flatten().any(|cell| cell.columns() != 1) { return ERR; }
     let [left, right, top, bottom, tl, tr, bl, br] =
         core::array::from_fn(|index| drawn(window, input[index], b"xxqqlkmj"[index]));
     let grid = window.grid;
@@ -91,8 +92,8 @@ fn draw_border(window: &mut Window, input: [Option<Cell>; 8]) -> c_int {
     cells[grid.row_range(0)].fill(top);
     cells[grid.row_range(last_row)].fill(bottom);
     for row in 1..last_row {
-        cells[grid.offset(row, 0)] = left;
-        cells[grid.offset(row, last_col)] = right;
+        grid.write_cell(cells, row, 0, left);
+        grid.write_cell(cells, row, last_col, right);
     }
     cells[0] = tl;
     cells[last_col] = tr;
@@ -156,15 +157,21 @@ unsafe fn line(window: *mut Window, cell: Option<Cell>, count: c_int, vertical: 
     }
     let cell = drawn(window, cell, if vertical { b'x' } else { b'q' });
     let grid = window.grid;
+    let width = cell.columns();
+    if grid.col + width > grid.cols { return ERR; }
     let cells = unsafe { cells_mut(window.cells, grid) };
     let rows = if vertical {
         let rows = grid.row..grid.row + count.min(grid.rows - grid.row);
         for row in rows.clone() {
-            cells[grid.offset(row, grid.col)] = cell;
+            grid.write_cell(cells, row, grid.col, cell);
         }
         rows
     } else {
-        cells[grid.cursor_range(count as c_int)].fill(cell);
+        let count = count.min(grid.cols - grid.col);
+        for offset in 0..count / width {
+            let col = grid.col + offset * width;
+            grid.write_cell(cells, grid.row, col, cell);
+        }
         grid.row..grid.row + 1
     };
     window.changed(rows);

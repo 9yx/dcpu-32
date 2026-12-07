@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     input::{Input, KeyMap, KEY_BACKSPACE, KEY_LEFT},
-    screen::{with_color_fallback, Cell, Grid, Placement, Viewport, BLANK, BLANK_CELL, COLOR_MASK},
+    screen::{stage_columns, with_color_fallback, Cell, Grid, Placement, Viewport, BLANK, BLANK_CELL, COLOR_MASK, WIDTH_MASK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
@@ -175,7 +175,7 @@ impl Window {
     fn put_display(&mut self, mut cell: Cell) -> c_int {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         let mut changed = 0..0;
-        cell.packed = self.styled(cell.packed);
+        cell.packed = self.styled(cell.packed) | (cell.packed & WIDTH_MASK);
         let ok = self.grid.put_cell(cells, cell, &mut changed);
         self.changed(changed);
         status(ok)
@@ -184,7 +184,7 @@ impl Window {
     fn insert_display(&mut self, mut cell: Cell) -> c_int {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
         let mut changed = 0..0;
-        cell.packed = self.styled(cell.packed);
+        cell.packed = self.styled(cell.packed) | (if cell.is_wide() { cell.packed & WIDTH_MASK } else { 0 });
         let ok = self.grid.insert_display_cell(cells, cell, &mut changed);
         self.changed(changed);
         status(ok)
@@ -472,7 +472,7 @@ impl Screen {
                         .rposition(|((cell, old), &damaged)| damaged || !display_matches(cell, old))
                         .map_or(0, |col| col + 1)
                 };
-                let caret = self.cursor.map(|(_, col)| col);
+                let caret = self.cursor.map(|(_, col)| col - usize::from(wanted[col].is_trail()));
                 let first = caret.map_or(changed_end, |col| changed_end.max(col));
                 [Some(first).filter(|&end| end != 0 || caret.is_some()), caret.filter(|&col| col < first)]
             } else {
@@ -485,15 +485,16 @@ impl Screen {
                 }
                 let mut end = 0;
                 while end < limit {
-                    if !filtered && !damaged[end] && display_matches(&wanted[end], &shown[end]) {
-                        end += 1;
+                    let width = wanted[end].columns();
+                    if !filtered && !display_changed(wanted, shown, damaged, end) {
+                        end += width;
                         continue;
                     }
                     if !filtered {
                         output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
                     }
                     while end < limit {
-                        if !filtered && !damaged[end] && display_matches(&wanted[end], &shown[end]) {
+                        if !filtered && !display_changed(wanted, shown, damaged, end) {
                             break;
                         }
                         let cell = display_cell(wanted[end]);
@@ -538,7 +539,11 @@ impl Screen {
                         }
                         shown[end] = cell;
                         damaged[end] = false;
-                        end += 1;
+                        if cell.columns() == 2 {
+                            shown[end + 1] = wanted[end + 1];
+                            damaged[end + 1] = false;
+                        }
+                        end += cell.columns();
                     }
                     physical_cursor = (row, end.min(self.grid.cols - 1));
                 }
@@ -660,6 +665,9 @@ fn shift_terminal_chars(
     terminal: &mut Terminal, output: &mut Output, grid: Grid, row: usize, wanted: &[Cell],
     shown: &mut [Cell], geometry_matches: &mut Option<bool>,
 ) -> Result<Option<usize>, fmt::Error> {
+    if wanted.iter().chain(shown.iter()).any(|cell| cell.packed & WIDTH_MASK != 0) {
+        return Ok(None);
+    }
     let mut changes = wanted.iter().zip(shown.iter()).enumerate()
         .filter(|(_, (wanted, shown))| !display_matches(wanted, shown));
     let Some((start, _)) = changes.next() else { return Ok(None) };
@@ -728,7 +736,7 @@ fn shift_terminal_chars(
 }
 
 fn display_cell(cell: Cell) -> Cell {
-    if cell.is_wide() {
+    if cell.is_wide() || cell.is_trail() {
         cell
     } else {
         Cell::narrow(display_narrow(cell.packed))
@@ -740,11 +748,16 @@ fn display_narrow(cell: u32) -> u32 {
 }
 
 fn display_matches(wanted: &Cell, shown: &Cell) -> bool {
-    if wanted.is_wide() {
+    if wanted.is_wide() || wanted.is_trail() {
         wanted == shown
     } else {
         !shown.is_wide() && display_narrow(wanted.packed) == shown.packed
     }
+}
+
+fn display_changed(wanted: &[Cell], shown: &[Cell], damaged: &[bool], col: usize) -> bool {
+    damaged[col] || !display_matches(&wanted[col], &shown[col])
+        || wanted[col].columns() == 2 && (damaged[col + 1] || !display_matches(&wanted[col + 1], &shown[col + 1]))
 }
 
 struct Output {
@@ -1156,8 +1169,7 @@ pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
         if core::mem::take(dirty) {
             char_edits[row + offset] = allow_char_edits;
             let line = &cells[grid.row_range(offset)];
-            let start = (row + offset) * screen.grid.cols + col;
-            pending[start..start + line.len()].copy_from_slice(line);
+            stage_columns(&mut pending[screen.grid.row_range(row + offset)], col, line, Cell::narrow(grid.background));
         }
     }
     screen.cursor = (!window.leave_cursor).then_some((row + window.grid.row, col + window.grid.col));

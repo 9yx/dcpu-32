@@ -234,11 +234,15 @@ pub unsafe extern "C" fn wchgat(
     if count < -1 || !window_pair(pair) || !options.is_null() {
         return ERR;
     }
-    let range = window.grid.cursor_range(count);
+    let grid = window.grid;
+    let range = grid.cursor_range(count);
     if !range.is_empty() {
-        let cells = unsafe { cells_mut(window.cells, window.grid) };
-        for cell in &mut cells[range] {
-            cell.packed = (cell.packed & 0xff) | (attributes & ATTRIBUTES) | pair_bits(pair);
+        let cells = unsafe { cells_mut(window.cells, grid) };
+        let start = range.start - usize::from(grid.col > 0 && cells[range.start].is_trail());
+        for cell in &mut cells[start..range.end] {
+            if !cell.is_trail() {
+                cell.packed = (cell.packed & (0xff | super::WIDTH_MASK)) | (attributes & ATTRIBUTES) | pair_bits(pair);
+            }
         }
         window.changed(window.grid.row..window.grid.row + 1);
         return unsafe { super::finish_edit(address, OK) };

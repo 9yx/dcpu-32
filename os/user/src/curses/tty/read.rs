@@ -4,11 +4,29 @@ use core::{ffi::{c_char, c_int}, ptr, slice};
 use crate::ffi::Wchar;
 
 use super::{wmove, CChar, Cell, Window, ERR, OK};
+use super::super::screen::logical_cell;
 
 impl Window {
-    pub(super) fn cursor_line(&self, count: c_int) -> &[Cell] {
-        let line = self.grid.cursor_range(count);
+    fn cursor_line(&self) -> &[Cell] {
+        let line = self.grid.row_range(self.grid.row);
         unsafe { slice::from_raw_parts(self.cells.add(line.start), line.len()) }
+    }
+
+    fn first_character(&self, row: &[Cell]) -> usize {
+        let col = self.grid.col;
+        col - usize::from(logical_cell(row, col, Cell::narrow(self.grid.background)).is_trail())
+    }
+
+    fn line_characters(&self) -> impl Iterator<Item = Cell> + '_ {
+        let row = self.cursor_line();
+        let start = self.first_character(row);
+        (start..row.len()).map(move |col| logical_cell(row, col, Cell::narrow(self.grid.background)))
+            .filter(|cell| !cell.is_trail())
+    }
+
+    pub(super) fn cell_at_cursor(&self) -> Cell {
+        let row = self.cursor_line();
+        logical_cell(row, self.first_character(row), Cell::narrow(self.grid.background))
     }
 }
 
@@ -19,17 +37,19 @@ unsafe fn extract<T>(
     if output.is_null() {
         return None;
     }
-    let cells = window.cursor_line(count);
-    for (index, &cell) in cells.iter().enumerate() {
-        unsafe { output.add(index).write(convert(cell)) };
+    let maximum = usize::try_from(count).unwrap_or(usize::MAX);
+    let mut length = 0;
+    for cell in window.line_characters().take(maximum) {
+        unsafe { output.add(length).write(convert(cell)) };
+        length += 1;
     }
-    unsafe { output.add(cells.len()).write(convert(Cell::narrow(0))) };
-    Some(cells.len() as c_int)
+    unsafe { output.add(length).write(convert(Cell::narrow(0))) };
+    Some(length as c_int)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn winch(window: *mut Window) -> u32 {
-    unsafe { window.as_ref() }.map_or(ERR as u32, |window| window.cursor_line(1)[0].legacy())
+    unsafe { window.as_ref() }.map_or(ERR as u32, |window| window.cell_at_cursor().legacy())
 }
 
 #[no_mangle]
@@ -58,7 +78,7 @@ pub unsafe extern "C" fn winnstr(window: *mut Window, output: *mut c_char, count
     }
     let limit = usize::try_from(count).unwrap_or(usize::MAX);
     let mut length = 0;
-    'cells: for &cell in window.cursor_line(count) {
+    'cells: for cell in window.line_characters() {
         if !cell.is_wide() {
             if length == limit {
                 break;
@@ -93,12 +113,12 @@ pub unsafe extern "C" fn winnwstr(window: *mut Window, output: *mut Wchar, count
     }
     let limit = usize::try_from(count).unwrap_or(usize::MAX);
     let mut length = 0;
-    for &cell in window.cursor_line(count) {
+    'cells: for cell in window.line_characters() {
         let base = cell.character();
         let text = if cell.is_wide() { &cell.text[..] } else { core::slice::from_ref(&base) };
         for &code in text.iter().take_while(|&&code| code != 0) {
             if length == limit {
-                break;
+                break 'cells;
             }
             unsafe { output.add(length).write(code as Wchar) };
             length += 1;

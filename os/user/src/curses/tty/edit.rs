@@ -16,13 +16,16 @@ unsafe fn write_cells<T>(
         return ERR;
     }
     let cells = unsafe { cells_mut(window.cells, window.grid) };
-    let mut changed = false;
+    let grid = window.grid;
+    let mut col = grid.col;
     let mut ok = true;
-    for (index, target) in cells[window.grid.cursor_range(count)].iter_mut().enumerate() {
+    for index in 0..usize::try_from(count).unwrap_or(grid.cols) {
+        if col == grid.cols { break; }
         match decode(unsafe { input.add(index).read() }) {
             Ok(Some(cell)) => {
-                changed |= *target != cell;
-                *target = cell;
+                if col + cell.columns() > grid.cols { break; }
+                grid.write_cell(cells, grid.row, col, cell);
+                col += cell.columns();
             }
             Ok(None) => break,
             Err(()) => {
@@ -31,7 +34,7 @@ unsafe fn write_cells<T>(
             }
         }
     }
-    if changed {
+    if col != grid.col {
         window.changed(window.grid.row..window.grid.row + 1);
     }
     unsafe { finish_edit(address, status(ok)) }

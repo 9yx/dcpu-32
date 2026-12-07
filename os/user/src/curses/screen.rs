@@ -5,6 +5,9 @@ use core::ops::Range;
 pub const BLANK: u32 = b' ' as u32;
 pub(super) const COLOR_MASK: u32 = 0x7fff_0000;
 pub(super) const COMPLEX_CHARACTERS: usize = 6;
+pub(super) const WIDE_LEAD: u32 = 1 << 13;
+pub(super) const WIDE_TRAIL: u32 = 1 << 14;
+pub(super) const WIDTH_MASK: u32 = WIDE_LEAD | WIDE_TRAIL;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Cell {
@@ -27,14 +30,53 @@ impl Cell {
 
     pub fn legacy(self) -> u32 {
         if self.is_wide() {
-            self.packed | u32::from(u8::try_from(self.text[0]).unwrap_or(b'?'))
+            (self.packed & !WIDTH_MASK) | u32::from(u8::try_from(self.text[0]).unwrap_or(b'?'))
         } else {
-            self.packed
+            self.packed & !WIDTH_MASK
         }
+    }
+
+    pub fn columns(&self) -> usize {
+        if self.packed & WIDE_LEAD != 0 { 2 } else { 1 }
+    }
+
+    pub fn is_trail(&self) -> bool {
+        self.packed & WIDE_TRAIL != 0
     }
 }
 
 pub(super) const BLANK_CELL: Cell = Cell::narrow(BLANK);
+const TRAIL_CELL: Cell = Cell::narrow(WIDE_TRAIL);
+
+pub(super) fn logical_cell(row: &[Cell], col: usize, background: Cell) -> Cell {
+    let cell = row[col];
+    if cell.is_trail() {
+        if col == 0 || row[col - 1].columns() != 2 { return background; }
+    } else if cell.columns() == 2 && !row.get(col + 1).is_some_and(Cell::is_trail) {
+        return background;
+    }
+    cell
+}
+
+pub(super) fn clear_split_pairs(row: &mut [Cell], start: usize, end: usize, background: Cell) {
+    if start > 0 && start < row.len() && row[start].is_trail() && row[start - 1].columns() == 2 {
+        row[start - 1] = background;
+    }
+    if end > 0 && end < row.len() && row[end - 1].columns() == 2 && row[end].is_trail() {
+        row[end] = background;
+    }
+}
+
+pub(super) fn stage_columns(row: &mut [Cell], col: usize, source: &[Cell], background: Cell) {
+    clear_split_pairs(row, col, col + source.len(), BLANK_CELL);
+    let target = &mut row[col..col + source.len()];
+    target.copy_from_slice(source);
+    for (index, cell) in target.iter_mut().enumerate() {
+        if cell.packed & WIDTH_MASK != 0 {
+            *cell = logical_cell(source, index, background);
+        }
+    }
+}
 
 pub(super) fn with_color_fallback(cell: u32, fallback: u32) -> u32 {
     if cell & COLOR_MASK == 0 { cell | (fallback & COLOR_MASK) } else { cell }
@@ -202,15 +244,23 @@ impl Grid {
         let count = count.min(rows.len());
         if !down {
             for row in rows.start..rows.end - count {
-                cells.copy_within(self.row_range(row + count), self.offset(row, 0));
+                self.move_row(cells, row + count, row);
             }
             self.fill_rows(cells, rows.end - count..rows.end);
         } else {
             for row in (rows.start + count..rows.end).rev() {
-                cells.copy_within(self.row_range(row - count), self.offset(row, 0));
+                self.move_row(cells, row - count, row);
             }
             self.fill_rows(cells, rows.start..rows.start + count);
         }
+    }
+
+    fn move_row(&self, cells: &mut [Cell], from: usize, to: usize) {
+        cells.copy_within(self.row_range(from), self.offset(to, 0));
+        let line = &mut cells[self.row_range(to)];
+        let background = Cell::narrow(self.background);
+        if line[0].is_trail() { line[0] = background; }
+        if line[self.cols - 1].columns() == 2 { line[self.cols - 1] = background; }
     }
 
     fn fill_rows(&self, cells: &mut [Cell], rows: Range<usize>) {
@@ -232,7 +282,10 @@ impl Grid {
 
     pub fn clear_from_cursor(&self, cells: &mut [Cell], to_bottom: bool, dirty: &mut Range<usize>) {
         let end = if to_bottom { self.rows } else { self.row + 1 };
-        cells[self.offset(self.row, self.col)..self.offset(self.row, self.cols)].fill(Cell::narrow(self.background));
+        let row = &mut cells[self.row_range(self.row)];
+        let background = Cell::narrow(self.background);
+        clear_split_pairs(row, self.col, self.cols, background);
+        row[self.col..].fill(background);
         self.fill_rows(cells, self.row + 1..end);
         mark_dirty(dirty, self.row..end);
     }
@@ -242,6 +295,7 @@ impl Grid {
         let new_attributes = self.background & !(0xff | COLOR_MASK);
         for row in 0..self.rows {
             for cell in &mut cells[self.row_range(row)] {
+                if cell.is_trail() { continue; }
                 let character = if !cell.is_wide() && cell.packed as u8 == old as u8 { self.background as u8 } else { cell.packed as u8 };
                 let mut next = (cell.packed & !0xff & !old_attributes) | new_attributes | u32::from(character);
                 if next & COLOR_MASK == old & COLOR_MASK {
@@ -274,9 +328,25 @@ impl Grid {
     }
 
     pub fn put_cell(&mut self, cells: &mut [Cell], cell: Cell, dirty: &mut Range<usize>) -> bool {
-        cells[self.offset(self.row, self.col)] = self.render_cell(cell);
+        let width = cell.columns();
+        if width > self.cols {
+            return false;
+        }
+        if self.col + width > self.cols {
+            self.clear_from_cursor(cells, false, dirty);
+            if !self.advance_line(cells, dirty) { return false; }
+        }
+        self.write_cell(cells, self.row, self.col, self.render_cell(cell));
         mark_dirty(dirty, self.row..self.row + 1);
-        self.move_to(self.row, self.col + 1) || self.advance_line(cells, dirty)
+        self.move_to(self.row, self.col + width) || self.advance_line(cells, dirty)
+    }
+
+    pub fn write_cell(&self, cells: &mut [Cell], row: usize, col: usize, cell: Cell) {
+        let row = &mut cells[self.row_range(row)];
+        let width = cell.columns();
+        clear_split_pairs(row, col, col + width, Cell::narrow(self.background));
+        row[col] = cell;
+        if width == 2 { row[col + 1] = TRAIL_CELL; }
     }
 
     pub(super) fn render_cell(&self, mut cell: Cell) -> Cell {
@@ -295,14 +365,18 @@ impl Grid {
     }
 
     pub fn delete_cell(&self, cells: &mut [Cell]) {
-        let start = self.offset(self.row, self.col);
-        let end = self.row_range(self.row).end;
-        cells.copy_within(start + 1..end, start);
-        cells[end - 1] = Cell::narrow(self.background);
+        let row = &mut cells[self.row_range(self.row)];
+        let background = Cell::narrow(self.background);
+        let mut start = self.col;
+        if logical_cell(row, start, background).is_trail() { start -= 1; }
+        let width = logical_cell(row, start, background).columns();
+        row.copy_within(start + width.., start);
+        row[self.cols - width..].fill(background);
     }
 
     pub fn insert_display_cell(&mut self, cells: &mut [Cell], cell: Cell, dirty: &mut Range<usize>) -> bool {
         let cursor = (self.row, self.col);
+        self.start_of_character(cells);
         let ok = self.insert_and_advance(cells, cell, dirty);
         (self.row, self.col) = cursor;
         ok
@@ -312,6 +386,7 @@ impl Grid {
         &mut self, cells: &mut [Cell], dirty: &mut Range<usize>, mut next: impl FnMut() -> Result<Option<Cell>, ()>,
     ) -> bool {
         let cursor = (self.row, self.col);
+        self.start_of_character(cells);
         let ok = loop {
             if self.col == self.cols {
                 break true;
@@ -328,6 +403,13 @@ impl Grid {
         };
         (self.row, self.col) = cursor;
         ok
+    }
+
+    fn start_of_character(&mut self, cells: &[Cell]) {
+        let line = &cells[self.row_range(self.row)];
+        if logical_cell(line, self.col, Cell::narrow(self.background)).is_trail() {
+            self.col -= 1;
+        }
     }
 
     fn insert_and_advance(&mut self, cells: &mut [Cell], cell: Cell, dirty: &mut Range<usize>) -> bool {
@@ -354,13 +436,25 @@ impl Grid {
             0..=31 | 127 => &caret,
             _ => return false,
         };
-        let count = insert.len().min(self.cols - self.col);
-        let start = self.offset(self.row, self.col);
-        let end = self.row_range(self.row).end;
-        cells.copy_within(start..end - count, start + count);
-        for (target, cell) in cells[start..start + count].iter_mut().zip(insert) {
+        let wide = cell.columns() == 2;
+        let remaining = self.cols - self.col;
+        if wide && remaining < 2 { return false; }
+        let count = if wide { 2 } else { insert.len().min(remaining) };
+        let row = &mut cells[self.row_range(self.row)];
+        let background = Cell::narrow(self.background);
+        if row[self.col].is_trail() {
+            clear_split_pairs(row, self.col, self.col, background);
+            row[self.col] = background;
+        }
+        let kept_end = self.cols - count;
+        if kept_end > self.col && row[kept_end].is_trail() && row[kept_end - 1].columns() == 2 {
+            row[kept_end - 1] = background;
+        }
+        row.copy_within(self.col..kept_end, self.col + count);
+        for (target, cell) in row[self.col..self.col + count].iter_mut().zip(insert) {
             *target = self.render_cell(*cell);
         }
+        if wide { row[self.col + 1] = TRAIL_CELL; }
         self.col += count;
         mark_dirty(dirty, self.row..self.row + 1);
         true

@@ -9,6 +9,7 @@ use super::{
     cells_mut, edit_window, echo_edit, screen, status, wbkgd, wbkgdset,
     Cell, wmove, Window, ATTRIBUTES, ERR, OK,
 };
+use super::super::screen::{logical_cell, WIDE_LEAD};
 
 const KEY_CODE_YES: c_int = 0x100;
 pub(super) use super::super::screen::COMPLEX_CHARACTERS;
@@ -56,9 +57,11 @@ impl CChar {
         if self.characters[1] == 0 && (0..128).contains(&byte) {
             return Ok(Some(Cell::narrow(packed | byte as u32)));
         }
-        if wcwidth(self.characters[0]) != 1 || self.characters()[1..].iter().any(|&wc| wcwidth(wc) != 0) {
+        let width = wcwidth(self.characters[0]);
+        if !matches!(width, 1 | 2) || self.characters()[1..].iter().any(|&wc| wcwidth(wc) != 0) {
             return Err(());
         }
+        let packed = packed | if width == 2 { WIDE_LEAD } else { 0 };
         Ok(Some(Cell { packed, text: self.characters.map(|wc| wc as u32) }))
     }
 
@@ -159,9 +162,13 @@ pub(super) fn put(window: &mut Window, value: CChar) -> c_int {
         }
         let grid = window.grid;
         let cells = unsafe { cells_mut(window.cells, grid) };
-        let target = &mut cells[grid.offset(grid.row, grid.col.saturating_sub(1))];
+        let row = &mut cells[grid.row_range(grid.row)];
+        let mut col = grid.col.saturating_sub(1);
+        let background = Cell::narrow(grid.background);
+        if logical_cell(row, col, background).is_trail() { col -= 1; }
+        let mut target = logical_cell(row, col, background);
         let base = target.character();
-        if crate::ffi::wcwidth(base as Wchar) != 1 || target.packed & super::A_ALTCHARSET != 0 {
+        if !matches!(wcwidth(base as Wchar), 1 | 2) || target.packed & super::A_ALTCHARSET != 0 {
             return ERR;
         }
         target.text[0] = base;
@@ -170,6 +177,7 @@ pub(super) fn put(window: &mut Window, value: CChar) -> c_int {
         for (slot, &wc) in target.text[next..].iter_mut().zip(marks) {
             *slot = wc as u32;
         }
+        grid.write_cell(cells, grid.row, col, target);
         window.changed(grid.row..grid.row + 1);
         return OK;
     }
@@ -261,7 +269,7 @@ pub unsafe extern "C" fn win_wch(window: *mut Window, output: *mut CChar) -> c_i
     if output.is_null() {
         return ERR;
     }
-    unsafe { output.write(CChar::from_display(window.cursor_line(1)[0])) };
+    unsafe { output.write(CChar::from_display(window.cell_at_cursor())) };
     OK
 }
 
