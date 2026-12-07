@@ -225,13 +225,13 @@ shell-direct: $(OUT)/shell.bin $(OUT)/shell.ustar emulator
 exfat-image: boot-9p-binaries image-tool
 	$(GUEST) build $(FLAGS) -p dcpu32-user --bin exfat-probe
 	$(GUEST) build $(FLAGS) -p dcpu32-user --features exfat --bin exfat-server
-	$(GUEST) build $(FLAGS) -p dcpu32-programs --bin sh --bin cat --bin cp --bin sync --bin pathchk --bin echo --bin programs-probe
+	$(GUEST) build $(FLAGS) -p dcpu32-programs --bin sh --bin cat --bin cp --bin sync --bin pathchk --bin echo --bin programs-probe --bin touch
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/shell-exfat.bin" --archive "$(BINS)/exfat-server"
 
 exfat-check: exfat-image boot-direct-binaries emulator
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/shell-exfat-mount.bin" --archive "$(BINS)/exfat-server" --mount-at /storage/data
 	cargo build --locked --target-dir "$(OUT)" --release -p dcpu32-user --features exfat --example exfat-image
-	python3 tests/exfat.py "$(EMU)" "$(OUT)/shell-exfat.bin" "$(BINS)/cat" "$(BINS)/exfat-probe" "$(OUT)/shell-exfat-mount.bin" "$(OUT)/release/examples/exfat-image" --sync "$(BINS)/sync" --cp "$(BINS)/cp"
+	python3 tests/exfat.py "$(EMU)" "$(OUT)/shell-exfat.bin" "$(BINS)/cat" "$(BINS)/exfat-probe" "$(OUT)/shell-exfat-mount.bin" "$(OUT)/release/examples/exfat-image" --sync "$(BINS)/sync" --cp "$(BINS)/cp" --touch "$(BINS)/touch"
 	python3 tests/pathchk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/release/examples/exfat-image"
 
 $(OUT)/graphics.bin: boot-9p-binaries image-tool

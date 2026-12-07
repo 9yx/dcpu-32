@@ -3,7 +3,7 @@
 
 use dcpu32_programs::{calendar, io::diagnostic, startup::Startup};
 use dcpu32_user::{
-    close, futimens, open_mode, stat, utimensat, AT_FDCWD, ENOENT, O_CREAT, O_WRONLY,
+    close, futimens, open_mode, stat, utimensat, AT_FDCWD, EINVAL, ENOENT, O_CREAT, O_WRONLY,
     stat::{Timespec, UTIME_NOW, UTIME_OMIT},
     time::{clock_gettime, CLOCK_REALTIME},
 };
@@ -76,10 +76,16 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
 
+    let stop_on_range_error = matches!(source, Some((b'd' | b't', _)));
     let mut status = 0;
     for path in args {
-        if set_file_times(path, times, no_create).is_err() {
+        if let Err(errno) = set_file_times(path, times, no_create) {
             diagnostic(b"touch", path, b"cannot set times");
+            // The times passed to utimensat and futimens already have valid
+            // nanoseconds. EINVAL also reports seconds outside the volume's range.
+            if stop_on_range_error && errno == EINVAL {
+                return 1;
+            }
             status = 1;
         }
     }

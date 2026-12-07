@@ -63,6 +63,43 @@ def fixture(path, programs, text, proc_collision=False):
     run(["fsck.exfat", "-n", str(path)], capture_output=True, check=True)
 
 
+def check_touch_range(directory, emulator, image, touch_binary):
+    disk = directory / "touch-range.img"
+    events = directory / "touch-range.events"
+    fixture(disk, [("touch", touch_binary.read_bytes())], b"timestamps\n")
+
+    def check(commands, expected):
+        events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+        result = run([emulator, "run", image, "85000000", "--ram-mib", "16",
+                      "--rtc-us", "1700000000000000", "--disk", str(disk),
+                      "--events", str(events)], capture_output=True)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout == expected + b"$ exit $?\nconsole: stopped\n", result
+
+    for option in (b"-d 2200-01-01T00:00:00Z", b"-t 220001010000"):
+        command = b"/bin/touch " + option + b" /hello /tmp/too-late"
+        verify = b'test "$?" -eq 1 && test ! -e /tmp/too-late && pwd'
+        check(command + b"\n" + verify + b"\nexit $?\n",
+              b"$ " + command + b"\ntouch: /hello: cannot set times\n$ " + verify + b"\n/\n")
+
+    command = b"/bin/touch -t 220001010000 /created /tmp/too-late"
+    verify = b'test "$?" -eq 1 && test -f /created && test ! -e /tmp/too-late && pwd'
+    check(command + b"\n" + verify + b"\nexit $?\n",
+          b"$ " + command + b"\ntouch: /created: cannot set times\n$ " + verify + b"\n/\n")
+
+    # A range error when copying from a reference and an ordinary path error
+    # still leave the remaining operands eligible for processing.
+    command = b"/bin/touch -d 2200-01-01T00:00:00Z /tmp/reference"
+    copy = b"/bin/touch -r /tmp/reference /hello /tmp/copied"
+    verify = b'test "$?" -eq 1 && test -f /tmp/copied && pwd'
+    check(command + b"\n" + copy + b"\n" + verify + b"\nexit $?\n",
+          b"$ " + command + b"\n$ " + copy + b"\ntouch: /hello: cannot set times\n$ " + verify + b"\n/\n")
+    command = b"/bin/touch -t 202401010000 /missing/child /tmp/after-error"
+    verify = b'test "$?" -eq 1 && test -f /tmp/after-error && pwd'
+    check(command + b"\n" + verify + b"\nexit $?\n",
+          b"$ " + command + b"\ntouch: /missing/child: cannot set times\n$ " + verify + b"\n/\n")
+
+
 def checksum(payload):
     total = 0
     for byte in payload:
@@ -588,12 +625,15 @@ parser.add_argument("probe")
 parser.add_argument("mounted", nargs="*", metavar="MOUNT_IMAGE_OR_FORMATTER")
 parser.add_argument("--cp")
 parser.add_argument("--sync", type=Path)
+parser.add_argument("--touch", type=Path)
 args = parser.parse_args()
 emulator, image, cat, probe, mounted = args.emulator, args.image, args.cat, args.probe, args.mounted
 copy_binary = args.cp
 sync_binary = args.sync
 with TemporaryDirectory() as directory:
     directory = Path(directory)
+    if args.touch:
+        check_touch_range(directory, emulator, image, args.touch)
     disk = directory / "root.img"
     events = directory / "uart.events"
     text = b"isolated exFAT POSIX read\n"
