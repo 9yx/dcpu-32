@@ -5,6 +5,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use dcpu32_user::{encoding::conversion::LocaleCodeset, ENOMEM};
 
+pub(super) mod search;
+use search::Direction;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Insert,
@@ -20,6 +23,8 @@ pub(super) enum Action {
     Older(usize),
     Newer(usize),
     History(Option<usize>),
+    Search(Direction),
+    RepeatSearch(bool),
 }
 
 pub(super) struct Line<'a> {
@@ -166,6 +171,9 @@ impl<'a> Line<'a> {
             b'k' | b'-' => return Ok(Action::Older(times)),
             b'j' | b'+' => return Ok(Action::Newer(times)),
             b'G' => return Ok(Action::History(count)),
+            b'/' => return Ok(Action::Search(Direction::Older)),
+            b'?' => return Ok(Action::Search(Direction::Newer)),
+            b'n' | b'N' => return Ok(Action::RepeatSearch(key == b'N')),
             b'#' => {
                 replace(&mut self.text, 0..0, b"#", 1)?;
                 return Ok(Action::Accept);

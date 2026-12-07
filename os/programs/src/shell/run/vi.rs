@@ -1,7 +1,7 @@
 //! Read and display an edited command line using the guest terminal API.
 
 use super::{lookup_pattern_locale, Shell, Vec};
-use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{Action, Line}}};
+use crate::{io::{number, write_all}, shell::{parameters::LocaleUse, vi::{search::Direction, Action, Line}}};
 use dcpu32_user::{
     encoding::conversion::LocaleCodeset, ffi::unicode_columns, isatty, tcgetattr, tcgetwinsize, tcsetattr,
     termios::{Termios, ECHO, ECHONL, ICANON, IEXTEN, ISIG, IXON, TCSANOW, VEOF, VERASE, VKILL, VLNEXT, VMIN, VTIME, VWERASE, VEOL},
@@ -68,6 +68,36 @@ struct Key {
     len: usize,
 }
 
+enum Input {
+    Edit(Action),
+    Quote,
+    Eof,
+}
+
+fn edit_key(line: &mut Line<'_>, key: &[u8], controls: &[u8], quoted: bool) -> Result<Input, u32> {
+    let byte = key[0];
+    let matches_control = |index: usize| byte != 0 && byte == controls[index];
+    let action = if quoted {
+        line.insert(key)?
+    } else if key == b"\n" || matches_control(VEOL) {
+        Action::Accept
+    } else if line.inserting() && matches_control(VEOF) {
+        if line.text.is_empty() { return Ok(Input::Eof); }
+        Action::Alert
+    } else if line.inserting() && matches_control(VERASE) {
+        line.erase()
+    } else if line.inserting() && matches_control(VKILL) {
+        line.kill()
+    } else if line.inserting() && (key == b"\x17" || matches_control(VWERASE)) {
+        line.erase_word()
+    } else if line.inserting() && (key == b"\x16" || matches_control(VLNEXT)) {
+        return Ok(Input::Quote);
+    } else {
+        line.key(key)?
+    };
+    Ok(Input::Edit(action))
+}
+
 impl Key {
     fn read(multibyte: bool, pending: &mut Option<u8>, mut read: impl FnMut() -> Result<Option<u8>, u32>) -> Result<Option<Self>, u32> {
         let Some(first) = pending.take().map_or_else(&mut read, |byte| Ok(Some(byte)))? else {
@@ -132,8 +162,6 @@ impl Shell<'_> {
     }
 
     fn edit_vi_line(&mut self, modes: &ModeGuard, screen: &mut Screen<'_>, mut line: Line<'_>) -> Result<Option<Vec<u8>>, u32> {
-        let controls = &modes.original.c_cc;
-        let matches_control = |byte: u8, index: usize| byte != 0 && byte == controls[index];
         let history_end = self.history.len();
         let mut history_at = history_end;
         let mut draft = Vec::new();
@@ -143,26 +171,13 @@ impl Shell<'_> {
             let Some(key) = modes.read_key(self, &mut pending, line.multibyte, quoted)? else {
                 return Ok((!line.text.is_empty()).then_some(line.text));
             };
-            let key = &key.bytes[..key.len];
-            let byte = key[0];
-            let action = if core::mem::take(&mut quoted) {
-                line.insert(key)?
-            } else if key == b"\n" || matches_control(byte, VEOL) {
-                Action::Accept
-            } else if line.inserting() && matches_control(byte, VEOF) {
-                if line.text.is_empty() { return Ok(None); }
-                Action::Alert
-            } else if line.inserting() && matches_control(byte, VERASE) {
-                line.erase()
-            } else if line.inserting() && matches_control(byte, VKILL) {
-                line.kill()
-            } else if line.inserting() && (key == b"\x17" || matches_control(byte, VWERASE)) {
-                line.erase_word()
-            } else if line.inserting() && (key == b"\x16" || matches_control(byte, VLNEXT)) {
-                quoted = true;
-                continue;
-            } else {
-                line.key(key)?
+            let action = match edit_key(&mut line, &key.bytes[..key.len], &modes.original.c_cc, core::mem::take(&mut quoted))? {
+                Input::Edit(action) => action,
+                Input::Eof => return Ok(None),
+                Input::Quote => {
+                    quoted = true;
+                    continue;
+                }
             };
             let selected = match action {
                 Action::Accept => {
@@ -188,9 +203,21 @@ impl Shell<'_> {
                 }
                 Action::History(Some(serial)) => self.history.command_index(serial),
                 Action::History(None) => (history_end != 0).then_some(0),
+                Action::Search(direction) => {
+                    let Some(query) = self.read_vi_query(modes, &mut pending, line.multibyte, direction)? else {
+                        screen.draw(modes.fd, &line)?;
+                        continue;
+                    };
+                    self.vi_search.set(&query, direction)?;
+                    self.find_vi_history(history_at, history_end, false)
+                }
+                Action::RepeatSearch(reverse) => self.find_vi_history(history_at, history_end, reverse),
             };
             let Some(selected) = selected else {
                 write_all(2, b"\x07")?;
+                if matches!(action, Action::Search(_)) {
+                    screen.draw(modes.fd, &line)?;
+                }
                 continue;
             };
             if history_at == history_end && selected != history_end {
@@ -204,6 +231,39 @@ impl Shell<'_> {
                 screen.draw(modes.fd, &line)?;
             }
         }
+    }
+
+    fn find_vi_history(&self, cursor: usize, end: usize, reverse: bool) -> Option<usize> {
+        let locale = lookup_pattern_locale(self.variables.view(), LocaleUse::Pattern);
+        self.vi_search.find(cursor, end, reverse, |index| self.history.command(index), &locale).ok().flatten()
+    }
+
+    fn read_vi_query(
+        &mut self, modes: &ModeGuard, pending: &mut Option<u8>, multibyte: bool, direction: Direction,
+    ) -> Result<Option<Vec<u8>>, u32> {
+        let delimiter = [direction.delimiter()];
+        let mut screen = Screen { prompt: &delimiter, start: 0 };
+        let mut saved = Vec::new();
+        let mut query = Line::new(multibyte, &mut saved);
+        let mut quoted = false;
+        write_all(2, b"\n")?;
+        write_all(2, &delimiter)?;
+        let result = loop {
+            let Some(key) = modes.read_key(self, pending, multibyte, quoted)? else { break None };
+            let key = &key.bytes[..key.len];
+            if !quoted && key == b"\x1b" {
+                break None;
+            }
+            match edit_key(&mut query, key, &modes.original.c_cc, core::mem::take(&mut quoted))? {
+                Input::Eof => break None,
+                Input::Quote => quoted = true,
+                Input::Edit(Action::Accept) => break Some(query.text),
+                Input::Edit(Action::Redraw) => screen.draw(modes.fd, &query)?,
+                Input::Edit(_) => write_all(2, b"\x07")?,
+            }
+        };
+        write_all(2, b"\n")?;
+        Ok(result)
     }
 }
 

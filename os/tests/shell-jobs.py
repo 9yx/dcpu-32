@@ -158,6 +158,58 @@ def history_nolog(master):
     command_at_prompt(master, b"set +o nolog")
 
 
+def vi_history_search(master):
+    a = b"printf '%s\\n' vi-history-A42"
+    b = b"printf '%s\\n' vi-history-B42"
+
+    def selected(command):
+        receive(master, lambda data: b"\r$ " + command + b"\x1b[K" in data)
+
+    for command, output in ((a, b"vi-history-A42"), (b, b"vi-history-B42")):
+        os.write(master, command + b"\n")
+        receive(master, lambda data: b"\r\n" + output + b"\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"\x1b/vi-history-?42\n")
+    selected(b)
+    os.write(master, b"n")
+    selected(a)
+    os.write(master, b"N")
+    selected(b)
+    os.write(master, b"n?^printf*vi-history-B42\n")
+    selected(b)
+    os.write(master, b"\n")
+    receive(master, lambda data: b"\r\nvi-history-B42\r\n" in data and data.endswith(b"$ "))
+
+    # An empty search reuses the saved pattern on a fresh line.
+    os.write(master, b"\x1b/\n")
+    selected(b)
+    os.write(master, b"\x03")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+    literal = b"printf '%s\\n' 'vi-history-*'"
+    os.write(master, literal + b"\n")
+    receive(master, lambda data: b"\r\nvi-history-*\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b + b"\n")
+    receive(master, lambda data: b"\r\nvi-history-B42\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"\x1b/vi-history-\\*\n")
+    selected(literal)
+    os.write(master, b"\n")
+    receive(master, lambda data: b"\r\nvi-history-*\r\n" in data and data.endswith(b"$ "))
+
+    os.write(master, b"printf '%s\\n' vi-draft\x1b/^vi-history-\\*\n\n")
+    missed = receive(master, lambda data: b"\r\nvi-draft\r\n" in data and data.endswith(b"$ "))
+    assert b"\x07" in missed, missed
+
+    os.write(master, b"LC_ALL=C.UTF-8\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+    for value in ("vi-unit-éZ", "vi-unit-中中Z"):
+        os.write(master, f"printf '%s\\n' {value}\n".encode())
+        receive(master, lambda data: b"\r\n" + value.encode() + b"\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"\x1b/vi-unit-?Z\n\n")
+    receive(master, lambda data: b"\r\nvi-unit-\xc3\xa9Z\r\n" in data and data.endswith(b"$ "))
+    os.write(master, b"unset LC_ALL\n")
+    receive(master, lambda data: data.endswith(b"\r\n$ "))
+
+
 def vi_editing(master):
     enabled = command_at_prompt(master, b"set -o vi; set +o")
     assert b"\r\nset -o vi\r\n" in enabled, enabled
@@ -187,6 +239,8 @@ def vi_editing(master):
     receive(master, lambda data: b"stopping with tty modes changed\r\n" in data and data.endswith(b"$ "))
     os.write(master, b"fg\n")
     receive(master, lambda data: b"resumed with saved tty modes\r\n" in data and data.endswith(b"$ "))
+
+    vi_history_search(master)
 
     os.write(master, b"set +o vi\n")
     receive(master, lambda data: data.endswith(b"\r\n$ "))

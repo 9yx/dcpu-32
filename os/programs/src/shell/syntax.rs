@@ -17,7 +17,7 @@ pub(super) use here::Here;
 pub(super) use here::Documents;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use for_loop::{ForItems, ForLoop};
-mod pattern;
+pub(super) mod pattern;
 mod substring;
 mod substitution;
 mod tilde;

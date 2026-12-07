@@ -22,7 +22,7 @@ impl<'a> PatternLocale<'a> {
 }
 
 #[inline(never)]
-pub(super) fn matches(
+pub(in crate::shell) fn matches(
     pattern: Pattern<'_>, value: &[u8], locale: &PatternLocale<'_>,
 ) -> Result<bool, Error> {
     let pattern = pattern.with_ctype(locale.ctype);
