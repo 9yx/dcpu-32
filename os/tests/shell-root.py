@@ -476,6 +476,18 @@ cdpath_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n"
                    b"$ cd -LP ..\n$ pwd\n/tmp/a\n$ touch f\n"
                    b"$ cd f/..\ncd: f/..: cannot change directory\n$ pwd\n/tmp/a\n$ exit\nconsole: stopped\n")
 
+cdpath_lookup_commands = (
+    b"mkdir -p /tmp/a/deep /tmp/a/t /tmp/b/t\nln -s /tmp/a/deep /tmp/link\nln -s loop /tmp/loop\n"
+    b"CDPATH=/tmp/loop:/tmp/b cd t\ncd /\nCDPATH=/tmp/link/..:/tmp/b cd t; echo $?\npwd\n"
+    b"CDPATH=:/tmp/b cd tmp\npwd\nexit\n"
+)
+cdpath_lookup_expected = (
+    b"$ mkdir -p /tmp/a/deep /tmp/a/t /tmp/b/t\n$ ln -s /tmp/a/deep /tmp/link\n$ ln -s loop /tmp/loop\n"
+    b"$ CDPATH=/tmp/loop:/tmp/b cd t\n/tmp/b/t\n$ cd /\n"
+    b"$ CDPATH=/tmp/link/..:/tmp/b cd t; echo $?\ncd: t: cannot change directory\n1\n"
+    b"$ pwd\n/\n$ CDPATH=:/tmp/b cd tmp\n$ pwd\n/tmp\n$ exit\nconsole: stopped\n"
+)
+
 long_directory = b"d=xxxxxxxxxx\nd=" + b"$d" * 11 + b"; d=$d$d\n"
 deep_cd = b'for n in 1 2 3 4; do mkdir "$d" && cd "$d" || exit 9; done\n'
 cd_error_commands = (
@@ -509,6 +521,7 @@ with tempfile.TemporaryDirectory() as directory:
                                utility_session(b"dirname", dirname_cases), (echo_commands, echo_expected),
                                (status_commands, status_expected), (pwd_commands, pwd_expected),
                                (cd_commands, cd_expected), (cdpath_commands, cdpath_expected),
+                               (cdpath_lookup_commands, cdpath_lookup_expected),
                                (cd_error_commands, cd_error_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),

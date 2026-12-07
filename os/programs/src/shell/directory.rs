@@ -125,21 +125,20 @@ fn change(path: &[u8], cdpath: Option<&[u8]>, mut enter: impl FnMut(&[u8]) -> Re
     let first = path.split(|&byte| byte == b'/').next().unwrap_or(b"");
     if let Some(search) = cdpath.filter(|_| !matches!(first, b"" | b"." | b"..")) {
         let mut candidate = [0; PATH_MAX - 1];
-        for dir in search.split(|&byte| byte == b':') {
-            let separator = usize::from(!dir.is_empty() && !dir.ends_with(b"/"));
-            let start = dir.len() + separator;
+        for component in search.split(|&byte| byte == b':') {
+            let print = !component.is_empty();
+            let dir = if print { component } else { b"." };
+            let start = dir.len() + usize::from(!dir.ends_with(b"/"));
             let Some(bytes) = candidate.get_mut(..start + path.len()) else {
                 continue;
             };
             bytes[..dir.len()].copy_from_slice(dir);
-            if separator != 0 {
+            if start != dir.len() {
                 bytes[dir.len()] = b'/';
             }
             bytes[start..].copy_from_slice(path);
-            match enter(bytes) {
-                Ok(()) => return Ok(!dir.is_empty()),
-                Err(ENOENT | ENOTDIR | ENAMETOOLONG) => (),
-                Err(errno) => return Err(errno),
+            if stat(bytes).is_ok_and(|info| info.st_mode & S_IFMT == S_IFDIR) {
+                return enter(bytes).map(|()| print);
             }
         }
     }
