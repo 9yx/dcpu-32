@@ -1086,10 +1086,11 @@ chmod 0644 "$tmp/hostid-root/etc/hostid"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/hostid.ustar" etc
 chmod 0666 "$tmp/hostid-root/etc/hostid"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/untrusted-hostid.ustar" etc
-mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
+mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/etc" "$tmp/wordexp-root/wordexp"
 install -m 755 "$bins/sh" "$bins/echo" "$tmp/wordexp-root/bin/"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
-tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
+printf '%s\n' 'tildeprobe:x:42:42::/account space/*/:/bin/sh' > "$tmp/wordexp-root/etc/passwd"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin etc wordexp
 mkdir -p "$tmp/collation-root/usr/share/i18n"
 cargo run --manifest-path "$root/os/Cargo.toml" --locked --target-dir "$out" --release \
     -p dcpu32-collation --example primary-equivalences > "$tmp/collation-root/usr/share/i18n/primary-equivalences.bin"

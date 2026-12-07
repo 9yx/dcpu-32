@@ -69,6 +69,13 @@ void _start(void)
     wordfree(&result);
     CHECK(errno == EAGAIN);
 
+    CHECK(wordexp("~\\\n/leaf ~tilde\\\nprobe/cache ~\\\n", &result, WRDE_NOCMD) == 0);
+    CHECK(result.we_wordc == 3);
+    CHECK(strcmp(result.we_wordv[0], "/home/guest/leaf") == 0);
+    CHECK(strcmp(result.we_wordv[1], "/account space/*/cache") == 0);
+    CHECK(strcmp(result.we_wordv[2], "/home/guest") == 0);
+    wordfree(&result);
+
     error("$WE_UNSET", WRDE_UNDEF, WRDE_BADVAL);
     error("${#WE_UNSET}", WRDE_UNDEF, WRDE_BADVAL);
     error("${WE_UNSET:?bad}", WRDE_UNDEF, WRDE_BADVAL);
