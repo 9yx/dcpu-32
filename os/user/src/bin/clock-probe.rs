@@ -823,11 +823,11 @@ fn check_strptime() {
     }
 }
 
-fn check_localized_name_case() {
+fn check_localized_calendar_names_and_digits() {
     use core::{ffi::CStr, mem::MaybeUninit};
     use dcpu32_user::{
         encoding::conversion::LocaleCodeset,
-        ffi::{setenv, setlocale, strptime, unsetenv, Tm, LC_TIME},
+        ffi::{setenv, setlocale, strftime, strptime, unsetenv, Tm, LC_TIME},
         locale_data::{posix_time_fields, write_time_record},
         mkdir, open_mode, rmdir, unlink, O_CREAT, O_EXCL, O_WRONLY,
     };
@@ -838,6 +838,7 @@ fn check_localized_name_case() {
     let mut fields = posix_time_fields();
     fields[20] = c"Ⱥ";
     fields[21] = c"ⱥland";
+    fields[68] = c"〇;一;二";
     fields[69] = c"+:1:2020/01/01:+*:Ⱥ:%EC %Ey";
     let mut record = [0; 1024];
     let bytes = write_time_record(&fields, LocaleCodeset::UTF8, &mut record).unwrap();
@@ -863,6 +864,20 @@ fn check_localized_name_case() {
         assert!(!end.is_null());
         assert_eq!(CStr::from_ptr(end), c"!");
         assert_eq!(tm.tm_year, 120);
+
+        tm.tm_mday = 2;
+        let mut day = [0; 16];
+        assert_eq!(strftime(day.as_mut_ptr(), day.len(), c"%Od!".as_ptr(), &tm), 7);
+        assert_eq!(CStr::from_ptr(day.as_ptr()), c"〇二!");
+        for format in [c"%Od", c"%Oe"] {
+            for text in [CStr::from_ptr(day.as_ptr()), c"二!", c" 二!", c"02!"] {
+                tm.tm_mday = 0;
+                let end = strptime(text.as_ptr(), format.as_ptr(), &mut tm);
+                assert!(!end.is_null(), "strptime failed for {text:?} with {format:?}");
+                assert_eq!(CStr::from_ptr(end), c"!");
+                assert_eq!(tm.tm_mday, 2);
+            }
+        }
         assert!(!setlocale(LC_TIME, c"C".as_ptr()).is_null());
         assert_eq!(unsetenv(c"LOCPATH".as_ptr()), 0);
     }
@@ -1218,7 +1233,7 @@ fn run() -> i32 {
     check_strftime();
     check_wcsftime();
     check_strptime();
-    check_localized_name_case();
+    check_localized_calendar_names_and_digits();
     check_localized_calendar_input();
     check_calendar_text();
     check_getdate();

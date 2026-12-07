@@ -294,7 +294,7 @@ impl<'a> ParseState<'a> {
                 if specifier == b'e' || !alternate.is_empty() {
                     syntax.skip_space(input);
                 }
-                let value = number_with_alternate(input, 2, false, alternate, specifier == b'd')? as i32;
+                let value = number_with_alternate(input, 2, false, alternate, true)? as i32;
                 self.time.day = Some(self.validate_range(value, 1, 31)?);
             }
             b'D' => self.directives(input, b"%m/%d/%y", syntax)?,
