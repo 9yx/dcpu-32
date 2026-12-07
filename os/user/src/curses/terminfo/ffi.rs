@@ -71,6 +71,10 @@ impl Terminal {
         output_baud(self.output_fd)
     }
 
+    pub(crate) fn output_fd(&self) -> c_int {
+        self.output_fd
+    }
+
     fn flag(&self, code: &[u8], index: usize) -> bool {
         match &self.description {
             Description::File(file) => file.layout.flag(file.bytes(), index),
@@ -101,6 +105,7 @@ impl Terminal {
             Description::File(file) => file.layout.string(file.bytes(), index),
             Description::Dumb => None,
             Description::Vt510 => Some(match code {
+                b"bel" => b"\x07\0",
                 b"clear" => b"\x1b[H\x1b[2J\0",
                 b"is2" => b"\x1b[!p\x1b[?7h\0",
                 b"rs2" => b"\x1b[!p\x1b[?7h\x1b[H\x1b[2J\0",
@@ -204,7 +209,7 @@ impl Terminal {
                 padding::Part::Bytes(bytes) => write(bytes)?,
                 padding::Part::Delay { micros, mandatory } => {
                     if delay.required(micros, mandatory) {
-                        Delay::sleep(micros)?;
+                        Delay::sleep(u64::from(micros))?;
                     }
                 }
             }
@@ -581,8 +586,8 @@ impl Delay {
         })))
     }
 
-    pub(crate) fn sleep(micros: u32) -> Result<(), u32> {
-        let mut request = crate::stat::Timespec::new(i64::from(micros / 1_000_000), ((micros % 1_000_000) * 1000) as i32);
+    pub(crate) fn sleep(micros: u64) -> Result<(), u32> {
+        let mut request = crate::stat::Timespec::new((micros / 1_000_000) as i64, ((micros % 1_000_000) * 1000) as i32);
         loop {
             let mut remaining = crate::stat::Timespec::default();
             match crate::time::nanosleep(request, Some(&mut remaining)) {
@@ -609,7 +614,7 @@ pub unsafe extern "C" fn tputs(
                 }
             }
             padding::Part::Delay { micros, mandatory } => {
-                if delay.required(micros, mandatory) && Delay::sleep(micros).is_err() {
+                if delay.required(micros, mandatory) && Delay::sleep(u64::from(micros)).is_err() {
                     return -1;
                 }
             }

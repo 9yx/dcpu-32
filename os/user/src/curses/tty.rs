@@ -14,6 +14,7 @@ use super::{
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod alerts;
 mod border;
 mod color;
 mod copy;
@@ -26,6 +27,7 @@ mod rendition;
 mod termattrs;
 mod wide;
 mod window;
+pub use alerts::*;
 pub use border::*;
 pub use color::*;
 pub use copy::*;
@@ -240,9 +242,9 @@ fn status(ok: bool) -> c_int {
     if ok { OK } else { ERR }
 }
 
-fn write_all(mut bytes: &[u8]) -> fmt::Result {
+fn write_all(fd: c_int, mut bytes: &[u8]) -> fmt::Result {
     while !bytes.is_empty() {
-        let written = crate::write(1, bytes).map_err(|_| fmt::Error)?;
+        let written = crate::write(fd, bytes).map_err(|_| fmt::Error)?;
         if written == 0 {
             return Err(fmt::Error);
         }
@@ -469,6 +471,7 @@ fn display_cell(cell: u32) -> u32 {
 }
 
 struct Output {
+    fd: c_int,
     bytes: [u8; 256],
     length: usize,
     delay: Delay,
@@ -476,11 +479,11 @@ struct Output {
 
 impl Output {
     fn new(terminal: &Terminal) -> Self {
-        Self { bytes: [0; 256], length: 0, delay: Delay::new(Some(terminal)) }
+        Self { fd: terminal.output_fd(), bytes: [0; 256], length: 0, delay: Delay::new(Some(terminal)) }
     }
 
     fn flush(&mut self) -> fmt::Result {
-        write_all(&self.bytes[..self.length])?;
+        write_all(self.fd, &self.bytes[..self.length])?;
         self.length = 0;
         Ok(())
     }
@@ -504,7 +507,7 @@ impl Output {
                 Part::Delay { micros, mandatory } => {
                     if self.delay.required(micros, mandatory) {
                         self.flush()?;
-                        Delay::sleep(micros).map_err(|_| fmt::Error)?;
+                        Delay::sleep(u64::from(micros)).map_err(|_| fmt::Error)?;
                     }
                 }
             }

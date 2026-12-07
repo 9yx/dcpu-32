@@ -24,6 +24,7 @@ def create_archive(path):
     names = b"test-primary|vt510-test|Curses test entry\0"
     # Use valid VT510 commands with distinguishable encodings.
     capabilities = {
+        1: b"\x07",                         # bel
         3: b"\x1b[%i%p1%d;%p2%dr",            # csr
         5: b"\x1b[H\x1b[02J",                 # clear
         10: b"\x1b[%i%p1%02d;%p2%dH$<1/>",     # cup
@@ -37,6 +38,7 @@ def create_archive(path):
         36: b"\x1b[04m",                     # smul
         38: b"\x1b(B",                       # rmacs
         39: b"\x1b[00m",                     # sgr0
+        45: b"\x1b[?5h$<2/>\x1b[?5l",         # flash
         52: b"\x1b[@",                       # ich1
         61: b"\x1bOZ!",                      # kcud1
         87: b"\x1bOZ",                       # kcuu1
@@ -73,7 +75,7 @@ def create_archive(path):
     prefix = header + names + flags
     prefix += bytes(len(prefix) % 2)
     legacy = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
-    offsets[129] = offsets[130] = -1
+    offsets[1] = offsets[129] = offsets[130] = -1
     region_only = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
     offsets[5] = len(strings)
     invalid = prefix + struct.pack(f"<{len(numbers) + len(offsets)}h", *numbers, *offsets) + strings
@@ -128,6 +130,10 @@ for image in images:
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
+            alerts = output.split(b"ALERT-NONE", 1)[1].split(b"ALERT-END", 1)[0]
+            assert alerts == (b"ALERT-VISUAL" + 2 * b"\x1b[?5h\x1b[?5l"
+                              + b"ALERT-AUDIBLE\x07\x07"
+                              + b"ALERT-BOTH\x07\x1b[?5h\x1b[?5l"), alerts
             assert b"\x1b(0AHHB\x1b(B" in output, output
             assert b"\x1b[01;07mS" in output, output
             assert b"\x1b[31m\x1b[44mC" in output, output

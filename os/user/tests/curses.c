@@ -117,6 +117,49 @@ static void check_terminfo(void) {
     check(del_curterm(cur_term) == OK);
 }
 
+static void check_terminal_alerts(void) {
+    int status;
+    check(setupterm("dumb", 1, &status) == OK);
+    check(write(1, "ALERT-NONE", 10) == 10);
+    check(beep() == OK && flash() == OK);
+    check(del_curterm(cur_term) == OK);
+
+    check(setupterm("v-region", 1, &status) == OK);
+    check(write(1, "ALERT-VISUAL", 12) == 12);
+    check(beep() == OK && flash() == OK);
+    check(del_curterm(cur_term) == OK);
+
+    check(setupterm("vt510", 1, &status) == OK);
+    check(write(1, "ALERT-AUDIBLE", 13) == 13);
+    check(beep() == OK && flash() == OK);
+    check(del_curterm(cur_term) == OK);
+
+    check(setupterm("vt510-test", 1, &status) == OK);
+    check(write(1, "ALERT-BOTH", 10) == 10);
+    check(beep() == OK);
+    struct timespec start, finish;
+    check(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    check(flash() == OK && clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    check((finish.tv_sec - start.tv_sec) * 1000000000L + finish.tv_nsec - start.tv_nsec >= 2000000);
+    check(write(1, "ALERT-END", 9) == 9);
+    check(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    check(delay_output(7) == OK && clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    check((finish.tv_sec - start.tv_sec) * 1000000000L + finish.tv_nsec - start.tv_nsec >= 7000000);
+    check(del_curterm(cur_term) == OK);
+
+    int ends[2];
+    check(pipe(ends) == 0 && setupterm("vt510-test", ends[1], &status) == OK);
+    check(beep() == OK);
+    struct pollfd input = { .fd = ends[0], .events = POLLIN };
+    char bell;
+    check(poll(&input, 1, 0) == 1 && read(ends[0], &bell, 1) == 1 && bell == '\a');
+    check(del_curterm(cur_term) == OK && close(ends[0]) == 0 && close(ends[1]) == 0);
+
+    check(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    check(napms(9) == OK && clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    check((finish.tv_sec - start.tv_sec) * 1000000000L + finish.tv_nsec - start.tv_nsec >= 9000000);
+}
+
 static void check_scrolling(void) {
     WINDOW *window = newwin(4, 8, 8, 3);
     check(window != NULL);
@@ -1023,6 +1066,7 @@ void _start(void) {
     check(flushinp() == ERR);
     check(curs_set(1) == ERR);
     check_terminfo();
+    check_terminal_alerts();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
     check(setenv("TERM", "v-invalid", 1) == 0);
