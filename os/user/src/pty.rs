@@ -104,6 +104,7 @@ pub enum PtyControl {
     AttributesDrainReady,
     WriteReady { first: u8 },
     FlowReady { action: u32 },
+    OutputGeneration,
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +200,7 @@ impl Pair {
             PtyControl::SetWindowSize(size) => {
                 if self.terminal.window_size != size {
                     self.terminal.window_size = size;
+                    self.terminal.record_output(1);
                     self.events |= WINDOW_CHANGE;
                 }
             }
@@ -210,6 +212,9 @@ impl Pair {
                 }
             }
             PtyControl::AttributesDrainReady => self.drain()?,
+            PtyControl::OutputGeneration if matches!(end, End::Slave) => {
+                return self.terminal.output_generation();
+            }
             PtyControl::WriteReady { first } => self.check_write(end, first)?,
             PtyControl::FlowReady { action } => self.check_flow(end, action)?,
             // A byte stream has no serial line on which to transmit a break.
@@ -274,8 +279,12 @@ impl Pair {
                 if let Some(byte) = self.flow_byte(end, action)? {
                     match end {
                         End::Master => self.write_master(&[byte])?,
-                        End::Slave => self.to_master.write(&[byte], false, true, true)
-                            .expect("nonblocking PTY queue")?,
+                        End::Slave => {
+                            let written = self.to_master.write(&[byte], false, true, true)
+                                .expect("nonblocking PTY queue")?;
+                            self.terminal.record_output(written);
+                            written
+                        }
                     };
                 }
             }
@@ -581,7 +590,9 @@ impl Pair {
                 if self.terminal.attrs.c_oflag & OPOST == 0
                     && !self.terminal.output_stopped() && !self.terminal.output_pending()
                 {
-                    return output.write(input, false, true, true).expect("nonblocking PTY queue");
+                    let written = output.write(input, false, true, true).expect("nonblocking PTY queue")?;
+                    self.terminal.record_output(written);
+                    return Ok(written);
                 }
                 self.terminal.pty_write(input, CAPACITY - output.queued_bytes(), |byte| Self::echo_to(output, byte))
             }

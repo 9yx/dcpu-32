@@ -370,6 +370,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
                     out.u32(14)?;
                     out.u32(action)
                 }
+                PtyControl::OutputGeneration => out.u32(15),
             }
         })?;
         let value = reply.u32().ok_or(EPROTO)?;

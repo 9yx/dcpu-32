@@ -122,6 +122,7 @@ pub(crate) struct Terminal {
     serial_discard_nul: Option<bool>,
     pending_echo: [u8; INPUT_BYTES],
     echo_len: usize,
+    output_generation: u32,
     signal: Option<i32>,
     uart_errors: u32,
 }
@@ -150,6 +151,7 @@ impl Terminal {
             serial_discard_nul: None,
             pending_echo: [0; INPUT_BYTES],
             echo_len: 0,
+            output_generation: 0,
             signal: None,
             uart_errors: 0,
         }
@@ -211,7 +213,22 @@ impl Terminal {
     }
 
     pub(crate) fn discard_output(&mut self) {
+        self.record_output(1);
         self.echo_len = 0;
+    }
+
+    /// Valid for the lifetime of this line discipline. A saturated generation
+    /// cannot be used to establish that subsequent output stayed unchanged.
+    pub(crate) fn output_generation(&self) -> Result<u32, u32> {
+        if self.output_generation == u32::MAX {
+            Err(crate::EOVERFLOW)
+        } else {
+            Ok(self.output_generation)
+        }
+    }
+
+    pub(crate) fn record_output(&mut self, count: usize) {
+        self.output_generation = self.output_generation.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
     }
 
     pub(crate) fn set_serial_attrs(&mut self, attrs: Termios, discard_nul: bool) {
@@ -266,6 +283,7 @@ impl Terminal {
             TCIOFF | TCION => {
                 let byte = self.attrs.c_cc[if action == TCIOFF { VSTOP } else { VSTART }];
                 if byte != 0 {
+                    self.record_output(1);
                     put(byte);
                 }
             }
@@ -494,6 +512,7 @@ impl Terminal {
                 break;
             }
             bytes[..len].iter().copied().for_each(&mut put);
+            self.record_output(len);
             space -= len;
             self.column = column;
             written += 1;
@@ -620,7 +639,8 @@ impl Terminal {
             self.echo_len += count;
         } else {
             self.flush_output(put);
-            Self::write_processed(self.attrs.c_oflag, &mut self.column, input, put);
+            let count = Self::emit(self.attrs.c_oflag, &mut self.column, input, put);
+            self.record_output(count);
         }
     }
 
@@ -697,10 +717,12 @@ impl Terminal {
         if let Some(restart) = self.input_restart {
             if !active || !can_throttle || count <= resume_at {
                 self.input_restart = None;
+                self.record_output(1);
                 put(restart);
             }
         } else if active && can_throttle && count >= stop_at {
             self.input_restart = Some(start);
+            self.record_output(1);
             put(stop);
         }
     }
@@ -730,9 +752,19 @@ impl Terminal {
     fn flush_output(&mut self, put: &mut impl FnMut(u8)) {
         if self.output_pending() && !self.output_stopped() {
             let input = &self.pending_echo[..self.echo_len];
-            Self::write_processed(self.attrs.c_oflag, &mut self.column, input, put);
+            let count = Self::emit(self.attrs.c_oflag, &mut self.column, input, put);
+            self.record_output(count);
             self.echo_len = 0;
         }
+    }
+
+    fn emit(flags: u32, column: &mut usize, input: &[u8], put: &mut impl FnMut(u8)) -> usize {
+        let mut count = 0;
+        Self::write_processed(flags, column, input, &mut |byte| {
+            put(byte);
+            count += 1;
+        });
+        count
     }
 
     fn write_processed(flags: u32, column: &mut usize, input: &[u8], put: &mut impl FnMut(u8)) {
@@ -907,12 +939,27 @@ mod tests {
         assert_eq!(tty.canonical_line(16, |_| unreachable!(), || Ok(input.next())),
             Ok(Some(b"ab\n\x03\n".as_slice())));
         assert!(tty.output_pending());
+        assert_eq!(tty.output_generation(), Ok(0));
         assert_eq!(tty.take_signal(), None);
 
         tty.flow(TCOON, |_| unreachable!());
         let mut output = std::vec::Vec::new();
         tty.service_output(&mut |byte| output.push(byte));
         assert_eq!(&output, b"a^[\x08 \x08\x08 \x08b^J^C\n");
+        assert_eq!(tty.output_generation(), Ok(output.len() as u32));
+    }
+
+    #[test]
+    fn output_generation_counts_processed_bytes_and_never_wraps() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_oflag = OPOST | ONLCR;
+        let mut output = std::vec::Vec::new();
+        tty.write(b"x\n", &mut |byte| output.push(byte));
+        assert_eq!(&output, b"x\r\n");
+        assert_eq!(tty.output_generation(), Ok(3));
+        tty.record_output(u32::MAX as usize);
+        tty.write(b"x", &mut |_| {});
+        assert_eq!(tty.output_generation(), Err(crate::EOVERFLOW));
     }
 
     #[test]

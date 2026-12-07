@@ -346,6 +346,9 @@ mod tests {
         assert_eq!(client.open(slave_fid, O_RDWR), Err(EACCES));
         assert_eq!(client.pty_control(master, PtyControl::Unlock), Ok(0));
         let slave = client.open(slave_fid, O_RDWR).unwrap();
+        assert_eq!(client.pty_control(master, PtyControl::OutputGeneration), Err(crate::ENOTTY));
+        assert_eq!(client.pty_control(unopened, PtyControl::OutputGeneration), Err(crate::EBADF));
+        assert_eq!(client.pty_control(slave, PtyControl::OutputGeneration), Ok(0));
         let window = crate::termios::WinSize { ws_row: 42, ws_col: 120 };
         assert_eq!(client.pty_control(master, PtyControl::SetWindowSize(window)), Ok(0));
         assert_eq!(client.pty_control(slave, PtyControl::WindowSize), Ok(window.encode()));
@@ -361,9 +364,11 @@ mod tests {
         assert_eq!(client.write(master, 99, b"input"), Ok(5));
         assert_eq!(client.read(slave, 0, &mut bytes), Ok(5));
         assert_eq!(&bytes[..5], b"input");
+        assert_eq!(client.pty_control(slave, PtyControl::OutputGeneration), Ok(1));
         assert_eq!(client.write(slave, 0, b"output"), Ok(6));
         assert_eq!(client.read(master, 12, &mut bytes), Ok(6));
         assert_eq!(&bytes[..6], b"output");
+        assert_eq!(client.pty_control(slave, PtyControl::OutputGeneration), Ok(7));
 
         use crate::termios::{ECHO, ICANON, TCSADRAIN, TCOOFF, TCOON};
         let raw = client.pty_attrs(slave, None).unwrap();
@@ -371,6 +376,7 @@ mod tests {
         client.pty_attrs(slave, Some((crate::termios::TCSANOW, cooked))).unwrap();
         assert_eq!(client.pty_control(slave, PtyControl::Flow { action: TCOOFF }), Ok(0));
         assert_eq!(client.write(master, 0, b"x\n"), Ok(2));
+        assert_eq!(client.pty_control(slave, PtyControl::OutputGeneration), Ok(7));
         assert_eq!(client.pty_control(master, PtyControl::Drain), Ok(0));
         assert_eq!(client.pty_control(slave, PtyControl::Drain), Err(EAGAIN));
         for file in [master, slave] {
@@ -379,6 +385,7 @@ mod tests {
         }
         assert_eq!(client.pty_attrs(slave, None), Ok(cooked));
         assert_eq!(client.pty_control(slave, PtyControl::Flow { action: TCOON }), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::OutputGeneration), Ok(9));
         assert_eq!(client.pty_control(master, PtyControl::AttributesDrainReady), Ok(0));
         assert_eq!(client.pty_control(slave, PtyControl::AttributesDrainReady), Ok(0));
         assert_eq!(client.read(master, 0, &mut bytes), Ok(2));

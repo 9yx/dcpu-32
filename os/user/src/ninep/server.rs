@@ -626,6 +626,7 @@ impl<N: Copy> Connection<N> {
                         first: u8::try_from(body.u32().ok_or(EINVAL)?).map_err(|_| EINVAL)?,
                     },
                     Some(14) => PtyControl::FlowReady { action: body.u32().ok_or(EINVAL)? },
+                    Some(15) => PtyControl::OutputGeneration,
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }
