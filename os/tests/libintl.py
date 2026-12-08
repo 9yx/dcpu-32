@@ -8,6 +8,20 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 emulator, direct, ninep, binaries = sys.argv[1:]
+
+
+def french_libc_catalog():
+    keys = [b"", b"No such file or directory"]
+    values = [b"Content-Type: text/plain; charset=UTF-8\n", "Entrée introuvable".encode()]
+    strings = bytearray()
+    tables = []
+    for entries in keys, values:
+        for entry in entries:
+            tables.extend([len(entry), 60 + len(strings)])
+            strings.extend(entry + b"\0")
+    return pack("<15I", 0x950412DE, 0, 2, 28, 44, 0, 0, *tables) + strings
+
+
 script = b"""mkdir -p /tmp/locales/fr/LC_MESSAGES /tmp/locales/it/LC_MESSAGES || exit 98
 msgfmt -o /tmp/locales/fr/LC_MESSAGES/app.mo /french || exit 97
 msgfmt -o /tmp/locales/it/LC_MESSAGES/app.mo /italian || exit 96
@@ -63,6 +77,7 @@ msgstr[2] "des pommes"
     "italian": b'msgid "hello"\nmsgstr "ciao"\n',
 }
 expected = b"""$ sh /checks
+catalog: Entr\xe9e introuvable
 gettext probe passed
 gettext-exit:0
 [bonjour]
@@ -107,6 +122,11 @@ with TemporaryDirectory() as directory:
         archive.addfile(entry)
         for name in ("sh", "msgfmt", "gettext-probe", "gettext", "ngettext", "mkdir", "printf"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        for name in ("usr", "usr/share", "usr/share/locale", "usr/share/locale/fr", "usr/share/locale/fr/LC_MESSAGES"):
+            entry = tarfile.TarInfo(name)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        add(archive, "usr/share/locale/fr/LC_MESSAGES/libc.mo", french_libc_catalog())
         for name, data in fixtures.items():
             add(archive, name, data)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))

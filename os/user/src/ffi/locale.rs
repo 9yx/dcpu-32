@@ -681,6 +681,18 @@ pub(super) unsafe fn message_locale(locale: *mut Locale) -> Option<MessageName> 
     unsafe { snapshot(locale) }.map(|locale| locale.messages)
 }
 
+pub(super) unsafe fn message_settings(locale: *mut Locale) -> Option<(MessageName, Charmap)> {
+    if !locale.is_null() && locale != LC_GLOBAL_LOCALE {
+        let locale = unsafe { &*locale };
+        return Some((locale.messages, locale.ctype().charmap));
+    }
+    LOCALE_LOCK.lock().ok()?;
+    let locale = unsafe { &*(&raw const GLOBAL) };
+    let settings = (locale.messages, locale.ctype().charmap);
+    let _ = LOCALE_LOCK.unlock();
+    Some(settings)
+}
+
 pub(super) unsafe fn message_patterns(locale: *mut Locale) -> Messages<'static> {
     unsafe { snapshot(locale) }.map_or(Messages::POSIX, |locale| locale.message_patterns)
 }

@@ -208,6 +208,22 @@ impl State {
         owned.keep();
         Some(record.wrapping_add(1).cast())
     }
+
+    fn translation(
+        &mut self, catalog: *const Catalog, key: &[u8], n: Option<u32>, target: &[u8],
+    ) -> Result<*mut c_char, u32> {
+        let layout = unsafe { (*catalog).layout };
+        let data = unsafe {
+            slice::from_raw_parts(catalog.add(1).cast::<u8>().add((*catalog).name_length), (*catalog).length)
+        };
+        let text = layout.translated(data, key, n).filter(|text| !text.is_empty()).ok_or(ENOENT)?;
+        match layout.charset(data) {
+            Some(source) if !source.eq_ignore_ascii_case(target) => {
+                self.convert(text, source, target).ok_or(ENOENT)
+            }
+            _ => Ok(text.as_ptr().cast::<c_char>().cast_mut()),
+        }
+    }
 }
 
 fn environment(name: &CStr) -> Option<&'static [u8]> {
@@ -303,22 +319,35 @@ unsafe fn lookup(
                 unsafe { CStr::from_ptr((*binding).codeset) }.to_bytes()
             };
             let catalog = locate(state, domain, directory, category_name, locale.bytes())?;
-            let layout = unsafe { (*catalog).layout };
-            let data = unsafe {
-                slice::from_raw_parts(catalog.add(1).cast::<u8>().add((*catalog).name_length), (*catalog).length)
-            };
             let key = unsafe { CStr::from_ptr(msgid) }.to_bytes();
-            let text = layout.translated(data, key, n).filter(|text| !text.is_empty()).ok_or(ENOENT)?;
-            match layout.charset(data) {
-                Some(source) if !source.eq_ignore_ascii_case(target) => {
-                    state.convert(text, source, target).ok_or(ENOENT)
-                }
-                _ => Ok(text.as_ptr().cast::<c_char>().cast_mut()),
-            }
+            state.translation(catalog, key, n, target)
         }).ok()
     })();
     unsafe { errno.write(old_errno) };
     result.unwrap_or(fallback)
+}
+
+/// The object must name a live locale or the global locale.
+pub(super) unsafe fn libc_message(message: &'static CStr, object: *mut Locale) -> &'static CStr {
+    let errno = super::__dcpu_errno_location();
+    let saved = unsafe { errno.read() };
+    let result = (|| {
+        let (locale, charmap) = unsafe { locale::message_settings(object) }?;
+        if matches!(locale.bytes(), b"C" | b"C.UTF-8") {
+            return None;
+        }
+        let mut path = [0; PATH_MAX - 1];
+        let path = path_from_parts(
+            &mut path, &[DEFAULT_DIRECTORY.to_bytes(), b"/", locale.bytes(), b"/LC_MESSAGES/libc.mo"],
+        )?;
+        with_state(|state| {
+            let catalog = state.catalog(path)?;
+            state.translation(catalog, message.to_bytes(), None, charmap.name().to_bytes())
+        }).ok()
+    })();
+    unsafe { errno.write(saved) };
+    // Both catalog strings and converted strings live in immutable snapshots.
+    result.map_or(message, |text| unsafe { CStr::from_ptr(text) })
 }
 
 #[no_mangle]

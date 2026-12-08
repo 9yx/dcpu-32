@@ -1,7 +1,7 @@
 use core::{ffi::{c_char, c_int, CStr}, ptr};
 
 use crate::{
-    ffi::{__dcpu_errno_location, stdio::write_diagnostic},
+    ffi::{__dcpu_errno_location, gettext::libc_message, stdio::write_diagnostic, uselocale},
     signal::SigInfo,
     E2BIG, EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, EBUSY, ECHILD,
     ECONNREFUSED, ECONNRESET, EDEADLK, EDESTADDRREQ, EDOM, EEXIST, EFBIG, EILSEQ,
@@ -101,26 +101,35 @@ fn message(code: c_int) -> Option<&'static CStr> {
 /// The returned string has static lifetime and must not be modified.
 #[no_mangle]
 pub extern "C" fn strerror(code: c_int) -> *mut c_char {
-    error_text(code)
+    unsafe { error_text(code, uselocale(ptr::null_mut())) }
 }
 
-/// The returned C-locale string has static lifetime and must not be modified.
+/// The returned string has static lifetime and must not be modified.
+///
+/// # Safety
+/// The handle must name a live locale.
 #[no_mangle]
-pub extern "C" fn strerror_l(code: c_int, _locale: *mut super::Locale) -> *mut c_char {
-    error_text(code)
+pub unsafe extern "C" fn strerror_l(code: c_int, locale: *mut super::Locale) -> *mut c_char {
+    unsafe { error_text(code, locale) }
 }
 
-fn error_text(code: c_int) -> *mut c_char {
-    message(code).unwrap_or_else(|| {
+unsafe fn error_text(code: c_int, locale: *mut super::Locale) -> *mut c_char {
+    let found = message(code);
+    let text = unsafe { libc_message(found.unwrap_or(UNKNOWN), locale) };
+    if found.is_none() {
         unsafe { __dcpu_errno_location().write(EINVAL as c_int) };
-        UNKNOWN
-    }).as_ptr().cast_mut()
+    }
+    text.as_ptr().cast_mut()
+}
+
+fn current_message(message: &'static CStr) -> &'static CStr {
+    unsafe { libc_message(message, uselocale(ptr::null_mut())) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn strerror_r(code: c_int, output: *mut c_char, capacity: usize) -> c_int {
     let found = message(code);
-    let bytes = found.unwrap_or(UNKNOWN).to_bytes();
+    let bytes = current_message(found.unwrap_or(UNKNOWN)).to_bytes();
     if capacity != 0 {
         let count = bytes.len().min(capacity - 1);
         unsafe {
@@ -155,7 +164,7 @@ unsafe fn print_diagnostic(prefix: *const c_char, description: &CStr) {
 #[no_mangle]
 pub unsafe extern "C" fn perror(prefix: *const c_char) {
     let code = unsafe { __dcpu_errno_location().read() };
-    unsafe { print_diagnostic(prefix, message(code).unwrap_or(UNKNOWN)) };
+    unsafe { print_diagnostic(prefix, current_message(message(code).unwrap_or(UNKNOWN))) };
 }
 
 /// # Safety

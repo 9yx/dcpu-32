@@ -7,8 +7,8 @@ use dcpu32_user::{exit, fork, waitpid};
 use dcpu32_user::ffi::{
     __dcpu_errno_location, bind_textdomain_codeset, bindtextdomain, dcgettext, dgettext_l,
     duplocale, freelocale, getlocalename_l, gettext, ngettext, ngettext_l, newlocale,
-    setenv, setlocale, textdomain, unsetenv, uselocale, LC_ALL, LC_CTYPE, LC_GLOBAL_LOCALE,
-    LC_MESSAGES, LC_MESSAGES_MASK,
+    perror, setenv, setlocale, strerror, strerror_l, strerror_r, textdomain, unsetenv,
+    uselocale, LC_ALL, LC_CTYPE, LC_GLOBAL_LOCALE, LC_MESSAGES, LC_MESSAGES_MASK,
 };
 
 dcpu32_programs::entry!(run; allocator);
@@ -24,6 +24,22 @@ fn run(_: &Startup<'_>) -> i32 {
         check(textdomain(c"app".as_ptr()), b"app");
         check(gettext(c"hello".as_ptr()), b"hello");
         check(setlocale(LC_MESSAGES, c"fr".as_ptr()), b"fr");
+        let missing = dcpu32_user::ENOENT as i32;
+        let errno = __dcpu_errno_location();
+        errno.write(123);
+        let error = strerror(missing);
+        check(error, b"Entr\xe9e introuvable");
+        assert_eq!(errno.read(), 123);
+        let mut output = [0; 48];
+        assert_eq!(strerror_r(missing, output.as_mut_ptr(), output.len()), 0);
+        check(output.as_ptr(), b"Entr\xe9e introuvable");
+        assert_eq!(strerror_r(missing, output.as_mut_ptr(), 5), dcpu32_user::ERANGE as i32);
+        check(output.as_ptr(), b"Entr");
+        assert_eq!(errno.read(), 123);
+        errno.write(missing);
+        perror(c"catalog".as_ptr());
+        assert_eq!(errno.read(), missing);
+
         check(gettext(c"hello".as_ptr()), b"bonjour");
         check(gettext(c"coffee".as_ptr()), b"caf\xe9");
         check(bind_textdomain_codeset(c"app".as_ptr(), c"UTF-8".as_ptr()), b"UTF-8");
@@ -41,7 +57,6 @@ fn run(_: &Startup<'_>) -> i32 {
         }
         assert_eq!(waitpid(child, 0), Ok((child, 0)));
 
-        let errno = __dcpu_errno_location();
         errno.write(123);
         check(gettext(c"untranslated".as_ptr()), b"untranslated");
         assert_eq!(errno.read(), 123);
@@ -51,6 +66,10 @@ fn run(_: &Startup<'_>) -> i32 {
         assert!(!copy.is_null());
         check(getlocalename_l(LC_MESSAGES, copy), b"fr");
         check(setlocale(LC_MESSAGES, c"es".as_ptr()), b"es");
+        check(strerror(missing), b"No such file or directory");
+        check(strerror_l(missing, copy), b"Entr\xe9e introuvable");
+        check(error, b"Entr\xe9e introuvable");
+        assert_eq!(errno.read(), 123);
         check(gettext(c"hello".as_ptr()), b"hello");
         check(dgettext_l(c"app".as_ptr(), c"hello".as_ptr(), copy), b"bonjour");
         check(ngettext_l(c"apple".as_ptr(), c"apples".as_ptr(), 2, copy), b"deux pommes");
@@ -58,6 +77,10 @@ fn run(_: &Startup<'_>) -> i32 {
         assert!(!alternate.is_null());
         assert_eq!(uselocale(alternate), LC_GLOBAL_LOCALE);
         check(gettext(c"hello".as_ptr()), b"ciao");
+        check(strerror(missing), b"No such file or directory");
+        assert_eq!(uselocale(copy), alternate);
+        check(strerror(missing), b"Entr\xe9e introuvable");
+        assert_eq!(uselocale(alternate), copy);
         assert_eq!(uselocale(LC_GLOBAL_LOCALE), alternate);
         freelocale(alternate);
         freelocale(copy);
