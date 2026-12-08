@@ -1092,6 +1092,9 @@ impl Kernel {
 
     pub(super) fn waitpid(&mut self, pid: i32, options: u32) {
         let parent = self.current;
+        if self.cancel_wait_if_requested() {
+            return;
+        }
         if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
             self.tasks[parent].error(EINVAL);
             return;
@@ -1104,6 +1107,9 @@ impl Kernel {
     }
 
     pub(super) fn waitid(&mut self, kind: u32, id: u32, options: u32) {
+        if self.cancel_wait_if_requested() {
+            return;
+        }
         const EVENTS: u32 = WEXITED | WUNTRACED | WCONTINUED;
         if options & EVENTS == 0 || options & !(EVENTS | WNOHANG | WNOWAIT) != 0 {
             return self.tasks[self.current].error(EINVAL);
@@ -1120,11 +1126,17 @@ impl Kernel {
         self.wait_for(want, options | WAIT_INFO);
     }
 
+    fn cancel_wait_if_requested(&mut self) -> bool {
+        let parent = self.current;
+        if !self.take_cancellation(parent) {
+            return false;
+        }
+        self.tasks[parent].error(dcpu32_os_abi::process::CANCEL_PENDING);
+        true
+    }
+
     fn wait_for(&mut self, want: WaitTarget, options: u32) {
         let parent = self.current;
-        if self.take_cancellation(parent) {
-            return self.tasks[parent].error(dcpu32_os_abi::process::CANCEL_PENDING);
-        }
         let want = if let WaitTarget::Process(id) = want {
             match self.resolve_process_id(parent, id) {
                 Some(endpoint) => WaitTarget::Process(endpoint),

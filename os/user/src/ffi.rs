@@ -2425,6 +2425,7 @@ pub unsafe extern "C" fn waitid(
     use crate::signal::{SigInfo, SIGCHLD};
 
     if info.is_null() {
+        crate::pthread::cancellation::pthread_testcancel();
         return failure(EFAULT) as c_int;
     }
     let result = match crate::waitid(idtype, id, options as u32) {
@@ -2705,6 +2706,7 @@ unsafe fn sleep_timespec(
     clock: c_int, flags: u32, request: *const crate::stat::Timespec, remaining: *mut crate::stat::Timespec,
 ) -> Result<(), u32> {
     if request.is_null() {
+        crate::pthread::cancellation::pthread_testcancel();
         return Err(EFAULT as u32);
     }
     let request = unsafe { read_timespec(request) };

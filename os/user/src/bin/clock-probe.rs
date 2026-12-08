@@ -421,7 +421,7 @@ fn check_cpu_clocks() {
     let parent_clock = clock_getcpuclockid(own).unwrap();
     assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
     assert_eq!(ffi::sysconf(SC_CPUTIME), 202405);
-    assert_eq!(sysconf(SC_THREADS), Ok(None));
+    assert_eq!(sysconf(SC_THREADS), Ok(Some(202405)));
     assert_eq!(clock_getcpuclockid(0), Ok(parent_clock));
     assert_eq!(clock_getres(parent_clock), Ok(Timespec::new(0, 1000)));
     assert_eq!(clock_settime(parent_clock, Timespec::new(0, 0)), Err(EPERM));

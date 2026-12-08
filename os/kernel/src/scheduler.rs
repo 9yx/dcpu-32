@@ -5861,6 +5861,28 @@ mod tests {
         assert_eq!(k.tasks[CLIENT].frame.regs[B], ECHILD);
     }
 
+    #[test]
+    fn wait_syscalls_deliver_pending_cancellation_before_returning_argument_errors() {
+        use dcpu32_os_abi::{P_PID, WAITID};
+        use process_abi::{CANCEL_DISABLE, CANCEL_ENABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, THREAD_CANCEL};
+
+        for (opcode, id, arguments) in [
+            (WAITPID, ANY_CHILD, [8, 0, 0, 0]),
+            (WAITID, 1, [0, P_PID, 0, 0]),
+        ] {
+            let mut k = boot();
+            let thread = k.tasks[CLIENT].pid;
+            run(&mut k, CLIENT, THREAD_CANCEL, CANCEL_DISABLE, [CANCEL_SET_STATE, 0, 0, 0]);
+            run(&mut k, CLIENT, THREAD_CANCEL, thread, [CANCEL_REQUEST, 0, 0, 0]);
+            run(&mut k, CLIENT, opcode, id, arguments);
+            assert_eq!(k.tasks[CLIENT].frame.regs[B], EINVAL);
+            run(&mut k, CLIENT, THREAD_CANCEL, CANCEL_ENABLE, [CANCEL_SET_STATE, 0, 0, 0]);
+            run(&mut k, CLIENT, opcode, id, arguments);
+            assert_eq!(k.tasks[CLIENT].frame.regs[B], CANCEL_PENDING);
+            assert_eq!(k.tasks[CLIENT].state, State::Ready);
+        }
+    }
+
     const NEW_IMAGE: ExecImage = ExecImage {
         root: 0x17000,
         pc: 0x500000,

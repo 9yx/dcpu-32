@@ -306,26 +306,9 @@ pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<
 pub fn clock_nanosleep(
     clock: i32, flags: u32, request: Timespec, remaining: Option<&mut Timespec>,
 ) -> Result<(), u32> {
-    let cpu = cpu_clock_target(clock);
-    if cpu.is_none() {
-        read_operation(clock)?;
-    }
-    if flags & !TIMER_ABSTIME != 0 {
-        return Err(EINVAL);
-    }
-    let micros = to_micros(request, true).map_err(|error| {
-        if flags == TIMER_ABSTIME { EINVAL } else { error }
-    })?;
-    if let Some((id, kind)) = cpu {
-        cpu_clock_micros(id, kind).map_err(clock_error)?;
-        let own_thread_clock = kind == CPU_CLOCK_THREAD && (id == 0 || id == crate::pthread::thread_self());
-        return Err(if own_thread_clock { EINVAL } else { ENOTSUP });
-    }
-    let mode = match (clock, flags) {
-        (_, 0) => 0,
-        (CLOCK_REALTIME, _) => 2,
-        _ => 1,
-    };
+    // The trap checks cancellation for valid requests, including zero sleep.
+    let (mode, micros) = sleep_parameters(clock, flags, request)
+        .inspect_err(|_| crate::pthread::cancellation::pthread_testcancel())?;
     let reply = crate::transport::invoke(
         CLOCK_SLEEP_US, mode, [micros as u32, (micros >> 32) as u32, 0, 0],
     );
@@ -346,6 +329,30 @@ pub fn clock_nanosleep(
         }
     }
     crate::pthread::cancellation::checkpoint(Err(error))
+}
+
+fn sleep_parameters(clock: i32, flags: u32, request: Timespec) -> Result<(u32, u64), u32> {
+    let cpu = cpu_clock_target(clock);
+    if cpu.is_none() {
+        read_operation(clock)?;
+    }
+    if flags & !TIMER_ABSTIME != 0 {
+        return Err(EINVAL);
+    }
+    let micros = to_micros(request, true).map_err(|error| {
+        if flags == TIMER_ABSTIME { EINVAL } else { error }
+    })?;
+    if let Some((id, kind)) = cpu {
+        cpu_clock_micros(id, kind).map_err(clock_error)?;
+        let own_thread_clock = kind == CPU_CLOCK_THREAD && (id == 0 || id == crate::pthread::thread_self());
+        return Err(if own_thread_clock { EINVAL } else { ENOTSUP });
+    }
+    let mode = match (clock, flags) {
+        (_, 0) => 0,
+        (CLOCK_REALTIME, _) => 2,
+        _ => 1,
+    };
+    Ok((mode, micros))
 }
 
 pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
