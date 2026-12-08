@@ -160,7 +160,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_PAGESIZE => PAGE_SIZE as usize,
         SC_RE_DUP_MAX => usize::from(crate::regex::RE_DUP_MAX),
         SC_RTSIG_MAX => (SIGRTMAX - SIGRTMIN + 1) as usize,
-        SC_SEM_NSEMS_MAX => crate::tmpfs::FILES,
+        SC_SEM_NSEMS_MAX => crate::tmpfs::SEMAPHORES,
         SC_SEM_VALUE_MAX => SEM_VALUE_MAX as usize,
         SC_SIGQUEUE_MAX => SIGQUEUE_MAX,
         SC_SS_REPL_MAX => dcpu32_os_abi::process::SS_REPL_MAX as usize,

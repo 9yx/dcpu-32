@@ -58,7 +58,7 @@ impl<'a, D: BlockDevice> BootExports<'a, D> {
 
 impl<'a, A: Tree> BootTrees<'a, A> {
     // Shared by the boot exports, including fids for temporary walks.
-    pub const FID_CAPACITY: usize = 96;
+    pub const FID_CAPACITY: usize = super::server::MAX_FIDS;
 
     pub const fn with_root(root: A, ram: &'a mut [u8]) -> Self {
         Self {

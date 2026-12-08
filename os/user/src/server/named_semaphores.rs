@@ -4,14 +4,15 @@ use super::Server;
 use crate::{
     archive::BlockDevice, config::SEM_VALUE_MAX, descriptors::OpenFile,
     filesystem::Node, pathname::{named_object_name, ResolvedEntry}, stat::{S_IFMT, S_IFREG},
-    protocol::{SEM_OPEN_BYTES, SEM_OPEN_HEADER}, tmpfs::{TmpNode, FILES},
+    protocol::{SEM_OPEN_BYTES, SEM_OPEN_EXTENDED, SEM_OPEN_HEADER, SEM_OPEN_LEGACY_MAX},
+    tmpfs::{TmpNode, SEMAPHORES},
     EEXIST, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR,
 };
 use dcpu32_os_abi::vm::{SharedMapRequest, PAGE_SIZE, PROT_READ, PROT_WRITE};
 
 impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn open_named_semaphore(
-        &mut self, slot: usize, caller: u32, flags: u32, size: usize, process_pins: u32,
+        &mut self, slot: usize, caller: u32, flags: u32, size: usize, process_pins: u64,
     ) -> Result<(u32, u64), u32> {
         let mut bytes = [0; SEM_OPEN_BYTES];
         let input = bytes.get_mut(..size).ok_or(ENAMETOOLONG)?;
@@ -22,8 +23,10 @@ impl<D: BlockDevice> Server<'_, D> {
         let (header, tail) = input.split_at(SEM_OPEN_HEADER);
         let mode = u32::from_le_bytes(header[..4].try_into().unwrap());
         let initial = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
-        if count > FILES || tail.len() < count * 8 {
+        let encoded_count = u32::from_le_bytes(header[8..].try_into().unwrap());
+        let count = (encoded_count & !SEM_OPEN_EXTENDED) as usize;
+        let capacity = if encoded_count & SEM_OPEN_EXTENDED == 0 { SEM_OPEN_LEGACY_MAX } else { SEMAPHORES };
+        if count > capacity || tail.len() < count * 8 {
             return Err(EINVAL);
         }
         let (known, name) = tail.split_at(count * 8);
@@ -49,7 +52,7 @@ impl<D: BlockDevice> Server<'_, D> {
         } else if initial > SEM_VALUE_MAX {
             return Err(EINVAL);
         }
-        if count == FILES {
+        if count == capacity {
             return Err(EMFILE);
         }
 

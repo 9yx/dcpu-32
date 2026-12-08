@@ -212,7 +212,7 @@ impl FileDescription {
 /// distinct description can be referenced per descriptor across all tasks.
 pub(crate) struct OpenFiles {
     pub(crate) release_epoch: u32,
-    pub(crate) released_tmp_nodes: u32,
+    pub(crate) released_tmp_nodes: u64,
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
     pub(crate) bpf: [Option<crate::ebpf_objects::Object>; LINUX_OBJECTS],
     file: [Option<FileDescription>; FILE_DESCRIPTIONS],
@@ -422,7 +422,7 @@ impl OpenFiles {
         }
     }
 
-    pub(crate) fn tmp_pins(&self) -> u32 {
+    pub(crate) fn tmp_pins(&self) -> u64 {
         self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
     }
 

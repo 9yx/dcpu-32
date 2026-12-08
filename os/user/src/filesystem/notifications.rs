@@ -245,7 +245,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         credentials: &Credentials,
         flags: u32,
         mode: u32,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
         open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
         let mut result = self.open_inner(&found, credentials, flags, mode, live, open_terminal)?;
@@ -264,7 +264,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         &mut self,
         found: ResolvedEntry<'_>,
         credentials: &Credentials,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
     ) -> Result<(u32, u64), u32> {
         let result = self.bind_socket_inner(&found, credentials, live)?;
         if self.notices.active() {
@@ -277,7 +277,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         found: ResolvedEntry<'_>,
         credentials: &Credentials,
         mode: u32,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let result = self.mkdir_inner(&found, credentials, mode, live)?;
         if self.notices.active() {
@@ -291,7 +291,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         credentials: &Credentials,
         mode: u32,
         kind: SpecialFile,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let result = self.make_special_inner(&found, credentials, mode, kind, live)?;
         if self.notices.active() {
@@ -306,7 +306,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         mode: u32,
         device: u32,
         authorized: bool,
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let result = self.make_device_inner(&found, credentials, mode, device, authorized, live)?;
         if self.notices.active() {
@@ -319,7 +319,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         found: ResolvedEntry<'_>,
         credentials: &Credentials,
         target: &[u8],
-        live: impl Fn() -> u32,
+        live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let result = self.symlink_inner(&found, credentials, target, live)?;
         if self.notices.active() {

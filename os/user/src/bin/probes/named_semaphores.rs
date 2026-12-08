@@ -1,6 +1,6 @@
 use core::ptr;
 use dcpu32_user::{
-    close, exit, ffi, fork, setuid, shm_open, shm_unlink, umask, waitpid,
+    close, exit, ffi, fork, open_mode, setuid, shm_open, shm_unlink, statvfs, umask, unlink, waitpid,
     config::{sysconf, SC_SEM_NSEMS_MAX, SC_SEM_VALUE_MAX},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_AS},
     semaphore::{NamedSemaphore, Semaphore, SEM_VALUE_MAX},
@@ -162,10 +162,18 @@ fn capacity_and_reuse() {
             b'0' + (index % 10) as u8,
         ]
     }
+    fn file_name(index: usize) -> [u8; 9] {
+        let semaphore = name(index);
+        [b'/', b't', b'm', b'p', b'/', b'f', semaphore[2], semaphore[3], semaphore[4]]
+    }
 
     let reported = sysconf(SC_SEM_NSEMS_MAX).unwrap();
     let capacity = reported.map_or(POSIX_MINIMUM, |n| (n as usize).min(POSIX_MINIMUM));
     assert_ne!(capacity, 0);
+    let file_count = statvfs(b"/tmp").unwrap().f_blocks as usize;
+    for index in 0..file_count {
+        close(open_mode(&file_name(index), CREATE | O_RDWR, 0o600).unwrap()).unwrap();
+    }
     let mut handles = [const { None }; POSIX_MINIMUM];
     for (index, handle) in handles[..capacity].iter_mut().enumerate() {
         *handle = Some(NamedSemaphore::open(&name(index), CREATE, 0o600, index as u32).unwrap());
@@ -186,6 +194,9 @@ fn capacity_and_reuse() {
     for (index, handle) in handles[..capacity].iter_mut().enumerate() {
         NamedSemaphore::unlink(&name(index)).unwrap();
         drop(handle.take());
+    }
+    for index in 0..file_count {
+        unlink(&file_name(index)).unwrap();
     }
 }
 

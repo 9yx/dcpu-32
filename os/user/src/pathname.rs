@@ -75,7 +75,7 @@ impl WorkingDirectory {
         }
     }
 
-    pub(crate) fn tmp_pin(self) -> u32 {
+    pub(crate) fn tmp_pin(self) -> u64 {
         match self.backing {
             DirectoryBase::Archive(..) | DirectoryBase::Remote(_) => 0,
             DirectoryBase::Temporary(node) => node.pin(),

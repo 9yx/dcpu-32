@@ -162,7 +162,7 @@ impl NamedQueueService {
 
     pub(super) fn request<D: BlockDevice>(
         &mut self, fs: &mut FileSystem<'_, D>, slot: usize, pid: u32, caller: u32, credentials: &Credentials,
-        [header, argument, value, capacity]: Message, live: u32, read: Read, write: Write,
+        [header, argument, value, capacity]: Message, live: u64, read: Read, write: Write,
     ) -> Option<Message> {
         if matches!(header, MQ_SEND | MQ_RECEIVE | MQ_TIMEDSEND | MQ_TIMEDRECEIVE) {
             let sender = Sender { pid, uid: credentials.user.real };
@@ -199,7 +199,7 @@ impl NamedQueueService {
 
     fn open<D: BlockDevice>(
         &mut self, fs: &mut FileSystem<'_, D>, slot: usize, credentials: &Credentials,
-        flags: u32, input: &[u8], live: u32,
+        flags: u32, input: &[u8], live: u64,
     ) -> Result<u32, u32> {
         if input.len() <= MQ_OPEN_HEADER || flags & !(3 | O_CREAT | O_EXCL | O_NONBLOCK) != 0 {
             return Err(EINVAL);

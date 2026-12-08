@@ -20,7 +20,7 @@ pub struct TmpExport<'a> {
     subject: AccessSubject<'a>,
     uid: u32,
     gid: u32,
-    references: [u8; u32::BITS as usize],
+    references: [u8; crate::tmpfs::NODES],
 }
 
 #[derive(Clone, Copy)]
@@ -33,7 +33,7 @@ impl<'a> TmpExport<'a> {
             subject: AccessSubject::new(uid, gid, groups),
             uid,
             gid,
-            references: [0; u32::BITS as usize],
+            references: [0; crate::tmpfs::NODES],
         }
     }
 
@@ -110,9 +110,9 @@ impl<'a> TmpExport<'a> {
         self.fs.write(node, offset, input, append).map(|(count, _)| count)
     }
 
-    fn live(references: &[u8]) -> u32 {
+    fn live(references: &[u8]) -> u64 {
         references.iter().enumerate().fold(0, |mask, (index, &count)| {
-            mask | (u32::from(count != 0) << index)
+            mask | (u64::from(count != 0) << index)
         })
     }
 }

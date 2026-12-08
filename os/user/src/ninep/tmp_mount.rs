@@ -6,7 +6,7 @@ use crate::{
     filesystem::TemporaryPort,
     pathname::AbsolutePath,
     stat::Stat,
-    tmpfs::{TmpNode, FILES, NODES, ROOTS},
+    tmpfs::{TmpNode, NODES, ROOTS},
     AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC,
     O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
@@ -87,10 +87,6 @@ impl TmpMount {
     fn entry(&mut self, node: TmpNode) -> &mut Option<InodeFids> {
         if node.is_root() { &mut self.roots[node.0 - NODES] } else { &mut self.inodes[node.0] }
     }
-
-    fn range(directory: bool) -> core::ops::Range<usize> {
-        if directory { FILES..NODES } else { 0..FILES }
-    }
 }
 
 impl ArchiveMount<'_> {
@@ -152,17 +148,17 @@ impl ArchiveMount<'_> {
         result
     }
 
-    fn free_tmp_slot(&mut self, directory: bool) -> Option<TmpNode> {
+    fn free_tmp_slot(&mut self, parent: TmpNode, directory: bool) -> Option<TmpNode> {
         let fids = &self.tmp.as_ref()?.inodes;
-        TmpMount::range(directory).find(|&index| fids[index].is_none()).map(TmpNode)
+        parent.child_slots(directory).find(|&index| fids[index].is_none()).map(TmpNode)
     }
 
-    fn reserve_tmp(&mut self, directory: bool, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
-        if let Some(slot) = self.free_tmp_slot(directory) {
+    fn reserve_tmp(&mut self, parent: TmpNode, directory: bool, live: &dyn Fn() -> u64) -> Result<TmpNode, u32> {
+        if let Some(slot) = self.free_tmp_slot(parent, directory) {
             return Ok(slot);
         }
         let pinned = live();
-        for slot in TmpMount::range(directory).map(TmpNode).filter(|slot| slot.pin() & pinned == 0) {
+        for slot in parent.child_slots(directory).map(TmpNode).filter(|slot| slot.pin() & pinned == 0) {
             if self.release_unlinked_tmp(slot)? {
                 return Ok(slot);
             }
@@ -299,11 +295,11 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u64,
     ) -> Result<TmpNode, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(parent, directory, live)?;
         let parent = self.fids(parent)?.anchor;
-        let slot = self.reserve_tmp(directory, live)?;
         let io = if directory {
             self.client.mkdir(parent, name, access.mode, access.gid)?;
             None
@@ -320,9 +316,9 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.publish(slot, parent, name, access, io)
     }
 
-    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u64) -> Result<TmpNode, u32> {
         let parent = self.tmp_root(TmpNode::ROOT)?.anchor;
-        let slot = self.reserve_tmp(false, live)?;
+        let slot = self.reserve_tmp(TmpNode::ROOT, false, live)?;
         let (anchor, _) = self.walk_from(parent, b"")?;
         let result = self.client.create_unnamed(anchor, access.mode, access.uid, access.gid)
             .and_then(|qid| {
@@ -339,42 +335,42 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_socket_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<u64, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(parent, false, live)?;
         let parent = self.fids(parent)?.anchor;
-        let slot = self.reserve_tmp(false, live)?;
         let qid = self.client.mknod_socket(parent, name, access.mode, access.gid)?;
         self.publish(slot, parent, name, access, None)?;
         Ok(qid.path & !TMP_QID)
     }
 
     fn create_fifo_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(parent, false, live)?;
         let parent = self.fids(parent)?.anchor;
-        let slot = self.reserve_tmp(false, live)?;
         self.client.mknod_fifo(parent, name, access.mode, access.gid)?;
         self.publish(slot, parent, name, access, None).map(|_| ())
     }
 
     fn create_device_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(parent, false, live)?;
         let parent = self.fids(parent)?.anchor;
-        let slot = self.reserve_tmp(false, live)?;
         self.client.mknod_device(parent, name, access.mode, access.gid, device)?;
         self.publish(slot, parent, name, access, None).map(|_| ())
     }
 
     fn symlink_at(
-        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let slot = self.reserve_tmp(parent, false, live)?;
         let parent = self.fids(parent)?.anchor;
-        let slot = self.reserve_tmp(false, live)?;
         self.client.symlink(parent, name, target, access.gid)?;
         self.publish(slot, parent, name, access, None).map(|_| ())
     }
@@ -422,7 +418,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         Ok(stat)
     }
 
-    fn statvfs(&mut self, node: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32> {
+    fn statvfs(&mut self, node: TmpNode, live: u64) -> Result<crate::statvfs::StatVfs, u32> {
         let anchor = self.fids(node)?.anchor;
         let live = live | node.pin();
         // Drop idle local fids for unlinked files so the server can reuse their slots.

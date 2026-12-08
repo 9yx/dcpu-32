@@ -354,8 +354,11 @@ pub(crate) const LEGACY_SERIAL_ATTRIBUTES_LEN: usize = crate::termios::Termios::
 pub(crate) const SERIAL_ATTRIBUTES_LEN: usize = LEGACY_SERIAL_ATTRIBUTES_LEN + 4;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
+/// The request count's high bit identifies clients with the larger registry.
+pub(crate) const SEM_OPEN_EXTENDED: u32 = 1 << 31;
+pub(crate) const SEM_OPEN_LEGACY_MAX: usize = 16;
 pub(crate) const SEM_OPEN_BYTES: usize =
-    SEM_OPEN_HEADER + 8 * crate::tmpfs::FILES + crate::tmpfs::NAME_BYTES + 1;
+    SEM_OPEN_HEADER + 8 * crate::tmpfs::SEMAPHORES + crate::tmpfs::NAME_BYTES + 1;
 
 pub(crate) const fn terminal_path(device: crate::terminal::TerminalDevice) -> &'static core::ffi::CStr {
     use crate::terminal::TerminalDevice;

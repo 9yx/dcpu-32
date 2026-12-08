@@ -390,21 +390,21 @@ pub trait TemporaryPort {
     fn find(&mut self, path: &[u8]) -> Result<TmpNode, u32>;
     fn walk_child(&mut self, parent: TmpNode, name: &[u8]) -> Result<TmpNode, u32>;
     fn create_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u64,
     ) -> Result<TmpNode, u32>;
-    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32>;
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u64) -> Result<TmpNode, u32>;
     fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32>;
     fn create_socket_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<u64, u32>;
     fn create_fifo_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32>;
     fn create_device_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u64,
     ) -> Result<(), u32>;
     fn symlink_at(
-        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32>;
     fn unlink_at(&mut self, parent: TmpNode, name: &[u8], directory: bool) -> Result<(), u32>;
     fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32>;
@@ -413,7 +413,7 @@ pub trait TemporaryPort {
     fn identity(&mut self,node:TmpNode)->Result<(u32,u64),u32>{
         self.stat(node).map(|s|(s.st_dev,s.st_ino))
     }
-    fn statvfs(&mut self, node: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32>;
+    fn statvfs(&mut self, node: TmpNode, live: u64) -> Result<crate::statvfs::StatVfs, u32>;
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
     fn is_symlink(&mut self, node: TmpNode) -> bool;
     fn read_link(&mut self, node: TmpNode, output: &mut [u8]) -> Result<usize, u32>;
@@ -446,7 +446,7 @@ impl TemporaryPort for TmpFs<'_> {
     fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
         TmpFs::file_seals(self, node, op, arg)
     }
-    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u64) -> Result<TmpNode, u32> {
         TmpFs::create_unnamed(self, access, live)
     }
 
@@ -461,32 +461,32 @@ impl TemporaryPort for TmpFs<'_> {
     }
 
     fn create_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u64,
     ) -> Result<TmpNode, u32> {
         TmpFs::create_at(self, parent, name, access, directory, live)
     }
 
     fn create_socket_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<u64, u32> {
         let node = self.create_special_at(parent, name, access, S_IFSOCK, 0, live)?;
         Ok(TmpFs::stat(self, node).st_ino)
     }
 
     fn create_fifo_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         self.create_special_at(parent, name, access, S_IFIFO, 0, live).map(|_| ())
     }
 
     fn create_device_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         self.create_special_at(parent, name, access, access.mode & S_IFMT, device, live).map(|_| ())
     }
 
     fn symlink_at(
-        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(), u32> {
         TmpFs::symlink_at(self, parent, name, target, access, live).map(|_| ())
     }
@@ -502,7 +502,7 @@ impl TemporaryPort for TmpFs<'_> {
     }
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> { Ok(TmpFs::stat(self, node)) }
 
-    fn statvfs(&mut self, _: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32> {
+    fn statvfs(&mut self, _: TmpNode, live: u64) -> Result<crate::statvfs::StatVfs, u32> {
         Ok(TmpFs::statvfs(self, live))
     }
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32> {
@@ -592,7 +592,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn tmp_pin(self) -> u32 {
+    pub(crate) fn tmp_pin(self) -> u64 {
         match self {
             Self::Tmp(node, _) | Self::TmpDevice(node, _) => node.pin(),
             _ => 0,
@@ -762,7 +762,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn statvfs(
-        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, live: u32,
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>, live: u64,
     ) -> Result<crate::statvfs::StatVfs, u32> {
         if let Node::Tmp(node, _) | Node::TmpDevice(node, _) = node {
             return self.temp().statvfs(node, live);
@@ -1142,7 +1142,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(ResolvedEntry::Child { parent: Node::temporary(parent), name, node })
     }
 
-    pub(crate) fn release_memfds(&mut self, mut unused: u32) {
+    pub(crate) fn release_memfds(&mut self, mut unused: u64) {
         while unused != 0 {
             let index = unused.trailing_zeros() as usize;
             unused &= unused - 1;
@@ -1161,7 +1161,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.temp().file_seals(node, op, arg)
     }
 
-    pub(crate) fn open_memfd(&mut self, credentials: &Credentials, flags: u32, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
+    pub(crate) fn open_memfd(&mut self, credentials: &Credentials, flags: u32, live: &dyn Fn() -> u64) -> Result<OpenTarget, u32> {
         let access = FileAccess { mode: 0o600, uid: credentials.user.effective, gid: credentials.group.effective };
         let node = self.temp().create_unnamed(access, live)?;
         self.temp().file_seals(node, crate::memfd::INIT, flags)?;
@@ -1169,7 +1169,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(OpenTarget::File(Node::temporary(node)))
     }
 
-    pub(crate) fn open_unnamed(&mut self, credentials: &Credentials, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
+    pub(crate) fn open_unnamed(&mut self, credentials: &Credentials, live: &dyn Fn() -> u64) -> Result<OpenTarget, u32> {
         let root = Node::temporary(TmpNode::ROOT);
         self.change_entry(credentials, root, None)?;
         let access = credentials.creation_access(0o600, false, self.access(root)?);
@@ -1186,7 +1186,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn open_inner(
         &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, flags: u32, mode: u32,
-        live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
+        live: impl Fn() -> u64, open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
         let (node, parent, requires_directory, name) = found.parts();
         let create = flags & O_CREAT != 0;
@@ -1392,7 +1392,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn bind_socket_inner(
-        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, live: impl Fn() -> u32,
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, live: impl Fn() -> u64,
     ) -> Result<(u32, u64), u32> {
         let (node, parent, directory, name) = found.parts();
         if node.is_some() {
@@ -1421,7 +1421,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn create_socket(
-        &mut self, parent: Node, name: EntryName<'_>, access: FileAccess, live: &dyn Fn() -> u32,
+        &mut self, parent: Node, name: EntryName<'_>, access: FileAccess, live: &dyn Fn() -> u64,
     ) -> Result<(u32, u64), u32> {
         if let Node::Tmp(directory, _) = parent {
             let device = self.temp().stat(directory)?.st_dev;
@@ -1435,7 +1435,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn mkdir_inner(
-        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32, live: impl Fn() -> u32,
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32, live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let (node, parent, _, name) = found.parts();
         if node.is_some() {
@@ -1454,7 +1454,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn make_special_inner(
         &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
-        kind: SpecialFile, live: impl Fn() -> u32,
+        kind: SpecialFile, live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let (node, parent, directory, name) = found.parts();
         if node.is_some() {
@@ -1479,7 +1479,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn make_device_inner(
         &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
-        device: u32, authorized: bool, live: impl Fn() -> u32,
+        device: u32, authorized: bool, live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let kind = mode & S_IFMT;
         if !matches!(kind, S_IFBLK | S_IFCHR) || mode & !(S_IFMT | 0o7777) != 0 {
@@ -1508,7 +1508,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn symlink_inner(
-        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, target: &[u8], live: impl Fn() -> u32,
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, target: &[u8], live: impl Fn() -> u64,
     ) -> Result<(), u32> {
         let (node, parent, directory, name) = found.parts();
         if directory && !node.ok_or(ENOENT)?.is_directory() {

@@ -2364,7 +2364,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     shared_exec_prepared: &'a mut Option<u32>,
     fifo_wait: &'a mut Option<FifoOpenWait>,
     file_wait: &'a mut Option<file_transfer::Pending>,
-    process_pins: u32,
+    process_pins: u64,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     exec_staging: ExecStaging,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,

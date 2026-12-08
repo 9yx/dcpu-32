@@ -6,9 +6,9 @@ use dcpu32_os_abi::vm::{END, PAGE_SIZE, START};
 use super::Semaphore;
 use crate::{
     pathname::named_object_name,
-    protocol::{SEM_OPEN, SEM_OPEN_BYTES, SEM_OPEN_HEADER, SEM_UNLINK},
+    protocol::{SEM_OPEN, SEM_OPEN_BYTES, SEM_OPEN_EXTENDED, SEM_OPEN_HEADER, SEM_UNLINK},
     signal::{sigfillset, sigprocmask, SIG_BLOCK, SIG_SETMASK},
-    tmpfs::FILES, transport::call_read_buffer_words,
+    tmpfs::SEMAPHORES, transport::call_read_buffer_words,
     AT_FDCWD, EINVAL, EIO, EMFILE,
 };
 
@@ -53,14 +53,14 @@ impl Entry {
     const EMPTY: Self = Self { inode: 0, address: 0, references: 0 };
 }
 
-struct Registry(UnsafeCell<[Entry; FILES]>);
+struct Registry(UnsafeCell<[Entry; SEMAPHORES]>);
 
 // with_registry serializes all borrows with each other and with the fork snapshot.
 unsafe impl Sync for Registry {}
 
-static REGISTRY: Registry = Registry(UnsafeCell::new([Entry::EMPTY; FILES]));
+static REGISTRY: Registry = Registry(UnsafeCell::new([Entry::EMPTY; SEMAPHORES]));
 
-fn with_registry<T>(operation: impl FnOnce(&mut [Entry; FILES]) -> Result<T, u32>) -> Result<T, u32> {
+fn with_registry<T>(operation: impl FnOnce(&mut [Entry; SEMAPHORES]) -> Result<T, u32>) -> Result<T, u32> {
     let previous = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
     let result = crate::allocator::with_heap_lock(|| operation(unsafe { &mut *REGISTRY.0.get() }));
     sigprocmask(SIG_SETMASK, Some(previous)).expect("restore named semaphore signal mask");
@@ -80,7 +80,7 @@ pub(crate) fn open_named(name: &[u8], flags: u32, mode: u32, value: u32) -> Resu
             end += 8;
             count += 1;
         }
-        input[8..SEM_OPEN_HEADER].copy_from_slice(&count.to_le_bytes());
+        input[8..SEM_OPEN_HEADER].copy_from_slice(&(count | SEM_OPEN_EXTENDED).to_le_bytes());
         input[end..end + name.len()].copy_from_slice(name);
         let [_, address, low, high] = call_read_buffer_words(SEM_OPEN, flags, &input[..end + name.len()])?;
         let inode = u64::from(low) | (u64::from(high) << 32);

@@ -219,7 +219,7 @@ impl MountNamespaces {
         self.translated() && self.tree().origin(found.mount).is_ok_and(|(root, _)| root == DirectoryId::of(node))
     }
 
-    pub fn tmp_pins(&self) -> u32 {
+    pub fn tmp_pins(&self) -> u64 {
         self.anchors.iter().fold(0, |pins, (_, dir)| pins | dir.tmp_pin())
     }
 

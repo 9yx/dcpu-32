@@ -123,7 +123,7 @@ impl ExecTransfer {
         }
     }
 
-    pub(crate) fn tmp_pin(&self) -> u32 {
+    pub(crate) fn tmp_pin(&self) -> u64 {
         self.file.map_or(0, Node::tmp_pin)
     }
 
