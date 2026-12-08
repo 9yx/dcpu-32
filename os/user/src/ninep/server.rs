@@ -218,6 +218,11 @@ impl<T: Tree> Session<T> {
         Self::with_capacity(tree, transport_limit, DEFAULT_FIDS)
     }
 
+    pub const fn with_device_capacity(tree: T, transport_limit: u32) -> Self {
+        // Include boot console fids, the root and a transient lookup fid.
+        Self::with_capacity(tree, transport_limit, crate::filesystem::RemoteHandle::PER_MOUNT + 2)
+    }
+
     pub const fn with_capacity(tree: T, transport_limit: u32, capacity: usize) -> Self {
         Self { tree, connection: Connection::new(transport_limit, capacity) }
     }

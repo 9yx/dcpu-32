@@ -69,7 +69,7 @@ static mut CHILD_LAYERS: ChildLayers = ChildLayers::new();
 static mut CLIPBOARD_PAINT: [u8; USER_CLIPBOARD_PAINT_MAX] = [0; USER_CLIPBOARD_PAINT_MAX];
 // The service entry point runs once and owns the session and its backing buffers.
 // Constructing the session here keeps its state and builder temporaries off the guest stack.
-static mut GRAPHICS_SESSION: Session<GraphicsExport<'static, Hercules>> = Session::new(
+static mut GRAPHICS_SESSION: Session<GraphicsExport<'static, Hercules>> = Session::with_device_capacity(
     GraphicsExport::new(Hercules { mode: INITIAL_MODE, dirty: None }, monotonic_micros)
         .with_timer_clock(monotonic_micros)
         .with_child_layers(unsafe { &mut *core::ptr::addr_of_mut!(CHILD_LAYERS) })

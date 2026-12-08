@@ -590,6 +590,52 @@ fn check_descriptor_limit(fd: i32, path: &[u8]) {
     setrlimit(RLIMIT_NOFILE, saved).unwrap();
 }
 
+fn check_mount_descriptor_limit(path: &[u8]) {
+    use dcpu32_user::{config::{sysconf, SC_OPEN_MAX}, exit, fork, fstat, waitpid, EMFILE, ENFILE};
+
+    let limit = sysconf(SC_OPEN_MAX).unwrap().unwrap();
+    let held = open(b"/dev/null", O_RDONLY).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        for fd in 0..limit {
+            let _ = close(fd);
+        }
+        // The parent still holds one open file on the device mount.
+        for fd in 0..limit - 1 {
+            assert_eq!(open(b"/dev/null", O_RDONLY), Ok(fd));
+        }
+        assert_eq!(open(b"/dev/null", O_RDONLY), Err(ENFILE));
+        for fd in 0..limit - 1 {
+            close(fd).unwrap();
+        }
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    close(held).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        for fd in 0..limit {
+            let _ = close(fd);
+        }
+        for path in [b"/dev/null".as_slice(), b"/dev/tty", path] {
+            for fd in 0..limit {
+                assert_eq!(open(path, O_RDONLY), Ok(fd));
+            }
+            assert_eq!(open(path, O_RDONLY), Err(EMFILE));
+            let highest = limit - 1;
+            assert!(fstat(highest).is_ok());
+            close(highest).unwrap();
+            assert_eq!(open(path, O_RDONLY), Ok(highest));
+            for fd in 0..limit {
+                close(fd).unwrap();
+            }
+        }
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+}
+
 fn check_directory(path: &[u8], file: i32) {
     use dcpu32_os_abi::SERVER_PID;
     use dcpu32_user::dirent::{DirEntry, DT_DIR, DT_FORCE_TYPE, DT_REG};
@@ -825,6 +871,7 @@ fn run() -> i32 {
         require(close(open(PATH, O_RDONLY).unwrap()) == Ok(()));
     }
     check_read_larger_than_one_grant();
+    check_mount_descriptor_limit(PATH);
     i32::from(write(1, b"file I/O ok\n") != Ok(12))
 }
 

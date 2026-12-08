@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 
 emulator, image, *budget = sys.argv[1:]
-steps = budget[0] if budget else "70000000"
+steps = budget[0] if budget else "140000000"
 with tempfile.TemporaryDirectory() as tmp:
     volume = Path(tmp) / "volume.ustar"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
@@ -68,4 +68,4 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result
             assert result.stdout == expected + b"\nconsole: stopped\n", result
             assert b"Halted " in result.stderr, result
-print("ustar file I/O and console login identity passed in both cache modes")
+print("ustar file I/O, descriptor limits and console login identity passed in both cache modes")

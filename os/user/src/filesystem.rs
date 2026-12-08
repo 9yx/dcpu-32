@@ -76,24 +76,33 @@ pub(crate) enum OpenTarget {
 pub struct RemoteHandle(u16);
 
 impl RemoteHandle {
+    pub(crate) const PER_MOUNT: usize = crate::descriptors::OPEN_MAX + 2;
+    pub(crate) const TOTAL: usize = REMOTE_MOUNTS * Self::PER_MOUNT;
+
     /// Allocate a local index in the mount's bounded table of open files.
     pub const fn new(index: usize) -> Self {
-        assert!(index < u32::BITS as usize);
+        assert!(index < Self::PER_MOUNT);
         Self(index as u16)
     }
 
     pub const fn index(self) -> usize {
-        self.0 as usize % u32::BITS as usize
+        self.slot() % Self::PER_MOUNT
     }
 
-    fn in_mount(self, mount: usize) -> Self { Self((mount * 32 + self.index()) as u16) }
+    pub(crate) const fn slot(self) -> usize {
+        self.0 as usize
+    }
+
+    fn in_mount(self, mount: usize) -> Self {
+        Self((mount * Self::PER_MOUNT + self.index()) as u16)
+    }
 
     fn devices(self) -> Self {
-        Self(self.0 | u32::BITS as u16)
+        self.in_mount(1)
     }
 
     pub(crate) fn mount(self) -> usize {
-        self.0 as usize / u32::BITS as usize
+        self.slot() / Self::PER_MOUNT
     }
 }
 
@@ -707,6 +716,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
 }
 
 pub(crate) const REMOTE_MOUNTS: usize = 2 + dcpu32_os_abi::NETWORK_NAMESPACES;
+pub(crate) type ReleasedRemote = [u64; REMOTE_MOUNTS];
 pub(crate) const NETWORK_DEVICE: u32 = 0x4e45_5400;
 
 pub(crate) fn network_mount(device: u32) -> Option<usize> {
@@ -1032,7 +1042,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.devices.as_deref_mut().ok_or(crate::ENOSYS)?.read_entropy(output)
     }
 
-    pub(crate) fn close_released(&mut self, released: [u32; REMOTE_MOUNTS]) {
+    pub(crate) fn close_released(&mut self, released: ReleasedRemote) {
         self.close_notices(released);
         for (mount, mut closed) in released.into_iter().enumerate() {
             if closed == 0 { continue; }

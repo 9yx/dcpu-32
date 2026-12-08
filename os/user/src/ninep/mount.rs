@@ -16,7 +16,7 @@ use crate::{
     server::{ArchivePort, RemoteHandle},
     stat::{Stat, S_IFDIR, S_IFMT},
     terminal::TerminalDevice,
-    EBADF, EBUSY, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY,
+    EBADF, EBUSY, EINVAL, ENAMETOOLONG, ENFILE, ENOENT, ENXIO, EOVERFLOW, EROFS, O_DIRECTORY,
     O_RDONLY, O_WRONLY,
 };
 
@@ -38,7 +38,7 @@ fn lookup_attributes(
     }
 }
 // Reserve the last two local handles for the boot console.
-const OPEN_FILES: usize = u32::BITS as usize - 2;
+const OPEN_FILES: usize = crate::descriptors::OPEN_MAX;
 const BOOT_INPUT: RemoteHandle = RemoteHandle::new(OPEN_FILES);
 const BOOT_OUTPUT: RemoteHandle = RemoteHandle::new(OPEN_FILES + 1);
 
@@ -71,6 +71,10 @@ pub struct ArchiveMount<'a> {
 }
 
 impl<'a> ArchiveMount<'a> {
+    fn free_file_slot(&self) -> Result<usize, u32> {
+        self.files.iter().position(Option::is_none).ok_or(ENFILE)
+    }
+
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
         Self::with_exchange(frame, MountExchange::Direct(exchange))
     }
@@ -241,7 +245,7 @@ impl<'a> ArchiveMount<'a> {
     fn open_file(
         &mut self, path: &[u8], stat: Stat, directory: bool, flags: u32,
     ) -> Result<RemoteHandle, u32> {
-        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         if let Some(device) = Node::Remote(stat, None).terminal_device().filter(|_| self.device == DEV_MOUNT_ID) {
             let file = self.terminal.as_deref_mut().ok_or(ENXIO)?.open(device, stat.st_ino, flags)?;
             self.files[slot] = Some(OpenFile { file, directory: None, refs: 1, terminal: true, extent: false });
@@ -548,7 +552,7 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn reopen(&mut self,handle:RemoteHandle, stat:Stat, flags:u32)->Result<RemoteHandle,u32>{
         self.check_open_flags(flags,stat)?;
-        let slot=self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         let held=self.client.hold_fid(self.file(handle)?.file.fid)?;
         let dir=(stat.st_mode&S_IFMT==S_IFDIR).then_some(Directory::Anchor(held));
         self.open_walked(slot,held,stat,flags,dir)
@@ -616,7 +620,7 @@ impl ArchivePort for ArchiveMount<'_> {
     fn open_child(&mut self, parent: RemoteHandle, name: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
         self.check_open_flags(flags,stat)?;
         let Some(Directory::Anchor(anchor)) = self.file(parent)?.directory else { return Err(EBADF) };
-        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         let (walked, qid) = self.walk_from(anchor, name)?;
         // Check before Tlopen, since O_TRUNC can change the object.
         if !qid.is_some_and(|qid| qid.path == stat.st_ino) {
@@ -650,7 +654,7 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn open_lookup(&mut self, target: LookupHandle, stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
         self.check_open_flags(flags,stat)?;
-        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         let (walked, _) = self.walk_from(Fid(target.0), b"")?;
         let directory = (stat.st_mode & S_IFMT == S_IFDIR).then_some(Directory::Anchor(walked));
         self.open_walked(slot, walked, stat, flags, directory)
@@ -667,7 +671,7 @@ impl ArchivePort for ArchiveMount<'_> {
         if !self.mutable_root {
             return Err(EROFS);
         }
-        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
         let parent = self.parent(path)?;
         let result = self.create_at_fid(slot, parent, name, access, flags);
@@ -681,7 +685,7 @@ impl ArchivePort for ArchiveMount<'_> {
         if !self.mutable_root {
             return Err(EROFS);
         }
-        let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let slot = self.free_file_slot()?;
         self.create_at_fid(slot, Fid(parent.0), name, access, flags)
     }
 

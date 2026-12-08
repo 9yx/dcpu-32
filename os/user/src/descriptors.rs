@@ -219,7 +219,7 @@ pub(crate) struct OpenFiles {
     file: [Option<FileDescription>; FILE_DESCRIPTIONS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::MAPPING_SLOTS],
     last_mapping_origin: u64,
-    released_remote: [u32; crate::filesystem::REMOTE_MOUNTS],
+    released_remote: crate::filesystem::ReleasedRemote,
     closed_tmp: [u32; FILE_DESCRIPTIONS.div_ceil(32)],
     pending_tmp_close:bool,
     released_network: u32,
@@ -450,7 +450,7 @@ impl OpenFiles {
         }
     }
 
-    pub(crate) fn take_closed_remote(&mut self) -> [u32; crate::filesystem::REMOTE_MOUNTS] {
+    pub(crate) fn take_closed_remote(&mut self) -> crate::filesystem::ReleasedRemote {
         core::mem::replace(&mut self.released_remote, [0; crate::filesystem::REMOTE_MOUNTS])
     }
 
@@ -463,11 +463,10 @@ impl OpenFiles {
             self.released_remote[inode.mount()] |= 1 << inode.index();
         }
         if let Some(handle) = node.remote_handle() {
-            let bit = 1 << handle.index();
             if node.is_pty() && node.pty_slave().is_none() {
-                self.released_pty_masters |= bit;
+                self.released_pty_masters |= 1 << handle.index();
             } else {
-                self.released_remote[handle.mount()] |= bit;
+                self.released_remote[handle.mount()] |= 1 << handle.index();
             }
         }
     }

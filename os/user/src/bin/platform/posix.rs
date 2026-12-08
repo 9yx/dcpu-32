@@ -74,7 +74,7 @@ static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()
     .with_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME));
 static mut DEVICE_SESSION: Session<StandardDevices> =
-    Session::new(
+    Session::with_device_capacity(
         StandardDevices::with_entropy(entropy::fill)
             .with_sysmem(dcpu32_user::SharedRam::allocate)
             .with_typed_ram(dcpu32_user::ninep::TYPED_RAM_BYTES, dcpu32_user::SharedRam::allocate_contiguous)

@@ -41,14 +41,14 @@ struct Opened {
 pub(super) struct Locations {
     root: Option<Id>,
     end: usize,
-    files: [Option<Opened>; super::REMOTE_MOUNTS * 32 + crate::descriptors::FILE_DESCRIPTIONS],
+    files: [Option<Opened>; RemoteHandle::TOTAL + crate::descriptors::FILE_DESCRIPTIONS],
 }
 impl Locations {
     pub(super) const fn new() -> Self {
         Self {
             root: None,
             end: 0,
-            files: [None; super::REMOTE_MOUNTS * 32 + crate::descriptors::FILE_DESCRIPTIONS],
+            files: [None; RemoteHandle::TOTAL + crate::descriptors::FILE_DESCRIPTIONS],
         }
     }
 }
@@ -96,9 +96,9 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     }
     fn location_index(node: Node) -> Option<usize> {
         if let Some(h) = node.remote_handle() {
-            Some(h.mount() * 32 + h.index())
+            Some(h.slot())
         } else if let Node::Tmp(_, Some(slot)) = node {
-            Some(super::REMOTE_MOUNTS * 32 + usize::from(slot))
+            Some(RemoteHandle::TOTAL + usize::from(slot))
         } else {
             None
         }
@@ -228,14 +228,14 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         }
     }
     pub(crate) fn close_tmp_notice(&mut self, i: usize) {
-        self.close_index(super::REMOTE_MOUNTS * 32 + i);
+        self.close_index(RemoteHandle::TOTAL + i);
     }
-    pub(super) fn close_notices(&mut self, closed: [u32; super::REMOTE_MOUNTS]) {
+    pub(super) fn close_notices(&mut self, closed: ReleasedRemote) {
         for (mount, mut bits) in closed.into_iter().enumerate() {
             while bits != 0 {
                 let index = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                self.close_index(mount * 32 + index);
+                self.close_index(mount * RemoteHandle::PER_MOUNT + index);
             }
         }
     }
