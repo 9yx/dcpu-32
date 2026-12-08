@@ -182,6 +182,17 @@ def verify(image, volume):
         send(master, b"q", b"$ ")
         send(master, b"stty rows 24 cols 80\n", b"$ ")
 
+        wide_prompt = b"\r\n/wide-pages: "
+        wide = send(master, b"LC_ALL=C.UTF-8 COLUMNS=4 more -n3 /wide-pages\n", wide_prompt)
+        assert wide.endswith("abc\r\n界de".encode() + wide_prompt), wide
+        wide = send(master, b"f", wide_prompt)
+        assert wide.endswith("абвг\r\nabcd\u0301".encode() + wide_prompt), wide
+        wide = send(master, b"f", wide_prompt)
+        assert wide.endswith("e\r\n界  ".encode() + wide_prompt), wide
+        wide = send(master, b"f", wide_prompt)
+        assert wide.endswith("x\r\n\x1b[4m界\x1b[0m\x1b[1m界\x1b[0m".encode() + wide_prompt), wide
+        send(master, b"q", b"$ ")
+
         send(master, b"COLUMNS=4 more -sn3 /position-source /short\n", b"/position-source: ")
         wrapped_position = send(master, b"=", b"/position-source: ")
         assert b"/position-source (1/2) line 1, byte 8/23 (34%)\r\n" in wrapped_position, wrapped_position
@@ -274,6 +285,7 @@ printf 'more filter passed\n'
             ("spaced name", b"with spaces\n", 0o644),
             ("editor-source", b"start\n\n\nabcdefghijklm\nomega\nlast\n", 0o644),
             ("resize-source", b"abcdefghijklmnop\nsecond-line\nthird-line\nlast\n", 0o644),
+            ("wide-pages", "abc界de\nабвг\nabcd\u0301e\n界\tx\n__\b\b界界\b\b界\nend\n".encode(), 0o644),
             ("position-source", b"abcdefghi\n\n\nsecond\nlast", 0o644),
             ("short", b"ok\n", 0o644),
             ("tags-target", b"before\n01234567needle\nnumeric target\n  A.*[3]/\\\nquestion?mark\nafter\nlast-one\nlast-two\n", 0o644),

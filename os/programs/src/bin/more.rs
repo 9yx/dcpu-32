@@ -3,6 +3,9 @@
 
 extern crate alloc;
 
+#[path = "common/display.rs"]
+#[allow(dead_code)]
+mod display;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;

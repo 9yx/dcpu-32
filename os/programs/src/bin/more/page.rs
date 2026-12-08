@@ -1,9 +1,11 @@
 //! Terminal display rows and navigation, independent of file and terminal I/O.
-use alloc::{vec, vec::Vec};
+use super::display::wide_character;
+use alloc::vec::Vec;
+use dcpu32_user::ffi::wcwidth;
 
-#[derive(Clone, Copy)]
-struct Glyph {
-    byte: u8,
+struct Glyph<'a> {
+    text: &'a [u8],
+    width: usize,
     style: u8,
     offset: usize,
 }
@@ -14,65 +16,112 @@ pub(super) struct FoldedRow {
 }
 
 pub(super) fn fold(line: &[u8], columns: usize, literal: bool, styling: bool) -> Vec<FoldedRow> {
-    let mut glyphs: Vec<Glyph> = Vec::new();
-    let mut backspace = false;
     let line = if literal { line } else { line.strip_suffix(b"\r").unwrap_or(line) };
-    for (offset, &byte) in line.iter().enumerate() {
-        if backspace {
-            backspace = false;
-            if let Some(previous) = glyphs.last_mut() {
-                if byte >= b' ' && byte != 127 && previous.byte == byte {
-                    previous.style = 1;
-                    continue;
-                }
-                if byte >= b' ' && byte != 127 && (previous.byte == b'_' || byte == b'_') {
-                    if byte != b'_' {
-                        previous.byte = byte;
+    let mut glyphs: Vec<Glyph<'_>> = Vec::new();
+    let mut offset = 0;
+    while offset < line.len() {
+        let backspaces = if literal { 0 } else {
+            line[offset..].iter().take_while(|&&byte| byte == 8).count()
+        };
+        offset += backspaces;
+        if offset == line.len() {
+            glyphs.truncate(glyphs.len().saturating_sub(backspaces));
+            break;
+        }
+
+        let byte = line[offset];
+        let (value, len) = if byte.is_ascii() {
+            (u32::from(byte), 1)
+        } else {
+            wide_character(&line[offset..]).unwrap_or((u32::MAX, 1))
+        };
+        let width = wcwidth(value as i32);
+        let mut glyph = Glyph {
+            text: &line[offset..offset + len],
+            width: usize::try_from(width).unwrap_or(1),
+            style: 0,
+            offset,
+        };
+        offset += len;
+        if backspaces != 0 {
+            if width > 0 {
+                if let Some(previous) = glyphs.last_mut().filter(|previous| previous.width == backspaces) {
+                    if previous.text == glyph.text {
+                        previous.style = 1;
+                        continue;
                     }
-                    previous.style = 4;
-                    continue;
+                    if byte == b'_' {
+                        let underscores = line[glyph.offset..].iter().take_while(|&&byte| byte == b'_').count();
+                        if underscores >= backspaces {
+                            previous.style = 4;
+                            offset = glyph.offset + backspaces;
+                            continue;
+                        }
+                    }
                 }
-                glyphs.pop();
+                if backspaces == glyph.width {
+                    if let Some(first) = glyphs.len().checked_sub(backspaces) {
+                        if glyphs[first..].iter().all(|glyph| glyph.text == b"_") {
+                            glyph.offset = glyphs[first].offset;
+                            glyph.style = 4;
+                        }
+                    }
+                }
+            }
+            glyphs.truncate(glyphs.len().saturating_sub(backspaces));
+        }
+        glyphs.push(glyph);
+    }
+
+    let mut rows = Vec::new();
+    let mut row = FoldedRow { text: Vec::new(), offset: 0 };
+    let mut style = 0;
+    let mut column = 0;
+    let mut emit = |text: &[u8], width: usize, next_style: u8, offset: usize, column: &mut usize| {
+        if width != 0 && *column != 0 && width > columns.saturating_sub(*column) {
+            if style != 0 {
+                row.text.extend_from_slice(b"\x1b[0m");
+                style = 0;
+            }
+            rows.push(core::mem::replace(&mut row, FoldedRow { text: Vec::new(), offset }));
+            *column = 0;
+        }
+        if row.text.is_empty() {
+            row.offset = offset;
+        }
+        if styling && next_style != style {
+            if style != 0 {
+                row.text.extend_from_slice(b"\x1b[0m");
+            }
+            style = next_style;
+            match style {
+                1 => row.text.extend_from_slice(b"\x1b[1m"),
+                4 => row.text.extend_from_slice(b"\x1b[4m"),
+                _ => (),
             }
         }
-        match byte {
-            8 if !literal => backspace = true,
-            b'\t' => {
-                let count = 8 - (glyphs.len() % columns) % 8;
-                glyphs.extend((0..count.min(columns - glyphs.len() % columns)).map(|_| Glyph { byte: b' ', style: 0, offset }));
+        row.text.extend_from_slice(text);
+        *column += width;
+    };
+    for glyph in glyphs {
+        match glyph.text {
+            b"\t" => {
+                let start = if column >= columns { 0 } else { column };
+                let count = (8 - start % 8).min(columns - start);
+                emit(&b"        "[..count], count, 0, glyph.offset, &mut column);
             }
-            0..=31 | 127 => {
-                glyphs.push(Glyph { byte: b'^', style: 0, offset });
-                glyphs.push(Glyph { byte: byte ^ 64, style: 0, offset });
+            [byte @ (0..=31 | 127)] => {
+                emit(b"^", 1, 0, glyph.offset, &mut column);
+                emit(&[byte ^ 64], 1, 0, glyph.offset, &mut column);
             }
-            _ => glyphs.push(Glyph { byte, style: 0, offset }),
+            _ => emit(glyph.text, glyph.width, glyph.style, glyph.offset, &mut column),
         }
     }
-    if backspace {
-        glyphs.pop();
+    if style != 0 {
+        row.text.extend_from_slice(b"\x1b[0m");
     }
-    if glyphs.is_empty() {
-        return vec![FoldedRow { text: Vec::new(), offset: 0 }];
-    }
-    glyphs.chunks(columns).map(|row| {
-        let mut bytes = Vec::new();
-        let mut style = 0;
-        for glyph in row {
-            if styling && glyph.style != style {
-                style = glyph.style;
-                bytes.extend_from_slice(match style {
-                    1 => b"\x1b[1m",
-                    4 => b"\x1b[4m",
-                    _ => b"\x1b[0m",
-                });
-            }
-            bytes.push(glyph.byte);
-        }
-        if style != 0 {
-            bytes.extend_from_slice(b"\x1b[0m");
-        }
-        FoldedRow { text: bytes, offset: row[0].offset }
-    }).collect()
+    rows.push(row);
+    rows
 }
 
 pub(super) struct Screen {
