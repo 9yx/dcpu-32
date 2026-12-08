@@ -1,0 +1,240 @@
+# DCPU-32 libc error messages in German.
+msgid ""
+msgstr ""
+"Language: de_DE\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Success"
+msgstr "Erfolg"
+
+msgid "Operation not permitted"
+msgstr "Operation nicht zulässig"
+
+msgid "No such file or directory"
+msgstr "Datei oder Verzeichnis nicht gefunden"
+
+msgid "No such process"
+msgstr "Prozess nicht gefunden"
+
+msgid "Interrupted system call"
+msgstr "Unterbrochener Systemaufruf"
+
+msgid "Input/output error"
+msgstr "Ein-/Ausgabefehler"
+
+msgid "No such device or address"
+msgstr "Gerät oder Adresse nicht vorhanden"
+
+msgid "Argument list too long"
+msgstr "Argumentliste zu lang"
+
+msgid "Exec format error"
+msgstr "Fehler im Format der ausführbaren Datei"
+
+msgid "Bad file descriptor"
+msgstr "Ungültiger Dateideskriptor"
+
+msgid "No child processes"
+msgstr "Keine Kindprozesse"
+
+msgid "Resource temporarily unavailable"
+msgstr "Ressource vorübergehend nicht verfügbar"
+
+msgid "Cannot allocate memory"
+msgstr "Speicher kann nicht reserviert werden"
+
+msgid "Permission denied"
+msgstr "Zugriff verweigert"
+
+msgid "Bad address"
+msgstr "Ungültige Adresse"
+
+msgid "Device or resource busy"
+msgstr "Gerät oder Ressource belegt"
+
+msgid "File exists"
+msgstr "Datei existiert bereits"
+
+msgid "Cross-device link"
+msgstr "Verknüpfung über Dateisystemgrenzen hinweg"
+
+msgid "No such device"
+msgstr "Gerät nicht vorhanden"
+
+msgid "Not a directory"
+msgstr "Kein Verzeichnis"
+
+msgid "Is a directory"
+msgstr "Ist ein Verzeichnis"
+
+msgid "Invalid argument"
+msgstr "Ungültiges Argument"
+
+msgid "Too many open files in system"
+msgstr "Zu viele offene Dateien im System"
+
+msgid "Too many open files"
+msgstr "Zu viele offene Dateien"
+
+msgid "Inappropriate ioctl for device"
+msgstr "Ungeeigneter ioctl-Aufruf für das Gerät"
+
+msgid "Text file busy"
+msgstr "Ausführbare Datei in Benutzung"
+
+msgid "File too large"
+msgstr "Datei zu groß"
+
+msgid "No space left on device"
+msgstr "Kein Speicherplatz mehr auf dem Gerät"
+
+msgid "Illegal seek"
+msgstr "Unzulässige Änderung der Dateiposition"
+
+msgid "Read-only file system"
+msgstr "Schreibgeschütztes Dateisystem"
+
+msgid "Too many links"
+msgstr "Zu viele Verknüpfungen"
+
+msgid "Broken pipe"
+msgstr "Datenleitung unterbrochen"
+
+msgid "Numerical argument out of domain"
+msgstr "Numerisches Argument außerhalb des Definitionsbereichs"
+
+msgid "Numerical result out of range"
+msgstr "Numerisches Ergebnis außerhalb des Wertebereichs"
+
+msgid "Resource deadlock avoided"
+msgstr "Verklemmung wurde vermieden"
+
+msgid "File name too long"
+msgstr "Dateiname zu lang"
+
+msgid "No locks available"
+msgstr "Keine Sperren verfügbar"
+
+msgid "Function not implemented"
+msgstr "Funktion nicht implementiert"
+
+msgid "Directory not empty"
+msgstr "Verzeichnis nicht leer"
+
+msgid "Too many levels of symbolic links"
+msgstr "Zu viele Ebenen symbolischer Verknüpfungen"
+
+msgid "No message of the requested type"
+msgstr "Keine Nachricht des angeforderten Typs"
+
+msgid "Identifier removed"
+msgstr "Kennung wurde entfernt"
+
+msgid "Link has been severed"
+msgstr "Verbindung wurde getrennt"
+
+msgid "Protocol error"
+msgstr "Protokollfehler"
+
+msgid "Multihop attempted"
+msgstr "Weiterleitung über mehrere Zwischenstationen versucht"
+
+msgid "Bad message"
+msgstr "Ungültige Nachricht"
+
+msgid "Value too large for defined data type"
+msgstr "Wert zu groß für den definierten Datentyp"
+
+msgid "Invalid byte sequence"
+msgstr "Ungültige Bytefolge"
+
+msgid "Socket operation on non-socket"
+msgstr "Socket-Operation auf einem Objekt, das kein Socket ist"
+
+msgid "Destination address required"
+msgstr "Zieladresse erforderlich"
+
+msgid "Message too long"
+msgstr "Nachricht zu lang"
+
+msgid "Protocol wrong type for socket"
+msgstr "Falscher Protokolltyp für den Socket"
+
+msgid "Protocol not available"
+msgstr "Protokoll nicht verfügbar"
+
+msgid "Protocol not supported"
+msgstr "Protokoll wird nicht unterstützt"
+
+msgid "Socket type not supported"
+msgstr "Socket-Typ wird nicht unterstützt"
+
+msgid "Operation not supported"
+msgstr "Operation wird nicht unterstützt"
+
+msgid "Address family not supported"
+msgstr "Adressfamilie wird nicht unterstützt"
+
+msgid "Address already in use"
+msgstr "Adresse bereits in Benutzung"
+
+msgid "Cannot assign requested address"
+msgstr "Angeforderte Adresse kann nicht zugewiesen werden"
+
+msgid "Network is down"
+msgstr "Netzwerk ist ausgefallen"
+
+msgid "Network is unreachable"
+msgstr "Netzwerk ist nicht erreichbar"
+
+msgid "Network dropped connection on reset"
+msgstr "Verbindung durch Zurücksetzen des Netzwerks getrennt"
+
+msgid "Software caused connection abort"
+msgstr "Verbindungsabbruch durch Software"
+
+msgid "Connection reset by peer"
+msgstr "Verbindung vom Kommunikationspartner zurückgesetzt"
+
+msgid "No buffer space available"
+msgstr "Kein Pufferspeicher verfügbar"
+
+msgid "Socket is already connected"
+msgstr "Socket ist bereits verbunden"
+
+msgid "Socket is not connected"
+msgstr "Socket ist nicht verbunden"
+
+msgid "Connection timed out"
+msgstr "Zeitüberschreitung der Verbindung"
+
+msgid "Connection refused"
+msgstr "Verbindung verweigert"
+
+msgid "No route to host"
+msgstr "Keine Route zum Zielrechner"
+
+msgid "Operation already in progress"
+msgstr "Operation läuft bereits"
+
+msgid "Operation now in progress"
+msgstr "Operation wird ausgeführt"
+
+msgid "Stale file handle"
+msgstr "Veraltete Dateireferenz"
+
+msgid "Disk quota exceeded"
+msgstr "Speicherkontingent überschritten"
+
+msgid "Operation canceled"
+msgstr "Operation abgebrochen"
+
+msgid "Owner died"
+msgstr "Besitzer beendet"
+
+msgid "State not recoverable"
+msgstr "Zustand kann nicht wiederhergestellt werden"
+
+msgid "Unknown error"
+msgstr "Unbekannter Fehler"

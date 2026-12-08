@@ -18,6 +18,8 @@ MAN_CATALOG := usr/share/man/commands.tsv
 ASCII_CHARMAP := usr/share/i18n/charmaps/US-ASCII
 PRIMARY_EQUIVALENCES := usr/share/i18n/primary-equivalences.bin
 LOCALE_SOURCES := $(addprefix usr/share/i18n/locales/,de_DE en_US)
+LIBC_CATALOG_DIR := usr/share/locale/de_DE/LC_MESSAGES
+LIBC_CATALOG := $(LIBC_CATALOG_DIR)/libc.mo
 SHELL_ETC := passwd group hosts networks protocols services console-login
 SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
 TEXT_EXTRAS := bc compress uncompress zcat
@@ -166,7 +168,18 @@ $(OUT)/primary-equivalences.bin: Makefile Cargo.toml Cargo.lock collation/Cargo.
 	cargo run --locked --target-dir "$(OUT)" --release -p dcpu32-collation --example primary-equivalences > "$$temp"; \
 	mv "$$temp" "$@"
 
-$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin $(AWK_SRC)/LICENSE $(M4_SRC)/LICENSE $(YACC_SRC)/LICENSE $(LEX_SRC)/LICENSE
+MSGFMT_SOURCE := programs/src/bin/msgfmt
+$(OUT)/msgfmt-host: $(wildcard $(MSGFMT_SOURCE)/*.rs) programs/src/bin/common/c_escape.rs programs/src/bin/common/po_string.rs
+	mkdir -p "$(OUT)"
+	rustc --edition 2021 "$(MSGFMT_SOURCE)/host.rs" -o "$@"
+
+$(OUT)/libc-de_DE.mo: rootfs/$(LIBC_CATALOG_DIR)/libc.po $(OUT)/msgfmt-host
+	@set -e; temp="$@.$$$$.tmp"; \
+	trap 'rm -f -- "$$temp"' EXIT; \
+	"$(OUT)/msgfmt-host" "$<" > "$$temp"; \
+	mv "$$temp" "$@"
+
+$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin $(OUT)/libc-de_DE.mo $(AWK_SRC)/LICENSE $(M4_SRC)/LICENSE $(YACC_SRC)/LICENSE $(LEX_SRC)/LICENSE
 	@set -e; \
 	tzdata=; \
 	if test -n "$(TZDATA_DIR)" && test -d "$(TZDATA_DIR)"; then \
@@ -174,7 +187,7 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	fi; \
 	inputs=$$(printf '%s\n' "$$tzdata" "$(SHELL_TOOLS)"); \
 	if test -f "$@" && test -f "$@.inputs" && test "$$(cat "$@.inputs")" = "$$inputs"; then \
-	    stale=$$(find Makefile $(SHELL_FILES) "$(AWK_SRC)/LICENSE" "$(M4_SRC)/LICENSE" "$(YACC_SRC)/LICENSE" "$(LEX_SRC)/LICENSE" "$(YACC_LIBRARY)" "$(LEX_LIBRARY)" "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
+	    stale=$$(find Makefile $(SHELL_FILES) "$(AWK_SRC)/LICENSE" "$(M4_SRC)/LICENSE" "$(YACC_SRC)/LICENSE" "$(LEX_SRC)/LICENSE" "$(YACC_LIBRARY)" "$(LEX_LIBRARY)" "$(OUT)/primary-equivalences.bin" "$(OUT)/libc-de_DE.mo" $(foreach exe,$(SHELL_EXES),"$(exe)") \
 	        \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
 	    if test -z "$$stale" && test -n "$$tzdata"; then \
 	        stale=$$(find "$$tzdata" \( -name posix -o -name right \) -prune -o \
@@ -198,12 +211,14 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
 	install -D -m 644 "$(OUT)/primary-equivalences.bin" "$(SHELL_ROOT)/$(PRIMARY_EQUIVALENCES)"; \
 	install -D -m 644 $(addprefix rootfs/,$(LOCALE_SOURCES)) -t "$(SHELL_ROOT)/usr/share/i18n/locales"; \
+	install -D -m 644 "$(OUT)/libc-de_DE.mo" "$(SHELL_ROOT)/$(LIBC_CATALOG)"; \
 	install -m 644 $(addprefix rootfs/etc/,$(SHELL_ETC)) "$(SHELL_ROOT)/etc"; \
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS) $(SCCS_COMMANDS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
 	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES) \
+	    usr/share/locale usr/share/locale/de_DE "$(LIBC_CATALOG_DIR)" "$(LIBC_CATALOG)" \
 	    usr/share/licenses usr/share/licenses/one-true-awk "$(AWK_LICENSE)" usr/share/licenses/openbsd-m4 "$(M4_LICENSE)" \
 	    usr/share/licenses/openbsd-yacc "$(YACC_LICENSE)" usr/share/licenses/openbsd-flex "$(LEX_LICENSE)" \
 	    usr/lib usr/lib/liby.a usr/lib/libl.a; \

@@ -12,6 +12,7 @@ with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
         ("usr/share/i18n/charmaps/US-ASCII", 0o644),
+        ("usr/share/locale/de_DE/LC_MESSAGES/libc.mo", 0o644),
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/sync", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),
@@ -526,6 +527,14 @@ child_pwd_expected = (b"$ mkdir -p /tmp/a/b\n$ ln -s /tmp/a/b /tmp/link\n$ cd /t
                       b"$ sh -c 'pwd; /bin/pwd; pwd -P; cd ..; pwd'\n/tmp/link\n/tmp/link\n/tmp/a/b\n/tmp\n"
                       b"$ PWD=/tmp sh -c 'echo \"$PWD\"'\n/tmp/a/b\n$ exit\nconsole: stopped\n")
 
+libc_catalog_cases = (
+    (b"LC_MESSAGES=de_DE gettext -s -d libc 'No such file or directory'",
+     b"Datei oder Verzeichnis nicht gefunden\n"),
+    (b"LC_MESSAGES=C gettext -s -d libc 'No such file or directory'",
+     b"No such file or directory\n"),
+)
+libc_catalog_session = command_session(libc_catalog_cases)
+
 
 with tempfile.TemporaryDirectory() as directory:
     events = Path(directory) / "uart.events"
@@ -536,6 +545,7 @@ with tempfile.TemporaryDirectory() as directory:
                                (cdpath_lookup_commands, cdpath_lookup_expected),
                                (cd_error_commands, cd_error_expected), (cd_long_logical_commands, cd_long_logical_expected),
                                (child_pwd_commands, child_pwd_expected), (logname_commands, logname_expected),
+                               libc_catalog_session,
                                (grep_commands, grep_expected), (grep_status_commands, grep_status_expected),
                                (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),
                                (expr_deep_commands, expr_deep_expected), command_session(paste_cases),
@@ -569,11 +579,14 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(nl_locale_collation),
                                command_session(split_cases), command_session(split_guard_cases)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
-        steps = "160000000" if script in (cd_error_commands, cd_long_logical_commands) else "60000000"
+        if script == libc_catalog_session[0]:
+            steps = "220000000"
+        else:
+            steps = "160000000" if script in (cd_error_commands, cd_long_logical_commands) else "60000000"
         for image in (direct, ninep):
             run = subprocess.run(
                 [emulator, "run", image, steps, "--ram-mib", "32", "--events", events,
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run
-print("Default shell archive runs basename, comm, dirname, echo, expand, expr, fold, grep, head, join, logname, nl, od, paste, split, tr, uname and unexpand in both profiles")
+print("Default shell archive runs basename, comm, dirname, echo, expand, expr, fold, gettext, grep, head, join, logname, nl, od, paste, split, tr, uname and unexpand in both profiles")
