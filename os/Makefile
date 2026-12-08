@@ -91,7 +91,7 @@ define compile-guest-c
 	    -S -emit-llvm "$<" -o "$@.frontend.ll"; \
 	sed -E 's/^target datalayout = .*/target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"/; s/ "target-(cpu|features)"="[^"]*"//g' \
 	    "$@.frontend.ll" > "$@.ll"; \
-	LD_PRELOAD="$$plugin" "$$llvm_bin/llc" -march=dcpu32 -mtriple=$(TARGET) -filetype=obj "$@.ll" -o "$@.tmp"; \
+	LD_PRELOAD="$$plugin" "$$llvm_bin/llc" -march=dcpu32 -mtriple=$(TARGET) $(1) -filetype=obj "$@.ll" -o "$@.tmp"; \
 	mv "$@.tmp" "$@"
 endef
 
@@ -520,7 +520,7 @@ dynamic-loader-check: boot-9p-binaries image-tool emulator
 	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
 	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
 
-check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfprof-fixture
+check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfprof-fixture pthread-emutls-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-33554432}" cargo test --locked --target-dir "$(OUT)" --workspace --features dcpu32-user/exfat,dcpu32-programs/graphics,dcpu32-programs/text-extras
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
@@ -650,6 +650,23 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
+
+$(OUT)/guest-c/pthread-emutls.o: user/tests/pthread-emutls.c $(GUEST_C_TOOLCHAIN) Makefile
+	$(call compile-guest-c,-emulated-tls)
+
+-include $(OUT)/guest-c/pthread-emutls.o.d
+
+.PHONY: pthread-emutls-check
+pthread-emutls-check: $(OUT)/guest-c/pthread-emutls.o c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
+	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --gc-sections -o "$(OUT)/pthread-emutls.elf" "$<" "$(BINS)/examples/libdcpu32c.a"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server" "$(OUT)/pthread-emutls.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server-9p" "$(OUT)/pthread-emutls-9p.bin" --archive "$(BINS)/archive-server"
+	@set -e; for image in "$(OUT)/pthread-emutls.bin" "$(OUT)/pthread-emutls-9p.bin"; do \
+	    "$(EMU)" run "$$image" 10000000 --ram-mib 32 >"$$image.out" 2>"$$image.status"; \
+	    cat "$$image.out" "$$image.status"; \
+	    grep -qx 'pthread-emutls: ok' "$$image.out"; \
+	    grep -q '^Halted .*cause=0x1 ' "$$image.status"; \
+	done
 
 .PHONY: curses-check
 curses-check: c-runtime boot-9p-binaries image-tool emulator

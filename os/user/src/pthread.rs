@@ -44,6 +44,7 @@ mod condition;
 pub(crate) mod once;
 pub use once::Once;
 pub mod keys;
+mod emutls;
 pub use condition::{CondAttr, Condvar};
 
 fn task_id() -> Result<u32, u32> {
@@ -232,8 +233,13 @@ fn finish_exit(value: u32, run_cleanup: bool) -> Result<core::convert::Infallibl
     if run_cleanup {
         crate::ffi::pthread_cleanup::run();
     }
-    keys::destroy_values();
-    match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
+    let mask = keys::destroy_values();
+    let result = crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]);
+    if let Some(mask) = mask {
+        crate::signal::sigprocmask(crate::signal::SIG_SETMASK, Some(mask))
+            .expect("restore exiting thread signal mask");
+    }
+    match result {
         Err(errno) => Err(errno),
         Ok([0, dcpu32_os_abi::process::EXIT_LAST_THREAD, 0, 0]) => crate::ffi::exit(0),
         Ok(_) => Err(EIO),
