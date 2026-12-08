@@ -6,7 +6,7 @@ use crate::{
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
-    EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW,
+    EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW,
 };
 
 pub(crate) const SECTOR: usize = 512;
@@ -184,6 +184,9 @@ impl<D: BlockDevice> Archive<D> {
     }
 
     pub(crate) fn entry(&mut self, path: &[u8]) -> Result<File, u32> {
+        if path.rsplit(|&byte| byte == b'/').next().is_some_and(|name| name.len() > NAME_MAX) {
+            return Err(ENAMETOOLONG);
+        }
         let (lba, header) = self.find_before(path, self.device.capacity())?;
         let (lba, header) = self.resolve_link(lba, header)?;
         let block = self.sector(lba)?;

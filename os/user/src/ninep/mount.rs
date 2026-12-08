@@ -157,14 +157,27 @@ impl<'a> ArchiveMount<'a> {
             .split(|&byte| byte == b'/')
             .filter(|part| !part.is_empty())
             .peekable();
+        let mut single_component = false;
         loop {
-            let result = self.client.walk_chunk(current, &mut components);
+            let result = if single_component {
+                self.client.walk(current, components.next().as_slice())
+            } else {
+                let before_walk = components.clone();
+                match self.client.walk_chunk(current, &mut components) {
+                    // A partial reply contains neither the failure errno nor a new fid.
+                    Ok(Walk::Partial { .. }) => {
+                        components = before_walk;
+                        single_component = true;
+                        continue;
+                    }
+                    result => result,
+                }
+            };
             if current != root {
                 let _ = self.client.clunk(current);
             }
-            let (fid, qid) = match result? {
-                Walk::Complete { fid, qid } => (fid, qid),
-                Walk::Partial { .. } => return Err(ENOENT),
+            let Walk::Complete { fid, qid } = result? else {
+                return Err(EPROTO);
             };
             if components.peek().is_none() {
                 return Ok((fid, qid));
@@ -1168,6 +1181,16 @@ mod pty_tests {
             .map_err(|_| EPROTO)?;
         frame[..size].copy_from_slice(&reply[..size]);
         Ok(size)
+    }
+
+    #[test]
+    fn a_partial_walk_preserves_the_component_error_and_releases_fids() {
+        let mut frame = [0; 512];
+        let mut mount = ArchiveMount::devices(&mut frame, exchange);
+        for _ in 0..128 {
+            assert_eq!(mount.walk(b"dev/ptmx/child"), Err(crate::ENOTDIR));
+        }
+        assert!(mount.lookup_stat(b"dev/ptmx", LookupMetadata::Full).is_ok());
     }
 
     #[test]

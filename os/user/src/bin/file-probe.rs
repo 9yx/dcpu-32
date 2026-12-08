@@ -302,11 +302,22 @@ fn check_file_advice(fd: i32) {
 
 fn check_pathconf() {
     use dcpu32_user::config::*;
-    use dcpu32_user::{ffi, fstat, ftruncate, futimens, mkfifo, open_mode, pipe, readlink, symlink,
-        unlink, EFBIG, EINVAL, ENOENT, O_CREAT, O_DIRECTORY, O_RDWR, PATH_MAX, PIPE_BUF};
+    use dcpu32_user::{ffi, fstat, ftruncate, futimens, mkfifo, open_mode, openat, pipe, readlink, symlink,
+        unlink, EFBIG, EINVAL, ENAMETOOLONG, ENOENT, O_CREAT, O_DIRECTORY, O_RDWR, PATH_MAX, PIPE_BUF};
     use dcpu32_user::stat::Timespec;
 
     let directory = open(b"/docs", O_RDONLY | O_DIRECTORY).unwrap();
+    let child = open(b"/docs/child", O_RDONLY | O_DIRECTORY).unwrap();
+    let name = [b'x'; 101];
+    let prefix = b"/docs/child/";
+    let mut nested = [b'x'; b"/docs/child/".len() + 101];
+    nested[..prefix.len()].copy_from_slice(prefix);
+    close(open(&nested[..nested.len() - 1], O_RDONLY).unwrap()).unwrap();
+    assert_eq!(open(&nested, O_RDONLY), Err(ENAMETOOLONG));
+    assert_eq!(open(&name, O_RDONLY), Err(ENAMETOOLONG));
+    assert_eq!(openat(child, &name, O_RDONLY, 0), Err(ENAMETOOLONG));
+    assert_eq!(open(b"/docs/child/missing", O_RDONLY), Err(ENOENT));
+    close(child).unwrap();
     assert_eq!(pathconf(b"/shortcut", PC_NAME_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_NAME_MAX), Ok(Some(100)));
     assert_eq!(pathconf(b"/shortcut", PC_TEXTDOMAIN_MAX), Ok(Some(97)));
