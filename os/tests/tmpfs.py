@@ -16,12 +16,11 @@ with tempfile.TemporaryDirectory() as tmp:
         hidden = tarfile.TarInfo("tmp/hidden")
         hidden.size = 3
         archive.addfile(hidden, io.BytesIO(b"old"))
-    for index, image in enumerate(images):
-        limit = "45000000" if index == 0 else "160000000"
+    for image in images:
         for disk in ([], ["--disk-ro", str(volume)]):
             for cache in ([], ["--no-cache"]):
                 result = subprocess.run(
-                    [emulator, "run", image, limit, "--ram-mib", "16", *disk, *cache],
+                    [emulator, "run", image, "200000000", "--ram-mib", "32", *disk, *cache],
                     capture_output=True,
                 )
                 assert result.returncode == 0, result

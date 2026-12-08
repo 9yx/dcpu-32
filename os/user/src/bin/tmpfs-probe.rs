@@ -6,7 +6,7 @@ use dcpu32_user::{
     chdir, close, dup, exit, fchdir, fcntl, fork, fstat, fstatat, fstatvfs, ftruncate, getcwd, link,
     linkat, lseek, mkdir, mkdirat, open, open_mode, openat, read, read_dir, rename, renameat, rmdir, stat, statvfs,
     unlink, unlinkat, waitpid, write, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
-    AT_SYMLINK_NOFOLLOW, EBADF, EBUSY, EEXIST, EFBIG, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC,
+    AT_SYMLINK_NOFOLLOW, EBADF, EBUSY, EEXIST, EFBIG, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC,
     ENOTDIR, ENOTEMPTY, EPERM, EXDEV, F_GETFL, F_SETFL, O_APPEND,
     O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
@@ -19,6 +19,9 @@ dcpu32_user::entry!(run);
 fn check_mount() {
     assert_eq!(stat(b"/tmp/hidden"), Err(ENOENT));
     let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(open_mode(b"/", O_RDONLY | O_CREAT, 0o600), Err(EISDIR));
+    assert_eq!(openat(root, b"tmp", O_RDONLY | O_CREAT, 0o600), Err(EISDIR));
+    assert_eq!(openat(root, b"tmp", O_RDONLY | O_CREAT | O_EXCL, 0o600), Err(EEXIST));
     let mut entries = [DirEntry::EMPTY; 2];
     let mut mounts = 0;
     loop {
@@ -927,9 +930,7 @@ fn check_positioned_io() {
     assert_eq!(lseek(fd, 7, SEEK_SET), Ok(7));
 
     let mut data = [b'x'; 4200];
-    let first = pwrite(alias, &data, 20).unwrap();
-    assert_eq!(first, IO_BUFFER_MAX - 8);
-    assert_eq!(pwrite(fd, &data[first..], (20 + first) as i64), Ok(data.len() - first));
+    assert_eq!(pwrite(alias, &data, 20), Ok(data.len()));
     data.fill(0);
     assert_eq!(pread(alias, &mut data, 20), Ok(data.len()));
     assert!(data.iter().all(|&byte| byte == b'x'));

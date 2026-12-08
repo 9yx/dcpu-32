@@ -1220,7 +1220,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if directory && !node.is_directory() {
             return Err(ENOTDIR);
         }
-        if (writable || access == O_EXEC) && node.is_directory() {
+        if node.is_directory() && (create || writable || access == O_EXEC) {
             return Err(EISDIR);
         }
         let metadata = self.access(node)?;
