@@ -268,7 +268,7 @@ mod tests {
 
         let mut files = OpenFiles::new();
         let mut descriptors = Descriptors::new();
-        descriptors.bind_console(0);
+        descriptors.bind_console(0, &mut files);
         let fd = descriptors.open(O_RDWR | O_CLOEXEC, &mut files, |_, _| {
             Ok(OpenTarget::File(Node::temporary(TmpNode(0))))
         }).unwrap().fd;

@@ -473,6 +473,45 @@ static void check_slave_winsize(void) {
     CHECK(close(first) == 0 && close(master) == 0);
 }
 
+static void check_console_initialization(void) {
+    struct winsize size = {37, 112}, current;
+    struct termios attrs;
+    CHECK(tcsetwinsize(STDIN_FILENO, &size) == 0);
+    CHECK(tcgetattr(STDIN_FILENO, &attrs) == 0);
+    attrs.c_lflag &= ~ECHO;
+    CHECK(tcsetattr(STDIN_FILENO, TCSANOW, &attrs) == 0);
+
+    int alias = dup(STDIN_FILENO), gate[2];
+    CHECK(alias >= 0 && pipe(gate) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        char byte;
+        CHECK(close(gate[1]) == 0 && close(STDIN_FILENO) == 0 &&
+              close(STDOUT_FILENO) == 0 && close(STDERR_FILENO) == 0);
+        CHECK(read(gate[0], &byte, 1) == 1 && close(alias) == 0);
+        _Exit(0);
+    }
+
+    CHECK(close(gate[0]) == 0 && close(alias) == 0 && close(STDIN_FILENO) == 0 &&
+          close(STDOUT_FILENO) == 0 && close(STDERR_FILENO) == 0);
+    int fd = openat(AT_FDCWD, "/dev/tty", O_RDWR | O_TTY_INIT);
+    CHECK(fd == STDIN_FILENO && tcgetwinsize(fd, &current) == 0);
+    CHECK(current.ws_row == 37 && current.ws_col == 112);
+    CHECK(tcgetattr(fd, &attrs) == 0 && !(attrs.c_lflag & ECHO));
+    CHECK(close(fd) == 0 && write(gate[1], "x", 1) == 1 && close(gate[1]) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    fd = open("/dev/null", O_RDONLY | O_TTY_INIT);
+    CHECK(fd >= 0 && close(fd) == 0);
+    fd = open("/dev/tty", O_RDWR | O_TTY_INIT);
+    CHECK(fd == STDIN_FILENO && tcgetwinsize(fd, &current) == 0);
+    CHECK(current.ws_row == 24 && current.ws_col == 80);
+    CHECK(tcgetattr(fd, &attrs) == 0 && (attrs.c_lflag & ECHO));
+    CHECK(dup2(fd, STDOUT_FILENO) == STDOUT_FILENO && dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+}
+
 void _start(void) {
     check_terminal_limits("/dev/tty", STDIN_FILENO);
     check_slave_winsize();
@@ -786,6 +825,7 @@ void _start(void) {
     CHECK(select(slave + 1, &input, NULL, NULL, &immediate) == 1 && FD_ISSET(slave, &input));
     CHECK(read(slave, bytes, sizeof bytes) == 0 && close(slave) == 0);
 
+    check_console_initialization();
     CHECK(write(STDOUT_FILENO, "pty ok\n", 7) == 7);
     _Exit(0);
 }

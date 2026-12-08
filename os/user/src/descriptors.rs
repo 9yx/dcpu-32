@@ -226,6 +226,7 @@ pub(crate) struct OpenFiles {
     // Each boot client has two console descriptions. Descendants and
     // duplicates retain the boot client's index, so their status is shared.
     console: [[bool; 2]; MAX_TASKS],
+    console_refs: usize,
     // The two transport fids live until the device mount shuts down.
     boot_console: Option<[RemoteHandle; 2]>,
     pub(crate) terminal_handshake_owner: Option<OpenFile>,
@@ -261,6 +262,7 @@ impl OpenFiles {
             released_network: 0,
             released_pty_masters: 0,
             console: [[false; 2]; MAX_TASKS],
+            console_refs: 0,
             boot_console: None,
             terminal_handshake_owner: None,
             sockets: [None; SOCKETS],
@@ -383,6 +385,10 @@ impl OpenFiles {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn has_open_terminal(&self) -> bool {
+        self.console_refs != 0 || self.file.iter().flatten().any(|file| file.node.terminal_device().is_some())
     }
 
     pub(crate) fn mount_boot_console(&mut self, handles: [RemoteHandle; 2]) {
@@ -534,10 +540,10 @@ impl OpenFiles {
 
     pub(crate) fn retain(&mut self, file: OpenFile) {
         match file {
+            OpenFile::Console(..) => self.console_refs += 1,
             OpenFile::Filesystem(index) => self.file(index).refs += 1,
             OpenFile::Pipe(index, end) => self.pipes.retain(index, end),
             OpenFile::Socket(index) => self.socket(index).refs += 1,
-            _ => (),
         }
     }
 
@@ -638,6 +644,7 @@ impl OpenFiles {
     fn release_reference(&mut self, file: OpenFile, pid: Option<u32>) {
         self.release_epoch = self.release_epoch.wrapping_add(1);
         match file {
+            OpenFile::Console(..) => self.console_refs -= 1,
             OpenFile::Filesystem(index) => {
                 let description = self.file(index);
                 description.refs -= 1;
@@ -702,7 +709,6 @@ impl OpenFiles {
                     }
                 }
             }
-            _ => (),
         }
     }
 }
@@ -744,11 +750,12 @@ impl Descriptors {
         }
     }
 
-    pub(crate) fn bind_console(&mut self, slot: usize) {
+    pub(crate) fn bind_console(&mut self, slot: usize, files: &mut OpenFiles) {
         self.pid = slot as u32 + 1;
         self.slots[0] = Some(OpenFile::Console(slot, End::Read));
         self.slots[1] = Some(OpenFile::Console(slot, End::Write));
         self.slots[2] = self.slots[1];
+        files.console_refs += 3;
     }
 
     pub(crate) fn inherited(&self, files: &mut OpenFiles, pid: u32) -> Self {
@@ -1238,7 +1245,7 @@ mod tests {
     fn mapping_origin_tracks_the_descriptor_through_fork_but_not_number_reuse() {
         let mut files = OpenFiles::new();
         let mut parent = Descriptors::new();
-        parent.bind_console(0);
+        parent.bind_console(0, &mut files);
         let origin = parent.mapping_origin(1, &mut files).unwrap();
         let dup = parent.dup(1, &mut files).unwrap();
         assert_eq!(parent.mapping_fd(origin), Some(1));

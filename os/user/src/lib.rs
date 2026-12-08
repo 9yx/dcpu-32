@@ -299,6 +299,7 @@ pub const O_NONBLOCK: u32 = 0x800;
 pub const O_DSYNC: u32 = 0x1000;
 pub const O_SYNC: u32 = 0x200000;
 pub const O_RSYNC: u32 = 0x400000;
+pub const O_TTY_INIT: u32 = 0x800000;
 pub const O_DIRECTORY: u32 = 0x10000;
 pub const O_NOFOLLOW: u32 = 0x20000;
 pub const O_SEARCH: u32 = 0x40000;

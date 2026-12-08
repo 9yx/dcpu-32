@@ -808,7 +808,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if process.pid == 0 && process_id == slot as u32 + 1 {
             process.pid = process_id;
             process.alive = true;
-            process.descriptors.bind_console(slot);
+            process.descriptors.bind_console(slot, &mut self.files);
         }
         if process.pid != process_id {
             return Some([EINVAL, 0, 0, 0]);
@@ -2869,6 +2869,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         if op == OPEN_CHUNK {
             let flags = self.pathname.flags;
+            let initialize_terminal = self.wants_terminal_initialization(flags);
             let mode = self.pathname.mode;
             let base = self.cwd.relative();
             let mut mount = base.directory.mount;
@@ -2885,8 +2886,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 file.mount = mount;
                 file.mount_serial = self.fs.mounts.serial(mount);
             }
-            self.attach_uts(opened.fd);
-            self.attach_pty(caller, opened.fd, flags);
+            self.finish_open(caller, opened.fd, flags, initialize_terminal);
             return Ok(opened.fd);
         }
         if op == MKDIR_PATH {
@@ -3183,6 +3183,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 };
                 let mut mount = base.directory.mount;
                 let mut serial = None;
+                let initialize_terminal = self.wants_terminal_initialization(first);
                 let opened = self.descriptors.open(first, self.files, |files, description| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
                         if typed_memory.is_some() && !file_mapping::typed_ram(found.existing()?) {
@@ -3202,8 +3203,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     file.mount_serial = serial;
                     file.typed_memory = typed_memory;
                 }
-                self.attach_uts(opened.fd);
-                self.attach_pty(caller, opened.fd, first);
+                self.finish_open(caller, opened.fd, first, initialize_terminal);
                 Ok(opened.fd)
             }
             MKDIRAT => {
@@ -4358,7 +4358,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(())
     }
 
-    fn attach_pty(&self, caller: u32, fd: u32, flags: u32) {
+    fn wants_terminal_initialization(&self, flags: u32) -> bool {
+        flags & crate::O_TTY_INIT != 0 && !self.files.has_open_terminal()
+    }
+
+    fn finish_open(&mut self, caller: u32, fd: u32, flags: u32, initialize_terminal: bool) {
+        if initialize_terminal && self.check_terminal(fd).is_ok() {
+            self.terminal.set_attrs(Termios::INITIAL);
+            self.terminal.window_size = WinSize::INITIAL;
+        }
+        self.attach_uts(fd);
         if flags & crate::O_NOCTTY == 0 {
             if let Ok(Some(slave)) = self.pty_description(fd).map(|node| node.and_then(Node::pty_slave)) {
                 let _ = (self.terminal_control)(caller, [dcpu32_os_abi::terminal::ATTACH, slave.number(), 0, 0]);
