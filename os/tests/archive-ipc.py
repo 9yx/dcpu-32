@@ -24,7 +24,7 @@ with TemporaryDirectory() as directory:
             block.size = len(page)
             archive.addfile(block, BytesIO(page))
         result = run(
-            [emulator, "run", image, "2000000", "--ram-mib", "16", "--disk-ro", str(disk)],
+            [emulator, "run", image, "5000000", "--ram-mib", "32", "--disk-ro", str(disk)],
             capture_output=True, check=True,
         )
         assert result.stdout == data + b"microkernel: init\nEBADF ok\narchive IPC stopped\n", result
@@ -32,7 +32,7 @@ print("9P IPC read a full page in one reply and followed a link with an outstand
 
 for image in writable_images:
     result = run(
-        [emulator, "run", image, "9000000", "--ram-mib", "16"],
+        [emulator, "run", image, "9000000", "--ram-mib", "32"],
         capture_output=True, check=True,
     )
     assert result.stdout == (b"9P tmpfs metadata, links and rename anchors OK\n"

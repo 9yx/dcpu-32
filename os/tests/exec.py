@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for cache in ([], ["--no-cache"]):
         result = subprocess.run(
-            [emulator, "run", image, "12000000", "--ram-mib", "16", "--disk-ro", str(volume), *cache],
+            [emulator, "run", image, "12000000", "--ram-mib", "32", "--disk-ro", str(volume), *cache],
             capture_output=True,
         )
         assert result.returncode == 0, result

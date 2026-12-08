@@ -88,7 +88,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"TZ=Asia/Kathmandu ipcs -q\nipcs-probe\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "350000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1700000000000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr)

@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
     peer.settimeout(0.1)
     guest = ("127.0.0.1", guest_port)
     with subprocess.Popen(
-        [emulator, "run", image, "50000000", "--ram-mib", "64" if virtio else "16", *(["--virtio-net"] if virtio else []), "--ethernet",
+        [emulator, "run", image, "50000000", "--ram-mib", "64" if virtio else "32", *(["--virtio-net"] if virtio else []), "--ethernet",
          f"127.0.0.1:{guest_port}", f"127.0.0.1:{peer.getsockname()[1]}"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:

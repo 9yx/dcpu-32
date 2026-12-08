@@ -75,7 +75,7 @@ def add(archive, name, data, mode=0o644):
 def run(emulator, image, volume, events, commands):
     events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
     result = subprocess.run(
-        [emulator, "run", image, "220000000", "--ram-mib", "16",
+        [emulator, "run", image, "220000000", "--ram-mib", "32",
          "--disk-ro", volume, "--events", events],
         capture_output=True, timeout=30,
     )
@@ -85,7 +85,7 @@ def run(emulator, image, volume, events, commands):
 
 
 def check_interrupt(emulator, image, volume):
-    command = [emulator, "run", image, "220000000", "--ram-mib", "16",
+    command = [emulator, "run", image, "220000000", "--ram-mib", "32",
                "--disk-ro", volume, "--console"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as guest:

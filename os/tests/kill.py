@@ -68,7 +68,7 @@ with TemporaryDirectory() as temporary:
 
     for image in images:
         master, slave = pty.openpty()
-        command = [emulator, "run", image, "350000000", "--ram-mib", "16",
+        command = [emulator, "run", image, "350000000", "--ram-mib", "32",
                    "--console", "--disk-ro", volume]
         try:
             with Popen(command, stdin=slave, stdout=slave, stderr=PIPE) as guest:

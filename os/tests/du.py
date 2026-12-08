@@ -78,7 +78,7 @@ with TemporaryDirectory() as temporary:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
         result = run(
-            [emulator, "run", image, "180000000", "--ram-mib", "16",
+            [emulator, "run", image, "180000000", "--ram-mib", "32",
              "--disk-ro", str(volume), "--events", str(events)],
             capture_output=True,
         )

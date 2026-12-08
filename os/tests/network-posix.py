@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             check=True,
         )
         result = subprocess.run(
-            [emulator, "run", image, "20000000", "--ram-mib", "16", *(ethernet if enabled else [])],
+            [emulator, "run", image, "20000000", "--ram-mib", "32", *(ethernet if enabled else [])],
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
         )
         expected = b"POSIX IPv4 bind and listen over 9P complete\n" if enabled else b"POSIX IPv4 unavailable\n"

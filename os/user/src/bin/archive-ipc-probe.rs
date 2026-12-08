@@ -4,12 +4,12 @@
 
 use dcpu32_os_abi::{ARCHIVE_FRAME_MAX, IO_BUFFER_MAX};
 use dcpu32_user::{
-    exchange_archive,
+    archive::NoDisk, copy_from_caller, decode_io_defer, exchange_archive,
     ninep::{ArchiveFrame, Client, Fid, SetAttributes, Walk},
     receive, reply,
     server::Server,
     stat::{TimeUpdate, Timespec, S_IFLNK, S_IFMT, S_IFREG},
-    AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFBIG, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY, EPERM,
+    AT_REMOVEDIR, EACCES, EBADF, EEXIST, EFBIG, ELOOP, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, EPERM,
     O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
@@ -20,7 +20,13 @@ const EINVAL: u32 = 22;
 const WIRE_DSYNC: u32 = 0o00010000;
 const WIRE_SYNC: u32 = 0o04000000;
 
-static mut SERVICE: Server<'static> = Server::new();
+static mut SCRATCH: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut SERVICE: Server<'static> = Server::with_process_ops(
+    NoDisk,
+    |_, _| Err(ENOSYS),
+    |_, _, _| Err(ENOSYS),
+    unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) },
+).with_input_copy(copy_from_caller);
 static mut LARGE_FRAME: ArchiveFrame = ArchiveFrame::ZERO;
 
 fn put(byte: u8) {
@@ -320,11 +326,14 @@ fn run() -> i32 {
         }
         Err(_) => panic!("attach"),
     }
-    let words = service.request(client, request, put, |_| Ok(None)).unwrap();
-    assert!(reply(client, words));
-    while let Some((client, request)) = receive() {
+    let mut serve = |client, mut request| {
+        decode_io_defer(&mut request);
         let words = service.request(client, request, put, |_| Ok(None)).unwrap();
         assert!(reply(client, words));
+    };
+    serve(client, request);
+    while let Some((client, request)) = receive() {
+        serve(client, request);
     }
     for &byte in b"archive IPC stopped\n" {
         put(byte);

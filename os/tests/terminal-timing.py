@@ -28,7 +28,7 @@ emulator, *images = sys.argv[1:]
 for image in images:
     for mode in ([], ["--no-cache"]):
         with subprocess.Popen(
-            [emulator, "run", image, "160000000", "--ram-mib", "16", "--console", *mode],
+            [emulator, "run", image, "160000000", "--ram-mib", "32", "--console", *mode],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         ) as process:
             try:

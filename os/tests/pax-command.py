@@ -1093,7 +1093,7 @@ with TemporaryDirectory() as directory:
         commands = f"sh /{test}\n".encode() + responses + b"exit\n"
         events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
         result = subprocess.run(
-            [emulator, "run", image, "850000000", "--ram-mib", "16",
+            [emulator, "run", image, "850000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=90,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[:2000])

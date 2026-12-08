@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for image in images:
         with subprocess.Popen(
-            [emulator, "run", image, "30000000", "--ram-mib", "16", "--disk-ro", volume, "--console"],
+            [emulator, "run", image, "30000000", "--ram-mib", "32", "--disk-ro", volume, "--console"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         ) as process:
             try:

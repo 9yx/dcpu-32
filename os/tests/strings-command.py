@@ -61,7 +61,7 @@ with TemporaryDirectory() as directory:
     ) + b"$ exit\nconsole: stopped\n"
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "250000000", "--ram-mib", "16",
+            [emulator, "run", image, "250000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events],
             capture_output=True, timeout=30, check=True,
         )

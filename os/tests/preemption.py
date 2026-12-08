@@ -8,7 +8,10 @@ emu, image = sys.argv[1:]
 
 
 def run(mode, events):
-    args = [emu, mode, image, "500000", "--ram-mib", "16"]
+    # The trace only needs the first user bursts. The UART comparison needs
+    # the complete boot, including the POSIX server's initialization.
+    limit = "500000" if mode == "trace" else "5000000"
+    args = [emu, mode, image, limit, "--ram-mib", "32"]
     with tempfile.TemporaryDirectory() as tmp:
         if events:
             path = Path(tmp) / "timer.events"

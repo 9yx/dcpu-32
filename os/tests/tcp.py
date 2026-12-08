@@ -167,7 +167,7 @@ if __name__ == "__main__":
         local = f"{guest[0]}:{guest[1]}"
         host = f"127.0.0.1:{peer.getsockname()[1]}"
         with subprocess.Popen(
-            [emulator, "run", image, "50000000", "--ram-mib", "16", "--ethernet", local, host],
+            [emulator, "run", image, "50000000", "--ram-mib", "32", "--ethernet", local, host],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as process:
             try:

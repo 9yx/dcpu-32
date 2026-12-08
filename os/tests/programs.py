@@ -41,7 +41,7 @@ def add_file(archive, name, data, mode):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def run(image, volume, limit, *flags, ram_mib=16):
+def run(image, volume, limit, *flags, ram_mib=32):
     return subprocess.run(
         [args.emulator, "run", image, str(limit), "--ram-mib", str(ram_mib), "--disk-ro", volume, *flags],
         capture_output=True,
@@ -649,7 +649,7 @@ with tempfile.TemporaryDirectory() as directory:
                 before = perf_counter()
                 cpu_before = os.times()
                 result = run(image, volume, 4_000_000_000, *flags,
-                             ram_mib=64 if args.compare_virtio_blk else 16)
+                             ram_mib=64 if args.compare_virtio_blk else 32)
                 duration = perf_counter() - before
                 cpu_after = os.times()
                 cpu = (cpu_after.children_user - cpu_before.children_user

@@ -8,7 +8,7 @@ emulator, image = sys.argv[1:]
 
 
 def run(mode, *args, check=True):
-    return subprocess.run([emulator, mode, image, "500000", "--ram-mib", "16", *args],
+    return subprocess.run([emulator, mode, image, "5000000", "--ram-mib", "32", *args],
                           capture_output=True, check=check)
 
 

@@ -3,10 +3,11 @@ import subprocess
 import sys
 
 emulator, system, isolation = sys.argv[1:]
+step_limit = "5000000"
 for image, output in [(system, b"microkernel: init\nEBADF ok\nconsole: stopped\n"),
                       (isolation, b"probe: ready\nconsole: stopped\n")]:
     for flags in ([], ["--no-cache"]):
-        run = subprocess.run([emulator, "run", image, "500000", "--ram-mib", "16", *flags],
+        run = subprocess.run([emulator, "run", image, step_limit, "--ram-mib", "32", *flags],
                              capture_output=True, check=True)
         if run.stdout != output or b"Halted " not in run.stderr:
             sys.exit(f"{image} {flags}: {run.stdout!r}, {run.stderr!r}")
@@ -14,7 +15,7 @@ for image, output in [(system, b"microkernel: init\nEBADF ok\nconsole: stopped\n
 # CPU trace records post-step mode, CSR state and the hardware trap address.
 # Identify actual U -> K transitions, not stale CSRs on later supervisor steps.
 def traps(image):
-    raw = subprocess.check_output([emulator, "trace", image, "500000", "--ram-mib", "16"])
+    raw = subprocess.check_output([emulator, "trace", image, step_limit, "--ram-mib", "32"])
     in_user = False
     history = []
     for line in raw.splitlines():

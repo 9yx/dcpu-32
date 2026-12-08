@@ -126,7 +126,7 @@ with TemporaryDirectory() as temporary:
             archive.addfile(entry, BytesIO(data))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit $?\n"))
     for image in direct, ninep:
-        result = run([emulator, "run", image, "260000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "260000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert b"int main(void) { return twice(1); }\n" in result.stdout, result

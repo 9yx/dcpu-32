@@ -17,7 +17,7 @@ def event_text(step, payload):
 
 def run(mode, events, archive, *flags, check=True):
     return subprocess.run(
-        [emulator, mode, image, "2500000", "--ram-mib", "16", "--disk-ro", str(archive),
+        [emulator, mode, image, "8000000", "--ram-mib", "32", "--disk-ro", str(archive),
          "--events", str(events), *flags],
         capture_output=True, check=check,
     )

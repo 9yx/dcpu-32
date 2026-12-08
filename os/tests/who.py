@@ -113,7 +113,7 @@ def receive(step, data):
 
 def replay(image, volume, script, max_steps=70_000_000):
     events.write_text(script)
-    return run([emulator, "run", image, str(max_steps), "--ram-mib", "16",
+    return run([emulator, "run", image, str(max_steps), "--ram-mib", "32",
                 "--disk-ro", volume, "--events", events, "--rtc-us", "1700000000000000"],
                capture_output=True, timeout=30)
 

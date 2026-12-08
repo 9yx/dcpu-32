@@ -148,7 +148,7 @@ emulator-sdl:
 	cargo build --manifest-path ../Cargo.toml --target-dir "$(SDL_OUT)" --release --locked -p dcpu32 --features sdl3
 
 run: image emulator
-	"$(EMU)" run "$(OUT)/system.bin" 5000000 --ram-mib 16
+	"$(EMU)" run "$(OUT)/system.bin" 5000000 --ram-mib 32
 
 $(OUT)/shell.bin: boot-direct-binaries shell-programs image-tool
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server" "$@" --env HOME=/root

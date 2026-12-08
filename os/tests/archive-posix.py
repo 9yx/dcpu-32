@@ -19,7 +19,7 @@ def file(archive, name, data, mode=0o644):
 
 def execute(image, disk, *options):
     return run(
-        [emulator, "run", image, "45000000", "--ram-mib", "16", "--disk-ro", str(disk), *options],
+        [emulator, "run", image, "45000000", "--ram-mib", "32", "--disk-ro", str(disk), *options],
         capture_output=True, check=True,
     )
 

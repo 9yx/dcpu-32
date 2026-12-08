@@ -25,7 +25,7 @@ with TemporaryDirectory() as temporary:
     for image in images:
         result = subprocess.run(
             # The CPU-limit checks run busy processes for two seconds on the board clock.
-            [emulator, "run", image, "1000000000", "--ram-mib", "16", "--console",
+            [emulator, "run", image, "1000000000", "--ram-mib", "32", "--console",
              "--rtc-us", "1700000000000123", "--disk-ro", volume],
             stdin=subprocess.DEVNULL,
             capture_output=True,

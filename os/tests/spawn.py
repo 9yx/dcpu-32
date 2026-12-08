@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "30000000", "--ram-mib", "16", "--disk-ro", str(volume)],
+            [emulator, "run", image, "30000000", "--ram-mib", "32", "--disk-ro", str(volume)],
             capture_output=True, timeout=20,
         )
         assert result.returncode == 0, result

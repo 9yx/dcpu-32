@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
             disk.addfile(entry, io.BytesIO(data))
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "160000000", "--ram-mib", "16",
+            [emulator, "run", image, "160000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events],
             capture_output=True, timeout=25,
         )
@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "90000000", "--ram-mib", "16",
+            [emulator, "run", image, "90000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=25,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, result

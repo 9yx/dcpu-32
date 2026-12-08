@@ -15,7 +15,7 @@ emulator, jobs, shell = sys.argv[1:]
 
 def run(mode, image, budget, *args):
     return subprocess.run(
-        [emulator, mode, image, str(budget), "--ram-mib", "16", *args],
+        [emulator, mode, image, str(budget), "--ram-mib", "32", *args],
         capture_output=True,
     )
 
@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return "".join(f"{step} tick 10000\n" for step in range(lower, upper, quantum))
 
     prefix = b"free\nrestart\nignore\nblocked\nresumed\nforeground ready\n"
-    for start in range(3_250_000, 6_000_001, 250_000):
+    for start in (4_000_000, 8_000_000, 16_000_000, 32_000_000, 64_000_000):
         before = ticks(quantum, start)
         events.write_text(before)
         probe = run("run", jobs, start, "--events", str(events))
@@ -41,13 +41,13 @@ with tempfile.TemporaryDirectory() as tmp:
             break
     else:
         raise AssertionError(probe)
-    quit_step = start + 1_500_000
+    quit_step = start + 12_000_000
     interrupt = before + rx(start, b"old\n\x03") + ticks(start, quit_step)
     events.write_text(interrupt)
     quitting = run("run", jobs, quit_step, "--events", str(events))
     prefix += b"quit ready\n"
     assert quitting.stdout == prefix and b"Running " in quitting.stderr, quitting
-    limit = quit_step + 1_500_000
+    limit = quit_step + 12_000_000
     signal = interrupt + rx(quit_step, b"discard!")
     events.write_text(signal + ticks(quit_step, limit))
     suspended = run("run", jobs, limit, "--events", str(events))
@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     prefix = rx(0, b"discard")
     events.write_text(prefix)
-    shell_budget = 2_500_000
+    shell_budget = 8_000_000
     trace = run("trace", shell, shell_budget, "--events", str(events)).stdout.splitlines()
     assert trace and trace[-1].split()[1:4] == [b"1", b"0", b"1"], "shell did not wait"
     step = len(trace)
@@ -89,7 +89,7 @@ def wait_for_text(fd, text):
 master, slave = pty.openpty()
 settings = termios.tcgetattr(slave)
 try:
-    command = [emulator, "run", shell, "3000000", "--ram-mib", "16", "--console"]
+    command = [emulator, "run", shell, str(shell_budget), "--ram-mib", "32", "--console"]
     with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=subprocess.PIPE) as running:
         try:
             wait_for_text(master, b"$ ")

@@ -172,7 +172,7 @@ with TemporaryDirectory() as directory:
         invocation = f"sh /{script}".encode()
         events.write_text("".join(f"0 rx {byte}\n" for byte in invocation + b"\nexit\n"))
         result = subprocess.run(
-            [emulator, "run", image, "1400000000", "--ram-mib", "16",
+            [emulator, "run", image, "1400000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=100,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[-300:])

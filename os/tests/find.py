@@ -166,7 +166,7 @@ printf 'inaccessible:%s\n' "$?"
                 b"sh /find-confirmations": "250000000",
             }.get(command, "120000000")
             run = subprocess.run(
-                [emulator, "run", image, steps, "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                [emulator, "run", image, steps, "--ram-mib", "32", "--rtc-us", "1700000000000000",
                  "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
             )
             expected = b"$ " + line + b"\n" + output + f"status:{status}\n".encode() + b"$ exit\nconsole: stopped\n"

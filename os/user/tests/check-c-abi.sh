@@ -1119,10 +1119,10 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
         if [ "$server" = posix-server-9p ]; then set -- --archive "$bins/archive-server"; fi
         "$out/release/os-image" "$bins/microkernel" "$tmp/c-probe" "$bins/$server" "$tmp/image.bin" "$@"
         if [ "$name" = host-identity ]; then
-            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 < /dev/null > "$tmp/out" 2> "$tmp/status"
+            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 32 < /dev/null > "$tmp/out" 2> "$tmp/status"
             printf 'host-identity default ok\nconsole: stopped\n' | cmp - "$tmp/out"
             grep -q 'Halted ' "$tmp/status"
-            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 16 --disk-ro "$tmp/untrusted-hostid.ustar" \
+            "$emulator" run "$tmp/image.bin" 50000000 --ram-mib 32 --disk-ro "$tmp/untrusted-hostid.ustar" \
                 < /dev/null > "$tmp/out" 2> "$tmp/status"
             printf 'host-identity untrusted ok\nconsole: stopped\n' | cmp - "$tmp/out"
             grep -q 'Halted ' "$tmp/status"
@@ -1131,11 +1131,6 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
         if [ "$name" = host-identity ]; then set -- --disk-ro "$tmp/hostid.ustar"; fi
         if [ "$name" = collation ]; then set -- --disk-ro "$tmp/collation.ustar"; fi
         steps=50000000
-        ram=16
-        if [ "$name" = pthread-timer-thread ]; then
-            set -- --console
-            ram=32
-        fi
         if [ "$name" = wordexp ]; then
             set -- --disk-ro "$tmp/wordexp.ustar"
             steps=500000000
@@ -1145,11 +1140,10 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
         esac
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
-            aio|epoll|pthread-cancel|pthread-cpu-clock|pthread-scheduling) set -- --console ;;
-            pty) set -- --console; ram=32 ;;
+            aio|epoll|pthread-cancel|pthread-cpu-clock|pthread-scheduling|pthread-timer-thread|pty|sysconf-options) set -- --console ;;
             pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs|console-job)
                 # Inject input at the point where the guest has blocked in read.
-                "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 --rtc-us 0 \
+                "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 32 --rtc-us 0 \
                     < /dev/null > "$tmp/out" 2> "$tmp/status" || true
                 waiting=$(sed -n 's/^Waiting steps=\([0-9]*\) .*/\1/p' "$tmp/status")
                 test -n "$waiting"
@@ -1160,7 +1154,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
                 set -- --rtc-us 0 --events "$tmp/terminal.events"
                 ;;
         esac
-        "$emulator" run "$tmp/image.bin" "$steps" --ram-mib "$ram" "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
+        "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 32 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         if [ "$name" = fmtmsg ]; then
             printf 'DCPU:probe: ERROR: disk read\nTO FIX: retry DCPU:probe:1\nINFO: console only\nfmtmsg ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = syslog ]; then
@@ -1192,7 +1186,7 @@ printf '0 rx 255\n' > "$tmp/events"
 printf 'ABCDEFGH12345678Z' > "$tmp/data"
 mkdir "$tmp/sub"
 tar --format=ustar -C "$tmp" -cf "$tmp/volume.ustar" data sub
-"$emulator" run "$tmp/image.bin" 5000000 --ram-mib 16 --events "$tmp/events" \
+"$emulator" run "$tmp/image.bin" 5000000 --ram-mib 32 --events "$tmp/events" \
     --disk-ro "$tmp/volume.ustar" > "$tmp/out" 2> "$tmp/status"
 printf 'C ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
 grep -q 'Halted ' "$tmp/status"
@@ -1270,13 +1264,13 @@ for server in posix-server posix-server-9p; do
         set -- --archive "$bins/archive-server"
     fi
     "$out/release/os-image" "$bins/microkernel" "$tmp/glob" "$bins/$server" "$tmp/glob.bin" "$@"
-    "$emulator" run "$tmp/glob.bin" 5000000 --ram-mib 16 \
+    "$emulator" run "$tmp/glob.bin" 5000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'glob ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     for database in passwd group; do
         "$out/release/os-image" "$bins/microkernel" "$tmp/$database" "$bins/$server" "$tmp/$database.bin" "$@"
-        "$emulator" run "$tmp/$database.bin" 30000000 --ram-mib 16 \
+        "$emulator" run "$tmp/$database.bin" 30000000 --ram-mib 32 \
             --disk-ro "$tmp/accounts.ustar" > "$tmp/out" 2> "$tmp/status"
         printf '%s ok\nconsole: stopped\n' "$database" | cmp - "$tmp/out"
         grep -q 'Halted ' "$tmp/status"
@@ -1288,48 +1282,48 @@ for server in posix-server posix-server-9p; do
         set -- --archive "$bins/archive-server"
     fi
     "$out/release/os-image" "$bins/microkernel" "$tmp/jump" "$bins/$server" "$tmp/jump.bin" "$@"
-    "$emulator" run "$tmp/jump.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    "$emulator" run "$tmp/jump.bin" 3000000 --ram-mib 32 > "$tmp/out" 2> "$tmp/status"
     printf 'jump ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/array" "$bins/$server" "$tmp/array.bin" "$@"
-    "$emulator" run "$tmp/array.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    "$emulator" run "$tmp/array.bin" 3000000 --ram-mib 32 > "$tmp/out" 2> "$tmp/status"
     printf 'array ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/tree-search" "$bins/$server" "$tmp/tree-search.bin" "$@"
-    "$emulator" run "$tmp/tree-search.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    "$emulator" run "$tmp/tree-search.bin" 3000000 --ram-mib 32 > "$tmp/out" 2> "$tmp/status"
     printf 'tree search ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/getopt" "$bins/$server" "$tmp/getopt.bin" "$@"
-    "$emulator" run "$tmp/getopt.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    "$emulator" run "$tmp/getopt.bin" 3000000 --ram-mib 32 > "$tmp/out" 2> "$tmp/status"
     printf 'getopt-probe: x: illegal option\ngetopt-probe: b: option requires an argument\ngetopt ok\nconsole: stopped\n' |
         cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/regex" "$bins/$server" "$tmp/regex.bin" "$@"
-    "$emulator" run "$tmp/regex.bin" 3000000 --ram-mib 16 > "$tmp/out" 2> "$tmp/status"
+    "$emulator" run "$tmp/regex.bin" 3000000 --ram-mib 32 > "$tmp/out" 2> "$tmp/status"
     printf 'regex ABI ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$tmp/bin/crt-test" "$bins/$server" \
         "$tmp/crt.bin" "$@"
-    "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 16 \
+    "$emulator" run "$tmp/crt.bin" 18000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'callbacks ok\ncrt ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/stdio-probe" "$bins/$server" \
         "$tmp/stdio.bin" "$@"
-    "$emulator" run "$tmp/stdio.bin" 80000000 --ram-mib 16 \
+    "$emulator" run "$tmp/stdio.bin" 80000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/heap-probe" "$bins/$server" \
         "$tmp/heap.bin" "$@"
-    "$emulator" run "$tmp/heap.bin" 20000000 --ram-mib 16 \
+    "$emulator" run "$tmp/heap.bin" 20000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'heap ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/directory-probe" "$bins/$server" \
         "$tmp/directory.bin" "$@"
     # The directory probe walks a deep tree through 9P and checks readlink.
-    "$emulator" run "$tmp/directory.bin" 70000000 --ram-mib 16 \
+    "$emulator" run "$tmp/directory.bin" 70000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'directory ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"

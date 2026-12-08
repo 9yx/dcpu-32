@@ -88,7 +88,7 @@ def main():
         events.write_text("".join(f"0 rx {byte}\n" for byte in inputs))
         for image in direct, ninep:
             result = subprocess.run(
-                [emulator, "run", image, "600000000", "--ram-mib", "16",
+                [emulator, "run", image, "600000000", "--ram-mib", "32",
                  "--disk-ro", volume, "--events", events],
                 capture_output=True, timeout=30,
             )

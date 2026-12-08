@@ -77,7 +77,7 @@ def main():
                 commands = f"sh /case{index}\nexit\n".encode()
                 events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
                 result = subprocess.run(
-                    [emulator, "run", image, "180000000", "--ram-mib", "16",
+                    [emulator, "run", image, "180000000", "--ram-mib", "32",
                      "--disk-ro", volume, "--events", events],
                     capture_output=True, timeout=30,
                 )

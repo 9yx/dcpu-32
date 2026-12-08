@@ -61,7 +61,7 @@ with TemporaryDirectory() as directory:
             b"$ exit 0\nconsole: stopped\n"
         )
         result = run(
-            [emulator, "run", image, "70000000", "--ram-mib", "16",
+            [emulator, "run", image, "70000000", "--ram-mib", "32",
              "--disk-ro", str(volume), "--events", str(events)],
             capture_output=True,
         )
@@ -75,7 +75,7 @@ for image, diagnostics in (
                b"df: /tmp: cannot read filesystem statistics\n"),
     (device, b""),
 ):
-    result = run([emulator, "run", image, "20000000", "--ram-mib", "16"], capture_output=True)
+    result = run([emulator, "run", image, "20000000", "--ram-mib", "32"], capture_output=True)
     assert result.returncode == 0 and b"Halted " in result.stderr, result
     assert result.stdout == portable + diagnostics + device_row + b"console: stopped\n", result
 

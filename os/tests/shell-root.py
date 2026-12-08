@@ -572,7 +572,7 @@ with tempfile.TemporaryDirectory() as directory:
         steps = "160000000" if script in (cd_error_commands, cd_long_logical_commands) else "60000000"
         for image in (direct, ninep):
             run = subprocess.run(
-                [emulator, "run", image, steps, "--ram-mib", "16", "--events", events,
+                [emulator, "run", image, steps, "--ram-mib", "32", "--events", events,
                  "--disk-ro", volume], capture_output=True, timeout=20,
             )
             assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == transcript, run

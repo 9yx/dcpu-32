@@ -25,7 +25,7 @@ with TemporaryDirectory() as work:
         alias.linkname = "libprovider.so"
         archive.addfile(alias)
     result = subprocess.run(
-        [emulator, "run", image, "50000000", "--ram-mib", "16", "--disk-ro", str(disk)],
+        [emulator, "run", image, "50000000", "--ram-mib", "32", "--disk-ro", str(disk)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result

@@ -128,7 +128,7 @@ for image in images:
     archive = Path(image).with_suffix(".ustar")
     create_archive(archive)
     with subprocess.Popen(
-        [emulator, "run", image, "200000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
+        [emulator, "run", image, "200000000", "--ram-mib", "32", "--console", "--disk-ro", archive],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:

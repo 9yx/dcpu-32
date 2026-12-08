@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as directory:
         flags.extend(["--env", f"BOOT{index:03d}=value{index:03d}"])
     subprocess.run([*build, *flags], check=True, timeout=20, env={**os.environ, "HOST_ONLY": "sentinel"})
     run = subprocess.run(
-        [emulator, "run", image, "20000000", "--ram-mib", "16", "--disk-ro", volume],
+        [emulator, "run", image, "20000000", "--ram-mib", "32", "--disk-ro", volume],
         capture_output=True, timeout=20,
     )
     assert run.returncode == 0 and b"Halted " in run.stderr and run.stdout == expected, run

@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         guest = reservation.getsockname()
     ethernet = ["--ethernet", f"{guest[0]}:{guest[1]}", f"127.0.0.1:{peer.getsockname()[1]}"]
     with subprocess.Popen(
-        [emulator, "run", image, "50000000", "--ram-mib", "16", *ethernet],
+        [emulator, "run", image, "50000000", "--ram-mib", "32", *ethernet],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:

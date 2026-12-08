@@ -175,7 +175,7 @@ with TemporaryDirectory() as directory:
             commands = b"\n".join([b"cd /tree", *lines, b"exit", b""])
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             result = subprocess.run(
-                [emulator, "run", image, "160000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                [emulator, "run", image, "160000000", "--ram-mib", "32", "--rtc-us", "1700000000000000",
                  "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
             )
             assert result.returncode == 0, result

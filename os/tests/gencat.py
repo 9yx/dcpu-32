@@ -84,7 +84,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "320000000", "--ram-mib", "16",
+            [emulator, "run", image, "320000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events],
             capture_output=True, timeout=30,
         )

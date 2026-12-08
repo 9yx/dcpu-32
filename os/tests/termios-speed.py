@@ -6,7 +6,7 @@ import sys
 emulator, *images = sys.argv[1:]
 for image in images:
     with subprocess.Popen(
-        [emulator, "run", image, "30000000", "--ram-mib", "16", "--console"],
+        [emulator, "run", image, "30000000", "--ram-mib", "32", "--console"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
