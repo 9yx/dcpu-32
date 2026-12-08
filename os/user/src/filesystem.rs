@@ -573,6 +573,16 @@ impl TemporaryPort for TmpFs<'_> {
 
 impl Node {
     pub(crate) fn temporary(inode: TmpNode) -> Self { Self::Tmp(inode, None) }
+
+    /// Identify a backing object independently of its pathname or open handle.
+    pub(crate) fn identity(self) -> (u32, u64) {
+        match self {
+            Self::Archive(file) => (u32::MAX - 1, file.inode()),
+            Self::Tmp(node, _) | Self::TmpDevice(node, _) => (u32::MAX, node.0 as u64 + 1),
+            Self::Remote(stat, _) | Self::RemoteDevice(stat, ..) => (stat.st_dev, stat.st_ino),
+        }
+    }
+
     pub(crate) fn is_directory(self) -> bool {
         match self {
             Self::Archive(file) => file.is_directory(),
@@ -1633,6 +1643,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if mount_root(src) || target_node.is_some_and(mount_root) {
             return Err(EBUSY);
         }
+        if target_node.is_some_and(|node| src.identity() == node.identity()) {
+            return Ok(());
+        }
         match (src, target_parent) {
             (Node::Tmp(..), Node::Tmp(to, _)) => {
                 self.change_entry(credentials, source_parent, Some(src))?;
@@ -1641,7 +1654,6 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().rename_at((from, old_name.basename()?), (to, new_name.basename()?))
             }
             (Node::Tmp(..), _) | (_, Node::Tmp(..)) => Err(EXDEV),
-            _ if matches!((&old_name, &new_name), (EntryName::Member(old), EntryName::Member(new)) if old == new) => Ok(()),
             (Node::Remote(..), _) if src.backing_mount() != target_parent.backing_mount() => Err(EXDEV),
             (Node::Remote(..), _) if !src.is_device_mount() => {
                 self.change_entry(credentials, source_parent, Some(src))?;

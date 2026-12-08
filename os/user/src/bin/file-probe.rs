@@ -685,6 +685,18 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(dcpu32_user::lstat(b"/docs/child/hardsym"), Ok(note));
     assert_eq!(stat(b"/docs/child/hardsym"), Ok(canonical));
     assert_eq!(stat(b"/docs/child/forward"), Err(dcpu32_user::ENOENT));
+    assert_eq!(dcpu32_user::rename(b"/docs/first-note.txt", b"/docs/child/hard"), Ok(()));
+    assert_eq!(dcpu32_user::renameat(nested, b"hard", nested, b"chain"), Ok(()));
+    assert_eq!(dcpu32_user::renameat(nested, b"note", nested, b"hardsym"), Ok(()));
+    assert_eq!(
+        dcpu32_user::renameat(nested, b"note", dir, b"first-note.txt"),
+        Err(dcpu32_user::EROFS),
+    );
+    assert_eq!(stat(b"/docs/first-note.txt"), Ok(canonical));
+    assert_eq!(stat(b"/docs/child/hard"), Ok(canonical));
+    assert_eq!(stat(b"/docs/child/chain"), Ok(canonical));
+    assert_eq!(dcpu32_user::lstat(b"/docs/child/note"), Ok(note));
+    assert_eq!(dcpu32_user::lstat(b"/docs/child/hardsym"), Ok(note));
 
     assert_eq!(stat(b"/shortcut/child/note"), fstat(file));
     assert_eq!(stat(b"/tmp-link"), stat(b"/tmp"));

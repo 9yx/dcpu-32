@@ -591,7 +591,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server" "$(OUT)/file-io.bin"
 	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/file-probe" "$(BINS)/posix-server-9p" "$(OUT)/file-io-9p.bin" --archive "$(BINS)/archive-server"
-	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io-9p.bin" 45000000
+	python3 tests/file-io.py "$(EMU)" "$(OUT)/file-io-9p.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/tmpfs-probe" "$(BINS)/posix-server" "$(OUT)/tmpfs.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/tmpfs-probe" "$(BINS)/posix-server-9p" "$(OUT)/tmpfs-posix-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/tmpfs.py "$(EMU)" "$(OUT)/tmpfs.bin" "$(OUT)/tmpfs-posix-9p.bin"

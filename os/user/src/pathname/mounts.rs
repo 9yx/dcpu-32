@@ -155,12 +155,11 @@ pub(crate) struct DirectoryId(pub u32, pub u64);
 
 impl DirectoryId {
     pub fn of(node: Node) -> Self {
-        match node {
-            Node::Archive(file) if file.is_root() => BOOT_ROOT,
-            Node::Archive(file) => Self(u32::MAX - 1, file.inode()),
-            Node::Tmp(node, _) | Node::TmpDevice(node, _) => Self(u32::MAX, node.0 as u64 + 1),
-            Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => Self(stat.st_dev, stat.st_ino),
+        if matches!(node, Node::Archive(file) if file.is_root()) {
+            return BOOT_ROOT;
         }
+        let (device, inode) = node.identity();
+        Self(device, inode)
     }
 }
 
