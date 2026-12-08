@@ -675,7 +675,14 @@ impl Ptys {
                 pair.terminal.flow(crate::termios::TCOON, |_| {});
                 pair.service_input();
             }
-            End::Slave => pair.slaves = pair.slaves.saturating_sub(1),
+            End::Slave => {
+                pair.slaves = pair.slaves.saturating_sub(1);
+                if pair.slaves == 0 && pair.master {
+                    // Set the default for the next slave session. The master
+                    // can choose another size before opening the slave again.
+                    pair.terminal.window_size = WinSize::INITIAL;
+                }
+            }
         }
         if !pair.master && pair.slaves == 0 {
             *slot = None;

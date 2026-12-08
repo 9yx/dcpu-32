@@ -448,7 +448,12 @@ mod tests {
         let read_only = walked(&mut client, root, &[b"pts", name]);
         let read_only = client.open(read_only, O_RDONLY).unwrap();
         assert_eq!(client.pty_control(read_only, PtyControl::WriteReady { first: b'!' }), Err(crate::EBADF));
+        client.clunk(slave_fid).unwrap();
+        assert_eq!(client.pty_control(read_only, PtyControl::WindowSize), Ok(window.encode()));
         client.clunk(read_only.fid).unwrap();
+        let slave_fid = walked(&mut client, root, &[b"pts", name]);
+        let slave = client.open(slave_fid, O_RDWR).unwrap();
+        assert_eq!(client.pty_control(slave, PtyControl::WindowSize), Ok(crate::termios::WinSize::INITIAL.encode()));
 
         for _ in 1..8 {
             let other = walked(&mut client, root, &[b"ptmx"]);

@@ -453,8 +453,29 @@ static void check_terminal_controls(int master, int slave) {
     CHECK(read(master, data, 1) == 1 && data[0] == attrs.c_cc[VSTOP]);
 }
 
+static void check_slave_winsize(void) {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    char path[TTY_NAME_MAX];
+    CHECK(ptsname_r(master, path, sizeof path) == 0);
+
+    struct winsize size = {39, 120}, current;
+    CHECK(tcsetwinsize(master, &size) == 0);
+    int first = open(path, O_RDWR | O_NOCTTY);
+    int second = open(path, O_RDWR | O_NOCTTY);
+    CHECK(first >= 0 && second >= 0 && close(first) == 0);
+    CHECK(tcgetwinsize(second, &current) == 0 && current.ws_row == 39 && current.ws_col == 120);
+    CHECK(close(second) == 0);
+
+    first = open(path, O_RDWR | O_NOCTTY);
+    CHECK(first >= 0 && tcgetwinsize(first, &current) == 0);
+    CHECK(current.ws_row == 24 && current.ws_col == 80);
+    CHECK(close(first) == 0 && close(master) == 0);
+}
+
 void _start(void) {
     check_terminal_limits("/dev/tty", STDIN_FILENO);
+    check_slave_winsize();
     check_controlling_pty();
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_CLOFORK);
