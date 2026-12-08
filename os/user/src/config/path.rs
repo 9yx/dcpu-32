@@ -37,6 +37,7 @@ pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
 pub enum VolumeLimit {
     NameBytes,
     Links,
+    CreateSymlinks,
     SymlinkBytes,
     FileSizeBits,
     TimestampResolution,
@@ -65,6 +66,7 @@ pub(crate) fn path_value(
         (PC_TEXTDOMAIN_MAX, Directory) => volume(VolumeLimit::NameBytes)
             .map(|bytes| bytes.saturating_sub(crate::message_catalog::mo::FILE_SUFFIX.len() as u32)),
         (PC_LINK_MAX, Directory | Fifo | Regular | Other) => volume(VolumeLimit::Links),
+        (PC_2_SYMLINKS, Directory) => volume(VolumeLimit::CreateSymlinks),
         (PC_SYMLINK_MAX, Directory) => volume(VolumeLimit::SymlinkBytes),
         (PC_FILESIZEBITS, Directory | Regular | Other) => volume(VolumeLimit::FileSizeBits),
         (PC_TIMESTAMP_RESOLUTION, Directory | Fifo | Regular | Other) => volume(VolumeLimit::TimestampResolution),
@@ -80,7 +82,7 @@ pub(crate) fn path_value(
         (PC_MAX_CANON, Terminal) => Ok(crate::terminal::MAX_CANON as u32),
         (PC_MAX_INPUT, Terminal) => Ok(crate::terminal::INPUT_BYTES as u32),
         (PC_VDISABLE, Terminal) => Ok(0),
-        (PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
+        (PC_NO_TRUNC, Directory) => Ok(1),
         (PC_CHOWN_RESTRICTED, _) => Ok(1),
         (PC_ASYNC_IO | PC_SYNC_IO | PC_FALLOC | PC_PRIO_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
         _ => Err(EINVAL),

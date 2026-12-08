@@ -48,6 +48,7 @@ impl TmpNode {
     pub(crate) fn path_limit(self, limit: VolumeLimit) -> u32 {
         match limit {
             VolumeLimit::NameBytes => NAME_BYTES as u32,
+            VolumeLimit::CreateSymlinks => 1,
             VolumeLimit::Links if self == Self::ROOT => (2 + NODES - FILES) as u32,
             VolumeLimit::Links if self.is_directory() => (1 + NODES - FILES) as u32,
             VolumeLimit::Links => LINK_MAX,

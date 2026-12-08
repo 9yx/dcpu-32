@@ -28,6 +28,7 @@ pub(crate) fn path_limit(limit: VolumeLimit, sectors: u64) -> u32 {
     match limit {
         VolumeLimit::NameBytes => NAME_MAX as u32,
         VolumeLimit::Links => sectors.clamp(1, i32::MAX as u64) as u32,
+        VolumeLimit::CreateSymlinks => 0,
         VolumeLimit::SymlinkBytes => LINK_NAME_BYTES as u32,
         // The reader accepts a full field of octal digits and one sign bit is needed.
         VolumeLimit::FileSizeBits => (SIZE_LEN * 3 + 1) as u32,

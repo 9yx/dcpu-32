@@ -729,6 +729,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn path_limit(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, limit: VolumeLimit,
     ) -> Result<u32, u32> {
+        if node.is_device_mount() && matches!(limit, VolumeLimit::CreateSymlinks) {
+            return Ok(0);
+        }
         if let Node::Tmp(slot, _) = node {
             if self.sealable_inodes.get(slot.0).copied().unwrap_or(0) != 0
                 && matches!(limit, VolumeLimit::FileSizeBits | VolumeLimit::AllocationBytes)
@@ -751,6 +754,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 .path_limit(Self::remote_stat_object(node, resolved)?, limit)?,
         };
         match (limit, value) {
+            (VolumeLimit::CreateSymlinks, supported) => Ok(supported),
             (_, 0) => Err(EINVAL),
             (VolumeLimit::NameBytes, bytes) => Ok(bytes.min(crate::dirent::NAME_MAX as u32)),
             _ => Ok(value),
@@ -1520,7 +1524,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            self.mount(false)?.symlink(name.remote_entry()?, target, access)
+            self.mount(false).map_err(|_| EROFS)?.symlink(name.remote_entry()?, target, access)
         }
     }
 

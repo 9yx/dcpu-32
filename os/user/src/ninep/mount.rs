@@ -487,6 +487,9 @@ impl ArchivePort for ArchiveMount<'_> {
         let stats = self.file_system_stats(object)?;
         match (stats.kind, limit) {
             (_, VolumeLimit::NameBytes) => Ok(stats.name_max),
+            (kind, VolumeLimit::CreateSymlinks) => {
+                Ok(u32::from(kind == super::EXFAT_SUPER_MAGIC && self.mutable_root))
+            }
             (super::USTAR_SUPER_MAGIC, limit) => Ok(crate::archive::path_limit(limit, stats.blocks)),
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::Links) => Ok(crate::exfat_limits::LINK_MAX),
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::SymlinkBytes) => Ok((crate::PATH_MAX - 1) as u32),

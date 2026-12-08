@@ -324,6 +324,10 @@ fn check_pathconf() {
     assert_eq!(fpathconf(directory, PC_TEXTDOMAIN_MAX), Ok(Some(97)));
     let sectors = dcpu32_user::fstatvfs(directory).unwrap().f_blocks;
     assert_eq!(fpathconf(directory, PC_LINK_MAX), Ok(Some(sectors as i32)));
+    assert_eq!(pathconf(b"/docs", PC_2_SYMLINKS), Ok(Some(0)));
+    assert_eq!(fpathconf(directory, PC_2_SYMLINKS), Ok(Some(0)));
+    assert_eq!(pathconf(b"/dev", PC_2_SYMLINKS), Ok(Some(0)));
+    assert_eq!(symlink(b"first-note.txt", b"/docs/pathconf-link"), Err(dcpu32_user::EROFS));
     assert_eq!(fpathconf(directory, PC_SYMLINK_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_FILESIZEBITS), Ok(Some(37)));
     assert_eq!(fpathconf(directory, PC_TIMESTAMP_RESOLUTION), Ok(Some(1_000_000_000)));
@@ -405,6 +409,10 @@ fn check_pathconf() {
     unlink(path).unwrap();
 
     let path = b"/tmp/pathconf-link";
+    let tmp = open(b"/tmp", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(pathconf(b"/tmp", PC_2_SYMLINKS), Ok(Some(1)));
+    assert_eq!(fpathconf(tmp, PC_2_SYMLINKS), Ok(Some(1)));
+    close(tmp).unwrap();
     let length = pathconf(b"/tmp", PC_SYMLINK_MAX).unwrap().unwrap() as usize;
     let target = [b'x'; PATH_MAX];
     assert_eq!(length, PATH_MAX - 1);
