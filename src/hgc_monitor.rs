@@ -2,7 +2,7 @@
 use dcpu32::{board::Board, hgc::{Hgc, Intensity}};
 use sdl3::event::Event;
 use sdl3::keyboard::{Mod, Scancode};
-use sdl3::mouse::{MouseButton, MouseUtil};
+use sdl3::mouse::MouseButton;
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::rect::Rect;
 use sdl3::surface::Surface;
@@ -18,12 +18,8 @@ const BRIGHT_AMBER: [u8; 3] = [255, 194, 86];
 pub struct Monitor {
     window: sdl3::video::Window,
     exposed: bool,
-    mouse: MouseUtil,
     surface: Option<Surface<'static>>,
     next_refresh: Instant,
-    buttons: u8,
-    warp_echo: Option<((f32, f32), Instant)>,
-    host_pointer_hidden: bool,
 }
 
 impl Monitor {
@@ -39,53 +35,18 @@ impl Monitor {
         Ok(Self {
             window,
             exposed: true,
-            mouse: sdl.mouse(),
             surface: None,
             next_refresh: Instant::now(),
-            buttons: 0,
-            warp_echo: None,
-            host_pointer_hidden: false,
         })
     }
 
     pub fn window(&self) -> &sdl3::video::Window { &self.window }
 
-    pub fn event(&mut self, event: &Event, board: &mut Board) {
+    pub fn event(&mut self, event: &Event) {
         self.exposed |= super::monitors::exposes(event, self.window.id());
-        let window_id = self.window.id();
-        if let Some((key, scan, modifiers)) = keyboard_sample(event, window_id) {
-            board.receive_key(key, scan, modifiers);
-        }
-        if matches!(event, Event::MouseMotion { .. } | Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. }) {
-            if matches!(*event, Event::MouseMotion { window_id: id, which: 0, .. } if id == window_id) {
-                if let Some((at, expires)) = self.warp_echo.take() {
-                    if Instant::now() <= expires && is_warp_echo(event, at) {
-                        return;
-                    }
-                }
-            }
-            if let Some((x, y, action)) = pointer_sample(
-                event, window_id, self.window.size(), self.window.size_in_pixels(), &mut self.buttons,
-            ) {
-                board.receive_pointer(x, y, action, self.buttons);
-            }
-        }
     }
 
     pub fn update(&mut self, board: &mut Board, events: &sdl3::EventPump, force: bool) -> io::Result<()> {
-        let hide = board.pointer_managed() && self.window.has_mouse_focus();
-        if hide != self.host_pointer_hidden {
-            self.mouse.show_cursor(!hide);
-            self.host_pointer_hidden = hide;
-        }
-        if let Some(point) = board.take_pointer_warp() {
-            if self.window.has_mouse_focus() {
-                if let Some(at) = window_pointer_position(point, self.window.size(), self.window.size_in_pixels()) {
-                    self.mouse.warp_mouse_in_window(&self.window, at.0, at.1);
-                    self.warp_echo = Some((at, Instant::now() + Duration::from_millis(100)));
-                }
-            }
-        }
         if force || self.exposed || Instant::now() >= self.next_refresh {
             self.present(board.hgc().unwrap(), events)?;
             self.next_refresh = Instant::now() + REFRESH;
@@ -147,27 +108,21 @@ impl Monitor {
     }
 }
 
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        if self.host_pointer_hidden { self.mouse.show_cursor(true); }
-    }
-}
-
 pub(super) fn viewport(width: u32, height: u32) -> Rect {
     let w = width.min(height * 4 / 3).max(1);
     let h = height.min(width * 3 / 4).max(1);
     Rect::new(((width - w) / 2) as i32, ((height - h) / 2) as i32, w, h)
 }
 
-fn window_pointer_position(
+pub(super) fn window_pointer_position(
     (x, y): (u16, u16),
     (width, height): (u32, u32),
     (pixel_width, pixel_height): (u32, u32),
+    area: Rect,
 ) -> Option<(f32, f32)> {
     if width == 0 || height == 0 || pixel_width == 0 || pixel_height == 0 {
         return None;
     }
-    let area = viewport(pixel_width, pixel_height);
     let scale = |pos: u16, max: u16, start, extent: u32, logical, pixels| {
         let ratio = logical as f32 / pixels as f32;
         let first = start as f32 * ratio;
@@ -182,9 +137,35 @@ fn window_pointer_position(
     ))
 }
 
-fn is_warp_echo(event: &Event, (x, y): (f32, f32)) -> bool {
+pub(super) fn is_warp_echo(event: &Event, (x, y): (f32, f32)) -> bool {
     matches!(*event, Event::MouseMotion { x: event_x, y: event_y, xrel: 0.0, yrel: 0.0, .. }
         if (event_x - x).abs() <= 1.0 && (event_y - y).abs() <= 1.0)
+}
+
+pub(super) fn pointer_in_viewport(
+    position: (f32, f32),
+    logical: (u32, u32),
+    pixels: (u32, u32),
+    area: Rect,
+) -> bool {
+    viewport_position(position, logical, pixels, area).is_some_and(|(_, _, inside)| inside)
+}
+
+fn viewport_position(
+    (x, y): (f32, f32),
+    logical: (u32, u32),
+    pixels: (u32, u32),
+    area: Rect,
+) -> Option<(f32, f32, bool)> {
+    if logical.0 == 0 || logical.1 == 0 || pixels.0 == 0 || pixels.1 == 0
+        || !x.is_finite() || !y.is_finite()
+    {
+        return None;
+    }
+    let x = x * pixels.0 as f32 / logical.0 as f32 - area.x() as f32;
+    let y = y * pixels.1 as f32 / logical.1 as f32 - area.y() as f32;
+    let inside = x >= 0.0 && x < area.width() as f32 && y >= 0.0 && y < area.height() as f32;
+    Some((x, y, inside))
 }
 
 pub(super) fn pointer_sample(
@@ -192,6 +173,7 @@ pub(super) fn pointer_sample(
     monitor_id: u32,
     logical: (u32, u32),
     pixels: (u32, u32),
+    area: Rect,
     buttons: &mut u8,
 ) -> Option<(u16, u16, u8)> {
     let (window, x, y, edge) = match *event {
@@ -200,15 +182,10 @@ pub(super) fn pointer_sample(
         Event::MouseButtonUp { window_id, x, y, mouse_btn, .. } => (window_id, x, y, Some((mouse_btn, false))),
         _ => return None,
     };
-    if window != monitor_id || logical.0 == 0 || logical.1 == 0 || pixels.0 == 0 || pixels.1 == 0
-        || !x.is_finite() || !y.is_finite()
-    {
+    if window != monitor_id {
         return None;
     }
-    let area = viewport(pixels.0, pixels.1);
-    let x = x * pixels.0 as f32 / logical.0 as f32 - area.x() as f32;
-    let y = y * pixels.1 as f32 / logical.1 as f32 - area.y() as f32;
-    let inside = x >= 0.0 && x < area.width() as f32 && y >= 0.0 && y < area.height() as f32;
+    let (x, y, inside) = viewport_position((x, y), logical, pixels, area)?;
     if !inside && (*buttons == 0 || edge.is_some_and(|(_, pressed)| pressed)) {
         return None;
     }
@@ -322,9 +299,10 @@ mod tests {
     fn guest_pointer_warp_uses_the_viewport_and_ignores_only_its_stationary_echo() {
         let logical = (600, 300);
         let pixels = (1200, 600);
-        assert_eq!(window_pointer_position((0, 0), logical, pixels), Some((100.0, 0.0)));
-        assert_eq!(window_pointer_position((719, 347), logical, pixels), Some((499.0, 299.0)));
-        assert_eq!(window_pointer_position((0, 0), logical, (0, 0)), None);
+        let area = viewport(pixels.0, pixels.1);
+        assert_eq!(window_pointer_position((0, 0), logical, pixels, area), Some((100.0, 0.0)));
+        assert_eq!(window_pointer_position((719, 347), logical, pixels, area), Some((499.0, 299.0)));
+        assert_eq!(window_pointer_position((0, 0), logical, (0, 0), area), None);
         let motion = |x, xrel| Event::MouseMotion {
             timestamp: 0, window_id: 3, which: 0, mousestate: sdl3::mouse::MouseState::from_sdl_state(0),
             x, y: 120.0, xrel, yrel: 0.0,
@@ -346,11 +324,16 @@ mod tests {
         let mut buttons = 0;
         let logical = (600, 300);
         let pixels = (1200, 600);
-        assert_eq!(pointer_sample(&button(true, 99.0, 0.0), 3, logical, pixels, &mut buttons), None);
-        assert_eq!(pointer_sample(&button(true, 100.0, 0.0), 4, logical, pixels, &mut buttons), None);
-        assert_eq!(pointer_sample(&button(true, 100.0, 0.0), 3, logical, pixels, &mut buttons), Some((0, 0, 1)));
+        let area = viewport(pixels.0, pixels.1);
+        assert!(!pointer_in_viewport((99.0, 0.0), logical, pixels, area));
+        assert!(pointer_in_viewport((100.0, 0.0), logical, pixels, area));
+        assert!(pointer_in_viewport((499.0, 299.0), logical, pixels, area));
+        assert!(!pointer_in_viewport((500.0, 299.0), logical, pixels, area));
+        assert_eq!(pointer_sample(&button(true, 99.0, 0.0), 3, logical, pixels, area, &mut buttons), None);
+        assert_eq!(pointer_sample(&button(true, 100.0, 0.0), 4, logical, pixels, area, &mut buttons), None);
+        assert_eq!(pointer_sample(&button(true, 100.0, 0.0), 3, logical, pixels, area, &mut buttons), Some((0, 0, 1)));
         assert_eq!(buttons, 1);
-        assert_eq!(pointer_sample(&button(false, 600.0, 300.0), 3, logical, pixels, &mut buttons), Some((719, 347, 2)));
+        assert_eq!(pointer_sample(&button(false, 600.0, 300.0), 3, logical, pixels, area, &mut buttons), Some((719, 347, 2)));
         assert_eq!(buttons, 0);
     }
 

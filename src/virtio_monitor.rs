@@ -23,13 +23,6 @@ pub fn open_canvas() -> Result<WindowCanvas, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut canvas = create_renderer(window, None).map_err(|e| e.to_string())?;
-    canvas
-        .set_logical_size(
-            WIDTH,
-            HEIGHT,
-            sdl3::sys::render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
-        )
-        .map_err(|e| e.to_string())?;
     canvas.set_draw_color(Color::BLACK);
     Ok(canvas)
 }
@@ -72,11 +65,6 @@ impl<'a> Monitor<'a> {
         }
         let size = gpu.scanout_size().unwrap_or((WIDTH, HEIGHT));
         if self.size != size {
-            // Hercules uses non-square pels on a 4:3 monitor.
-            let (width, height) = if size == (720, 348) { (640, 480) } else { size };
-            self.canvas.set_logical_size(
-                width, height, sdl3::sys::render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
-            ).map_err(io::Error::other)?;
             self.size = size;
             self.exposed = true;
         }
@@ -108,8 +96,10 @@ impl<'a> Monitor<'a> {
             return Ok(());
         }
         self.canvas.clear();
+        let (width, height) = self.canvas.window().size_in_pixels();
+        let viewport = super::monitors::fit(width, height, size);
         self.canvas
-            .copy(self.texture.as_ref().unwrap(), Rect::new(0, 0, size.0, size.1), None)
+            .copy(self.texture.as_ref().unwrap(), Rect::new(0, 0, size.0, size.1), viewport)
             .map_err(io::Error::other)?;
         if !self.canvas.present() {
             return Err(io::Error::other(sdl3::get_error()));
