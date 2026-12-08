@@ -1079,6 +1079,7 @@ test "$(getconf SYNC_IO /bin/sh)" = 1 || exit 36
 test "$(getconf SYNC_IO /tmp)" = undefined || exit 37
 test "$(getconf _POSIX_CLOCK_SELECTION)" = 202405 || exit 38
 test "$(getconf _POSIX_TIMERS)" = 202405 || exit 39
+test "$(getconf _POSIX_TIMEOUTS)" = 202405 || exit 40
 test "$(getconf _POSIX2_LOCALEDEF)" = 202405 || exit 27
 test "$(getconf POSIX2_LOCALEDEF)" = 202405 || exit 28
 test "$(getconf _POSIX_SPAWN)" = 202405 || exit 29

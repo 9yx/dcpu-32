@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <mqueue.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,9 @@
 #endif
 #if _POSIX_CLOCK_SELECTION != 202405L || _POSIX_TIMERS != 202405L
 #error Missing Clock Selection or Timers option in unistd.h
+#endif
+#if _POSIX_TIMEOUTS != 202405L
+#error Missing Timeouts option in unistd.h
 #endif
 #if _POSIX2_LOCALEDEF != 202405L
 #error Missing Locale Creation Utilities option in unistd.h
@@ -43,6 +47,17 @@
 #error Missing pathname option constants in unistd.h
 #endif
 
+static struct timespec deadline_in_20ms(clockid_t clock, int failure) {
+    struct timespec deadline;
+    if (clock_gettime(clock, &deadline)) _Exit(failure);
+    deadline.tv_nsec += 20000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    return deadline;
+}
+
 static void check_clock_selection(void) {
     pthread_condattr_t attr;
     pthread_cond_t cond;
@@ -55,19 +70,31 @@ static void check_clock_selection(void) {
         pthread_cond_init(&cond, &attr) || pthread_condattr_destroy(&attr) ||
         pthread_mutex_lock(&mutex)) _Exit(126);
 
-    struct timespec deadline, now;
-    if (clock_gettime(CLOCK_MONOTONIC, &deadline)) _Exit(127);
-    deadline.tv_nsec += 20000000;
-    if (deadline.tv_nsec >= 1000000000) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000;
-    }
+    struct timespec deadline = deadline_in_20ms(CLOCK_MONOTONIC, 127);
+    struct timespec now;
     if (pthread_cond_timedwait(&cond, &mutex, &deadline) != ETIMEDOUT ||
         clock_gettime(CLOCK_MONOTONIC, &now) ||
         now.tv_sec < deadline.tv_sec ||
         (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec)) _Exit(128);
     if (pthread_mutex_unlock(&mutex) || pthread_cond_destroy(&cond) ||
         pthread_mutex_destroy(&mutex)) _Exit(129);
+}
+
+static void check_timeouts(void) {
+    sem_t sem;
+    const struct timespec invalid = {0, 1000000000};
+    const struct timespec expired = {0, 0};
+    if (sem_init(&sem, 0, 0) ||
+        sem_timedwait(&sem, &invalid) != -1 || errno != EINVAL) _Exit(130);
+
+    struct timespec deadline = deadline_in_20ms(CLOCK_REALTIME, 131);
+    struct timespec now;
+    if (sem_timedwait(&sem, &deadline) != -1 || errno != ETIMEDOUT ||
+        clock_gettime(CLOCK_REALTIME, &now) ||
+        now.tv_sec < deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec)) _Exit(132);
+    if (sem_post(&sem) || sem_timedwait(&sem, &expired) ||
+        sem_trywait(&sem) != -1 || errno != EAGAIN || sem_destroy(&sem)) _Exit(133);
 }
 
 static void check_path_options(void) {
@@ -189,6 +216,7 @@ void _start(void) {
     if (sysconf(_SC_ADVISORY_INFO) != _POSIX_ADVISORY_INFO ||
         sysconf(_SC_MONOTONIC_CLOCK) != _POSIX_MONOTONIC_CLOCK ||
         sysconf(_SC_CLOCK_SELECTION) != _POSIX_CLOCK_SELECTION ||
+        sysconf(_SC_TIMEOUTS) != _POSIX_TIMEOUTS ||
         sysconf(_SC_TIMERS) != _POSIX_TIMERS ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
@@ -219,6 +247,7 @@ void _start(void) {
     check_message_priority();
     check_path_options();
     check_clock_selection();
+    check_timeouts();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }
