@@ -13,6 +13,9 @@
 #if _POSIX_MONOTONIC_CLOCK != 202405L || _POSIX_SHARED_MEMORY_OBJECTS != 202405L || _POSIX_FSYNC != 202405L
 #error Missing Issue 8 options in unistd.h
 #endif
+#if _POSIX_SYNCHRONIZED_IO != 202405L
+#error Missing Synchronized Input and Output option in unistd.h
+#endif
 #if _POSIX2_LOCALEDEF != 202405L
 #error Missing Locale Creation Utilities option in unistd.h
 #endif
@@ -128,6 +131,7 @@ void _start(void) {
         sysconf(_SC_MONOTONIC_CLOCK) != _POSIX_MONOTONIC_CLOCK ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
+        sysconf(_SC_SYNCHRONIZED_IO) != _POSIX_SYNCHRONIZED_IO ||
         sysconf(_SC_2_LOCALEDEF) != _POSIX2_LOCALEDEF ||
         sysconf(_SC_PRIORITY_SCHEDULING) != _POSIX_PRIORITY_SCHEDULING ||
         sysconf(_SC_THREAD_PRIORITY_SCHEDULING) != _POSIX_THREAD_PRIORITY_SCHEDULING ||

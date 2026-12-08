@@ -4,7 +4,7 @@
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     aio::{self, Operation},
-    config::{fpathconf, pathconf, sysconf, PC_SYNC_IO, SC_FSYNC},
+    config::{fpathconf, pathconf, sysconf, PC_SYNC_IO, SC_FSYNC, SC_SYNCHRONIZED_IO},
     stat::Timespec,
 };
 use dcpu32_user::{
@@ -40,6 +40,8 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 fn run() -> i32 {
     assert_eq!(sysconf(SC_FSYNC), Ok(Some(202405)));
     assert_eq!(dcpu32_user::ffi::sysconf(SC_FSYNC), 202405);
+    assert_eq!(sysconf(SC_SYNCHRONIZED_IO), Ok(Some(202405)));
+    assert_eq!(dcpu32_user::ffi::sysconf(SC_SYNCHRONIZED_IO), 202405);
     let path = b"/tmp/sync-test";
     for flags in [O_SYNC, O_DSYNC, O_SYNC | O_DSYNC] {
         let fd = open_mode(path, O_CREAT | O_RDWR | O_TRUNC | flags, 0o600).unwrap();
