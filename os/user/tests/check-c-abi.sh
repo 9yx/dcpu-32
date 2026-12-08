@@ -1141,10 +1141,10 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
             aio|epoll|pthread-cancel|pthread-cpu-clock|pthread-scheduling|pthread-timer-thread|pty|sysconf-options) set -- --console ;;
-            pthread-iconv)
-                # Preempt workers during registry operations as well as at voluntary yields.
-                awk 'BEGIN { for (step = 1900000; step < 18000000; step += 997) print step, "tick", 10000 }' > "$tmp/iconv.events"
-                set -- --events "$tmp/iconv.events"
+            pthread-calendar|pthread-iconv)
+                # Exercise shared libc state under preemption as well as voluntary yields.
+                awk 'BEGIN { for (step = 1900000; step < 18000000; step += 997) print step, "tick", 10000 }' > "$tmp/pthread-preemption.events"
+                set -- --events "$tmp/pthread-preemption.events"
                 steps=80000000 ;;
             pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs|console-job)
                 # Inject input at the point where the guest has blocked in read.
