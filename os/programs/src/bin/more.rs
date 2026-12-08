@@ -659,6 +659,10 @@ fn select(
             }
             let row = screen.target(*key, count).ok_or(EINVAL)?;
             Ok(match key {
+                b's' => {
+                    file.fill(row.saturating_add(screen.height))?;
+                    Action::Move(row.min(file.rows.len().saturating_sub(screen.height)))
+                }
                 b' ' | b'j' | b'\r' | b'\n' | b'k' | b'd' | 4 | b'u' | 21 => Action::Scroll(row),
                 _ => Action::Move(row),
             })

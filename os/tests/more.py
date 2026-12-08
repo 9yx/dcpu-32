@@ -88,6 +88,18 @@ def verify(image, volume):
         assert b"r08\r\nr09\r\n" in initial_scroll and b"r07\r\n" not in initial_scroll, initial_scroll
         send(master, b"q", b"$ ")
 
+        end_prompt = b"\r\n/scroll-pages (END): "
+        send(master, b"more -n3 /scroll-pages\n", scroll_prompt)
+        skipped = send(master, b"3s", scroll_prompt)
+        assert skipped.endswith(b"r05\r\nr06" + scroll_prompt), skipped
+        skipped = send(master, b"14s", b": ")
+        assert skipped.endswith(b"r19\r\nr20" + end_prompt), skipped
+        send(master, b"q", b"$ ")
+        send(master, b"more -n3 /scroll-pages\n", scroll_prompt)
+        skipped = send(master, b"100s", b": ")
+        assert skipped.endswith(b"r19\r\nr20" + end_prompt), skipped
+        send(master, b"q", b"$ ")
+
         first = send(master, b"more -n3 /pages /other\n", b"/pages: ")
         assert b"alpha\r\nbeta\r\n" in first, first
         after_page = send(master, b" ", b"/pages: ")
