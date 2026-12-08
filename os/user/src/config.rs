@@ -43,6 +43,7 @@ pub const SC_ATEXIT_MAX: i32 = 15;
 pub const SC_BARRIERS: i32 = 16;
 pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
+pub const SC_CLOCK_SELECTION: i32 = 23;
 pub const SC_CPUTIME: i32 = 25;
 pub const SC_DELAYTIMER_MAX: i32 = 26;
 pub const SC_DEVICE_CONTROL: i32 = 27;
@@ -93,6 +94,7 @@ pub const SC_THREAD_STACK_MIN: i32 = 87;
 pub const SC_THREAD_KEYS_MAX: i32 = 78;
 pub const SC_THREADS: i32 = 89;
 pub const SC_TIMER_MAX: i32 = 91;
+pub const SC_TIMERS: i32 = 92;
 pub const SC_TTY_NAME_MAX: i32 = 93;
 pub const SC_TYPED_MEMORY_OBJECTS: i32 = 94;
 pub const SC_TZNAME_MAX: i32 = 95;
@@ -128,7 +130,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         | SC_THREAD_PRIO_INHERIT | SC_THREAD_ROBUST_PRIO_INHERIT
         | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO
         | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF | SC_MESSAGE_PASSING | SC_SPAWN
-        | SC_SYNCHRONIZED_IO | SC_TYPED_MEMORY_OBJECTS => 202405,
+        | SC_SYNCHRONIZED_IO | SC_TYPED_MEMORY_OBJECTS | SC_CLOCK_SELECTION | SC_TIMERS => 202405,
         SC_MQ_PRIO_MAX => crate::named_message_queue::PRIORITY_MAX as usize,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
@@ -171,6 +173,8 @@ mod tests {
             (b"POSIX2_LOCALEDEF", SC_2_LOCALEDEF),
             (b"_POSIX_ADVISORY_INFO", SC_ADVISORY_INFO),
             (b"_POSIX_ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
+            (b"_POSIX_CLOCK_SELECTION", SC_CLOCK_SELECTION),
+            (b"_POSIX_TIMERS", SC_TIMERS),
             (b"_POSIX_MESSAGE_PASSING", SC_MESSAGE_PASSING),
             (b"_POSIX_SPAWN", SC_SPAWN),
             (b"_POSIX_SYNCHRONIZED_IO", SC_SYNCHRONIZED_IO),
@@ -239,6 +243,7 @@ mod tests {
             ("ATEXIT_MAX", SC_ATEXIT_MAX),
             ("CHILD_MAX", SC_CHILD_MAX),
             ("CLK_TCK", SC_CLK_TCK),
+            ("CLOCK_SELECTION", SC_CLOCK_SELECTION),
             ("CPUTIME", SC_CPUTIME),
             ("FSYNC", SC_FSYNC),
             ("HOST_NAME_MAX", SC_HOST_NAME_MAX),
@@ -270,6 +275,7 @@ mod tests {
             ("THREAD_CPUTIME", SC_THREAD_CPUTIME),
             ("THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
             ("THREADS", SC_THREADS),
+            ("TIMERS", SC_TIMERS),
             ("TTY_NAME_MAX", SC_TTY_NAME_MAX),
             ("TYPED_MEMORY_OBJECTS", SC_TYPED_MEMORY_OBJECTS),
             ("TZNAME_MAX", SC_TZNAME_MAX),

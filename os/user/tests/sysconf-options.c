@@ -18,6 +18,9 @@
 #if _POSIX_SYNCHRONIZED_IO != 202405L
 #error Missing Synchronized Input and Output option in unistd.h
 #endif
+#if _POSIX_CLOCK_SELECTION != 202405L || _POSIX_TIMERS != 202405L
+#error Missing Clock Selection or Timers option in unistd.h
+#endif
 #if _POSIX2_LOCALEDEF != 202405L
 #error Missing Locale Creation Utilities option in unistd.h
 #endif
@@ -39,6 +42,33 @@
 #if _POSIX_CHOWN_RESTRICTED != 1 || _POSIX_NO_TRUNC != 1
 #error Missing pathname option constants in unistd.h
 #endif
+
+static void check_clock_selection(void) {
+    pthread_condattr_t attr;
+    pthread_cond_t cond;
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    clockid_t clock;
+    if (pthread_condattr_init(&attr) ||
+        pthread_condattr_getclock(&attr, &clock) || clock != CLOCK_REALTIME ||
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) ||
+        pthread_condattr_getclock(&attr, &clock) || clock != CLOCK_MONOTONIC ||
+        pthread_cond_init(&cond, &attr) || pthread_condattr_destroy(&attr) ||
+        pthread_mutex_lock(&mutex)) _Exit(126);
+
+    struct timespec deadline, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline)) _Exit(127);
+    deadline.tv_nsec += 20000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    if (pthread_cond_timedwait(&cond, &mutex, &deadline) != ETIMEDOUT ||
+        clock_gettime(CLOCK_MONOTONIC, &now) ||
+        now.tv_sec < deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec)) _Exit(128);
+    if (pthread_mutex_unlock(&mutex) || pthread_cond_destroy(&cond) ||
+        pthread_mutex_destroy(&mutex)) _Exit(129);
+}
 
 static void check_path_options(void) {
     int parent = open("/", O_RDONLY | O_DIRECTORY);
@@ -158,6 +188,8 @@ static void check_advisory_info(void) {
 void _start(void) {
     if (sysconf(_SC_ADVISORY_INFO) != _POSIX_ADVISORY_INFO ||
         sysconf(_SC_MONOTONIC_CLOCK) != _POSIX_MONOTONIC_CLOCK ||
+        sysconf(_SC_CLOCK_SELECTION) != _POSIX_CLOCK_SELECTION ||
+        sysconf(_SC_TIMERS) != _POSIX_TIMERS ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
         sysconf(_SC_SYNCHRONIZED_IO) != _POSIX_SYNCHRONIZED_IO ||
@@ -186,6 +218,7 @@ void _start(void) {
     check_process_shared();
     check_message_priority();
     check_path_options();
+    check_clock_selection();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }
