@@ -10,7 +10,7 @@ pub mod comm;
 pub mod count;
 pub mod cut;
 pub mod expr;
-mod fields;
+pub mod fields;
 pub mod file_mode;
 pub mod fold;
 #[cfg(test)]

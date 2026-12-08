@@ -20,6 +20,13 @@ pub(crate) fn blank_span(line: &[u8], blanks: bool, decode: &Decode<'_>) -> usiz
     offset
 }
 
+/// Split at runs of locale-defined blank characters, skipping empty fields.
+pub fn blank_fields<'a, 'd>(
+    line: &'a [u8], decode: &'d Decode<'d>,
+) -> impl Iterator<Item = &'a [u8]> + use<'a, 'd> {
+    split(line, Separator::Blanks(decode))
+}
+
 pub(crate) fn split<'a, 's>(
     line: &'a [u8], separator: Separator<'s>,
 ) -> impl Iterator<Item = &'a [u8]> + use<'a, 's> {

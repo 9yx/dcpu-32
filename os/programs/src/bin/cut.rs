@@ -8,9 +8,11 @@ mod lines;
 
 #[path = "common/field_separator.rs"]
 mod field_separator;
+#[path = "common/display.rs"]
+mod display;
 
 use dcpu32_programs::{cut::{self as selection, Mode}, io::{diagnostic, input}, startup::Startup};
-use dcpu32_user::{ffi::{ctype_codeset, select_environment_ctype, __dcpu_mb_cur_max}, ENOMEM};
+use dcpu32_user::{ffi::{ctype_codeset, __dcpu_mb_cur_max}, ENOMEM};
 
 use lines::{BufferedOutput, for_each_line};
 
@@ -56,26 +58,22 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let Some((kind, list)) = list else { return usage() };
+    let decode = display::from_environment(false, true);
     let mode = match kind {
         b'f' if !no_split => Mode::Fields {
             delimiter: delimiter.unwrap_or(b"\t"),
             suppress_undelimited: suppress,
         },
         b'b' | b'c' if !(suppress || delimiter.is_some() || no_split && kind == b'c') => {
-            if kind == b'c' || no_split {
-                let _ = unsafe { select_environment_ctype() };
-                if __dcpu_mb_cur_max() > 1 {
-                    Mode::Characters { codeset: ctype_codeset(), by_last_byte: no_split }
-                } else {
-                    Mode::Bytes
-                }
+            if (kind == b'c' || no_split) && __dcpu_mb_cur_max() > 1 {
+                Mode::Characters { codeset: ctype_codeset(), by_last_byte: no_split }
             } else {
                 Mode::Bytes
             }
         }
         _ => return usage(),
     };
-    let Some(ranges) = selection::ranges(list) else {
+    let Some(ranges) = selection::ranges(list, &decode) else {
         diagnostic(NAME, list, b"cannot use selection list");
         return 1;
     };

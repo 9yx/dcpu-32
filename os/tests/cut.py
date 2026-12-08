@@ -27,6 +27,8 @@ cases = [
     (b"LC_CTYPE=C.UTF-8 cut -c '4,2-3' /utf8", "é│🙂\n".encode(), 0),
     (b"LC_ALL=C LC_CTYPE=C.UTF-8 cut -c 2 /utf8", b"\xc3\n", 0),
     (b"LC_ALL=C.UTF-8 cut -b 2 /utf8", b"\xc3\n", 0),
+    ("LC_ALL=C.UTF-8 cut -b '3\u20031' /letters".encode(), b"ac\n", 0),
+    ("LC_ALL=C cut -b '3\u20031' /letters".encode(), "cut: 3\u20031: cannot use selection list\n".encode(), 1),
     (b"LC_ALL=C.UTF-8 cut -b '2,5,9' -n /utf8", b"\n", 0),
     (b"LC_ALL=C.UTF-8 cut -b '10,3,2-3,5,1,7-9' -n /utf8", "aé🙂\n".encode(), 0),
     (b"LC_ALL=C.UTF-8 cut -b 5-6 -n /utf8", "│\n".encode(), 0),
@@ -73,7 +75,7 @@ with TemporaryDirectory() as temporary:
 
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "180000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "360000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

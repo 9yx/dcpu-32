@@ -4,6 +4,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::Range;
 use dcpu32_user::encoding::conversion::LocaleCodeset;
+use crate::fields::{blank_fields, Decode};
 
 pub enum Mode<'a> {
     Bytes,
@@ -11,11 +12,11 @@ pub enum Mode<'a> {
     Fields { delimiter: &'a [u8], suppress_undelimited: bool },
 }
 
-pub fn ranges(list: &[u8]) -> Option<Vec<Range<u64>>> {
+pub fn ranges(list: &[u8], decode: &Decode<'_>) -> Option<Vec<Range<u64>>> {
     let mut ranges: Vec<Range<u64>> = Vec::new();
     for group in list.split(|&byte| byte == b',') {
         let start = ranges.len();
-        for item in group.split(|&byte| matches!(byte, b' ' | b'\t')).filter(|item| !item.is_empty()) {
+        for item in blank_fields(group, decode) {
             ranges.try_reserve(1).ok()?;
             ranges.push(range(item)?);
         }
@@ -134,7 +135,11 @@ mod tests {
     #[test]
     fn no_split_uses_selected_last_bytes_even_for_merged_ranges() {
         let mode = Mode::Characters { codeset: LocaleCodeset::UTF8, by_last_byte: true };
-        let selected = ranges(b"10,3,2-3,5,1,7-9").unwrap();
+        let decode = |bytes: &[u8]| Some(crate::tabs::Character {
+            blank: matches!(bytes[0], b' ' | b'\t'),
+            ..crate::tabs::Character::UNDECODED
+        });
+        let selected = ranges(b"10,3,2-3,5,1,7-9", &decode).unwrap();
         let mut output = Vec::new();
         line("aé│🙂z".as_bytes(), &mode, &selected, |bytes| {
             output.extend_from_slice(bytes);
