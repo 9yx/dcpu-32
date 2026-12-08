@@ -394,7 +394,7 @@ unsafe fn file_mappings() {
     assert_eq!(mmap(no_hint, PAGE, PROT_READ, MAP_PRIVATE, dir, 0), Err(ENODEV));
     close(dir).unwrap();
 
-    let mapped = mmap(no_hint, 3 * PAGE, RW, MAP_PRIVATE, fd, file_offset).unwrap();
+    let mapped = mmap(no_hint, 3 * PAGE, PROT_READ, MAP_PRIVATE, fd, file_offset).unwrap();
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(37));
     close(fd).unwrap();
     assert_eq!(mapped.read_volatile(), b'B');
@@ -403,6 +403,7 @@ unsafe fn file_mappings() {
     assert_eq!(mapped.add(PAGE + 12).read_volatile(), b'T');
     assert_eq!(mapped.add(PAGE + 13).read_volatile(), 0);
     assert_eq!(mapped.add(2 * PAGE - 1).read_volatile(), 0);
+    mprotect(mapped, PAGE, RW).unwrap();
     mapped.write_volatile(b'P');
     assert_eq!(posix_madvise(mapped, 3 * PAGE, POSIX_MADV_DONTNEED), Ok(()));
     assert_eq!(mapped.read_volatile(), b'P');

@@ -25,6 +25,9 @@
 #if _POSIX_TIMEOUTS != 202405L
 #error Missing Timeouts option in unistd.h
 #endif
+#if _POSIX_MAPPED_FILES != 202405L || _POSIX_MEMORY_PROTECTION != 202405L
+#error Missing Memory Mapped Files or Memory Protection option in unistd.h
+#endif
 #if _POSIX2_LOCALEDEF != 202405L
 #error Missing Locale Creation Utilities option in unistd.h
 #endif
@@ -218,6 +221,8 @@ void _start(void) {
         sysconf(_SC_CLOCK_SELECTION) != _POSIX_CLOCK_SELECTION ||
         sysconf(_SC_TIMEOUTS) != _POSIX_TIMEOUTS ||
         sysconf(_SC_TIMERS) != _POSIX_TIMERS ||
+        sysconf(_SC_MAPPED_FILES) != _POSIX_MAPPED_FILES ||
+        sysconf(_SC_MEMORY_PROTECTION) != _POSIX_MEMORY_PROTECTION ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
         sysconf(_SC_SYNCHRONIZED_IO) != _POSIX_SYNCHRONIZED_IO ||
