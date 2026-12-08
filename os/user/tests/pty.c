@@ -24,6 +24,8 @@ static void check_terminal_limits(const char *path, int fd) {
     CHECK(pathconf(path, _PC_MAX_CANON) == 256 && fpathconf(fd, _PC_MAX_CANON) == 256);
     CHECK(pathconf(path, _PC_MAX_INPUT) == 1024 && fpathconf(fd, _PC_MAX_INPUT) == 1024);
     CHECK(pathconf(path, _PC_VDISABLE) == _POSIX_VDISABLE && fpathconf(fd, _PC_VDISABLE) == _POSIX_VDISABLE);
+    CHECK(pathconf(path, _PC_CHOWN_RESTRICTED) == _POSIX_CHOWN_RESTRICTED);
+    CHECK(fpathconf(fd, _PC_CHOWN_RESTRICTED) == _POSIX_CHOWN_RESTRICTED);
     CHECK(errno == EBUSY);
 }
 

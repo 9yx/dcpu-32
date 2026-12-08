@@ -80,8 +80,8 @@ pub(crate) fn path_value(
         (PC_MAX_CANON, Terminal) => Ok(crate::terminal::MAX_CANON as u32),
         (PC_MAX_INPUT, Terminal) => Ok(crate::terminal::INPUT_BYTES as u32),
         (PC_VDISABLE, Terminal) => Ok(0),
-        (PC_CHOWN_RESTRICTED | PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
-        (PC_CHOWN_RESTRICTED, Regular | Other | Fifo) => Ok(1),
+        (PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
+        (PC_CHOWN_RESTRICTED, _) => Ok(1),
         (PC_ASYNC_IO | PC_SYNC_IO | PC_FALLOC | PC_PRIO_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
         _ => Err(EINVAL),
     }
