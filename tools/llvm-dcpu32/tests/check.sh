@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble and run two independent LLVM modules through DCPU32's native tools.
+# Assemble and run LLVM modules through DCPU32's native tools.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd)
@@ -15,10 +15,18 @@ trap 'rm -rf "$tmp"' EXIT
 "$tools/dcpu32" asm "$root/examples/handler.s" "$tmp/handler.bin"
 printf Y > "$tmp/expected"
 printf W > "$tmp/expected-wide"
+printf T > "$tmp/expected-emutls"
 target_lib=$("$rustc" --target dcpu32-unknown-none-elf --print target-libdir)
 LD_PRELOAD="$plugin" "$(dirname -- "$llc")/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf \
     -filetype=obj "$here/../runtime.s" -o "$tmp/runtime.o"
 for opt in 0 2; do
+    "$llc" -load "$plugin" -march=dcpu32 -mtriple=dcpu32-unknown-none-elf \
+        -emulated-tls -O"$opt" -verify-machineinstrs -filetype=obj "$here/emutls.ll" -o "$tmp/emutls.o"
+    "$tools/dcpu32-ld" --gc-sections -o "$tmp/emutls.elf" "$tmp/emutls.o"
+    "$tools/dcpu32" run "$tmp/handler.bin" 200000 --user "$tmp/emutls.elf" \
+        >"$tmp/stdout" 2>"$tmp/status"
+    cmp "$tmp/expected-emutls" "$tmp/stdout"
+    grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
     "$llc" -load "$plugin" -march=dcpu32 -mtriple=dcpu32-unknown-none-elf \
         -mcpu=generic -O"$opt" -verify-machineinstrs -filetype=obj "$here/wide.ll" -o "$tmp/wide.o"
     "$tools/dcpu32-ld" --gc-sections -o "$tmp/wide.elf" "$tmp/wide.o" \

@@ -5,6 +5,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Target/TargetMachine.h"
 #include <array>
 
 using namespace llvm;
@@ -65,9 +66,9 @@ DCPU32TargetLowering::DCPU32TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i32, Expand);
 
   for (unsigned Op :
-       {ISD::SELECT, ISD::SELECT_CC, ISD::GlobalAddress, ISD::ExternalSymbol,
-        ISD::BlockAddress, ISD::ConstantPool, ISD::JumpTable, ISD::FRAMEADDR,
-        ISD::RETURNADDR})
+       {ISD::SELECT, ISD::SELECT_CC, ISD::GlobalAddress, ISD::GlobalTLSAddress,
+        ISD::ExternalSymbol, ISD::BlockAddress, ISD::ConstantPool,
+        ISD::JumpTable, ISD::FRAMEADDR, ISD::RETURNADDR})
     setOperationAction(Op, MVT::i32, Custom);
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -127,6 +128,11 @@ SDValue DCPU32TargetLowering::LowerOperation(SDValue Op,
   SDLoc DL(Op);
   SDValue Sym;
   switch (Op.getOpcode()) {
+  case ISD::GlobalTLSAddress:
+    if (!DAG.getTarget().useEmulatedTLS())
+      report_fatal_error("DCPU32 thread-local variables require emulated TLS",
+                         /*GenCrashDiag=*/false);
+    return LowerToTLSEmulatedModel(cast<GlobalAddressSDNode>(Op), DAG);
   case ISD::GlobalAddress: {
     auto *GA = cast<GlobalAddressSDNode>(Op);
     Sym = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i32,
