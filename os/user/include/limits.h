@@ -82,6 +82,9 @@
 #define _XOPEN_PATH_MAX 1024
 
 #define ARG_MAX 5128
+#define BC_BASE_MAX 999
+#define BC_DIM_MAX 2048
+#define BC_SCALE_MAX 4096
 #define CHILD_MAX 25
 #define DELAYTIMER_MAX INT_MAX
 #define GETENTROPY_MAX 256

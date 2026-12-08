@@ -10,6 +10,10 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
 
 script = br"""set -e
+test "$(getconf BC_BASE_MAX)" = 999 || exit 41
+test "$(getconf BC_DIM_MAX)" = 2048 || exit 42
+test "$(getconf BC_SCALE_MAX)" = 4096 || exit 43
+printf 'obase=999; scale=4096\n' | bc
 bc /setup /second </input
 bc /stop /missing </dev/null
 bc </loops
@@ -25,6 +29,8 @@ if printf '1.2.3\n' | bc; then exit 33; fi
 if printf 'a[2048]\n' | bc; then exit 34; fi
 if printf 'f()\n' | bc; then exit 35; fi
 if printf 's(1)\n' | bc; then exit 36; fi
+if printf 'obase=1000\n' | bc; then exit 44; fi
+if printf 'scale=4097\n' | bc; then exit 45; fi
 printf 'bc passed\n'
 """
 
@@ -49,6 +55,7 @@ expected = (
     b"bc: invalid digit for input base\n"
     b"bc: number out of range\n"
     b"bc: invalid function call\nbc: invalid function call\n"
+    b"bc: number out of range\nbc: number out of range\n"
     b"bc passed\n$ exit $?\nconsole: stopped\n"
 )
 with TemporaryDirectory() as temporary:
@@ -60,7 +67,7 @@ with TemporaryDirectory() as temporary:
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
         files = [(f"bin/{name}", (bins / name).read_bytes(), 0o755)
-                 for name in ("sh", "bc", "cat", "printf")]
+                 for name in ("sh", "bc", "cat", "printf", "getconf")]
         files.extend([
             ("checks", script, 0o644),
             ("setup", b"a=18446744073709551615\nscale=3\n", 0o644),
@@ -151,7 +158,7 @@ a(1); e(20); j(1,100)
             archive.addfile(entry, BytesIO(data))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit $?\n"))
     for image in direct, ninep:
-        result = run([emulator, "run", image, "180000000", "--ram-mib", "32",
+        result = run([emulator, "run", image, "260000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

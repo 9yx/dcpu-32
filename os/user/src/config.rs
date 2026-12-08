@@ -30,6 +30,9 @@ pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
 pub const HOST_NAME_MAX: usize = 255;
 pub const LOGIN_NAME_MAX: usize = 256;
 pub const EXPR_NEST_MAX: usize = 32;
+pub const BC_BASE_MAX: u32 = 999;
+pub const BC_DIM_MAX: u32 = 2048;
+pub const BC_SCALE_MAX: u32 = 4096;
 pub(crate) const MQ_OPEN_MAX: usize = 8;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
@@ -42,6 +45,9 @@ pub const SC_ARG_MAX: i32 = 13;
 pub const SC_ASYNCHRONOUS_IO: i32 = 14;
 pub const SC_ATEXIT_MAX: i32 = 15;
 pub const SC_BARRIERS: i32 = 16;
+pub const SC_BC_BASE_MAX: i32 = 17;
+pub const SC_BC_DIM_MAX: i32 = 18;
+pub const SC_BC_SCALE_MAX: i32 = 19;
 pub const SC_CHILD_MAX: i32 = 21;
 pub const SC_CLK_TCK: i32 = 22;
 pub const SC_CLOCK_SELECTION: i32 = 23;
@@ -118,6 +124,9 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_AIO_PRIO_DELTA_MAX => crate::aio::PRIO_DELTA_MAX as usize,
         SC_ARG_MAX => ARG_MAX,
         SC_ATEXIT_MAX => ATEXIT_MAX,
+        SC_BC_BASE_MAX => BC_BASE_MAX as usize,
+        SC_BC_DIM_MAX => BC_DIM_MAX as usize,
+        SC_BC_SCALE_MAX => BC_SCALE_MAX as usize,
         SC_CHILD_MAX => CHILD_MAX,
         SC_CLK_TCK => CLK_TCK,
         SC_DELAYTIMER_MAX => i32::MAX as usize,
@@ -260,6 +269,9 @@ mod tests {
             ("ARG_MAX", SC_ARG_MAX),
             ("ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
             ("ATEXIT_MAX", SC_ATEXIT_MAX),
+            ("BC_BASE_MAX", SC_BC_BASE_MAX),
+            ("BC_DIM_MAX", SC_BC_DIM_MAX),
+            ("BC_SCALE_MAX", SC_BC_SCALE_MAX),
             ("CHILD_MAX", SC_CHILD_MAX),
             ("CLK_TCK", SC_CLK_TCK),
             ("CLOCK_SELECTION", SC_CLOCK_SELECTION),
@@ -346,6 +358,15 @@ mod tests {
         assert_eq!(maximum, Some(CHILD_MAX));
         assert_eq!(limit_constant(b"HOST_NAME_MAX"), Some(HOST_NAME_MAX as i32));
         assert_eq!(limit_constant(b"MQ_OPEN_MAX"), Some(MQ_OPEN_MAX as i32));
+        for (name, selector, limit) in [
+            (b"BC_BASE_MAX".as_slice(), SC_BC_BASE_MAX, BC_BASE_MAX),
+            (b"BC_DIM_MAX", SC_BC_DIM_MAX, BC_DIM_MAX),
+            (b"BC_SCALE_MAX", SC_BC_SCALE_MAX, BC_SCALE_MAX),
+        ] {
+            assert_eq!(sysconf_selector(name), Some(selector));
+            assert_eq!(limit_constant(name), Some(limit as i32));
+            assert_eq!(sysconf(selector), Ok(Some(limit as i32)));
+        }
         assert_eq!(limit_constant(b"TZNAME_MAX"), Some(crate::calendar::TZNAME_MAX as i32));
         assert_eq!(limit_constant(b"TTY_NAME_MAX"), Some(crate::TTY_NAME_MAX as i32));
 

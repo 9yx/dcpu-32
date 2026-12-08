@@ -9,7 +9,8 @@ mod number;
 mod statement;
 use function::{Argument, Function};
 use statement::{Context, statement_list};
-use number::{Number, MAX_SCALE};
+use dcpu32_user::config::{BC_BASE_MAX, BC_DIM_MAX, BC_SCALE_MAX};
+use number::Number;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -147,9 +148,9 @@ impl Calculator {
         }
         let value = value.unsigned_integer()?;
         match variable {
-            Variable::Scale if value <= MAX_SCALE => self.scale = value,
+            Variable::Scale if value <= BC_SCALE_MAX => self.scale = value,
             Variable::InputBase if (2..=16).contains(&value) => self.ibase = value,
-            Variable::OutputBase if (2..=999).contains(&value) => self.obase = value,
+            Variable::OutputBase if (2..=BC_BASE_MAX).contains(&value) => self.obase = value,
             _ => return Err(Error::Range),
         }
         Ok(Number::integer(value))
@@ -160,7 +161,7 @@ impl Calculator {
             Place::Variable(variable) => Ok(*variable),
             Place::Indexed(array, index) => {
                 let index = self.evaluate(index, emit)?.unsigned_integer()?;
-                if index >= 2048 {
+                if index >= BC_DIM_MAX {
                     return Err(Error::Range);
                 }
                 Ok(Variable::Element(*array, index))

@@ -1,6 +1,7 @@
 //! Decimal values with an arbitrary-length signed coefficient.
 use super::alloc::{vec::Vec, string::String};
 use core::cmp::Ordering;
+use dcpu32_user::config::BC_SCALE_MAX;
 use num_bigint::{BigInt, Sign};
 
 use super::Error;
@@ -8,7 +9,6 @@ use super::Error;
 mod math;
 
 const DIGITS: &[u8] = b"0123456789ABCDEF";
-pub(super) const MAX_SCALE: u32 = 4096;
 const MAX_BITS: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -32,7 +32,7 @@ impl Number {
     pub fn parse(token: &[u8], radix: u32) -> Result<Self, Error> {
         let point = token.iter().position(|&b| b == b'.').unwrap_or(token.len());
         let scale = token.len().saturating_sub(point + 1);
-        if scale > MAX_SCALE as usize || token.len() > MAX_BITS as usize / 4 {
+        if scale > BC_SCALE_MAX as usize || token.len() > MAX_BITS as usize / 4 {
             return Err(Error::Limit);
         }
         if token[point.saturating_add(1).min(token.len())..].contains(&b'.') {
