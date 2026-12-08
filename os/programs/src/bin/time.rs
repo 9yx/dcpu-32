@@ -3,14 +3,16 @@
 
 use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{
-    config::{sysconf, SC_CLK_TCK},
     execvp_iter, exit, fork,
     ffi::{LC_NUMERIC, locale_name_from_environment, named_numeric_symbols},
     signal::{sigaction, signal_bit, sigprocmask, SigAction, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT},
-    time::times, waitpid, EINTR, ENOENT, ENOTDIR,
+    time::{clock_gettime, getrusage, CLOCK_MONOTONIC, RUSAGE_CHILDREN},
+    waitpid, EINTR, ENOENT, ENOTDIR,
 };
 
 dcpu32_programs::entry!(run; allocator);
+
+const MICROS_PER_SECOND: u64 = 1_000_000;
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();
@@ -30,9 +32,6 @@ fn run(start: &Startup<'_>) -> i32 {
         return 2;
     };
 
-    let Ok(Some(rate)) = sysconf(SC_CLK_TCK) else {
-        return failure(b"cannot read clock tick frequency");
-    };
     let Ok(previous_child) = sigaction(SIGCHLD, Some(SigAction::DEFAULT)) else {
         return failure(b"cannot prepare child status");
     };
@@ -42,7 +41,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let Ok(mask) = sigprocmask(SIG_BLOCK, Some(signals)) else {
         return failure(b"cannot block monitor signals");
     };
-    let Ok((before, initial)) = times() else {
+    let Ok(before) = measure() else {
         return failure(b"cannot read process times");
     };
     let child = match fork() {
@@ -77,22 +76,29 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let signal = status & 0x7f;
     let command_status = if signal == 0 { (status >> 8) & 0xff } else { 128 + signal };
-    let Ok((after, usage)) = times() else {
+    let Ok(after) = measure() else {
         diagnostic(b"time", b"", b"cannot read process times");
         return command_status;
     };
-    let ticks = [
-        after - before,
-        usage.children_user - initial.children_user,
-        usage.children_system - initial.children_system,
-    ];
+    let elapsed = core::array::from_fn(|index| after[index].saturating_sub(before[index]));
     let radix = locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
         .and_then(|name| named_numeric_symbols(name).ok())
         .map_or(b".".as_slice(), |(radix, _)| radix);
-    if report(ticks, rate as u64, radix).is_err() {
+    if report(elapsed, radix).is_err() {
         diagnostic(b"time", b"", b"cannot write timing");
     }
     command_status
+}
+
+fn measure() -> Result<[u64; 3], u32> {
+    let now = clock_gettime(CLOCK_MONOTONIC)?;
+    let usage = getrusage(RUSAGE_CHILDREN)?;
+    let micros = |seconds: i64, fraction: i32| seconds as u64 * MICROS_PER_SECOND + fraction as u64;
+    Ok([
+        micros(now.tv_sec, now.tv_nsec / 1000),
+        micros(usage.ru_utime.tv_sec, usage.ru_utime.tv_usec),
+        micros(usage.ru_stime.tv_sec, usage.ru_stime.tv_usec),
+    ])
 }
 
 fn failure(message: &[u8]) -> i32 {
@@ -100,21 +106,20 @@ fn failure(message: &[u8]) -> i32 {
     1
 }
 
-fn report(ticks: [i32; 3], rate: u64, radix: &[u8]) -> Result<(), u32> {
+fn report(elapsed: [u64; 3], radix: &[u8]) -> Result<(), u32> {
     let mut output = [0; 96 + 12];
     let mut used = 0;
-    for (label, ticks) in [b"real ".as_slice(), b"user ", b"sys "].into_iter().zip(ticks) {
-        let ticks = ticks as u64;
+    for (label, micros) in [b"real ".as_slice(), b"user ", b"sys "].into_iter().zip(elapsed) {
         output[used..used + label.len()].copy_from_slice(label);
         used += label.len();
         let mut digits = [0; 20];
-        let seconds = number(ticks / rate, &mut digits);
+        let seconds = number(micros / MICROS_PER_SECOND, &mut digits);
         output[used..used + seconds.len()].copy_from_slice(seconds);
         used += seconds.len();
         output[used..used + radix.len()].copy_from_slice(radix);
         used += radix.len();
         let mut fractional = *b"000000\n";
-        let mut micros = (ticks % rate) * 1_000_000 / rate;
+        let mut micros = micros % MICROS_PER_SECOND;
         for digit in fractional[..6].iter_mut().rev() {
             *digit += (micros % 10) as u8;
             micros /= 10;

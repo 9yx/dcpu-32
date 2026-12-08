@@ -88,4 +88,22 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert result.returncode == 0, result
         assert re.fullmatch(expected, result.stdout), result
+
+    # 100 ticks per second put times() over INT32_MAX after 21,474,836.47 seconds.
+    timed_command = b"time -p /bin/sh -c '/bin/printf ran; exit 37'\n"
+    status_command = b"/bin/printf 'status=%s\\n' \"$?\"\n"
+    commands = timed_command + status_command + b"exit\n"
+    events.write_text("0 tick 21474837000000\n" + "".join(f"0 rx {byte}\n" for byte in commands))
+    high_uptime = (
+        rb"\$ " + re.escape(timed_command) + b"ran" + report
+        + rb"\$ " + re.escape(status_command)
+        + rb"status=37\n\$ exit\nconsole: stopped\n"
+    )
+    for image in images:
+        result = subprocess.run(
+            [emulator, "run", image, "90000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=25,
+        )
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert re.fullmatch(high_uptime, result.stdout), result
 print("POSIX time passed with PATH, locale, stderr, and command status")
