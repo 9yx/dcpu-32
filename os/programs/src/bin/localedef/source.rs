@@ -380,13 +380,7 @@ fn terminator(tail: &[u8], comment: u8) -> bool {
     tail.is_empty() || tail[0] == comment
 }
 
-pub(super) fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
-    let (&value, rest) = tail.split_first().ok_or(b"missing directive character".as_slice())?;
-    if !value.is_ascii_punctuation() || value == b'"' || !terminator(rest, comment) {
-        return Err(b"invalid directive character");
-    }
-    Ok(value)
-}
+pub(super) use super::charmap_syntax::directive;
 
 pub(super) fn quoted(tail: &[u8], escape: u8, comment: u8, characters: SourceCharacters<'_>) -> Result<Vec<u8>, &'static [u8]> {
     let (value, rest) = quoted_prefix(tail, escape, characters)?;

@@ -1,6 +1,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+#[path = "common/charmap.rs"]
+mod charmap_syntax;
+#[path = "iconv/charmaps.rs"]
+mod charmaps;
+
 use core::{ffi::CStr, mem::MaybeUninit};
 use dcpu32_programs::{
     io::{diagnostic, input, write_all},
@@ -61,6 +68,19 @@ fn run(start: &Startup<'_>) -> i32 {
         return usage();
     }
 
+    let from_map = from.filter(|name| name.contains(&b'/'));
+    let to_map = to.filter(|name| name.contains(&b'/'));
+    if let (Some(from), Some(to)) = (from_map, to_map) {
+        let load = |path| charmaps::load(path).inspect_err(|message| diagnostic(NAME, path, message));
+        let (Ok(from), Ok(to)) = (load(from), load(to)) else { return 1 };
+        let conversion = charmaps::Conversion::new(&from, &to, omit);
+        return convert_files(args, quiet, |fd, emit| conversion.stream(fd, emit));
+    }
+    if from_map.is_some() || to_map.is_some() {
+        diagnostic(NAME, b"", b"conversion requires two charmap files");
+        return 1;
+    }
+
     let (from, to) = match (from, to) {
         (Some(from), Some(to)) => (from, to),
         (from, to) => {
@@ -74,22 +94,25 @@ fn run(start: &Startup<'_>) -> i32 {
             (from.unwrap_or(codeset), to.unwrap_or(codeset))
         }
     };
-    if from.contains(&b'/') || to.contains(&b'/') {
-        diagnostic(NAME, b"", b"charmap files are not supported");
-        return 1;
-    }
     let Some(converter) = Converter::new(to, from) else {
         diagnostic(NAME, b"", b"unsupported conversion");
         return 1;
     };
     let converter = converter.recover_invalid(omit);
+    convert_files(args, quiet, |fd, emit| convert_stream(fd, converter, emit))
+}
 
+fn convert_files<'a>(
+    mut args: impl Iterator<Item = &'a [u8]>,
+    quiet: bool,
+    mut convert: impl FnMut(i32, &mut dyn FnMut(&[u8]) -> Result<(), u32>) -> Result<bool, u32>,
+) -> i32 {
     let mut status = 0;
     let first = args.next().unwrap_or(b"-");
     for file in core::iter::once(first).chain(args) {
         let mut failed_output = false;
         let result = input(file, |fd| {
-            convert_stream(fd, converter, |bytes| {
+            convert(fd, &mut |bytes| {
                 write_all(1, bytes).inspect_err(|_| failed_output = true)
             })
         });

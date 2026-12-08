@@ -75,6 +75,10 @@ checks = (
      b"cmp -s /tmp/out /utf16-replacement && echo replacement", b"status=1\nreplacement\n"),
     (b"iconv -cs -f UTF-8 -t ASCII /missing; echo status=$?",
      b"iconv: /missing: cannot read input\nstatus=1\n"),
+    (b"iconv -f /from.map -t /to.map /mapped >/tmp/out && "
+     b"cmp -s /tmp/out /mapped-expected && echo symbol-join", b"symbol-join\n"),
+    (b"iconv -s -f /from.map -t /to.map /unmapped; echo status=$?", b"!!!status=1\n"),
+    (b"iconv -cs -f /from.map -t /to.map /unmapped; echo status=$?", b"status=1\n"),
 )
 for name, codec in legacy_encodings:
     path = b"/" + codec.encode()
@@ -131,6 +135,14 @@ with tempfile.TemporaryDirectory() as work:
             "utf32-marked-replacement": "\ufeff?".encode("utf-32-be"),
             "undefined": b"A\x98B",
             "cp1252-undefined": b"A\x81\x8d\x8f\x90\x9dB",
+            "from.map": (b'<code_set_name> "DEMO-SOURCE"\n<mb_cur_max> 2\nCHARMAP\n'
+                         b'<a-alias> \\x61\n<x> \\x61\n<r01>...<r02> \\x81\\x40\n'
+                         b'<source-only> \\x63\nEND CHARMAP\n'),
+            "to.map": (b'<code_set_name> "DEMO-TARGET"\n<escape_char> /\nCHARMAP\n'
+                       b'<x> /d98\n<r01>...<r02> /160\n<question-mark> /x21\nEND CHARMAP\n'),
+            "mapped": b"a" * 511 + b"\x81\x40\x81\x41",
+            "mapped-expected": b"b" * 511 + b"pq",
+            "unmapped": b"c\xff\x81",
         }.items():
             add(name, data, 0o644)
         for _, codec in legacy_encodings:
@@ -146,7 +158,7 @@ with tempfile.TemporaryDirectory() as work:
     feed.write_text("".join(f"0 rx {byte}\n" for byte in commands))
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "560000000", "--ram-mib", "16",
+            [emulator, "run", image, "750000000", "--ram-mib", "32",
              "--events", str(feed), "--disk-ro", str(volume)],
             timeout=30, capture_output=True,
         )
