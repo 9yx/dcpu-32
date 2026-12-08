@@ -64,6 +64,8 @@ pub(super) fn format(
     let body = if plain { options.length } else { options.length - 10 };
     let stride = if options.double { 2 } else { 1 };
     let rows = (body / stride).max(1);
+    // A newline trailer already supplies the blank after a one-line body.
+    let blank_after_row = options.double && (body >= stride || plain || options.form_feed);
     let multiple = columns > 1;
     let width = options.width.unwrap_or(if options.separator.is_some() { 512 } else { 72 });
     let number = number_width(io, options.numbers);
@@ -110,7 +112,7 @@ pub(super) fn format(
             let visible = if options.merge { count } else { count.div_ceil(columns) };
             for row in 0..visible {
                 write_row(io, options, &page, columns, column_width, first_line, row)?;
-                if options.double && (row + 1) * stride <= body {
+                if blank_after_row {
                     io.write(b"\n")?;
                 }
             }

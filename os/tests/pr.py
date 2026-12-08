@@ -38,8 +38,12 @@ LC_ALL=C.UTF-8 pr -t '-e·4' /expand
 LC_ALL=C.UTF-8 pr -t '-i·4' /compress
 printf 'double\n'
 pr -dt /short
+printf 'double on short pages\n'
+pr -d -l1 /alpha
 printf 'header\n'
 TZ=UTC0 pr -F -l12 -h report /short
+printf 'double before form feed\n'
+TZ=UTC0 pr -dF -l11 -h report /short
 printf 'localized headers\n'
 TZ=UTC0 LC_TIME=ru_RU.UTF-8 pr -F -l12 -h report /short
 localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null
@@ -107,6 +111,17 @@ COMPRESS_COLUMNS
 double
 b1
 
+double on short pages
+a1
+
+a2
+
+a3
+
+a4
+
+a5
+
 header
 
 
@@ -114,6 +129,14 @@ Jan  1 00:00 1970 report Page 1
 
 
 b1
+\x0cdouble before form feed
+
+
+Jan  1 00:00 1970 report Page 1
+
+
+b1
+
 \x0clocalized headers
 
 
