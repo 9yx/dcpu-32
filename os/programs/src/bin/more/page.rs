@@ -140,14 +140,14 @@ impl Screen {
 
     pub fn target(&mut self, command: u8, count: Option<usize>) -> Option<usize> {
         let forward = |lines| self.top.saturating_add(lines);
-        let back = |lines| self.top.saturating_sub(lines);
+        let back = |lines| self.top.checked_sub(lines);
         let visible = self.end.saturating_sub(self.top);
         let page = if visible == 0 { self.height } else { visible };
         Some(match command {
             b'f' | 6 | b' ' => forward(count.unwrap_or(page)),
-            b'b' | 2 => back(count.unwrap_or(self.height)),
+            b'b' | 2 => back(count.unwrap_or(self.height))?,
             b'\r' | b'\n' | b'j' => forward(count.unwrap_or(1)),
-            b'k' => back(count.unwrap_or(1)),
+            b'k' => back(count.unwrap_or(1))?,
             b's' => self.end.saturating_add(count.unwrap_or(1).saturating_sub(1)),
             b'g' | b'G' if command == b'g' || count.is_some() => count.unwrap_or(1).saturating_sub(1),
             b'd' | 4 | b'u' | 21 => {
@@ -155,7 +155,7 @@ impl Screen {
                     self.half = Some(count);
                 }
                 let half = self.half.unwrap_or_else(|| (self.height / 2).max(1));
-                if matches!(command, b'd' | 4) { forward(half) } else { back(half) }
+                if matches!(command, b'd' | 4) { forward(half) } else { back(half)? }
             }
             b'r' | 12 => self.top,
             _ => return None,
