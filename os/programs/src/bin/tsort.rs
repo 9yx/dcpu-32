@@ -4,10 +4,12 @@
 extern crate alloc;
 #[path = "tsort/graph.rs"]
 mod graph;
+#[path = "common/display.rs"]
+mod display;
 #[path = "common/lines.rs"]
 mod lines;
 
-use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup, tabs::Character};
 use graph::Graph;
 use lines::{BufferedOutput, for_each_line};
 
@@ -29,8 +31,9 @@ fn run(start: &Startup<'_>) -> i32 {
 
     let mut graph = Graph::default();
     let mut first = None;
+    let decode = display::from_environment(false, true);
     let read = input(file, |fd| for_each_line(fd, |line| {
-        for word in line.split(|&byte| matches!(byte, b' ' | b'\t')).filter(|word| !word.is_empty()) {
+        for word in items(line, &decode) {
             let item = graph.item(word);
             if let Some(previous) = first.take() {
                 graph.precedes(previous, item);
@@ -66,6 +69,29 @@ fn run(start: &Startup<'_>) -> i32 {
         return 125;
     }
     if count_cycles { cycles } else { 0 }
+}
+
+fn items<'a>(
+    line: &'a [u8],
+    decode: &'a impl Fn(&[u8]) -> Option<Character>,
+) -> impl Iterator<Item = &'a [u8]> {
+    let mut offset = 0;
+    core::iter::from_fn(move || {
+        let mut start = None;
+        while offset < line.len() {
+            let current = offset;
+            let character = decode(&line[current..]).unwrap_or(Character::UNDECODED);
+            offset += character.bytes;
+            if character.blank {
+                if let Some(start) = start {
+                    return Some(&line[start..current]);
+                }
+            } else {
+                start.get_or_insert(current);
+            }
+        }
+        start.map(|start| &line[start..])
+    })
 }
 
 fn usage() -> i32 {

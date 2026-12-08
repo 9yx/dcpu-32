@@ -11,6 +11,8 @@ bins = Path(binaries)
 cases = [
     (b"tsort /dependencies", b"headers\nobjects\nlibrary\nprogram\n", 0),
     (b"printf 'a b\\nb c\\n' | tsort -", b"a\nb\nc\n", 0),
+    (b"LC_ALL=C.UTF-8 tsort /locale-separators", b"a\nb\nc\n", 0),
+    (b"LC_ALL=C tsort /locale-separators", "a\u2003b\nb\u2003c\n".encode(), 0),
     (b"tsort /empty", b"", 0),
     (b"tsort /single", b"only\n", 0),
     (b"tsort -w /cycles", b"tsort: cycle: a b\ntsort: cycle: c d\na\nb\nc\nd\n", 2),
@@ -46,6 +48,7 @@ with TemporaryDirectory() as temporary:
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         for name, contents in (
             ("dependencies", b"objects library\nheaders\nobjects\tlibrary program\nobjects library"),
+            ("locale-separators", "a\u2003b\nb\u2003c\n".encode()),
             ("cycles", b"a b b a b a b c c d d c"),
             ("single", b"only only"),
             ("empty", b""),
