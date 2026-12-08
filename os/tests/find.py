@@ -51,6 +51,10 @@ cases = [
     (b"umask 027; find /tree/a.TXT -exec sh -c umask ';'", b"0027\n", 0),
     (b"find /tree/a.TXT ! -newer /tree/sub/b.txt", b"/tree/a.TXT\n", 0),
     (b"find /tree/a.TXT -exec printf '%s\\n' '{}' ';'", b"/tree/a.TXT\n", 0),
+    (b"programs-probe --ignore-sigchld find /tree/a.TXT "
+     b"-exec programs-probe --check-ignored-sigchld ';' -print", b"/tree/a.TXT\n", 0),
+    (b"programs-probe --ignore-sigchld find /tree/a.TXT /tree/sub/b.txt "
+     b"-exec programs-probe --check-ignored-sigchld '{}' +", b"", 0),
     (b"find /tree -iname '*.txt' -exec printf '<%s>\\n' '{}' +", b"</tree/a.TXT>\n</tree/sub/b.txt>\n", 0),
     (b"""find /tree -type f -exec sh -c 'printf "%s\\n" "$#"; exit 126' sh '{}' +""", b"3\n", 1),
     (b"find /tree/a.TXT -exec test x = '{}' '+'", b"", 1),
@@ -157,7 +161,10 @@ printf 'inaccessible:%s\n' "$?"
             line = command + b"; printf 'status:%s\\n' \"$?\""
             data = line + b"\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in data))
-            steps = "400000000" if command == b"sh /find-batch-script" else "120000000"
+            steps = {
+                b"sh /find-batch-script": "400000000",
+                b"sh /find-confirmations": "250000000",
+            }.get(command, "120000000")
             run = subprocess.run(
                 [emulator, "run", image, steps, "--ram-mib", "16", "--rtc-us", "1700000000000000",
                  "--disk-ro", str(volume), "--events", str(events)], capture_output=True,

@@ -399,6 +399,18 @@ fn timeout_target<'a>(mut args: impl Iterator<Item = &'a [u8]>) {
 
 fn run(start: &Startup<'_>) -> i32 {
     let option = start.operands().next();
+    if matches!(option, Some(b"--ignore-sigchld" | b"--check-ignored-sigchld")) {
+        use dcpu32_user::{execvp_iter, signal::{sigaction, SigAction, SIGCHLD}};
+
+        if option == Some(b"--check-ignored-sigchld") {
+            return i32::from(!sigaction(SIGCHLD, None).unwrap().is_ignored());
+        }
+        sigaction(SIGCHLD, Some(SigAction::IGNORE)).unwrap();
+        let mut arguments = start.operands().skip(1);
+        let utility = arguments.next().unwrap();
+        let _ = execvp_iter(utility, Some(b"/bin"), core::iter::once(utility).chain(arguments), [b"PATH=/bin".as_slice()]);
+        return 126;
+    }
     if option == Some(b"--catalog-get") {
         return catalog_get(start.operands().skip(1));
     }

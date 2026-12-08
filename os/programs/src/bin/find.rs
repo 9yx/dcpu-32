@@ -16,6 +16,7 @@ use dcpu32_user::{
     E2BIG, EINTR, EINVAL, EMFILE, ENFILE, ENOENT, O_CLOEXEC,
     ffi::FnmatchLocale,
     pattern::FNM_CASEFOLD,
+    signal::{SIGCHLD, SigAction, sigaction},
     stat::{Stat, Timespec, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     walk::{walk_tree, Control, Visit, FTW_DEPTH, FTW_PHYS},
@@ -82,10 +83,20 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         None
     };
+    // Keep child exit status available to waitpid even when SIGCHLD was ignored.
+    let child_action = if expression.code.iter().any(|op| matches!(op, Instruction::Execute(_))) {
+        match sigaction(SIGCHLD, Some(SigAction::DEFAULT)) {
+            Ok(action) => action,
+            Err(_) => return error(b"", b"cannot prepare child status"),
+        }
+    } else {
+        SigAction::DEFAULT
+    };
     let environment: Vec<_> = start.environment().collect();
     let mut execution = Context {
         matcher: FnmatchLocale::current(),
         confirmation,
+        child_action,
         path: environment.iter().find_map(|entry| entry.strip_prefix(b"PATH=")),
         env_cost: environment.iter().map(|arg| arg_bytes(arg)).sum::<usize>() + 8,
         environment,
@@ -158,6 +169,7 @@ enum Invocation {
 struct Context<'a> {
     matcher: FnmatchLocale,
     confirmation: Option<LocalizedConfirmation>,
+    child_action: SigAction,
     environment: Vec<&'a [u8]>,
     path: Option<&'a [u8]>,
     arg_max: usize,
@@ -308,6 +320,10 @@ impl Context<'_> {
         if child == 0 {
             if let Some((reader, _)) = pipe {
                 let _ = close(reader);
+            }
+            if sigaction(SIGCHLD, Some(self.child_action)).is_err() {
+                diagnostic(NAME, command, b"cannot restore child signal action");
+                exit(126);
             }
             let error = match execvp_iter(command, self.path, args.iter().copied(), self.environment.iter().copied()) {
                 Ok(never) => match never {},
