@@ -10,11 +10,10 @@ mod collation;
 
 use dcpu32_programs::{
     comm::Column,
-    io::{diagnostic, input},
+    io::{diagnostic, input_pair},
     sort::{compare_lines, Collate},
     startup::Startup,
 };
-use dcpu32_user::EBADF;
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -44,13 +43,7 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let collate = collation::from_environment(start);
-    let result = input(left, |left| input(right, |right| {
-        // With stdin closed, opening the first pathname can reuse fd 0.
-        if left == right {
-            return Err(EBADF);
-        }
-        merge(left, right, visible, &collate)
-    }));
+    let result = input_pair(left, right, |left, right| merge(left, right, visible, &collate));
     if result.is_err() {
         diagnostic(b"comm", b"", b"cannot compare inputs or write output");
         return 1;

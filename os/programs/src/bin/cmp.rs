@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{
-    io::{diagnostic, input, number, write_all},
+    io::{diagnostic, input_pair, number, write_all},
     startup::Startup,
 };
 use dcpu32_user::{EOVERFLOW, read};
@@ -38,7 +38,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(left), Some(right), None) = (args.next(), args.next(), args.next()) else {
         return usage();
     };
-    match input(left, |l| input(right, |r| compare([l, r], [left, right], mode))) {
+    match input_pair(left, right, |l, r| compare([l, r], [left, right], mode)) {
         Ok(different) => i32::from(different),
         Err(_) => {
             if mode != Mode::Silent {

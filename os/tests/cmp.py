@@ -24,6 +24,10 @@ cases = [
     (b"cmp /missing /left", b"cmp: cannot compare inputs\n", 2),
     (b"(printf 'abc\\n'; cat /rest) | cmp - /left", b"", 0),
     (b"cat /right | cmp /left -", b"/left - differ: char 4097, line 2\n", 1),
+    (b"cmp /left - <&-", b"cmp: cannot compare inputs\n", 2),
+    (b"cmp -s /empty - <&-", b"", 2),
+    (b"cmp - /left <&-", b"cmp: cannot compare inputs\n", 2),
+    (b"cmp /left /left <&-", b"", 0),
     (b"cmp -ls /left /right", b"cmp: usage: cmp [-l|-s] file1 file2\n", 2),
     (b"cmp /left /right >&-", b"cmp: cannot compare inputs\n", 2),
 ]

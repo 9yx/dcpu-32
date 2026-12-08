@@ -16,11 +16,11 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use dcpu32_programs::{
     comm::Column,
-    io::{diagnostic, input},
+    io::{diagnostic, input_pair},
     join::{Field, Layout, field_index, projection_fields},
     startup::Startup,
 };
-use dcpu32_user::{EBADF, ENOMEM};
+use dcpu32_user::ENOMEM;
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -92,12 +92,9 @@ fn run(start: &Startup<'_>) -> i32 {
     let decode = |bytes: &[u8]| decoder.as_ref().and_then(|decode| decode(bytes));
     let layout = Layout { separator, keys, projection: &projection, empty, decode: &decode };
     let collate = collation::from_environment(start);
-    let result = input(left, |left| input(right, |right| {
-        if left == right {
-            return Err(EBADF);
-        }
+    let result = input_pair(left, right, |left, right| {
         merge(left, right, &layout, pairs, unmatched, &collate)
-    }));
+    });
     if result.is_err() {
         diagnostic(b"join", b"", b"cannot join inputs or write output");
         return 1;

@@ -2,7 +2,7 @@
 use core::{ffi::CStr, ptr};
 use crate::startup::Startup;
 use dcpu32_user::{
-    EINVAL, ENOMEM, O_RDONLY, allocator::Buffer, close, open, read, write,
+    EBADF, EINVAL, ENOMEM, O_RDONLY, allocator::Buffer, close, open, read, write,
     ffi::{LC_COLLATE, LC_MESSAGES, YESEXPR, collation_profile, locale_name_from_environment,
         locale_regex_case, locale_regex_class, nl_langinfo, select_environment_ctype, setlocale},
     regex::{CompileError, MatchOptions, Regex, Syntax},
@@ -99,6 +99,16 @@ pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Res
     let result = read(fd);
     let closed = close(fd);
     result.and_then(|value| closed.map(|()| value))
+}
+
+pub fn input_pair<T>(left: &[u8], right: &[u8], mut read: impl FnMut(i32, i32) -> Result<T, u32>) -> Result<T, u32> {
+    input(left, |left| input(right, |right| {
+        // Opening a pathname can reuse fd 0 when the inherited stdin is closed.
+        if left == right {
+            return Err(EBADF);
+        }
+        read(left, right)
+    }))
 }
 
 /// Read one file and detect an oversized input even when the buffer fills.
