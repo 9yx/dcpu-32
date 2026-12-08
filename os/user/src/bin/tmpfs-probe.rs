@@ -299,7 +299,7 @@ fn check_directories() {
     let child = fork().unwrap();
     if child == 0 {
         assert_eq!(getcwd(&mut [0; 30]).unwrap(), b"/tmp/top/inner");
-        assert_eq!(rename(b"/tmp/top", b"/tmp/destination/moved"), Ok(()));
+        assert_eq!(rename(b"/tmp/top", b"/tmp/destination/moved///"), Ok(()));
         assert_eq!(getcwd(&mut [0; 30]).unwrap(), b"/tmp/destination/moved/inner");
         exit(0);
     }
@@ -548,7 +548,9 @@ fn check_at(root: i32) {
     }
     assert_eq!(fstatat(left, b"forged", 0), Err(ENOENT));
 
-    renameat(root, b"left", -1, b"/tmp/moved").unwrap();
+    renameat(root, b"left", root, b"transit/").unwrap();
+    assert_eq!(fstatat(root, b"transit", 0), fstat(left));
+    renameat(root, b"transit", -1, b"/tmp/moved").unwrap();
     assert_eq!(fstatat(left, b"sub/data", 0), fstat(file));
     let reopened = openat(left, b"sub/data", O_RDONLY, 0).unwrap();
     let mut bytes = [0; 3];

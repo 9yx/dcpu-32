@@ -1641,8 +1641,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if target_directory {
             match target_node {
                 Some(node) if node.is_directory() => (),
-                Some(_) => return Err(ENOTDIR),
-                None => return Err(if src.is_directory() { ENOENT } else { ENOTDIR }),
+                None if src.is_directory() => (),
+                _ => return Err(ENOTDIR),
             }
         }
         if let Some(dst) = target_node {
