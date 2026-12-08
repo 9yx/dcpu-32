@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::{ttyname, ENOTTY, TTY_NAME_MAX};
+use dcpu32_user::{ttyname, EBADF, ENOTTY, TTY_NAME_MAX};
 
 dcpu32_programs::entry!(run; allocator);
 
@@ -24,7 +24,7 @@ fn run(start: &Startup<'_>) -> i32 {
             line[len] = b'\n';
             (&line[..=len], 0)
         }
-        Err(ENOTTY) => (b"not a tty\n".as_slice(), 1),
+        Err(EBADF | ENOTTY) => (b"not a tty\n".as_slice(), 1),
         Err(_) => {
             diagnostic(b"tty", b"", b"cannot identify standard input");
             return 2;

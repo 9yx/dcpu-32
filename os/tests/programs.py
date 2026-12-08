@@ -505,7 +505,8 @@ cat /tty-input | (tty; test "$?" -eq 1 || exit 1; cat) || exit 4
 tty operand >/tmp/tty-out 2>/tmp/tty-error
 test "$?" -eq 2 && test ! -s /tmp/tty-out && test -s /tmp/tty-error || exit 5
 tty 0<&- >/tmp/tty-out 2>/tmp/tty-error
-test "$?" -eq 2 && test ! -s /tmp/tty-out && test -s /tmp/tty-error || exit 6
+test "$?" -eq 1 && test ! -s /tmp/tty-error || exit 6
+cat /tmp/tty-out || exit 6
 tty 1>&- 2>/tmp/tty-error
 test "$?" -eq 2 && test -s /tmp/tty-error || exit 7
 cat /tty-success
@@ -518,7 +519,7 @@ cat /tty-success
     commands = b"sh /tty-main\nexit\n"
     events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
     expected = (b"$ sh /tty-main\n/dev/tty\n/dev/tty\nnot a tty\nnot a tty\n"
-                b"pipe data\ntty ok\n$ exit\n")
+                b"pipe data\nnot a tty\ntty ok\n$ exit\n")
     for image in shell_images:
         expect(run(image, volume, 45_000_000, "--events", events), expected)
     print("POSIX tty passed with a terminal, redirected stdin, pipe data and descriptor errors")
