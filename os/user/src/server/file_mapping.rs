@@ -406,7 +406,7 @@ impl<D: BlockDevice> Server<'_, D> {
                         (self.borrow_shared)(caller, owner, mapping, max_write)?
                     }
                 };
-                if max_write {
+                if max_write && lease <= dcpu32_os_abi::vm::FILE_MAPPING_SLOTS as u32 {
                     self.files.mark_mapping_writable(lease);
                 }
                 return Ok(address);
@@ -433,7 +433,11 @@ impl<D: BlockDevice> Server<'_, D> {
                 Ok(())
             })
         })();
-        if result.is_ok() {
+        if lease > dcpu32_os_abi::vm::FILE_MAPPING_SLOTS as u32 {
+            if result.is_err() && fresh {
+                self.files.release_mapping(lease);
+            }
+        } else if result.is_ok() {
             if fresh {
                 self.fs.record_mapping(lease, node, crate::filesystem::MapFileIdentity {
                     device: stat.st_dev, inode: stat.st_ino, address: 0, offset: 0,
@@ -512,6 +516,17 @@ impl<D: BlockDevice> Server<'_, D> {
         let unfinished = self.finish_mapping_releases(leases);
         self.pending_mapping_releases &= !leases;
         self.defer_mapping_releases(unfinished);
+    }
+
+    pub fn release_volatile_mappings(&mut self, bank: u32, mut leases: u64) {
+        if !(1..dcpu32_os_abi::vm::MAPPING_BANKS as u32).contains(&bank) {
+            return;
+        }
+        while leases != 0 {
+            self.files.release_mapping(bank * u64::BITS + leases.trailing_zeros() + 1);
+            leases &= leases - 1;
+        }
+        self.close_released_files();
     }
 
     fn defer_mapping_releases(&mut self, leases: u64) {

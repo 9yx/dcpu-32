@@ -71,7 +71,7 @@ impl TmpNode {
         if self.is_root() { 0 } else { 1u64 << self.0 }
     }
 
-    fn is_semaphore(self) -> bool {
+    pub(crate) fn is_semaphore(self) -> bool {
         (DIRECTORY_END..NODES).contains(&self.0)
     }
 

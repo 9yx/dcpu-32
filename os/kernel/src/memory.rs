@@ -46,7 +46,7 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 struct PageGrant(u32);
 
 const _: () = assert!(PageGrant::FILE_PAGE_SHIFT + u16::BITS < u32::BITS);
-const _: () = assert!(dcpu32_os_abi::vm::FILE_MAPPING_SLOTS as u32 <= PageGrant::LEASE + 1);
+const _: () = assert!(vm::MAPPING_SLOTS as u32 <= PageGrant::LEASE + 1);
 
 impl PageGrant {
     const LEASE_BITS: u32 = 9;
@@ -96,7 +96,8 @@ impl PageGrant {
     }
 
     fn lease_bit(self) -> u64 {
-        if self.lease() == 0 { 0 } else { 1 << (self.0 & Self::LEASE) }
+        let lease = self.lease();
+        if (1..=vm::FILE_MAPPING_SLOTS as u32).contains(&lease) { 1 << (lease - 1) } else { 0 }
     }
 
     fn file_offset(self) -> u32 {
@@ -160,8 +161,8 @@ impl ForkMemory {
         unsafe { self.release_process_in(0, root) };
     }
 
-    pub fn take_released_mappings(&mut self) -> u64 {
-        self.frames.take_released_leases()
+    pub fn take_released_mappings(&mut self, bank: usize) -> u64 {
+        self.frames.take_released_leases(bank)
     }
 
     pub fn take_mapped_write_notice(&mut self) -> bool {
@@ -1020,6 +1021,27 @@ mod tests {
         assert_eq!(ram.grant(Some(table), last), right);
         assert_eq!(ram.replace_grant(table, last, PageGrant::default()), right);
         assert!(ram.grant_table_empty(table));
+    }
+
+    #[test]
+    fn volatile_lease_release_waits_for_the_last_reference() {
+        let mut frames = FramePool::new();
+        let lease = vm::MAPPING_SLOTS as u32;
+        let bank = vm::MAPPING_BANKS - 1;
+        frames.mark_borrowed_lease(lease);
+        frames.retain_lease(lease);
+        frames.retain_lease(lease);
+        assert!(frames.borrowed_lease(lease));
+        assert!(!frames.read_only_lease(lease));
+        frames.note_mapped_writes([PageGrant::new(lease, true, 0).with_write(true)]);
+        assert!(!frames.take_mapped_write_notice());
+        frames.release_lease(lease);
+        assert_eq!(frames.take_released_leases(bank), 0);
+        frames.release_lease(lease);
+        assert!(!frames.unused_lease(lease));
+        assert_eq!(frames.take_released_leases(0), 0);
+        assert_eq!(frames.take_released_leases(bank), 1 << 63);
+        assert!(frames.unused_lease(lease));
     }
 
     #[test]

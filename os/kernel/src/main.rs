@@ -170,10 +170,10 @@ fn finish_memory_events(
 ) -> *mut Context {
     loop {
         kernel.release_retired(|root| memory.release_address_space(root));
-        let leases = memory.take_released_mappings();
+        let leases = core::array::from_fn(|bank| memory.take_released_mappings(bank));
         let dirty = memory.take_mapped_write_notice();
         kernel.notify_mapping_events(leases, dirty);
-        if !selected.is_null() || (leases == 0 && !dirty) {
+        if !selected.is_null() || (leases.iter().all(|&mask| mask == 0) && !dirty) {
             return selected;
         }
         selected = kernel.select_after_idle(|root, address, bytes| memory.write_user(root, address, bytes));

@@ -216,7 +216,7 @@ pub(crate) struct OpenFiles {
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
     pub(crate) bpf: [Option<crate::ebpf_objects::Object>; LINUX_OBJECTS],
     file: [Option<FileDescription>; FILE_DESCRIPTIONS],
-    mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+    mappings: [Option<MappingLease>; dcpu32_os_abi::vm::MAPPING_SLOTS],
     last_mapping_origin: u64,
     released_remote: [u32; crate::filesystem::REMOTE_MOUNTS],
     closed_tmp: [u32; FILE_DESCRIPTIONS.div_ceil(32)],
@@ -255,7 +255,7 @@ impl OpenFiles {
             memfd_names: [[0; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
             bpf: [const {None}; LINUX_OBJECTS],
             file: [None; OPEN_MAX * MAX_TASKS],
-            mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+            mappings: [None; dcpu32_os_abi::vm::MAPPING_SLOTS],
             last_mapping_origin: 0,
             released_remote: [0; crate::filesystem::REMOTE_MOUNTS],
             closed_tmp: [0; FILE_DESCRIPTIONS.div_ceil(32)],pending_tmp_close:false,
@@ -595,7 +595,7 @@ impl OpenFiles {
 
     pub(crate) fn typed_mapping_leases(&self) -> u64 {
         // All typed descriptions currently refer to the one exported RAM pool.
-        self.mappings.iter().enumerate().fold(0, |mask, (slot, entry)| {
+        self.mappings[..dcpu32_os_abi::vm::FILE_MAPPING_SLOTS].iter().enumerate().fold(0, |mask, (slot, entry)| {
             if entry.is_some_and(|entry| entry.origin != 0) { mask | (1 << slot) } else { mask }
         })
     }
@@ -606,7 +606,10 @@ impl OpenFiles {
     }
 
     fn add_mapping(&mut self, file: usize, object: Option<LockFile>, origin: u64) -> Result<u32, u32> {
-        let slot = self.mappings.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
+        use dcpu32_os_abi::vm::{FILE_MAPPING_SLOTS, MAPPING_SLOTS};
+        let semaphore = object.is_some() && matches!(self.file_ref(file).node, Node::Tmp(node, _) if node.is_semaphore());
+        let mut range = if semaphore { FILE_MAPPING_SLOTS..MAPPING_SLOTS } else { 0..FILE_MAPPING_SLOTS };
+        let slot = range.find(|&slot| self.mappings[slot].is_none()).ok_or(crate::EMFILE)?;
         self.retain(OpenFile::Filesystem(file));
         self.mappings[slot] = Some(MappingLease { file, object, origin, writable: false });
         Ok(slot as u32 + 1)

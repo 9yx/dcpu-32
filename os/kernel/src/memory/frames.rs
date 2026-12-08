@@ -1,12 +1,12 @@
 //! Free board RAM allocation and reference counts for shared pages.
 use super::{file_end, EOF_EXTENT, PageGrant, ASID_LIMIT, EINVAL, ENOMEM, FRAME, PAGE};
-use dcpu32_os_abi::{cgroup::GROUPS,vm::FILE_MAPPING_SLOTS};
+use dcpu32_os_abi::{cgroup::GROUPS,vm::{FILE_MAPPING_SLOTS, MAPPING_BANKS, MAPPING_SLOTS}};
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
 const WORDS: usize = PAGES / u32::BITS as usize;
 const CACHE_BUCKETS: usize = 8_192;
 const _: () = assert!(PAGES - 1 <= u16::MAX as usize);
-const _: () = assert!(FILE_MAPPING_SLOTS <= u16::MAX as usize);
+const _: () = assert!(MAPPING_SLOTS <= u16::MAX as usize);
 
 pub(super) struct FramePool {
     charge_group: u8,
@@ -21,10 +21,10 @@ pub(super) struct FramePool {
     // Each file page owns a lease reference. EOF entries hold their
     // reference in the non-present PTE because they have no physical frame.
     mappings: [u16; PAGES],
-    leases: [u32; FILE_MAPPING_SLOTS],
+    leases: [u32; MAPPING_SLOTS],
     read_only_leases: u64,
-    borrowed_leases: u64,
-    released_leases: u64,
+    borrowed_leases: [u64; MAPPING_BANKS],
+    released_leases: [u64; MAPPING_BANKS],
     written_leases: u64,
     pending_write_times: u64,
     written_ranges: [[u32; 2]; FILE_MAPPING_SLOTS],
@@ -53,8 +53,8 @@ impl FramePool {
             charge_group: 0, frame_group: [0; PAGES],
             parents: [0; GROUPS], limits: [0; GROUPS], charged: [0; GROUPS],
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
-            leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
-            released_leases: 0, grant_tables: [0; PAGES],
+            leases: [0; MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: [0; MAPPING_BANKS],
+            released_leases: [0; MAPPING_BANKS], grant_tables: [0; PAGES],
             lock_tables: [0; PAGES], future_locks: [0; WORDS],
             written_leases: 0, pending_write_times: 0,
             written_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
@@ -79,8 +79,8 @@ impl FramePool {
         self.mappings[..self.end as usize].fill(0);
         self.leases.fill(0);
         self.read_only_leases = 0;
-        self.borrowed_leases = 0;
-        self.released_leases = 0;
+        self.borrowed_leases.fill(0);
+        self.released_leases.fill(0);
         self.written_leases = 0;
         self.pending_write_times = 0;
         self.mapped_write_notice = false;
@@ -226,13 +226,15 @@ impl FramePool {
     }
 
     pub fn unused_lease(&self, lease: u32) -> bool {
-        (1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
-            && self.leases[(lease - 1) as usize] == 0
-            && self.released_leases & (1 << (lease - 1)) == 0
+        if !(1..=MAPPING_SLOTS as u32).contains(&lease) {
+            return false;
+        }
+        let index = (lease - 1) as usize;
+        self.leases[index] == 0 && self.released_leases[index / 64] & (1 << (index % 64)) == 0
     }
 
-    pub fn take_released_leases(&mut self) -> u64 {
-        core::mem::take(&mut self.released_leases)
+    pub fn take_released_leases(&mut self, bank: usize) -> u64 {
+        core::mem::take(&mut self.released_leases[bank])
     }
 
     pub fn note_mapped_writes(&mut self, grants: impl IntoIterator<Item = PageGrant>) {
@@ -241,7 +243,7 @@ impl FramePool {
             if bit == 0 {
                 continue;
             }
-            debug_assert!(self.borrowed_leases & bit != 0);
+            debug_assert!(self.borrowed_leases[0] & bit != 0);
             let index = (grant.lease() - 1) as usize;
             let start = grant.file_offset();
             let end = start + PAGE;
@@ -261,7 +263,7 @@ impl FramePool {
     }
 
     pub fn active_write_leases(&self) -> u64 {
-        self.borrowed_leases & (self.written_leases | self.pending_write_times)
+        self.borrowed_leases[0] & (self.written_leases | self.pending_write_times)
     }
 
     pub fn begin_write_sync(&mut self, leases: u64) -> (u64, u64) {
@@ -317,16 +319,19 @@ impl FramePool {
     }
 
     pub fn read_only_lease(&self, lease: u32) -> bool {
-        lease != 0 && self.read_only_leases & (1 << (lease - 1)) != 0
+        (1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
+            && self.read_only_leases & (1 << (lease - 1)) != 0
     }
 
     pub fn borrowed_lease(&self, lease: u32) -> bool {
-        self.borrowed_leases & (1 << (lease - 1)) != 0
+        let index = (lease - 1) as usize;
+        self.borrowed_leases[index / 64] & (1 << (index % 64)) != 0
     }
 
     pub fn mark_borrowed_lease(&mut self, lease: u32) {
         debug_assert!(self.unused_lease(lease) || self.borrowed_lease(lease));
-        self.borrowed_leases |= 1 << (lease - 1);
+        let index = (lease - 1) as usize;
+        self.borrowed_leases[index / 64] |= 1 << (index % 64);
     }
 
     pub fn retain_lease(&mut self, lease: u32) {
@@ -339,14 +344,19 @@ impl FramePool {
         if lease == 0 {
             return;
         }
-        let references = &mut self.leases[(lease - 1) as usize];
+        let index = (lease - 1) as usize;
+        let references = &mut self.leases[index];
         *references -= 1;
         if *references == 0 {
-            self.read_only_leases &= !(1 << (lease - 1));
-            self.borrowed_leases &= !(1 << (lease - 1));
+            let bank = index / 64;
+            let bit = 1 << (index % 64);
+            if bank == 0 {
+                self.read_only_leases &= !bit;
+            }
+            self.borrowed_leases[bank] &= !bit;
             // A previous msync may still owe an ACK. Keep later writes
             // separate until the POSIX service consumes the release.
-            self.released_leases |= 1 << (lease - 1);
+            self.released_leases[bank] |= bit;
         }
     }
 

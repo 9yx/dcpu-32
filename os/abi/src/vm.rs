@@ -123,6 +123,10 @@ pub const MCL_CURRENT: u32 = 1;
 pub const MCL_FUTURE: u32 = 2;
 
 pub const FILE_MAPPING_SLOTS: usize = 64;
+/// Shared RAM objects need lifetime tracking without file writeback.
+pub const VOLATILE_MAPPING_SLOTS: usize = 256;
+pub const MAPPING_SLOTS: usize = FILE_MAPPING_SLOTS + VOLATILE_MAPPING_SLOTS;
+pub const MAPPING_BANKS: usize = MAPPING_SLOTS.div_ceil(u64::BITS as usize);
 
 #[derive(Clone, Copy)]
 pub struct PreparedMapping {

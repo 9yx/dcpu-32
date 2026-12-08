@@ -408,6 +408,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 reset_graphics(pid);
             }
             ServerEvent::FileMappingRelease(leases) => server.release_file_mappings(leases),
+            ServerEvent::VolatileMappingRelease { bank, leases } => server.release_volatile_mappings(bank, leases),
             ServerEvent::FileMappingWrite => server.schedule_mapping_write_batch(),
             ServerEvent::Interrupt(pid) => {
                 if !server.cancel_io(pid) || !cancel_deferred(pid) {

@@ -373,7 +373,7 @@ pub struct Kernel {
     pending_count: usize,
     exited: [u32; MAX_TASKS],
     thread_exit_process: [u32; MAX_TASKS],
-    released_mappings: u64,
+    released_mappings: [u64; vm::MAPPING_BANKS],
     mapped_write_notice: bool,
     deferred_interrupts: u32,
     foreground_group: u32,
@@ -433,7 +433,7 @@ impl Kernel {
             pending_count: 0,
             exited: [0; MAX_TASKS],
             thread_exit_process: [0; MAX_TASKS],
-            released_mappings: 0,
+            released_mappings: [0; vm::MAPPING_BANKS],
             mapped_write_notice: false,
             deferred_interrupts: 0,
             foreground_group: 1,
@@ -1261,9 +1261,11 @@ impl Kernel {
         }
     }
 
-    pub fn notify_mapping_events(&mut self, leases: u64, writes: bool) {
-        if leases != 0 || writes {
-            self.released_mappings |= leases;
+    pub fn notify_mapping_events(&mut self, leases: [u64; vm::MAPPING_BANKS], writes: bool) {
+        if leases.iter().any(|&mask| mask != 0) || writes {
+            for (pending, mask) in self.released_mappings.iter_mut().zip(leases) {
+                *pending |= mask;
+            }
             self.mapped_write_notice |= writes;
             self.wake_posix_receiver();
         }
@@ -1296,10 +1298,10 @@ impl Kernel {
                 self.tasks[server].state = State::Ready;
                 return;
             }
-            if self.released_mappings != 0 {
-                let leases = core::mem::take(&mut self.released_mappings);
+            if let Some(bank) = self.released_mappings.iter().position(|&mask| mask != 0) {
+                let leases = core::mem::take(&mut self.released_mappings[bank]);
                 self.tasks[server].frame.complete(
-                    0, 0, [leases as u32, EVENT_FILE_MAPPING_RELEASE, (leases >> 32) as u32, 0],
+                    0, 0, [leases as u32, EVENT_FILE_MAPPING_RELEASE, (leases >> 32) as u32, bank as u32],
                 );
                 self.tasks[server].state = State::Ready;
                 return;
@@ -1926,7 +1928,12 @@ impl Kernel {
                     return self.tasks[SERVER].error(error);
                 }
                 let vm::SharedMapping { request, lease, bytes, staging } = vm::SharedMapping::from_bytes(bytes);
-                if !(1..=vm::FILE_MAPPING_SLOTS as u32).contains(&lease) {
+                let capacity = if operation == vm::BORROW_SHARED_CALLER && borrow_mode == 0 {
+                    vm::MAPPING_SLOTS
+                } else {
+                    vm::FILE_MAPPING_SLOTS
+                };
+                if !(1..=capacity as u32).contains(&lease) {
                     return self.tasks[SERVER].error(EINVAL);
                 }
                 let request = VmRequest {
@@ -1942,7 +1949,8 @@ impl Kernel {
                     Ok(address) => {
                         // The service cannot receive a release event while it
                         // owns this reply. A successful remap revives the lease.
-                        self.released_mappings &= !(1 << (lease - 1));
+                        let index = (lease - 1) as usize;
+                        self.released_mappings[index / 64] &= !(1 << (index % 64));
                         self.tasks[SERVER].frame.complete(0, 0, [address, 0, 0, 0]);
                     }
                     Err(error) => self.tasks[SERVER].error(error),
@@ -2930,8 +2938,15 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EINVAL);
 
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
-        kernel.notify_mapping_events((1 << 63) | 1, true);
+        let mut released = [0; vm::MAPPING_BANKS];
+        released[0] = (1 << 63) | 1;
+        released[vm::MAPPING_BANKS - 1] = 1 << 63;
+        kernel.notify_mapping_events(released, true);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, EVENT_FILE_MAPPING_RELEASE, 1 << 31, 0]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [
+            0, EVENT_FILE_MAPPING_RELEASE, 1 << 31, vm::MAPPING_BANKS as u32 - 1,
+        ]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_FILE_MAPPING_WRITE, 0, 0]);
     }
@@ -2945,7 +2960,9 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut kernel, CLIENT, 1, SERVER_PID, [77; 4]);
         run(&mut kernel, SERVER, 2, 0, [0; 4]);
-        kernel.notify_mapping_events(released, false);
+        let mut masks = [0; vm::MAPPING_BANKS];
+        masks[0] = released;
+        kernel.notify_mapping_events(masks, false);
 
         let mapping = vm::SharedMapping {
             request: vm::SharedMapRequest {
@@ -2976,7 +2993,7 @@ mod tests {
                     result
                 },
             );
-            assert_eq!(kernel.released_mappings, if result.is_err() { released } else { 0 });
+            assert_eq!(kernel.released_mappings[0], if result.is_err() { released } else { 0 });
         }
     }
 

@@ -7,7 +7,7 @@ use super::{
 use crate::memory::ASID_LIMIT;
 use core::ptr;
 use dcpu32_os_abi::{
-    vm::{BORROW_KEEP_AVAILABLE, BORROW_SELECTED_PAGES, FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
+    vm::{BORROW_KEEP_AVAILABLE, BORROW_SELECTED_PAGES, MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
     RLIM_INFINITY,
 };
 
@@ -31,7 +31,7 @@ impl Tables {
         let lease = backing.lease;
         let selected = (request.destination == BORROW_SELECTED_PAGES).then_some(backing.offset);
         if request.flags & !MAP_FIXED != 0 || backing.bytes > length
-            || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
+            || !(1..=MAPPING_SLOTS as u32).contains(&lease)
             || (!frames.unused_lease(lease) && !frames.borrowed_lease(lease))
             || !matches!(request.destination, 0 | BORROW_KEEP_AVAILABLE | BORROW_SELECTED_PAGES)
         {
@@ -394,18 +394,18 @@ mod tests {
         }
         let unrelated = VmRequest { root: client, address: START + 7 * PAGE, ..replace };
         assert_eq!(unsafe { memory.virtual_memory_in(base, unrelated) }, Ok(unrelated.address));
-        assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(memory.take_released_mappings(0), 0);
         assert_eq!(memory.frames.begin_released_write_sync(1), Err(EINVAL));
         assert!(retry(&mut memory, client, writable.address));
         assert_eq!(memory.begin_write_sync_in(base, 1, &[client]), 1);
         assert!(retry(&mut memory, client, writable.address + PAGE));
         let remove = VmRequest { operation: UNMAP, length: 5 * PAGE, ..read_only };
         assert_eq!(unsafe { memory.virtual_memory_in(base, remove) }, Ok(0));
-        assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(memory.take_released_mappings(0), 0);
         assert_eq!(unsafe {
             memory.virtual_memory_in(base, VmRequest { address: START + 5 * PAGE, length: PAGE, ..remove })
         }, Ok(0));
-        assert_eq!(memory.take_released_mappings(), 1);
+        assert_eq!(memory.take_released_mappings(0), 1);
         assert!(memory.frames.unused_lease(1));
         assert_eq!(memory.frames.active_write_leases(), 0);
         // The earlier msync ACK can arrive after the last alias disappears.

@@ -276,10 +276,7 @@ impl Tables {
                 if invalidate {
                     locked |= self.mapping_locked(table, entry, frames);
                 }
-                let lease = self.ram.grant(tags, entry).lease();
-                if lease != 0 {
-                    leases |= 1 << (lease - 1);
-                }
+                leases |= self.ram.grant(tags, entry).lease_bit();
             }
         }
         if locked { Err(EBUSY) } else { Ok(leases) }
@@ -551,7 +548,7 @@ impl Tables {
         let length = rounded_length(request.length)?;
         let copied = request.flags;
         let lease = request.destination & !FRAME;
-        if copied > length || (lease != 0 && !frames.unused_lease(lease)) {
+        if copied > length || lease > FILE_MAPPING_SLOTS as u32 || (lease != 0 && !frames.unused_lease(lease)) {
             return Err(EINVAL);
         }
         let rights = protection(request.protection)?;
@@ -893,9 +890,9 @@ mod tests {
         let solo = VmRequest { address: stage, length: PAGE, ..upgrade };
         assert_eq!(unsafe { memory.virtual_memory_in(base, solo) }, Err(EACCES));
         unsafe { memory.release_process_in(base, child) };
-        assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(memory.take_released_mappings(0), 0);
         unsafe { memory.release_process_in(base, root) };
-        assert_eq!(memory.take_released_mappings(), 1);
+        assert_eq!(memory.take_released_mappings(0), 1);
         assert!(!memory.frames.read_only_lease(1));
     }
 
@@ -971,7 +968,7 @@ mod tests {
         assert_eq!(memory.frames.shared_refs(frame0), 261);
         unsafe { memory.release_process_in(base, second) };
         assert_eq!(memory.frames.shared_refs(frame0), 1);
-        assert_eq!(memory.take_released_mappings(), 0);
+        assert_eq!(memory.take_released_mappings(0), 0);
 
         // A fixed anonymous replacement may recycle the final file frame in place.
         let replace = VmRequest { root: first, length: PAGE, ..staging };
@@ -980,7 +977,7 @@ mod tests {
         assert_eq!(memory.frames.cached(1, offset), None);
         assert_eq!(memory.frames.cached(1, offset + u64::from(PAGE)), Some(frame1));
         unsafe { memory.release_process_in(base, first) };
-        assert_eq!(memory.take_released_mappings(), 1);
+        assert_eq!(memory.take_released_mappings(0), 1);
         assert_eq!(memory.frames.cached(1, offset + u64::from(PAGE)), None);
     }
 
@@ -1045,9 +1042,9 @@ mod tests {
             unsafe {
                 memory.release_process_in(base, child);
             }
-            assert_eq!(memory.take_released_mappings(), 0);
+            assert_eq!(memory.take_released_mappings(0), 0);
             unsafe { memory.release_process_in(base, root) };
-            assert_eq!(memory.take_released_mappings(), 1);
+            assert_eq!(memory.take_released_mappings(0), 1);
             assert_eq!(memory.frames.available(), 40);
         }
     }

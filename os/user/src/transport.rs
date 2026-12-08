@@ -209,6 +209,7 @@ pub enum ServerEvent {
     ThreadExit(u32, u32),
     SeccompLog { tid: u32, syscall: u32, dropped: u32 },
     FileMappingRelease(u64),
+    VolatileMappingRelease { bank: u32, leases: u64 },
     FileMappingWrite,
     Interrupt(u32),
     Uart,
@@ -314,7 +315,11 @@ fn receive_event_identity(
         (0, EVENT_REALTIME_DEADLINE) => ServerEvent::RealtimeDeadline,
         (0, EVENT_FILE_MAPPING_WRITE) => ServerEvent::FileMappingWrite,
         (0, EVENT_FILE_MAPPING_RELEASE) => {
-            ServerEvent::FileMappingRelease(u64::from(reply.words[0]) | (u64::from(reply.words[2]) << 32))
+            let leases = u64::from(reply.words[0]) | (u64::from(reply.words[2]) << 32);
+            match reply.words[3] {
+                0 => ServerEvent::FileMappingRelease(leases),
+                bank => ServerEvent::VolatileMappingRelease { bank, leases },
+            }
         }
         (0, _) => ServerEvent::Exit(reply.words[0]),
         (pid, _) => ServerEvent::Call(pid, reply.words),
