@@ -229,6 +229,10 @@ impl Registry {
                 if let Some(address) = program::symbol(name) {
                     return Some(address);
                 }
+                // Compiler-generated imports use the process's TLS runtime.
+                if !defined && name == b"__emutls_get_address" {
+                    return Some(pthread::emutls::__emutls_get_address as *const () as u32);
+                }
                 // The defining module is temporarily out of the search. An
                 // earlier module may preempt it; otherwise its own value wins.
                 let before = if defined { token } else { usize::MAX };

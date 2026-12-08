@@ -651,13 +651,16 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
 
-$(OUT)/guest-c/pthread-emutls.o: user/tests/pthread-emutls.c $(GUEST_C_TOOLCHAIN) Makefile
+$(OUT)/guest-c/pthread-emutls.o $(OUT)/guest-c/pthread-emutls-dynamic.o: $(OUT)/guest-c/%.o: user/tests/%.c $(GUEST_C_TOOLCHAIN) Makefile
 	$(call compile-guest-c,-emulated-tls)
 
--include $(OUT)/guest-c/pthread-emutls.o.d
+$(OUT)/guest-c/pthread-emutls-module.o: user/tests/pthread-emutls-module.c $(GUEST_C_TOOLCHAIN) Makefile
+	$(call compile-guest-c,-emulated-tls -code-model=large)
+
+-include $(addprefix $(OUT)/guest-c/,$(addsuffix .o.d,pthread-emutls pthread-emutls-dynamic pthread-emutls-module))
 
 .PHONY: pthread-emutls-check
-pthread-emutls-check: $(OUT)/guest-c/pthread-emutls.o c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
+pthread-emutls-check: $(addprefix $(OUT)/guest-c/,$(addsuffix .o,pthread-emutls pthread-emutls-dynamic pthread-emutls-module)) c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
 	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --gc-sections -o "$(OUT)/pthread-emutls.elf" "$<" "$(BINS)/examples/libdcpu32c.a"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server" "$(OUT)/pthread-emutls.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server-9p" "$(OUT)/pthread-emutls-9p.bin" --archive "$(BINS)/archive-server"
@@ -667,6 +670,14 @@ pthread-emutls-check: $(OUT)/guest-c/pthread-emutls.o c-runtime boot-direct-bina
 	    grep -qx 'pthread-emutls: ok' "$$image.out"; \
 	    grep -q '^Halted .*cause=0x1 ' "$$image.status"; \
 	done
+	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" -shared -soname libemutls.so --gc-sections -o "$(OUT)/libemutls.so" "$(OUT)/guest-c/pthread-emutls-module.o"
+	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --export-dynamic-symbol=__emutls_v.shared_value --gc-sections -o "$(OUT)/pthread-emutls-dynamic.elf" "$(OUT)/guest-c/pthread-emutls-dynamic.o" "$(BINS)/examples/libdcpu32c.a"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/pthread-emutls.ustar" -C "$(OUT)" libemutls.so
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls-dynamic.elf" "$(BINS)/posix-server-9p" "$(OUT)/pthread-emutls-dynamic.bin" --archive "$(BINS)/archive-server"
+	"$(EMU)" run "$(OUT)/pthread-emutls-dynamic.bin" 15000000 --ram-mib 32 --disk-ro "$(OUT)/pthread-emutls.ustar" >"$(OUT)/pthread-emutls-dynamic.out" 2>"$(OUT)/pthread-emutls-dynamic.status"
+	cat "$(OUT)/pthread-emutls-dynamic.out" "$(OUT)/pthread-emutls-dynamic.status"
+	grep -qx 'pthread-emutls-dynamic: ok' "$(OUT)/pthread-emutls-dynamic.out"
+	grep -q '^Halted .*cause=0x1 ' "$(OUT)/pthread-emutls-dynamic.status"
 
 .PHONY: curses-check
 curses-check: c-runtime boot-9p-binaries image-tool emulator

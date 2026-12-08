@@ -316,6 +316,11 @@ DCPU32TargetLowering::LowerCall(CallLoweringInfo &CLI,
                                         G->getOffset());
   else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee))
     Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32);
+  // Shared objects can map outside the direct CALL displacement range.
+  if (DAG.getTarget().getCodeModel() == CodeModel::Large &&
+      (Callee.getOpcode() == ISD::TargetGlobalAddress ||
+       Callee.getOpcode() == ISD::TargetExternalSymbol))
+    Callee = DAG.getNode(DCPU32ISD::WRAPPER, DL, MVT::i32, Callee);
 
   SDValue Glue;
   SmallVector<SDValue, 8> Ops{Chain, Callee};

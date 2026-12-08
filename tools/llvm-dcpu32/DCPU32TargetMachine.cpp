@@ -80,9 +80,10 @@ DCPU32TargetMachine::DCPU32TargetMachine(const Target &T, const Triple &TT,
       ObjectFile(std::make_unique<DCPU32ObjectFile>()),
       Subtarget(TT, CPU.empty() ? "generic" : CPU, FS, *this) {
   if (getRelocationModel() != Reloc::Static ||
-      getCodeModel() != CodeModel::Small || JIT)
+      (getCodeModel() != CodeModel::Small && getCodeModel() != CodeModel::Large) ||
+      JIT)
     report_fatal_error(
-        "DCPU32 requires static relocation and the small code model");
+        "DCPU32 requires static relocation and the small or large code model");
   initAsmInfo();
 }
 

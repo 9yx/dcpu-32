@@ -44,7 +44,7 @@ mod condition;
 pub(crate) mod once;
 pub use once::Once;
 pub mod keys;
-mod emutls;
+pub(crate) mod emutls;
 pub use condition::{CondAttr, Condvar};
 
 fn task_id() -> Result<u32, u32> {

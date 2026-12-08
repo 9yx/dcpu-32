@@ -1,7 +1,8 @@
-//! LLVM emulated TLS for statically linked guest programs.
+//! Process-wide LLVM emulated TLS runtime.
 
 use core::{
     alloc::Layout,
+    ffi::c_void,
     ptr,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*},
 };
@@ -12,7 +13,7 @@ use crate::{
 };
 
 #[repr(C)]
-pub(super) struct Control {
+struct Control {
     size: usize,
     alignment: usize,
     index: AtomicUsize,
@@ -72,8 +73,8 @@ fn initialize(head: &AtomicPtr<Entry>, index: usize, control: &Control) -> Optio
 /// # Safety
 /// The descriptor and its initializer must be live objects emitted by LLVM.
 #[no_mangle]
-pub(super) unsafe extern "C" fn __emutls_get_address(control: *const Control) -> *mut u8 {
-    let control = unsafe { &*control };
+pub(crate) unsafe extern "C" fn __emutls_get_address(control: *const c_void) -> *mut u8 {
+    let control = unsafe { &*control.cast::<Control>() };
     let index = index(control);
     if let Ok(Some(head)) = super::keys::emutls_head(false) {
         if let Some(data) = lookup(head, index) {
