@@ -355,8 +355,15 @@ impl<'a> Parser<'a> {
             if byte == b'\\' {
                 if let Some(rest) = self.rest.strip_prefix(delimiter) {
                     self.rest = rest;
-                    if delimiter.len() == 1 && b".[*^$\\()+?{|".contains(&delimiter[0]) {
-                        push(&mut bytes, b'\\')?;
+                    if let [byte] = delimiter {
+                        // Quoting a literal parenthesis or brace would introduce BRE syntax.
+                        let operators: &[u8] = match self.syntax {
+                            Syntax::Basic => b".[*^$",
+                            Syntax::Extended { .. } => b".[*^$()+?{|",
+                        };
+                        if operators.contains(byte) {
+                            push(&mut bytes, b'\\')?;
+                        }
                     }
                     extend(&mut bytes, delimiter)?;
                 } else {

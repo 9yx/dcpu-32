@@ -17,6 +17,10 @@ cases = (
     (br"""printf 'NOTE\nnote\n' | sed -n 's/note/[&]/ip'""", b"[NOTE]\n[note]\n", 0),
     (br"""printf 'a%%b\n' | sed 's%[%]%\&%g'""", b"a&b\n", 0),
     (br"""printf 'x/y\n' | sed 's/x\/y/\/&/'""", b"/x/y\n", 0),
+    (br"""printf 'a(b\nxx\n' | sed 's(a\(b(X('""", b"X\nxx\n", 0),
+    (br"""printf 'a)b\nxx\n' | sed -n '\)a\)b)p'""", b"a)b\n", 0),
+    (br"""printf 'a{b\nxx\n' | sed 's{a\{b{X{'""", b"X\nxx\n", 0),
+    (br"""printf 'a(b\nxx\n' | sed -E 's(a\(b(X('""", b"X\nxx\n", 0),
     (br"""sed '/^alpha/s//A/' /words""", b"A 42\nbeta 8\n", 0),
     (br"""sed -n '/^start$/,/^end$/p' /range""", b"start\nmiddle\nend\nstart\nend\n", 0),
     (br"""sed -n '3,2p' /range""", b"middle\n", 0),
@@ -115,7 +119,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "480000000", "--ram-mib", "16",
+            [emulator, "run", image, "1000000000", "--ram-mib", "32",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[-300:])
