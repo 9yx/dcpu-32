@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -18,6 +19,7 @@
 } while (0)
 
 enum operation { EARLY, POLL, PPOLL, SELECT, PSELECT };
+enum invalid_operation { POLL_COUNT, PPOLL_COUNT, SELECT_TIMEVAL, PSELECT_NFDS };
 static int ready[2], target[2], survivor[2], cleaned;
 static sigset_t original, temporary;
 
@@ -77,6 +79,35 @@ static void *other_waiter(void *arg) {
     return NULL;
 }
 
+static int invalid_wait(enum invalid_operation operation) {
+    struct pollfd entries[FD_SETSIZE + 1] = {0};
+    struct timeval bad_interval = { .tv_sec = 0, .tv_usec = -1 };
+    switch (operation) {
+    case POLL_COUNT:
+        return poll(entries, FD_SETSIZE + 1, 0);
+    case PPOLL_COUNT:
+        return ppoll(entries, FD_SETSIZE + 1, NULL, &temporary);
+    case SELECT_TIMEVAL:
+        return select(0, NULL, NULL, NULL, &bad_interval);
+    case PSELECT_NFDS:
+        return pselect(-1, NULL, NULL, NULL, NULL, &temporary);
+    }
+    return 0;
+}
+
+static void *pending_invalid_wait(void *arg) {
+    enum invalid_operation operation = *(enum invalid_operation *)arg;
+    pthread_cleanup_push(cleanup, NULL);
+    check(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) == 0);
+    check(pthread_cancel(pthread_self()) == 0);
+    check(invalid_wait(operation) == -1 && errno == EINVAL);
+    check(pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL) == 0);
+    invalid_wait(operation);
+    check(0);
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
 void _start(void) {
     check(pipe(ready) == 0 && pipe(target) == 0 && pipe(survivor) == 0);
     check(sigemptyset(&original) == 0 && sigaddset(&original, SIGUSR1) == 0);
@@ -112,6 +143,13 @@ void _start(void) {
         check(read(survivor[0], &byte, 1) == 1 && byte == 's');
     }
     check(pthread_attr_destroy(&sporadic) == 0);
+    for (enum invalid_operation operation = POLL_COUNT; operation <= PSELECT_NFDS; ++operation) {
+        pthread_t blocked;
+        void *result;
+        check(pthread_create(&blocked, NULL, pending_invalid_wait, &operation) == 0);
+        check(pthread_join(blocked, &result) == 0 && result == PTHREAD_CANCELED);
+        check(cleaned == PSELECT + 2 + operation);
+    }
     static const char ok[] = "cancel-poll ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);

@@ -42,6 +42,11 @@ impl PollFd {
 #[cfg(target_arch = "dcpu32")]
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
+    poll_request(fds, timeout_ms)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn poll_request(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
     let duration = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1000);
     wait(fds, duration, None, 0)
 }
@@ -51,6 +56,7 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
 pub fn ppoll(
     fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>,
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     timespec_wait(fds, timeout, mask, 0)
 }
 
@@ -58,7 +64,6 @@ pub fn ppoll(
 pub(crate) fn timespec_wait(
     fds: &mut [PollFd], timeout: Option<Timespec>, mask: Option<SigSet>, flags: u32,
 ) -> Result<usize, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
     wait(fds, duration_micros(timeout)?, mask, flags)
 }
 

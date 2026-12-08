@@ -67,13 +67,23 @@ pub fn select(
     nfds: i32, read: Option<&mut FdSet>, write: Option<&mut FdSet>,
     exceptions: Option<&mut FdSet>, timeout: Option<Timeval>,
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let timeout = timeout.map(Timeval::timespec).transpose()?;
-    pselect(nfds, read, write, exceptions, timeout, None)
+    select_wait(nfds, read, write, exceptions, timeout, None)
 }
 
 /// Select descriptors with a relative timeout and an optional temporary signal mask.
 #[cfg(target_arch = "dcpu32")]
 pub fn pselect(
+    nfds: i32, read: Option<&mut FdSet>, write: Option<&mut FdSet>,
+    exceptions: Option<&mut FdSet>, timeout: Option<Timespec>, mask: Option<SigSet>,
+) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
+    select_wait(nfds, read, write, exceptions, timeout, mask)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn select_wait(
     nfds: i32, read: Option<&mut FdSet>, write: Option<&mut FdSet>,
     exceptions: Option<&mut FdSet>, timeout: Option<Timespec>, mask: Option<SigSet>,
 ) -> Result<usize, u32> {

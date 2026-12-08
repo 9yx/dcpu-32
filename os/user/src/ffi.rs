@@ -750,7 +750,7 @@ pub extern "C" fn sched_yield() -> c_int {
 /// and writable revents fields.
 #[no_mangle]
 pub unsafe extern "C" fn poll(fds: *mut crate::poll::PollFd, count: c_uint, timeout: c_int) -> c_int {
-    unsafe { poll_entries(fds, count, |entries| crate::poll::poll(entries, timeout)) }
+    unsafe { poll_entries(fds, count, |entries| crate::poll::poll_request(entries, timeout)) }
 }
 
 /// # Safety
@@ -762,13 +762,14 @@ pub unsafe extern "C" fn ppoll(
 ) -> c_int {
     let timeout = (!timeout.is_null()).then(|| unsafe { timeout.read() });
     let mask = (!mask.is_null()).then(|| unsafe { mask.read() });
-    unsafe { poll_entries(fds, count, |entries| crate::poll::ppoll(entries, timeout, mask)) }
+    unsafe { poll_entries(fds, count, |entries| crate::poll::timespec_wait(entries, timeout, mask, 0)) }
 }
 
 unsafe fn poll_entries(
     fds: *mut crate::poll::PollFd, count: c_uint,
     wait: impl FnOnce(&mut [crate::poll::PollFd]) -> Result<usize, u32>,
 ) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     if count as usize > crate::descriptors::OPEN_MAX {
         return failure(EINVAL as c_int) as c_int;
     }
