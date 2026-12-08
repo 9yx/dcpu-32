@@ -2,9 +2,10 @@
 use super::syntax::{descriptor_number, Error, RedirectKind, Redirection, REDIRECT_FDS};
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::{
-    close, dup2, fcntl, fstat, lseek, open, pipe, stat, temporary::unnamed_file, EBADF, EEXIST, ENOENT,
+    close, dup2, fcntl, fstat, lseek, open, pipe, stat, EBADF, EEXIST, ENOENT,
     F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CREAT, O_EXCL,
     O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PIPE_BUF, SEEK_SET,
+    memfd::{memfd_create, MFD_CLOEXEC, MFD_NOEXEC_SEAL},
 };
 
 pub(super) enum Failure {
@@ -27,11 +28,12 @@ pub(super) fn apply<'a>(
     Ok(status)
 }
 
-// Feed the bounded document before installing its read end. Nonblocking
-// writes prevent a full pipe from stalling the interpreter before execution.
+// Fill small documents before installing the read end of the pipe. Larger
+// documents use an anonymous file that can grow past the regular tmpfs limit.
 pub(super) fn document(target: i32, bytes: &[u8]) -> Result<(), Failure> {
     if bytes.len() > PIPE_BUF {
-        let file = unnamed_file().map_err(|_| Failure::Io)?;
+        let file = memfd_create(b"sh-here-document", MFD_CLOEXEC | MFD_NOEXEC_SEAL)
+            .map_err(|_| Failure::Io)?;
         let written = write_all(file, bytes).and_then(|_| lseek(file, 0, SEEK_SET).map(|_| ()));
         let installed = written.and_then(|_| {
             if file == target {
