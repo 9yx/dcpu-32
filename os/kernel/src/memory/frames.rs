@@ -6,6 +6,7 @@ const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
 const WORDS: usize = PAGES / u32::BITS as usize;
 const CACHE_BUCKETS: usize = 8_192;
 const _: () = assert!(PAGES - 1 <= u16::MAX as usize);
+const _: () = assert!(FILE_MAPPING_SLOTS <= u16::MAX as usize);
 
 pub(super) struct FramePool {
     charge_group: u8,
@@ -19,7 +20,7 @@ pub(super) struct FramePool {
     shared: [u32; PAGES],
     // Each file page owns a lease reference. EOF entries hold their
     // reference in the non-present PTE because they have no physical frame.
-    mappings: [u8; PAGES],
+    mappings: [u16; PAGES],
     leases: [u32; FILE_MAPPING_SLOTS],
     read_only_leases: u64,
     borrowed_leases: u64,
@@ -355,7 +356,7 @@ impl FramePool {
 
     pub fn attach_lease(&mut self, address: u32, lease: u32) {
         debug_assert!(self.allocated(address) && self.frame_lease(address) == 0);
-        self.mappings[(address / PAGE) as usize] = lease as u8;
+        self.mappings[(address / PAGE) as usize] = lease as u16;
         self.retain_lease(lease);
     }
 
@@ -370,7 +371,7 @@ impl FramePool {
         let mut frame = self.cache_buckets[Self::cache_bucket(lease, key)];
         while frame != 0 {
             let index = usize::from(frame);
-            if self.mappings[index] == lease as u8 && self.cache_key[index] == key {
+            if u32::from(self.mappings[index]) == lease && self.cache_key[index] == key {
                 return Some(u32::from(frame) * PAGE);
             }
             frame = self.cache_next[index];

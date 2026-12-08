@@ -45,19 +45,27 @@ const ASID_LIMIT: u32 = PAGE * (1 << 16);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PageGrant(u32);
 
+const _: () = assert!(PageGrant::FILE_PAGE_SHIFT + u16::BITS < u32::BITS);
+const _: () = assert!(dcpu32_os_abi::vm::FILE_MAPPING_SLOTS as u32 <= PageGrant::LEASE + 1);
+
 impl PageGrant {
-    const LEASE: u32 = 0x3f;
-    const READ_ONLY: u32 = 0x40;
-    const MAY_WRITE: u32 = 0x80;
-    const WANTS_WRITE: u32 = 0xc0;
-    const RIGHTS: u32 = 0xc0;
+    const LEASE_BITS: u32 = 9;
+    const LEASE: u32 = (1 << Self::LEASE_BITS) - 1;
+    const READ_ONLY: u32 = 1 << Self::LEASE_BITS;
+    const MAY_WRITE: u32 = 2 << Self::LEASE_BITS;
+    const WANTS_WRITE: u32 = Self::READ_ONLY | Self::MAY_WRITE;
+    const RIGHTS: u32 = Self::WANTS_WRITE;
+    const FILE_PAGE_SHIFT: u32 = Self::LEASE_BITS + 2;
     const KEEP_AVAILABLE: u32 = 1 << 31;
     // Tags with no file rights bits are reserved for anonymous aliases.
     const ALIAS_READ_ONLY: u32 = 1;
     const ALIAS_READ_WRITE: u32 = 2;
 
     fn new(lease: u32, writable: bool, file_page: u32) -> Self {
-        Self((file_page << 8) | (lease - 1) | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
+        debug_assert!((1..=Self::LEASE + 1).contains(&lease));
+        debug_assert!(file_page <= u16::MAX as u32);
+        Self((file_page << Self::FILE_PAGE_SHIFT) | (lease - 1)
+            | if writable { Self::MAY_WRITE } else { Self::READ_ONLY })
     }
 
     fn lease(self) -> u32 {
@@ -92,7 +100,7 @@ impl PageGrant {
     }
 
     fn file_offset(self) -> u32 {
-        ((self.0 & !Self::KEEP_AVAILABLE) >> 8) * PAGE
+        ((self.0 & !Self::KEEP_AVAILABLE) >> Self::FILE_PAGE_SHIFT) * PAGE
     }
 
     fn keep_available(self) -> Self {
@@ -503,26 +511,33 @@ struct Ram {
     limit: u32,
 }
 
-impl Ram {
-    const GRANT_COUNT: u32 = 3 * ENTRIES;
-    // The tags and page offsets occupy three bytes per PTE. A bitmap
-    // after the count stores whether each grant leaves the page available.
-    const GRANT_KEEP_AVAILABLE: u32 = Self::GRANT_COUNT + 4;
+const _: () = assert!(Ram::GRANT_COUNT + size_of::<u32>() as u32 <= PAGE);
 
-    fn grant_availability(&self, table: u32, index: u32) -> (*mut u32, u32) {
-        (self.word(table + Self::GRANT_KEEP_AVAILABLE + index / 32 * 4), 1 << (index % 32))
+impl Ram {
+    // Per PTE, store one low tag byte, a u16 backing-page index, and a
+    // nibble containing the upper tag bits and the keep-available flag.
+    const GRANT_UPPER_TAGS: u32 = 3 * ENTRIES;
+    const GRANT_COUNT: u32 = Self::GRANT_UPPER_TAGS + ENTRIES / 2;
+    const UPPER_TAG: u8 = (((1 << PageGrant::FILE_PAGE_SHIFT) - 1) >> 8) as u8;
+    const KEEP_AVAILABLE: u8 = 8;
+
+    fn grant_upper_tag(&self, table: u32, index: u32) -> (*mut u8, u32) {
+        let tags = self.word(table + Self::GRANT_UPPER_TAGS).cast::<u8>();
+        (unsafe { tags.add(index as usize / 2) }, index % 2 * 4)
     }
 
     fn grant(&self, table: Option<u32>, index: u32) -> PageGrant {
         table.map_or(PageGrant::default(), |table| {
-            let tag = unsafe { self.word(table).cast::<u8>().add(index as usize).read() };
+            let low = unsafe { self.word(table).cast::<u8>().add(index as usize).read() };
+            let (upper, shift) = self.grant_upper_tag(table, index);
+            let upper = unsafe { upper.read() } >> shift;
+            let tag = u32::from(low) | u32::from(upper & Self::UPPER_TAG) << 8;
             if tag == 0 {
                 return PageGrant::default();
             }
             let page = unsafe { self.word(table + ENTRIES).cast::<u16>().add(index as usize).read() };
-            let (available, bit) = self.grant_availability(table, index);
-            let grant = PageGrant(u32::from(page) << 8 | u32::from(tag));
-            if unsafe { available.read() } & bit != 0 { grant.keep_available() } else { grant }
+            let grant = PageGrant(u32::from(page) << PageGrant::FILE_PAGE_SHIFT | tag);
+            if upper & Self::KEEP_AVAILABLE != 0 { grant.keep_available() } else { grant }
         })
     }
 
@@ -530,13 +545,13 @@ impl Ram {
         let previous = self.grant(Some(table), index);
         unsafe {
             self.word(table).cast::<u8>().add(index as usize).write(grant.0 as u8);
-            self.word(table + ENTRIES).cast::<u16>().add(index as usize).write((grant.0 >> 8) as u16);
-            if previous.reserves_page() != grant.reserves_page() {
-                let (available, bit) = self.grant_availability(table, index);
-                available.write(available.read() ^ bit);
-            }
+            self.word(table + ENTRIES).cast::<u16>().add(index as usize)
+                .write((grant.0 >> PageGrant::FILE_PAGE_SHIFT) as u16);
+            let (upper, shift) = self.grant_upper_tag(table, index);
+            let flags = ((grant.0 >> 8) as u8 & Self::UPPER_TAG)
+                | if grant.reserves_page() { 0 } else { Self::KEEP_AVAILABLE };
+            upper.write((upper.read() & !(0xf << shift)) | (flags << shift));
             if (previous.0 == 0) != (grant.0 == 0) {
-                // One byte of flags and two bytes of offset per PTE.
                 let count = self.word(table + Self::GRANT_COUNT);
                 let occupied = count.read() + u32::from(grant.0 != 0) - u32::from(previous.0 != 0);
                 count.write(occupied);
@@ -955,6 +970,57 @@ impl exec::AddressSpace for Destination<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_grant_keeps_lease_offset_and_flags_disjoint() {
+        let last_file_page = u16::MAX as u32;
+        for lease in [1, 64, 65, 256, 257, 512] {
+            for file_page in [0, 1, last_file_page] {
+                let read_only = PageGrant::new(lease, false, file_page);
+                assert!(read_only.read_only());
+                assert_eq!(read_only.with_write(true), read_only);
+
+                let writable = PageGrant::new(lease, true, file_page);
+                assert!(!writable.wants_write());
+                let written = writable.with_write(true).keep_available();
+                assert!(written.wants_write());
+                assert!(!written.reserves_page());
+                for grant in [read_only, writable, written] {
+                    assert_eq!(grant.lease(), lease);
+                    assert_eq!(grant.file_offset(), file_page * PAGE);
+                    assert!(!grant.is_anonymous_alias());
+                }
+            }
+        }
+        for writable in [false, true] {
+            let alias = PageGrant::anonymous_alias(writable);
+            assert!(alias.is_anonymous_alias());
+            assert_eq!(alias.lease(), 0);
+            assert_eq!(alias.read_only(), !writable);
+        }
+    }
+
+    #[test]
+    fn grant_table_preserves_adjacent_tags_and_high_lease_ids() {
+        let mut words = vec![0u32; 2 * ENTRIES as usize];
+        let ram = Ram { base: words.as_mut_ptr() as usize, limit: 2 * PAGE };
+        let table = PAGE;
+        let last = ENTRIES - 1;
+        let left = PageGrant::new(257, false, 1);
+        let right = PageGrant::new(512, true, u16::MAX as u32).with_write(true).keep_available();
+
+        assert!(ram.grant_table_empty(table));
+        assert_eq!(ram.replace_grant(table, last - 1, left), PageGrant::default());
+        assert_eq!(ram.replace_grant(table, last, right), PageGrant::default());
+        assert_eq!(ram.grant(Some(table), last - 1), left);
+        assert_eq!(ram.grant(Some(table), last), right);
+
+        assert_eq!(ram.replace_grant(table, last - 1, PageGrant::default()), left);
+        assert!(!ram.grant_table_empty(table));
+        assert_eq!(ram.grant(Some(table), last), right);
+        assert_eq!(ram.replace_grant(table, last, PageGrant::default()), right);
+        assert!(ram.grant_table_empty(table));
+    }
 
     #[test]
     fn word_alias_must_be_writable_user_ram() {
