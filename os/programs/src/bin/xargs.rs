@@ -173,6 +173,7 @@ impl Context<'_> {
         let token_limit = if insert { self.limits.combined } else { self.limits.combined.min(self.limits.command) };
         while reader.argument(&mut argument, token_limit, mode).map_err(|message| failure(b"", message))? {
             if !self.options.nul && self.options.eof.is_some_and(|eof| eof == argument) {
+                reader.rewind_unread().map_err(|message| failure(b"", message))?;
                 break;
             }
             consumed = true;

@@ -18,6 +18,9 @@ xargs -0 /bin/printf '[%s]\n' </nul
 xargs -0 -L 2 /batch </nul
 find /names -type f -print0 | xargs -0 /bin/printf 'file=<%s>\n'
 xargs -E END </stop
+(xargs -E END; cat) </stop
+(xargs -L 1 -E END; cat) </line-stop
+cat /stop | xargs -E END
 xargs -L 1 /bin/printf '<%s>\n' </lines
 LC_ALL=C.UTF-8 xargs -n1 /bin/printf '<%s>\n' </localized-words
 LC_ALL=C LC_CTYPE=C.UTF-8 xargs -n1 /bin/printf '<%s>\n' </localized-words
@@ -67,6 +70,11 @@ batch=2
 batch=1
 file=</names/a b>
 file=</names/quo'te>
+first
+first
+ignored
+first
+next
 first
 <one twothree>
 <four>
@@ -141,7 +149,7 @@ def receive(master, marker):
 
 def check_prompt(image, volume):
     master, slave = pty.openpty()
-    command = [emulator, "run", image, "350000000", "--ram-mib", "16",
+    command = [emulator, "run", image, "350000000", "--ram-mib", "32",
                "--console", "--disk-ro", volume]
     try:
         with Popen(command, stdin=slave, stdout=slave, stderr=PIPE) as guest:
@@ -193,6 +201,7 @@ with TemporaryDirectory() as temporary:
             ("words", b"one 'two words' escaped\\ space ''\n"),
             ("nul", b"space name\0quo'te\0\0"), ("names/a b", b""), ("names/quo'te", b""),
             ("stop", b"first 'END' ignored\n"), ("first-eof", b"'END'\nignored\n"),
+            ("line-stop", b"first\nEND\nnext\n"),
             ("lines", b"one two \t\n\nthree\nfour\n"),
             ("localized-words", "a\u2003b 'c\u2003d' e\\\u2003f\n".encode()),
             ("localized-lines", "a\u2003\n\nb\nc\\\u2003\nd'\u2003'\n".encode()),
@@ -212,7 +221,7 @@ exit "$1"
 """, 0o755)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "800000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "800000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout.startswith(expected_prefix), (image, result.stdout, result.stderr)
