@@ -16,6 +16,7 @@ mod resize;
 mod tags;
 
 use alloc::{ffi::CString, format, vec, vec::Vec};
+use core::ops::Range;
 use dcpu32_programs::{io::{diagnostic, input, read_byte, select_pattern_locale, write_all}, startup::Startup};
 use dcpu32_user::{
     EBADF, EINTR, EINVAL, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
@@ -441,8 +442,26 @@ impl<'a> File<'a> {
             self.fill(end.saturating_add(usize::from(self.origin.is_some())))?;
         }
         screen.end = end.min(self.rows.len());
+        self.write_rows(screen.top.min(screen.end)..screen.end)
+    }
+
+    fn write_scroll_gap(&self, screen: &Screen, next: usize) -> Result<(), u32> {
+        if next > screen.end {
+            return self.write_rows(screen.end..next);
+        }
+        let next_end = next.saturating_add(screen.height);
+        let mut end = screen.top;
+        while end > next_end {
+            let start = end.saturating_sub(screen.height).max(next_end);
+            self.write_rows(start..end)?;
+            end = start;
+        }
+        Ok(())
+    }
+
+    fn write_rows(&self, rows: Range<usize>) -> Result<(), u32> {
         let mut output = BufferedOutput::new(1);
-        for row in &self.rows[screen.top.min(screen.end)..screen.end] {
+        for row in &self.rows[rows] {
             output.append(&row.text)?;
             output.append(b"\n")?;
         }
@@ -569,6 +588,7 @@ struct Search {
 
 enum Action {
     Move(usize),
+    Scroll(usize),
     File(usize),
     Examine(Vec<u8>),
     Tag(Vec<u8>),
@@ -637,7 +657,11 @@ fn select(
             if eof && matches!(key, b'f' | 6 | b' ' | b'j' | b'\r' | b'\n' | b'd' | 4 | b's') {
                 return Ok(if index + 1 < files.len() { Action::File(index + 1) } else { Action::Quit });
             }
-            screen.target(*key, count).map(Action::Move).ok_or(EINVAL)
+            let row = screen.target(*key, count).ok_or(EINVAL)?;
+            Ok(match key {
+                b' ' | b'j' | b'\r' | b'\n' | b'k' | b'd' | 4 | b'u' | 21 => Action::Scroll(row),
+                _ => Action::Move(row),
+            })
         }
         _ => Err(EINVAL),
     }
@@ -735,8 +759,9 @@ fn interactive(
                 let eof = file.eof && screen.end == file.rows.len();
                 let result = select(command, &mut file, &mut screen, &mut search, index, files);
                 let file_command = matches!(result, Ok(Action::Examine(_) | Action::Reload));
+                let scroll = startup.is_none() && matches!(result, Ok(Action::Scroll(_)));
                 let error = match result {
-                    Ok(Action::Move(row)) => {
+                    Ok(Action::Move(row) | Action::Scroll(row)) => {
                         let needed = row.saturating_add(1);
                         file.fill(needed)?;
                         if row >= file.rows.len() {
@@ -750,6 +775,9 @@ fn interactive(
                             }
                         } else {
                             let row = if file.eof { row.min(file.rows.len().saturating_sub(screen.height)) } else { row };
+                            if scroll {
+                                file.write_scroll_gap(&screen, row)?;
+                            }
                             screen.move_to(row);
                             redraw = true;
                             continue;

@@ -68,6 +68,26 @@ def verify(image, volume):
         assert b"ch\r\nfollowing\r\n" in collated and b"before\r\n" not in collated, collated
         send(master, b"q", b"$ ")
 
+        scroll_prompt = b"\r\n/scroll-pages: "
+        send(master, b"more -n3 /scroll-pages\n", scroll_prompt)
+        advanced = send(master, b"7j", scroll_prompt)
+        assert b"r03\r\nr04\r\nr05\r\nr06\r\nr07\r\nr08\r\nr09\r\n" in advanced, advanced
+        backed = send(master, b"6k", scroll_prompt)
+        assert all(f"r{line:02}\r\n".encode() in backed for line in range(2, 8)), backed
+        assert backed.endswith(b"r02\r\nr03" + scroll_prompt), backed
+        skipped = send(master, b"6f", scroll_prompt)
+        assert b"r08\r\nr09\r\n" in skipped and b"r07\r\n" not in skipped, skipped
+        skipped = send(master, b"6b", scroll_prompt)
+        assert b"r02\r\nr03\r\n" in skipped and b"r04\r\n" not in skipped, skipped
+        advanced = send(master, b"6 ", scroll_prompt)
+        assert b"r04\r\nr05\r\nr06\r\nr07\r\nr08\r\nr09\r\n" in advanced, advanced
+        backed = send(master, b"6u", scroll_prompt)
+        assert all(f"r{line:02}\r\n".encode() in backed for line in range(2, 8)), backed
+        send(master, b"q", b"$ ")
+        initial_scroll = send(master, b"more -n3 -p 7j /scroll-pages\n", scroll_prompt)
+        assert b"r08\r\nr09\r\n" in initial_scroll and b"r07\r\n" not in initial_scroll, initial_scroll
+        send(master, b"q", b"$ ")
+
         first = send(master, b"more -n3 /pages /other\n", b"/pages: ")
         assert b"alpha\r\nbeta\r\n" in first, first
         after_page = send(master, b" ", b"/pages: ")
@@ -235,6 +255,7 @@ printf 'more filter passed\n'
             ("expected", b"first\n\nmiddle\r\n\nlast", 0o644),
             ("pages", b"alpha\nbeta\ngamma\ndelta\nlast\nomega\n", 0o644),
             ("locale-pages", "before\nЖ\nch\nfollowing\nend\n".encode(), 0o644),
+            ("scroll-pages", "".join(f"r{line:02}\n" for line in range(1, 21)).encode(), 0o644),
             ("collation", b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
                           b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n', 0o644),
             ("other", b"other\n", 0o644),
