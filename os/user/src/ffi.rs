@@ -1847,7 +1847,7 @@ unsafe fn open_path(path: *const c_char, flags: u32, mode: u32) -> c_int {
     crate::pthread::cancellation::pthread_testcancel();
     let result = unsafe { bounded_string(path, crate::protocol::PATH_MAX, crate::ENAMETOOLONG) }
         .and_then(|bytes| crate::client::open_mode_request(bytes, flags, mode, crate::protocol::CANCELLABLE_IO));
-    result.unwrap_or_else(|errno| failure(errno as c_int) as c_int)
+    crate::pthread::cancellation::checkpoint_io(result).unwrap_or_else(|errno| failure(errno as c_int) as c_int)
 }
 
 /// # Safety

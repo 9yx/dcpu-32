@@ -824,7 +824,7 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    open_mode_request(path, flags, mode, CANCELLABLE_IO)
+    crate::pthread::cancellation::checkpoint_io(open_mode_request(path, flags, mode, CANCELLABLE_IO))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -841,7 +841,7 @@ pub(crate) fn open_mode_internal(path: &[u8], flags: u32, mode: u32) -> Result<i
 pub(crate) fn open_mode_request(path: &[u8], flags: u32, mode: u32, cancel_flag: u32) -> Result<i32, u32> {
     restart_deferred(|| {
         begin_path(OPEN_BEGIN, path, flags, mode)?;
-        chunks(OPEN_CHUNK | cancel_flag, path).map(|fd| fd as i32)
+        chunks_with(OPEN_CHUNK | cancel_flag, path, call_deferred).map(|fd| fd as i32)
     })
 }
 

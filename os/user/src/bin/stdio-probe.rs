@@ -56,6 +56,7 @@ fn run() -> i32 {
         pipe_streams();
         canceled_stream_input();
         canceled_stream_output();
+        canceled_stream_open();
         process_streams();
         system_commands();
         abnormal_termination();
@@ -239,6 +240,71 @@ unsafe fn canceled_stream_output() {
         close(input_writer).unwrap();
         close(reader).unwrap();
     }
+}
+
+unsafe fn canceled_stream_open() {
+    use core::{ffi::c_void, sync::atomic::{AtomicBool, Ordering}};
+    use dcpu32_user::{
+        fcntl, mkfifo, ENXIO, FD_CLOEXEC, F_GETFD, O_RDONLY,
+        ffi::{pthread_create, pthread_join},
+        process::sched_yield,
+    };
+
+    const FIFO: &core::ffi::CStr = c"/tmp/stdio-cancel-blocked.fifo";
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn open_reader(old: *mut c_void) -> *mut c_void {
+        STARTED.store(true, Ordering::Release);
+        unsafe {
+            if old.is_null() {
+                fopen(FIFO.as_ptr(), c"r".as_ptr()).cast()
+            } else {
+                freopen(FIFO.as_ptr(), c"r".as_ptr(), old.cast()).cast()
+            }
+        }
+    }
+
+    mkfifo(FIFO.to_bytes(), 0o600).unwrap();
+    for reopen in [false, true] {
+        let slot = unsafe { tmpfile() };
+        assert!(!slot.is_null());
+        let fd = unsafe { fileno(slot) };
+        if !reopen {
+            assert_eq!(unsafe { fclose(slot) }, 0);
+        }
+        STARTED.store(false, Ordering::Relaxed);
+        let mut thread = 0;
+        let old = if reopen { slot.cast() } else { ptr::null_mut() };
+        assert_eq!(unsafe { pthread_create(&mut thread, ptr::null(), open_reader, old) }, 0);
+        while !STARTED.load(Ordering::Acquire) {
+            sched_yield().unwrap();
+        }
+        // Let the worker submit the pathname and reach the rendezvous.
+        // There is no FIFO writer that could complete the open.
+        for _ in 0..8 {
+            sched_yield().unwrap();
+        }
+        if reopen {
+            assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
+        }
+        assert_eq!(unsafe { pthread_cancel(thread) }, 0);
+        let mut returned = ptr::null_mut();
+        assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+        assert_eq!(returned as usize, usize::MAX);
+
+        assert_eq!(open(FIFO.to_bytes(), O_WRONLY | O_NONBLOCK), Err(ENXIO));
+        let reused = unsafe { tmpfile() };
+        assert_eq!(reused, slot);
+        assert_eq!(unsafe { fileno(reused) }, fd);
+        assert_eq!(unsafe { fclose(reused) }, 0);
+    }
+
+    let reader = open(FIFO.to_bytes(), O_RDONLY | O_NONBLOCK).unwrap();
+    let writer = unsafe { fopen(FIFO.as_ptr(), c"we".as_ptr()) };
+    assert!(!writer.is_null());
+    assert_eq!(fcntl(unsafe { fileno(writer) }, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    assert_eq!(unsafe { fclose(writer) }, 0);
+    close(reader).unwrap();
+    unlink(FIFO.to_bytes()).unwrap();
 }
 
 unsafe fn stream_capacity() {

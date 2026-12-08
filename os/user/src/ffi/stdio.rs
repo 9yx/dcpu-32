@@ -408,7 +408,7 @@ struct OpenMode {
 impl OpenMode {
     fn open_file(self, path: &[u8]) -> Result<c_int, u32> {
         let flags = if self.flags & O_CREAT == 0 { self.flags & !O_EXCL } else { self.flags };
-        crate::client::open_mode_internal(path, flags, 0o666)
+        crate::client::open_mode_request(path, flags, 0o666, crate::protocol::CANCELLABLE_IO)
     }
 
     fn descriptor_flags(self, fd: c_int, mismatch: u32) -> Result<u32, u32> {
@@ -486,13 +486,16 @@ fn open_mode(mode: &[u8]) -> Result<OpenMode, u32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
-    report((|| {
+    pthread_testcancel();
+    let result = (|| {
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let reservation = free_slot()?;
         let fd = mode.open_file(path)?;
         Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
-    })(), ptr::null_mut())
+    })();
+    // On cancellation the reservation is dropped before application cleanup runs.
+    report(checkpoint_io(result), ptr::null_mut())
 }
 
 #[no_mangle]
