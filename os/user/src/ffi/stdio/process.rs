@@ -60,7 +60,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
 
         let spawned = (|| {
             let mut actions = FileActions::new();
-            for entry in &PIPE_FDS[3..] {
+            for entry in &PIPE_FDS {
                 let fd = entry.load(Ordering::Relaxed);
                 if fd >= 0 { actions.add_close(fd)?; }
             }

@@ -1310,7 +1310,7 @@ for server in posix-server posix-server-9p; do
     grep -q 'Halted ' "$tmp/status"
     "$out/release/os-image" "$bins/microkernel" "$bins/stdio-probe" "$bins/$server" \
         "$tmp/stdio.bin" "$@"
-    "$emulator" run "$tmp/stdio.bin" 80000000 --ram-mib 32 \
+    "$emulator" run "$tmp/stdio.bin" 250000000 --ram-mib 32 \
         --disk-ro "$tmp/crt.ustar" > "$tmp/out" 2> "$tmp/status"
     printf 'stdio ok\nconsole: stopped\n' | cmp - "$tmp/out"
     grep -q 'Halted ' "$tmp/status"

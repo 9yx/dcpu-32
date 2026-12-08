@@ -65,9 +65,43 @@ fn run() -> i32 {
         temporary_file_flags();
         temporary_stream();
         remove_entries();
+        stream_capacity();
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn stream_capacity() {
+    use dcpu32_user::{config::SC_STREAM_MAX, ffi::{stdin, stdout, stderr, sysconf}, EMFILE};
+
+    let child = fork().unwrap();
+    if child == 0 {
+        assert!(freopen(c"/tmp/no-stdio-capacity-file".as_ptr(), c"r".as_ptr(), stdin).is_null());
+        assert_eq!(__dcpu_errno_location().read(), ENOENT as i32);
+        assert_eq!(fclose(stdout), 0);
+        assert_eq!(fclose(stderr), 0);
+
+        let mut streams = [ptr::null_mut(); 32];
+        let mut bytes = [[b'x']; 32];
+        assert_eq!(sysconf(SC_STREAM_MAX), streams.len() as i32);
+        for (stream, data) in streams.iter_mut().zip(&mut bytes) {
+            *stream = fmemopen(data.as_mut_ptr().cast(), data.len(), c"r".as_ptr());
+            assert!(!stream.is_null());
+        }
+        let mut extra = [b'y'];
+        assert!(fmemopen(extra.as_mut_ptr().cast(), extra.len(), c"r".as_ptr()).is_null());
+        assert_eq!(__dcpu_errno_location().read(), EMFILE as i32);
+        for stream in streams {
+            assert_eq!(fgetc(stream), b'x' as i32);
+            assert_eq!(fclose(stream), 0);
+        }
+        let stream = fmemopen(extra.as_mut_ptr().cast(), extra.len(), c"r".as_ptr());
+        assert!(!stream.is_null());
+        assert_eq!(fgetc(stream), b'y' as i32);
+        assert_eq!(fclose(stream), 0);
+        _Exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }
 
 unsafe fn abnormal_termination() {
@@ -570,16 +604,22 @@ unsafe fn process_streams() {
     assert_eq!(pclose(reader), 23 << 8);
     assert_eq!(unsetenv(c"POPEN_MARK".as_ptr()), 0);
 
-    let writer = popen(c"/bin/cat >/tmp/popen-copy".as_ptr(), c"w".as_ptr());
-    assert!(!writer.is_null());
-    assert_eq!(fcntl(fileno(writer), F_GETFD, 0), Ok(0));
-    // The second shell blocks on stdin. The first must see EOF before it exits.
-    let other = popen(c"read line; exit 17".as_ptr(), c"we".as_ptr());
-    assert!(!other.is_null());
     let bytes = b"a\0b\n";
-    assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), writer), bytes.len());
-    assert_eq!(pclose(writer), 0);
-    assert_eq!(pclose(other), 17 << 8);
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(fclose(dcpu32_user::ffi::stdin), 0);
+        let writer = popen(c"/bin/cat >/tmp/popen-copy".as_ptr(), c"w".as_ptr());
+        assert!(!writer.is_null());
+        assert_eq!(fcntl(fileno(writer), F_GETFD, 0), Ok(0));
+        // The second shell must not inherit the pipe in stdin's freed FILE slot.
+        let other = popen(c"read line; exit 17".as_ptr(), c"we".as_ptr());
+        assert!(!other.is_null());
+        assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), writer), bytes.len());
+        assert_eq!(pclose(writer), 0);
+        assert_eq!(pclose(other), 17 << 8);
+        _Exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
 
     let file = fopen(c"/tmp/popen-copy".as_ptr(), c"rb".as_ptr());
     assert!(!file.is_null());

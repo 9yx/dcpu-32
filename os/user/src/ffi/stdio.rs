@@ -157,21 +157,27 @@ fn slot(index: usize) -> *mut File {
 
 // Keep ownership separate from File: a creator can block in IPC before it
 // has a backing, and close can block after removing the backing.
-static CLAIMED: [AtomicU32; STREAM_MAX] = [const { AtomicU32::new(0) }; STREAM_MAX];
-
 const OPEN: u32 = 2;
+static CLAIMED: [AtomicU32; STREAM_MAX] = {
+    let mut states = [const { AtomicU32::new(0) }; STREAM_MAX];
+    states[0] = AtomicU32::new(OPEN);
+    states[1] = AtomicU32::new(OPEN);
+    states[2] = AtomicU32::new(OPEN);
+    states
+};
+
 static LOCKS: [crate::pthread::Mutex; STREAM_MAX] = [const { crate::pthread::Mutex::recursive() }; STREAM_MAX];
 
 pub(crate) fn reset_stream_locks_in_child() {
     process::reset_pipe_lock_in_child();
     for lock in &LOCKS { lock.reset_in_child(); }
-    for state in &CLAIMED[3..] {
+    for state in &CLAIMED {
         let _ = state.compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
 fn published(index: usize) -> bool {
-    index < 3 || CLAIMED[index].load(Ordering::Acquire) == OPEN
+    CLAIMED[index].load(Ordering::Acquire) == OPEN
 }
 
 struct StreamGuard(usize);
@@ -201,8 +207,8 @@ impl Drop for Reservation {
 }
 
 fn free_slot() -> Result<Reservation, u32> {
-    (3..STREAM_MAX).find(|&index| {
-        CLAIMED[index].compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    CLAIMED.iter().position(|state| {
+        state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }).map(Reservation).ok_or(EMFILE)
 }
 
