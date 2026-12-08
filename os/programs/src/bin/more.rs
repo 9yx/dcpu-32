@@ -718,6 +718,7 @@ fn interactive(
     let signals = Signals::install()?;
     let mut commands = None;
     let mut index = 0;
+    let mut backwards = false;
     let mut status = 0;
     let mut search = None;
     let mut previous = None;
@@ -933,6 +934,7 @@ fn interactive(
         match result {
             Ok(Action::File(next)) => {
                 previous = Some(source);
+                backwards = next < index;
                 index = next;
             }
             Ok(Action::Quit) => break,
@@ -941,7 +943,12 @@ fn interactive(
             Err(_) => {
                 diagnostic(NAME, &source.name, b"cannot read or display input");
                 status = 1;
-                index += 1;
+                if backwards {
+                    let Some(previous_index) = index.checked_sub(1) else { break };
+                    index = previous_index;
+                } else {
+                    index += 1;
+                }
             }
         }
     }

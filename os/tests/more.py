@@ -125,6 +125,15 @@ def verify(image, volume):
         assert b"alpha\r\nbeta\r\n" in previous, previous
         send(master, b"q", b"$ ")
 
+        send(master, b"more -n3 /pages /short /absent /also-absent /other\n", b"/pages: ")
+        after_errors = send(master, b"2:n", b"/other (END): ")
+        assert b"more: /absent:" in after_errors and b"more: /also-absent:" in after_errors, after_errors
+        after_errors = send(master, b":p", b"): ")
+        assert b"more: /absent:" in after_errors and b"more: /also-absent:" in after_errors, after_errors
+        assert b"ok\r\n/short (END) (next: /absent): " in after_errors, after_errors
+        send(master, b"q", b"$ ")
+        send(master, b"printf 'pager result=%d\\n' \"$?\"\n", b"\r\npager result=1\r\n$ ")
+
         positioned = send(master, b'MORE=-n3 more -i -p "/^GAMMA" /pages\n', b"/pages: ")
         assert b"gamma\r\ndelta\r\n" in positioned and b"alpha\r\n" not in positioned, positioned
         send(master, b"q", b"$ ")
