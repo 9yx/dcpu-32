@@ -65,6 +65,14 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
         return write_with(fd, bytes, cancel_flag, call);
     }
+    if bytes.len() > dcpu32_os_abi::IO_BUFFER_MAX {
+        let vector = crate::uio::IoVec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+        // A vector grant preserves the full request, including the append and file-size limits.
+        match unsafe { crate::uio::write_raw_with_cancellation(fd, &vector, 1, cancel_flag) } {
+            Err(crate::ENOTSUP) => (),
+            result => return result,
+        }
+    }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
     let capped = if bytes.len() > input.len() { (SOCKET_SEND_CAPPED as u32) << 16 } else { 0 };
     match crate::transport::call_read_buffer(WRITE_FILE_BUFFER | capped | cancel_flag, fd as u32, input) {

@@ -29,12 +29,14 @@ fn run() -> i32 {
     assert_eq!(writev(1, &[b"" as &[u8]; IOV_MAX + 1]), Err(EINVAL));
     assert_eq!(writev(-1, &[b""]), Err(EBADF));
     file_vectors();
+    large_scalar_file();
     positioned_scalar();
     positioned_vectors();
     prefixed_vectors();
     file_size::check(b"/tmp/file-size-limit");
     pipe_vectors();
-    large_pipe_vector();
+    large_pipe_write(false);
+    large_pipe_write(true);
     let mut terminal = tcgetattr(0).unwrap();
     terminal.c_lflag &= !ECHO;
     tcsetattr(0, TCSANOW, &terminal).unwrap();
@@ -103,6 +105,27 @@ fn file_vectors() {
     close(observe).unwrap();
 
     invalid_ranges(file);
+    close(alias).unwrap();
+    close(file).unwrap();
+    unlink(name).unwrap();
+}
+
+fn large_scalar_file() {
+    let name = b"/tmp/scalar-file";
+    let file = open_mode(name, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o600).unwrap();
+    assert_eq!(write(file, b"head"), Ok(4));
+    let alias = dup(file).unwrap();
+    assert_eq!(lseek(alias, 0, SEEK_SET), Ok(0));
+    let bytes = [b'd'; FIRST];
+    assert_eq!(write(alias, &bytes), Ok(bytes.len()));
+    assert_eq!(lseek(file, 0, SEEK_CUR), Ok((4 + bytes.len()) as i64));
+    let mut prefix = [0; 4];
+    assert_eq!(pread(file, &mut prefix, 0), Ok(4));
+    assert_eq!(&prefix, b"head");
+    let mut tail = [0; 8];
+    let tail_offset = (4 + FIRST - tail.len()) as i64;
+    assert_eq!(pread(file, &mut tail, tail_offset), Ok(8));
+    assert_eq!(tail, [b'd'; 8]);
     close(alias).unwrap();
     close(file).unwrap();
     unlink(name).unwrap();
@@ -301,7 +324,7 @@ fn pipe_vectors() {
     close(reader).unwrap();
 }
 
-fn large_pipe_vector() {
+fn large_pipe_write(scalar: bool) {
     let (reader, writer) = pipe().unwrap();
     let child = fork().unwrap();
     if child == 0 {
@@ -323,7 +346,14 @@ fn large_pipe_vector() {
         exit(0);
     }
     close(reader).unwrap();
-    assert_eq!(writev(writer, &[&[b'x'; FIRST], &[b'y'; SECOND]]), Ok(RECORD));
+    let written = if scalar {
+        let mut bytes = [b'x'; RECORD];
+        bytes[FIRST..].fill(b'y');
+        write(writer, &bytes)
+    } else {
+        writev(writer, &[&[b'x'; FIRST], &[b'y'; SECOND]])
+    };
+    assert_eq!(written, Ok(RECORD));
     close(writer).unwrap();
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
 }

@@ -1314,7 +1314,7 @@ fn run() -> i32 {
     assert_eq!(lseek(fd, 0, SEEK_END), Ok(0));
     assert_eq!(lseek(truncate, 4, SEEK_SET), Ok(4));
     let pattern = &[0xa5; IO_BUFFER_MAX + 1];
-    assert_eq!(write(truncate, pattern), Ok(IO_BUFFER_MAX));
+    assert_eq!(write(truncate, pattern), Ok(pattern.len()));
     assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
     let mut bytes = [0xff; 13];
     assert_eq!(read(fd, &mut bytes), Ok(13));

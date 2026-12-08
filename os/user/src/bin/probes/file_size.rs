@@ -52,6 +52,14 @@ pub fn check(path: &[u8]) {
     truncate(path, 0).unwrap();
     assert_eq!(lseek(file, 0, SEEK_CUR), Ok(4));
 
+    let scalar_limit = IO_BUFFER_MAX + 137;
+    setrlimit(RLIMIT_FSIZE, Rlimit { rlim_cur: scalar_limit as u32, ..limit }).unwrap();
+    assert_eq!(write(file, &[b'a'; IO_BUFFER_MAX + 300]), Ok(scalar_limit));
+    assert_eq!(fstat(file).unwrap().st_size, scalar_limit as i64);
+    assert_eq!(lseek(file, 0, SEEK_CUR), Ok(scalar_limit as i64));
+    assert_eq!(sigpending().unwrap() & bit, 0);
+    truncate(path, 0).unwrap();
+
     let limit = Rlimit { rlim_cur: IO_BUFFER_MAX as u32, ..limit };
     setrlimit(RLIMIT_FSIZE, limit).unwrap();
     assert_eq!(writev(file, &[&[b'a'; IO_BUFFER_MAX], b"x"]), Ok(IO_BUFFER_MAX));

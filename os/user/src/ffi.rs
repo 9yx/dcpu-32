@@ -301,7 +301,7 @@ pub extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
 /// # Safety
 /// For a nonzero length, buf must identify that many readable bytes in a
 /// single allocation that remains valid throughout the call. Null is accepted
-/// for length zero. Each request copies its bytes into the IPC registers.
+/// for length zero.
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: usize) -> isize {
     crate::pthread::cancellation::pthread_testcancel();

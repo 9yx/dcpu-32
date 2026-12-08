@@ -168,9 +168,16 @@ unsafe fn read_inline(fd: i32, vectors: *const IoVec, count: usize) -> Result<us
 /// The vector table and its nonempty sources must be valid for the call.
 pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
+    unsafe { write_raw_with_cancellation(fd, vectors, count, CANCELLABLE_IO) }
+}
+
+/// The vector table and its nonempty sources must be valid for the call.
+pub(crate) unsafe fn write_raw_with_cancellation(
+    fd: i32, vectors: *const IoVec, count: i32, cancel_flag: u32,
+) -> Result<usize, u32> {
     let count = vector_count(count)?;
     let submit = |address: *const IoVec, count: u32, written: usize| {
-        let operation = WRITE_VECTOR | write_cancel_flag(CANCELLABLE_IO, written);
+        let operation = WRITE_VECTOR | write_cancel_flag(cancel_flag, written);
         restart_deferred(|| call_vector(CALL_READ_VECTOR, operation, fd, address as u32, count))
     };
     let [_, first, more, _] = submit(vectors, count, 0)?;
