@@ -1,4 +1,5 @@
 use crate::{Message, EINVAL, EIO};
+use dcpu32_os_abi::process::{task_mask_from_words, task_mask_words, TaskMask};
 use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
     ARCHIVE_PID, GRAPHICS_PID, NETWORK_ENDPOINT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
@@ -411,10 +412,10 @@ pub fn terminal_signal(signal: i32) -> bool {
 }
 
 /// Return the highest-priority group among deferred POSIX callers.
-pub fn deferred_priority_mask(candidates: u32) -> u32 {
+pub fn deferred_priority_mask(candidates: TaskMask) -> TaskMask {
     use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY};
-    let reply = invoke(SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, [candidates, 0, 0, 0]);
-    if reply.status == 0 { reply.words[0] } else { 0 }
+    let reply = invoke(SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, task_mask_words(candidates));
+    if reply.status == 0 { task_mask_from_words(reply.words) } else { 0 }
 }
 
 /// Bind scheduling to a ready deferred caller until reply, or release with zero.
@@ -426,13 +427,22 @@ pub fn deferred_cpu_client(caller: u32) -> bool {
     reply.status != 0 || reply.words[0] != 0
 }
 
-pub fn terminal_readers() -> u32 {
+pub fn terminal_readers() -> TaskMask {
     terminal_readiness(0).0
 }
 
-pub fn terminal_readiness(waiters: u32) -> (u32, u32) {
-    let response = invoke(TTY_READERS, 0, [waiters, 0, 0, 0]);
-    if response.status == 0 { (response.words[0], response.words[1]) } else { (0, 0) }
+pub fn terminal_readiness(waiters: TaskMask) -> (TaskMask, TaskMask) {
+    let words = dcpu32_os_abi::MAX_TASKS.div_ceil(u32::BITS as usize);
+    let mut allowed = [0; 4];
+    let mut denied = [0; 4];
+    for (bank, waiters) in task_mask_words(waiters).into_iter().take(words).enumerate() {
+        let response = invoke(TTY_READERS, bank as u32, [waiters, 0, 0, 0]);
+        if response.status == 0 {
+            allowed[bank] = response.words[0];
+            denied[bank] = response.words[1];
+        }
+    }
+    (task_mask_from_words(allowed), task_mask_from_words(denied))
 }
 
 pub fn terminal_access(caller: u32, signal: i32) -> Result<(), u32> {

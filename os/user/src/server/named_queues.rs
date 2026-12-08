@@ -8,6 +8,7 @@ use crate::{
     O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
 use dcpu32_os_abi::{task_slot, IO_BUFFER_MAX, MAX_TASKS};
+use dcpu32_os_abi::process::TaskMask;
 
 type Read = fn(u32, &mut [u8]) -> Result<(), u32>;
 type Write = fn(u32, &[u8]) -> Result<(), u32>;
@@ -56,7 +57,7 @@ pub struct NamedQueueService {
     thread_notifications: [Option<ThreadNotification>; MAX_TASKS],
     arrived: [u64; MAX_TASKS],
     sequence: u64,
-    priority: fn(u32) -> u32,
+    priority: fn(TaskMask) -> TaskMask,
     cpu_client: fn(u32) -> bool,
     bytes: [[u8; IO_BUFFER_MAX]; MAX_TASKS],
     realtime: fn() -> Result<u64, u32>,
@@ -81,7 +82,7 @@ impl NamedQueueService {
         self
     }
 
-    pub const fn with_priority(mut self, priority: fn(u32) -> u32) -> Self {
+    pub const fn with_priority(mut self, priority: fn(TaskMask) -> TaskMask) -> Self {
         self.priority = priority;
         self
     }
@@ -115,7 +116,7 @@ impl NamedQueueService {
         core::mem::take(&mut notification.waiting)
     }
 
-    pub(super) fn cancel_process(&mut self, pid: u32) -> u32 {
+    pub(super) fn cancel_process(&mut self, pid: u32) -> TaskMask {
         let mut removed = 0;
         for slot in 0..MAX_TASKS {
             if self.pending[slot].is_some_and(|wait| wait.sender.pid == pid) {
@@ -395,7 +396,7 @@ impl NamedQueueService {
         Ok(Wait { caller, sender, operation, deadline })
     }
 
-    pub(super) fn resume_next(&mut self, candidates: u32, write: Write) -> Option<(usize, u32, Message)> {
+    pub(super) fn resume_next(&mut self, candidates: TaskMask, write: Write) -> Option<(usize, u32, Message)> {
         let mut candidates = candidates;
         let mut ready = 0;
         let mut now = None;

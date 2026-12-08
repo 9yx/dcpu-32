@@ -7,6 +7,7 @@ use crate::{
     stat::Timespec, EAGAIN, EINVAL, ERANGE,
 };
 use dcpu32_os_abi::{task_slot, MAX_TASKS};
+use dcpu32_os_abi::process::TaskMask;
 
 type Read = fn(u32, &mut [u8]) -> Result<(), u32>;
 type Write = fn(u32, &[u8]) -> Result<(), u32>;
@@ -57,7 +58,7 @@ impl SemaphoreSetService {
         true
     }
 
-    pub(super) fn cancel_process(&mut self, process: u32) -> u32 {
+    pub(super) fn cancel_process(&mut self, process: u32) -> TaskMask {
         let mut removed = 0;
         for (slot, pending) in self.pending.iter_mut().enumerate() {
             if let Some(wait) = pending.filter(|wait| wait.process == process) {

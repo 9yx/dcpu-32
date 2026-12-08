@@ -28,6 +28,7 @@ use crate::{
 };
 use crate::tmpfs::TmpPins;
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
+use dcpu32_os_abi::process::TaskMask;
 #[cfg(test)]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
@@ -289,7 +290,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_control: fn(u32, Message) -> Result<Message, u32>,
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
-    terminal_readers: fn(u32) -> (u32, u32),
+    terminal_readers: fn(TaskMask) -> (TaskMask, TaskMask),
     terminal_access: fn(u32, i32) -> Result<(), u32>,
     terminal_output_line: fn(TerminalOutputLine, bool) -> Result<(), u32>,
     terminal_uart_config: fn(u32),
@@ -300,20 +301,20 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     network: Option<&'a mut dyn NetworkPort>,
     fs: FileSystem<'a, D>,
     next_pending: usize,
-    pending_io: u32,
-    pending_fifo: u32,
+    pending_io: TaskMask,
+    pending_fifo: TaskMask,
     message_queues: Option<&'a mut MessageQueueService>,
     semaphore_sets: Option<&'a mut SemaphoreSetService>,
     shared_memory: Option<&'a mut SharedMemoryService>,
     named_queues: Option<&'a mut NamedQueueService>,
     shared_exec_prepared: Option<u32>,
-    terminal_waiters: u32,
-    terminal_writers: u32,
-    terminal_drainers: u32,
+    terminal_waiters: TaskMask,
+    terminal_writers: TaskMask,
+    terminal_drainers: TaskMask,
     terminal_reads: [TerminalRead; MAX_TASKS],
     polls: [PollRequest; MAX_TASKS],
-    poll_waiters: u32,
-    terminal_pollers: u32,
+    poll_waiters: TaskMask,
+    terminal_pollers: TaskMask,
     poll_clock: fn() -> Result<u64, u32>,
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     file_caps: Option<crate::credentials::FileCaps>,
@@ -481,7 +482,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     pub const fn with_terminal_access(
-        mut self, access: fn(u32, i32) -> Result<(), u32>, readers: fn(u32) -> (u32, u32),
+        mut self, access: fn(u32, i32) -> Result<(), u32>,
+        readers: fn(TaskMask) -> (TaskMask, TaskMask),
     ) -> Self {
         self.terminal_access = access;
         self.terminal_readers = readers;

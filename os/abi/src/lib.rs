@@ -182,8 +182,9 @@ pub const TTY_FOREGROUND: u32 = 29;
 /// POSIX server only. Signal the console's foreground group. B is SIGINT,
 /// SIGQUIT, SIGTSTP, SIGWINCH, or zero (the original SIGINT request).
 pub const TTY_INTERRUPT: u32 = 30;
-/// POSIX server only. B lists deferred console readers to check for SIGTTIN.
-/// Return the readable slots in B and slots that must receive EIO in C.
+/// POSIX server only. A selects a 32-slot word, starting at zero.
+/// Within that word, B lists deferred console readers to check for SIGTTIN.
+/// The reply reports readable slots in B and slots that must receive EIO in C.
 pub const TTY_READERS: u32 = 31;
 /// POSIX server only. A identifies the current caller and B selects SIGTTIN or SIGTTOU.
 pub const TTY_ACCESS: u32 = 32;

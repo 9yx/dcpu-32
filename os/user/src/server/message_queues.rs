@@ -8,6 +8,7 @@ use crate::{
     EAGAIN, EINVAL,
 };
 use dcpu32_os_abi::{task_slot, IO_BUFFER_MAX, MAX_TASKS};
+use dcpu32_os_abi::process::TaskMask;
 
 const SEND_HEADER: usize = 8;
 const RECEIVE_HEADER: usize = 12;
@@ -71,7 +72,7 @@ impl MessageQueueService {
         true
     }
 
-    pub(super) fn cancel_process(&mut self, process: u32) -> u32 {
+    pub(super) fn cancel_process(&mut self, process: u32) -> TaskMask {
         let mut removed = 0;
         for (slot, pending) in self.pending.iter_mut().enumerate() {
             if pending.is_some_and(|wait| wait.process == process) {

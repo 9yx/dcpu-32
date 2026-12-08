@@ -2172,7 +2172,7 @@ impl Kernel {
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
             (dcpu32_os_abi::terminal::CONTROL, SERVER) => self.terminal_control(frame.payload()),
             (TTY_INTERRUPT, SERVER) => self.terminal_interrupt(frame.regs[B]),
-            (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[B]),
+            (TTY_READERS, SERVER) => self.terminal_readers(frame.regs[A], frame.regs[B]),
             (TTY_ACCESS, SERVER) => self.terminal_access(frame.regs[B] as i32),
             (DEFER_REPLY, SERVER) => self.defer_reply(frame.regs[B]),
             (dcpu32_os_abi::signal::SERVICE_SIGNAL, SERVER) => self.service_signal(frame.regs[A], frame.payload()),
@@ -5460,6 +5460,10 @@ mod tests {
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         assert_eq!(k.tasks[slot].state, State::AwaitingReply);
 
+        run(&mut k, SERVER, TTY_READERS, u32::MAX, [u32::MAX, 0, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.regs[EX], u32::MAX);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], EINVAL);
+        assert_eq!(k.tasks[slot].state, State::AwaitingReply);
         run(&mut k, SERVER, TTY_READERS, 0, [1 << slot, 0, 0, 0]);
         assert_eq!(k.tasks[SERVER].frame.payload(), [0, 1 << slot, 0, 0]);
     }

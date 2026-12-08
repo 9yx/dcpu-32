@@ -949,15 +949,19 @@ impl Kernel {
         }
     }
 
-    pub(super) fn terminal_readers(&mut self, waiters: u32) {
+    pub(super) fn terminal_readers(&mut self, bank: u32, waiters: u32) {
+        let width = u32::BITS as usize;
+        if bank as usize >= self.tasks.len().div_ceil(width) {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        let first = bank as usize * width;
         let (mut ready, mut denied) = (0, 0);
-        // TTY_READERS still assigns one word to each of these masks.
-        for slot in 0..self.tasks.len().min(u32::BITS as usize) {
+        for slot in first..(first + width).min(self.tasks.len()) {
             let task = &self.tasks[slot];
-            let bit = 1 << slot;
+            let bit = 1 << (slot - first);
             let pending = matches!(task.state, State::DeferredReply { .. })
                 || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
-            if !pending || task.stopped || self.deferred_interrupts & TaskMask::from(bit) != 0 {
+            if !pending || task.stopped || self.deferred_interrupts & (1 << slot) != 0 {
                 continue;
             }
             if !self.in_console_background(task.membership) {
