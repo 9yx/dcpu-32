@@ -173,7 +173,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 selected = true;
                 count = count.checked_add(1).ok_or(EOVERFLOW)?;
                 if matches!(mode, Output::Names | Output::Quiet) {
-                    return reader.rewind_unread(fd);
+                    return reader.rewind_unread(fd, 0);
                 }
                 if mode == Output::Lines {
                     write_line(&mut output, prefix.then_some(file), numbers.then_some(line_number), line)

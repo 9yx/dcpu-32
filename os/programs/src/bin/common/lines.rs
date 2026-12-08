@@ -58,9 +58,9 @@ impl LineReader {
         }
     }
 
-    /// Return read-ahead bytes to a seekable input before stopping early.
-    pub fn rewind_unread(&mut self, fd: i32) -> Result<(), u32> {
-        let unread = self.end - self.start;
+    /// Return buffered bytes and any lookahead record to a seekable input.
+    pub fn rewind_unread(&mut self, fd: i32, lookahead: usize) -> Result<(), u32> {
+        let unread = self.end - self.start + lookahead;
         if unread != 0 {
             match lseek(fd, -(unread as i64), SEEK_CUR) {
                 Ok(_) | Err(ESPIPE) => self.start = self.end,

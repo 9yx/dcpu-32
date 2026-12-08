@@ -95,7 +95,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     let result = execute::run(&program, silent || source.starts_with(b"#n"), codeset, &mut io);
-    if result.and(io.finish()).is_err() {
+    if result.and(io.finish(result.is_ok())).is_err() {
         let message = if result == Err(EINVAL) { b"invalid editing operation".as_slice() }
             else { b"cannot read input or write output" };
         return report(b"", message);
@@ -128,7 +128,7 @@ struct GuestIo<I> {
     paths: I,
     input: Option<(i32, bool)>,
     reader: LineReader,
-    peeked: bool,
+    lookahead_bytes: Option<usize>,
     exhausted: bool,
     lookahead: Vec<u8>,
     stdout: BufferedOutput,
@@ -139,7 +139,7 @@ impl<I> GuestIo<I> {
     fn new(paths: I) -> Self {
         Self {
             paths, input: None, reader: LineReader::new(), lookahead: Vec::new(),
-            peeked: false, exhausted: false, stdout: BufferedOutput::new(1),
+            lookahead_bytes: None, exhausted: false, stdout: BufferedOutput::new(1),
             outputs: Vec::new(),
         }
     }
@@ -153,10 +153,14 @@ impl<I> GuestIo<I> {
         result
     }
 
-    fn finish(&mut self) -> Result<(), u32> {
+    fn finish(&mut self, preserve_input: bool) -> Result<(), u32> {
         let mut result = self.stdout.flush();
-        if let Some((fd, true)) = self.input.take() {
-            result = result.and(close(fd));
+        if let Some((fd, owned)) = self.input.take() {
+            if owned {
+                result = result.and(close(fd));
+            } else if preserve_input {
+                result = result.and(self.reader.rewind_unread(fd, self.lookahead_bytes.unwrap_or(0)));
+            }
         }
         for fd in self.outputs.drain(..) {
             result = result.and(close(fd));
@@ -166,13 +170,14 @@ impl<I> GuestIo<I> {
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]>> GuestIo<I> {
-    fn read_line(&mut self, line: &mut Vec<u8>) -> Result<bool, u32> {
+    /// Return the number of input bytes consumed, including a terminating newline.
+    fn read_line(&mut self, line: &mut Vec<u8>) -> Result<Option<usize>, u32> {
         line.clear();
         loop {
             let (fd, owned) = match self.input {
                 Some(input) => input,
                 None => {
-                    let Some(path) = self.paths.next() else { return Ok(false) };
+                    let Some(path) = self.paths.next() else { return Ok(None) };
                     let owned = path != b"-";
                     let fd = if owned { open(path, O_RDONLY | O_CLOEXEC)? } else { 0 };
                     self.input = Some((fd, owned));
@@ -180,9 +185,9 @@ impl<'a, I: Iterator<Item = &'a [u8]>> GuestIo<I> {
                     (fd, owned)
                 }
             };
-            if let Some(bytes) = self.reader.next(fd)? {
+            if let Some((bytes, terminated)) = self.reader.next_record(fd)? {
                 extend(line, bytes)?;
-                return Ok(true);
+                return Ok(Some(bytes.len() + usize::from(terminated)));
             }
             self.input = None;
             if owned {
@@ -194,24 +199,23 @@ impl<'a, I: Iterator<Item = &'a [u8]>> GuestIo<I> {
 
 impl<'a, I: Iterator<Item = &'a [u8]>> Io for GuestIo<I> {
     fn next(&mut self, line: &mut Vec<u8>) -> Result<bool, u32> {
-        if self.peeked {
-            self.peeked = false;
+        if self.lookahead_bytes.take().is_some() {
             mem::swap(line, &mut self.lookahead);
             Ok(true)
         } else if self.exhausted {
             Ok(false)
         } else {
-            self.read_line(line)
+            self.read_line(line).map(|record| record.is_some())
         }
     }
 
     fn last(&mut self) -> Result<bool, u32> {
-        if !self.peeked && !self.exhausted {
+        if self.lookahead_bytes.is_none() && !self.exhausted {
             let mut line = mem::take(&mut self.lookahead);
             let result = self.read_line(&mut line);
             self.lookahead = line;
-            self.peeked = result?;
-            self.exhausted = !self.peeked;
+            self.lookahead_bytes = result?;
+            self.exhausted = self.lookahead_bytes.is_none();
         }
         Ok(self.exhausted)
     }
