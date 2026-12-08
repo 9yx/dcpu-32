@@ -55,13 +55,18 @@ fn record(fd: i32, letter: u8) {
     assert_eq!(writev(fd, &[&first, b"", &second]), Ok(RECORD));
 }
 
-fn read_record(fd: i32) -> u8 {
-    let mut first = [0; SECOND];
-    let mut second = [0; FIRST];
-    assert_eq!(readv(fd, &mut [&mut first, &mut [], &mut second]), Ok(RECORD));
-    let byte = first[0];
+fn read_record(fd: i32, scalar: bool) -> u8 {
+    let mut record = [0; RECORD];
+    let count = if scalar {
+        read(fd, &mut record)
+    } else {
+        let (first, second) = record.split_at_mut(SECOND);
+        readv(fd, &mut [first, &mut [], second])
+    };
+    assert_eq!(count, Ok(RECORD));
+    let byte = record[0];
     assert!(matches!(byte, b'A' | b'B'));
-    assert!(first.iter().chain(&second).all(|&item| item == byte));
+    assert!(record.iter().all(|&item| item == byte));
     byte
 }
 
@@ -85,29 +90,43 @@ fn file_vectors() {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!(lseek(alias, 0, SEEK_CUR), Ok((2 * RECORD) as i64));
 
-    assert_eq!(lseek(file, 0, SEEK_SET), Ok(0));
-    let (observe, report) = pipe().unwrap();
-    let child = fork().unwrap();
-    if child == 0 {
-        close(observe).unwrap();
-        assert_eq!(write(report, &[read_record(alias)]), Ok(1));
-        exit(0);
+    shared_reads(file, alias, false);
+    for _ in 0..3 {
+        shared_reads(file, alias, true);
     }
-    close(report).unwrap();
-    let local = read_record(file);
-    let mut remote = [0];
-    assert_eq!(read(observe, &mut remote), Ok(1));
-    assert_ne!(local, remote[0]);
-    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(read(alias, &mut [0; FIRST]), Ok(0));
     assert_eq!(readv(alias, &mut [&mut [0; 4], &mut [0; 1]]), Ok(0));
     assert_eq!(writev(alias, &[b"", b""]), Ok(0));
     assert_eq!(lseek(file, 0, SEEK_CUR), Ok((2 * RECORD) as i64));
-    close(observe).unwrap();
-
     invalid_ranges(file);
     close(alias).unwrap();
     close(file).unwrap();
     unlink(name).unwrap();
+}
+
+fn shared_reads(file: i32, alias: i32, scalar: bool) {
+    assert_eq!(lseek(file, 0, SEEK_SET), Ok(0));
+    let (start, go) = pipe().unwrap();
+    let (observe, report) = pipe().unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(go).unwrap();
+        close(observe).unwrap();
+        assert_eq!(read(start, &mut [0]), Ok(1));
+        assert_eq!(write(report, &[read_record(alias, scalar)]), Ok(1));
+        exit(0);
+    }
+    close(start).unwrap();
+    close(report).unwrap();
+    assert_eq!(write(go, b"x"), Ok(1));
+    close(go).unwrap();
+    let local = read_record(file, scalar);
+    let mut remote = [0];
+    assert_eq!(read(observe, &mut remote), Ok(1));
+    assert_ne!(local, remote[0]);
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(lseek(file, 0, SEEK_CUR), Ok((2 * RECORD) as i64));
+    close(observe).unwrap();
 }
 
 fn large_scalar_file() {

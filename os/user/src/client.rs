@@ -196,6 +196,16 @@ pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: 
 pub(crate) unsafe fn read_into(
     fd: i32, buffer: *mut u8, len: usize, cancel_flag: u32,
 ) -> Result<usize, u32> {
+    if len > dcpu32_os_abi::IO_BUFFER_MAX {
+        let vector = crate::uio::IoVec { iov_base: buffer.cast(), iov_len: len };
+        // Keep the entire request on one open-description offset transaction.
+        match unsafe { crate::uio::read_raw_with_cancellation(fd, &vector, 1, cancel_flag) } {
+            Ok(count) if count <= len => return Ok(count),
+            Ok(_) => return Err(EIO),
+            Err(crate::ENOTSUP) => (),
+            Err(errno) => return Err(errno),
+        }
+    }
     if len > INLINE {
         let mut done = 0;
         loop {
