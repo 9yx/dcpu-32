@@ -1,5 +1,5 @@
 use super::{
-    case::Conversion, encoding,
+    characters::Conversion, encoding,
     options::{Encoding, Options, RecordMode},
 };
 
@@ -34,7 +34,7 @@ impl Records {
     pub fn push<E>(
         &mut self,
         bytes: &mut [u8],
-        case: Option<&mut Conversion>,
+        characters: Option<&mut Conversion>,
         emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.encoding == Some(Encoding::Ascii) {
@@ -42,12 +42,12 @@ impl Records {
                 *byte = encoding::ASCII[*byte as usize];
             }
         }
-        let Some(case) = case else { return self.push_records(bytes, false, emit) };
+        let Some(characters) = characters else { return self.push_records(bytes, false, emit) };
         if self.mode == Some(RecordMode::Unblock) {
             // Count source bytes in fixed records before a mapping can change their width.
-            self.push_records(bytes, false, &mut |part| case.push(part, &mut |mapped| emit(mapped)))
+            self.push_records(bytes, false, &mut |part| characters.push(part, &mut |mapped| emit(mapped)))
         } else {
-            case.push(bytes, &mut |character| self.push_records(character, true, emit))
+            characters.push(bytes, &mut |character| self.push_records(character, true, emit))
         }
     }
 
@@ -113,20 +113,20 @@ impl Records {
     }
 
     pub fn finish<E>(
-        &mut self, case: Option<&mut Conversion>, emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+        &mut self, characters: Option<&mut Conversion>, emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let Some(case) = case else { return self.finish_record(emit) };
+        let Some(characters) = characters else { return self.finish_record(emit) };
         if self.mode == Some(RecordMode::Unblock) {
-            self.finish_record(&mut |part| case.push(part, &mut |mapped| emit(mapped)))?;
-            case.finish(&mut |mapped| emit(mapped))
+            self.finish_record(&mut |part| characters.push(part, &mut |mapped| emit(mapped)))?;
+            characters.finish(&mut |mapped| emit(mapped))
         } else {
-            case.finish(&mut |byte| self.push_records(byte, true, emit))?;
+            characters.finish(&mut |byte| self.push_records(byte, true, emit))?;
             self.finish_record(emit)
         }
     }
 
     fn finish_record<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        if self.used == 0 {
+        if self.used == 0 && !self.overlong {
             return Ok(());
         }
         match self.mode {

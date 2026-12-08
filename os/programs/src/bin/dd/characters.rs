@@ -1,26 +1,34 @@
 use core::{ptr, str};
 use dcpu32_user::{
     encoding::case::CaseMapping,
-    ffi::{locale_regex_case, towlower, towupper, wcrtomb},
+    ffi::{locale_regex_case, select_environment_ctype, towlower, towupper, wcrtomb},
 };
 
 use super::options::Case;
 
 pub(super) struct Conversion {
     mapping: CaseMapping,
-    map: extern "C" fn(u32) -> u32,
+    map: Option<extern "C" fn(u32) -> u32>,
     pending: [u8; 4],
     used: usize,
 }
 
 impl Conversion {
-    pub(super) fn new(case: Case) -> Self {
-        Self {
-            mapping: locale_regex_case(),
-            map: match case { Case::Lower => towlower, Case::Upper => towupper },
+    pub(super) fn new(case: Option<Case>, fixed_text: bool) -> Option<Self> {
+        if case.is_none() && !fixed_text {
+            return None;
+        }
+        let _ = unsafe { select_environment_ctype() };
+        let mapping = locale_regex_case();
+        if case.is_none() && !mapping.is_utf8() {
+            return None;
+        }
+        Some(Self {
+            mapping,
+            map: case.map(|case| match case { Case::Lower => towlower, Case::Upper => towupper }),
             pending: [0; 4],
             used: 0,
-        }
+        })
     }
 
     pub(super) fn push<E>(
@@ -32,9 +40,10 @@ impl Conversion {
             while self.used != 0 {
                 let pending = &self.pending[..self.used];
                 let consumed = if let Some((character, width)) = self.mapping.decode(pending) {
-                    let mapped = (self.map)(character as u32);
+                    let value = character as u32;
+                    let mapped = self.map.map_or(value, |map| map(value));
                     let mut encoded = [0; 4];
-                    let length = if mapped == character as u32 {
+                    let length = if mapped == value {
                         0
                     } else {
                         // The active guest codesets encode at most four bytes per character.

@@ -31,6 +31,10 @@ cases = (
      b"A " + stats("4+0", "0+1") + b"1 truncated record\n", 0),
     (b"LC_ALL=C.UTF-8 dd if=/fixed-wide ibs=1 obs=8 cbs=3 conv=unblock,ucase",
      "I\nЖ\n".encode() + stats("6+0", "0+1"), 0),
+    (b"LC_ALL=C.UTF-8 dd if=/characters ibs=1 obs=8 cbs=2 conv=block",
+     "A Я  ".encode() + stats("14+0", "0+1") + b"3 truncated records\n", 0),
+    (b"LC_ALL=C dd if=/characters ibs=1 obs=8 cbs=2 conv=block",
+     b"A\xd0\xd0\xaf\xf0\x9f" + stats("14+0", "0+1") + b"3 truncated records\n", 0),
     (b"dd if=/lines ibs=2 obs=4 cbs=3 conv=block",
      b"ab ABCx  " + stats("5+0", "2+1") + b"1 truncated record\n", 0),
     (b"dd if=/fixed ibs=2 obs=3 cbs=3 conv=unblock", b"ab\nABC\nx\n" + stats("4+1", "3+0"), 0),
@@ -79,6 +83,7 @@ with TemporaryDirectory() as directory:
             ("mixed", "aжé\n".encode()), ("cp1251", b"A\xc6\xa8\n"),
             ("wide-record", "aж\n".encode()), ("fixed-wide", "ı ж ".encode()),
             ("malformed", b"\xe2A\xcc"),
+            ("characters", "Aжx\nЯab\n💡".encode()),
         ):
             add(archive, name, data)
         add(archive, "checks", b"".join(command + b"\nprintf 'status:%s\\n' \"$?\"\n"
