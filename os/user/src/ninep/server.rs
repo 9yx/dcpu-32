@@ -12,7 +12,7 @@ use crate::{SharedExtent, AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, E
 
 const DEFAULT_FIDS: usize = 16;
 // Each semaphore can retain an anchor and a separate I/O fid.
-pub(super) const MAX_FIDS: usize = 96 + 2 * crate::tmpfs::SEMAPHORES;
+pub(super) const MAX_FIDS: usize = 96 + 2 * (crate::tmpfs::SEMAPHORES + crate::named_message_queue::QUEUES_MAX);
 const ENOSYS: u32 = 38;
 
 /// Creation metadata supplied by the 9P client. The export checks authority.

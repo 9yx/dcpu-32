@@ -1,4 +1,4 @@
-"""Exercise process lifecycle, signals and System V IPC in a booted guest."""
+"""Exercise process lifecycle, signals and POSIX and System V IPC in a booted guest."""
 import io
 from pathlib import Path
 import subprocess
@@ -14,9 +14,9 @@ with tempfile.TemporaryDirectory() as tmp:
         entry.size = 2
         archive.addfile(entry, io.BytesIO(b"AB"))
 
-    # The complete lifecycle and IPC probe uses about 40 million guest steps.
+    # Leave room for the queue namespace checks, including 9P requests.
     # Keep enough RAM for 24 live children so fork reaches the per-UID quota.
-    common = [image, "50000000", "--ram-mib", "32", "--disk-ro", str(volume)]
+    common = [image, "90000000", "--ram-mib", "32", "--disk-ro", str(volume)]
     # Before input the child sleeps on the terminal and the parent sleeps in
     # waitpid. Capture the exact WFI boundary without making time assumptions.
     with subprocess.Popen([emulator, "trace", *common], stdout=subprocess.PIPE) as machine:
@@ -34,4 +34,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result
         assert result.stdout == b"\nfork and waitpid ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("fork, waitpid, process limits, job control, signals and System V IPC passed")
+print("fork, waitpid, job control, signals, process limits and POSIX and System V IPC passed")

@@ -15,11 +15,14 @@ pub use ram::{SharedExtent, SharedTmpRam};
 pub(crate) const FILES: usize = 16;
 pub(crate) const DIRECTORY_END: usize = FILES + 16;
 pub(crate) const SEMAPHORES: usize = dcpu32_os_abi::vm::VOLATILE_MAPPING_SLOTS;
-pub(crate) const NODES: usize = DIRECTORY_END + SEMAPHORES;
+const MQUEUE_START: usize = DIRECTORY_END + SEMAPHORES;
+const MQUEUES: usize = crate::named_message_queue::QUEUES_MAX;
+pub(crate) const NODES: usize = MQUEUE_START + MQUEUES;
 pub(crate) const FILE_BYTES: usize = 64 * 1024;
 const SEMAPHORE_PAGE: usize = dcpu32_os_abi::vm::PAGE_SIZE as usize;
 const FILE_RAM_BYTES: usize = FILES * FILE_BYTES;
-pub const TMPFS_BYTES: usize = FILE_RAM_BYTES + SEMAPHORES * SEMAPHORE_PAGE;
+const MQUEUE_RAM_START: usize = FILE_RAM_BYTES + SEMAPHORES * SEMAPHORE_PAGE;
+pub const TMPFS_BYTES: usize = MQUEUE_RAM_START + MQUEUES * FILE_BYTES;
 const ENTRIES: usize = 64;
 const LINK_MAX: u32 = 32;
 pub(crate) const NAME_BYTES: usize = 255;
@@ -112,12 +115,18 @@ impl TmpNode {
     }
 
     pub(crate) fn is_semaphore(self) -> bool {
-        (DIRECTORY_END..NODES).contains(&self.0)
+        (DIRECTORY_END..MQUEUE_START).contains(&self.0)
+    }
+
+    pub(crate) fn mqueue_slot(self) -> Option<usize> {
+        self.0.checked_sub(MQUEUE_START).filter(|&slot| slot < MQUEUES)
     }
 
     fn storage_offset(self) -> usize {
         if self.is_semaphore() {
             FILE_RAM_BYTES + (self.0 - DIRECTORY_END) * SEMAPHORE_PAGE
+        } else if let Some(slot) = self.mqueue_slot() {
+            MQUEUE_RAM_START + slot * FILE_BYTES
         } else {
             self.0 * FILE_BYTES
         }
@@ -131,7 +140,9 @@ impl TmpNode {
         if directory {
             FILES..DIRECTORY_END
         } else if self == Self::SEM_ROOT {
-            DIRECTORY_END..NODES
+            DIRECTORY_END..MQUEUE_START
+        } else if self == Self::MQUEUE_ROOT {
+            MQUEUE_START..NODES
         } else {
             0..FILES
         }
@@ -189,7 +200,7 @@ impl Entry {
 pub(crate) struct TmpFs<'a> {
     nodes: [Inode; NODES],
     roots: [Inode; ROOTS],
-    entries: [Entry; ENTRIES + SEMAPHORES],
+    entries: [Entry; ENTRIES + SEMAPHORES + MQUEUES],
     next_inode: u64,
     ram: Ram<'a>,
     memfds: [memfd::MemfdBytes; FILES],
@@ -200,7 +211,7 @@ impl<'a> TmpFs<'a> {
     pub(crate) const fn new(ram: &'a mut [u8]) -> Self {
         Self {
             nodes: [Inode::EMPTY; NODES], roots: [Inode::ROOT, Inode::SHM_ROOT, Inode::SEM_ROOT, Inode::MQUEUE_ROOT],
-            entries: [Entry::EMPTY; ENTRIES + SEMAPHORES], next_inode: ROOTS as u64 + 1, ram: Ram::Private(ram),
+            entries: [Entry::EMPTY; ENTRIES + SEMAPHORES + MQUEUES], next_inode: ROOTS as u64 + 1, ram: Ram::Private(ram),
             memfds: [const { memfd::MemfdBytes::new() }; FILES],
             clock: || Ok(Timespec::new(0, 0)),
         }
@@ -315,7 +326,11 @@ impl<'a> TmpFs<'a> {
     }
 
     fn name_slots(&self, parent: TmpNode) -> core::ops::Range<usize> {
-        if parent == TmpNode::SEM_ROOT { ENTRIES..self.entries.len() } else { 0..ENTRIES }
+        match parent {
+            TmpNode::SEM_ROOT => ENTRIES..ENTRIES + SEMAPHORES,
+            TmpNode::MQUEUE_ROOT => ENTRIES + SEMAPHORES..self.entries.len(),
+            _ => 0..ENTRIES,
+        }
     }
 
     fn vacant_entry(&self, parent: TmpNode, name: &[u8]) -> Result<usize, u32> {
@@ -372,11 +387,9 @@ impl<'a> TmpFs<'a> {
     ) -> Result<(TmpNode, Timespec), u32> {
         let mut range = parent.child_slots(directory);
         if !directory {
-            range.end = if parent == TmpNode::SEM_ROOT {
-                DIRECTORY_END + (self.ram.len().saturating_sub(FILE_RAM_BYTES) / SEMAPHORE_PAGE).min(SEMAPHORES)
-            } else {
-                self.file_slots()
-            };
+            let first = TmpNode(range.start);
+            let backed = self.ram.len().saturating_sub(first.storage_offset()) / first.capacity();
+            range.end = range.start + range.len().min(backed);
         }
         let slots = &self.nodes[range.clone()];
         let index = slots.iter().position(|entry| !entry.allocated).or_else(|| {
@@ -438,7 +451,7 @@ impl<'a> TmpFs<'a> {
         if node.is_directory() {
             return Err(EPERM);
         }
-        if node.is_semaphore() != (parent == TmpNode::SEM_ROOT) {
+        if !parent.child_slots(false).contains(&node.0) {
             return Err(crate::EXDEV);
         }
         if !parent.is_directory() {
@@ -466,7 +479,7 @@ impl<'a> TmpFs<'a> {
         if !old_parent.is_directory() {
             return Err(ENOTDIR);
         }
-        if (old_parent == TmpNode::SEM_ROOT) != (new_parent == TmpNode::SEM_ROOT) {
+        if old_parent.child_slots(false) != new_parent.child_slots(false) {
             return Err(crate::EXDEV);
         }
         let source = self.find_entry(old_parent, old_name).ok_or(ENOENT)?;
@@ -890,7 +903,7 @@ mod tests {
         }
         let original = fs.create_at(root, b"old", access, false, || TmpPins::EMPTY).unwrap();
         let old_inode = fs.stat(original).st_ino;
-        assert_eq!(original.0, NODES - 1);
+        assert_eq!(original.0, MQUEUE_START - 1);
         let offset = original.storage_offset();
         // A writable page includes the padding past the four-byte value.
         fs.ram.write(offset + SEMAPHORE_PAGE - 1, &[0xa5]);

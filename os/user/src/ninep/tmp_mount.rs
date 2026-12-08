@@ -695,6 +695,10 @@ mod tests {
         }
         let ordinary = mount.create_at(TmpNode::ROOT, name, access, false, &|| TmpPins::EMPTY).unwrap();
         assert_ne!(mount.stat(ordinary).unwrap().st_ino, inode.st_ino);
+        assert_eq!(mount.link_at(ordinary, queues, b"alias"), Err(crate::EXDEV));
+        assert_eq!(mount.link_at(old, TmpNode::ROOT, b"alias"), Err(crate::EXDEV));
+        assert_eq!(mount.rename_at((queues, name), (TmpNode::ROOT, b"alias")), Err(crate::EXDEV));
+        assert_eq!(mount.rename_at((TmpNode::ROOT, name), (queues, b"alias")), Err(crate::EXDEV));
         assert_eq!(mount.walk_child(queues, name), Ok(old));
         mount.unlink_at(queues, name, false).unwrap();
         assert_eq!(mount.walk_child(queues, name), Err(ENOENT));

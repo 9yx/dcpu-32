@@ -2,8 +2,8 @@
 use crate::tmpfs::TmpPins;
 use crate::{
     archive::BlockDevice, config::MQ_OPEN_MAX, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
-    named_message_queue::{Access, Attributes, DescriptionId, Event, Limits, NamedMessageQueues, Notification, QueueId, Registration, Sender, Transfer},
-    pathname::named_object_name, protocol::*, tmpfs::{TmpNode, FILES, NAME_BYTES},
+    named_message_queue::{Access, Attributes, DescriptionId, Event, Limits, NamedMessageQueues, Notification, QueueId, Registration, Sender, Transfer, QUEUES_MAX},
+    pathname::named_object_name, protocol::*, tmpfs::{TmpNode, NAME_BYTES},
     EAGAIN, EBADF, EBUSY, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ESRCH, ETIMEDOUT,
     O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -50,7 +50,7 @@ struct ThreadNotification {
 
 pub struct NamedQueueService {
     queues: NamedMessageQueues,
-    names: [Option<QueueId>; FILES],
+    names: [Option<QueueId>; QUEUES_MAX],
     descriptors: [[Option<DescriptionId>; MQ_OPEN_MAX]; MAX_TASKS],
     pending: [Option<Wait>; MAX_TASKS],
     thread_notifications: [Option<ThreadNotification>; MAX_TASKS],
@@ -66,7 +66,7 @@ pub struct NamedQueueService {
 impl NamedQueueService {
     pub const fn new(realtime: fn() -> Result<u64, u32>) -> Self {
         Self {
-            queues: NamedMessageQueues::new(), names: [None; FILES],
+            queues: NamedMessageQueues::new(), names: [None; QUEUES_MAX],
             descriptors: [[None; MQ_OPEN_MAX]; MAX_TASKS], pending: [None; MAX_TASKS],
             thread_notifications: [None; MAX_TASKS],
             arrived: [0; MAX_TASKS], sequence: 0, priority: |mask| mask,
@@ -225,7 +225,7 @@ impl NamedQueueService {
             self.queues.create(limits, access, nonblocking, |id| {
                 let node = fs.open(None, found, credentials, flags | O_EXCL, word(input, 0), || live, || Err(EINVAL))?;
                 let OpenTarget::File(Node::Tmp(node, _)) = node else { unreachable!("mqueue file") };
-                names[node.0] = Some(id);
+                names[node.mqueue_slot().expect("mqueue inode")] = Some(id);
                 Ok(())
             })?
         };
@@ -235,7 +235,7 @@ impl NamedQueueService {
 
     fn queue_id(&self, node: OpenTarget) -> Result<QueueId, u32> {
         let OpenTarget::File(Node::Tmp(node, _)) = node else { return Err(EIO) };
-        self.names.get(node.0).copied().flatten().ok_or(EIO)
+        self.names[node.mqueue_slot().ok_or(EIO)?].ok_or(EIO)
     }
 
     fn unlink<D: BlockDevice>(
@@ -246,7 +246,7 @@ impl NamedQueueService {
         let Node::Tmp(node, _) = found.existing()? else { return Err(EIO) };
         let id = self.queue_id(OpenTarget::File(Node::temporary(node)))?;
         fs.remove(found, credentials, false)?;
-        self.names[node.0] = None;
+        self.names[node.mqueue_slot().ok_or(EIO)?] = None;
         self.queues.unlink(id)
     }
 

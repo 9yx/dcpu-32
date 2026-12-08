@@ -2,7 +2,8 @@ use dcpu32_user::{
     config::SC_MQ_OPEN_MAX, ffi,
     mqueue::{self as mq, Limits},
     time::{clock_gettime, Timespec, CLOCK_REALTIME},
-    EAGAIN, EINVAL, EMFILE, ENOENT, EMSGSIZE, ETIMEDOUT, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
+    close, open_mode, unlink, EAGAIN, EINVAL, EMFILE, ENOENT, ENOSPC, EMSGSIZE, ETIMEDOUT,
+    O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
 };
 
 use super::message_queues::with_child;
@@ -60,6 +61,39 @@ pub(super) fn check() {
     }
     mq::mq_unlink(name).unwrap();
     check_descriptor_limit();
+    check_namespace_capacity();
+}
+
+fn check_namespace_capacity() {
+    let mut file = *b"/tmp/mq-space-0";
+    for digit in b"0123456789abcdef" {
+        file[14] = *digit;
+        close(open_mode(&file, O_CREAT | O_EXCL | O_RDWR, 0o600).unwrap()).unwrap();
+    }
+    file[14] = b'g';
+    assert_eq!(open_mode(&file, O_CREAT | O_EXCL | O_RDWR, 0o600), Err(ENOSPC));
+
+    let mut name = *b"/mq-space-0";
+    let mut descriptors = [0; 8];
+    for (index, descriptor) in descriptors.iter_mut().enumerate() {
+        name[10] = b'0' + index as u8;
+        *descriptor = mq::mq_open(&name, O_CREAT | O_EXCL | O_RDWR, 0o600, None).unwrap();
+    }
+    for (index, descriptor) in descriptors.into_iter().enumerate() {
+        name[10] = b'0' + index as u8;
+        mq::mq_unlink(&name).unwrap();
+        mq::mq_send(descriptor, b"still open", 1).unwrap();
+        mq::mq_close(descriptor).unwrap();
+    }
+    let reopened = mq::mq_open(&name, O_CREAT | O_EXCL | O_RDWR, 0o600, None).unwrap();
+    assert_eq!(mq::mq_getattr(reopened).unwrap().mq_curmsgs, 0);
+    mq::mq_unlink(&name).unwrap();
+    mq::mq_close(reopened).unwrap();
+
+    for digit in b"0123456789abcdef" {
+        file[14] = *digit;
+        unlink(&file).unwrap();
+    }
 }
 
 fn check_descriptor_limit() {
