@@ -1170,6 +1170,8 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/epoll.c" "$
             printf 'worker output\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         elif [ "$name" = pthread-terminal-controls ]; then
             printf 'held\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        elif [ "$name" = pthread-capacity ]; then
+            printf 'pthread-capacity: 64 threads ok\nconsole: stopped\n' | cmp - "$tmp/out"
         else
             printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         fi
