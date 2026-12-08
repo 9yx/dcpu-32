@@ -5,9 +5,10 @@ import sys
 emulator, *images = sys.argv[1:]
 for image in images:
     result = subprocess.run(
-        [emulator, "run", image, "50000000", "--ram-mib", "16", "--console"],
+        [emulator, "run", image, "75000000", "--ram-mib", "32", "--console"],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=16,
     )
     assert result.returncode == 0, result
+    assert b"Halted " in result.stderr, result
     assert result.stdout == b"POSIX semaphores ok\nconsole: stopped\n", result
-print("POSIX semaphore timing, shared wakeups, named lifetime and atomic creation passed")
+print("POSIX semaphore timing, shared wakeups, named lifetime, capacity and atomic creation passed")

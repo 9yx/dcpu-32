@@ -5,7 +5,7 @@ use dcpu32_user::{
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_AS},
     semaphore::{NamedSemaphore, Semaphore, SEM_VALUE_MAX},
     vm::{mmap, munmap, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_READ},
-    EACCES, EEXIST, EINVAL, ENOENT, ENOMEM, O_CREAT, O_EXCL, O_RDWR,
+    EACCES, EEXIST, EINVAL, EMFILE, ENOENT, ENOMEM, O_CREAT, O_EXCL, O_RDWR,
 };
 
 const CREATE: u32 = O_CREAT | O_EXCL;
@@ -152,11 +152,48 @@ fn exclusive_and_failed_creation() {
     NamedSemaphore::unlink(name).unwrap();
 }
 
+fn capacity_and_reuse() {
+    const POSIX_MINIMUM: usize = 256;
+    fn name(index: usize) -> [u8; 5] {
+        [
+            b'/', b'n',
+            b'0' + (index / 100) as u8,
+            b'0' + (index / 10 % 10) as u8,
+            b'0' + (index % 10) as u8,
+        ]
+    }
+
+    let reported = sysconf(SC_SEM_NSEMS_MAX).unwrap();
+    let capacity = reported.map_or(POSIX_MINIMUM, |n| (n as usize).min(POSIX_MINIMUM));
+    assert_ne!(capacity, 0);
+    let mut handles = [const { None }; POSIX_MINIMUM];
+    for (index, handle) in handles[..capacity].iter_mut().enumerate() {
+        *handle = Some(NamedSemaphore::open(&name(index), CREATE, 0o600, index as u32).unwrap());
+    }
+    let first = handles[0].as_ref().unwrap();
+    let alias = NamedSemaphore::open(&name(0), 0, 0, 0).unwrap();
+    assert!(ptr::eq::<Semaphore>(&**first, &*alias));
+    drop(alias);
+    NamedSemaphore::unlink(&name(0)).unwrap();
+    first.post().unwrap();
+    assert_eq!(first.value(), 1);
+    if reported == Some(capacity as i32) {
+        assert!(matches!(NamedSemaphore::open(&name(0), CREATE, 0o600, 0), Err(EMFILE)));
+    }
+    drop(handles[0].take());
+    handles[0] = Some(NamedSemaphore::open(&name(0), CREATE, 0o600, 7).unwrap());
+    assert_eq!(handles[0].as_ref().unwrap().value(), 7);
+    for (index, handle) in handles[..capacity].iter_mut().enumerate() {
+        NamedSemaphore::unlink(&name(index)).unwrap();
+        drop(handle.take());
+    }
+}
+
 pub(super) fn check() {
     assert_eq!(sysconf(SC_SEM_VALUE_MAX), Ok(Some(SEM_VALUE_MAX as i32)));
-    assert_eq!(sysconf(SC_SEM_NSEMS_MAX), Ok(Some(16)));
     lifecycle_and_permissions();
     thread_references();
     c_open_close_and_wait();
     exclusive_and_failed_creation();
+    capacity_and_reuse();
 }
