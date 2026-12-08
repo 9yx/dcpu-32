@@ -2503,8 +2503,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             MEMFD_CREATE if header == MEMFD_CREATE => self.create_memfd(caller, fd, hi as usize),
             FCNTL if matches!(lo, crate::memfd::F_ADD_SEALS | crate::memfd::F_GET_SEALS) => self.file_seals(fd, lo, hi),
             FCNTL => self.fcntl(fd, lo, hi),
-            IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => {
-                return match self.pin_regular_file(fd) {
+            IO_PIN if header == IO_PIN && matches!(lo, 0 | IO_PIN_FOR_SYNC) && hi == 0 => {
+                return match self.pin_file_for_io(fd, lo == IO_PIN_FOR_SYNC) {
                     Ok((key, description)) => [0, key, description, 0],
                     Err(error) => [error, 0, 0, 0],
                 };
@@ -3982,14 +3982,18 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         u64::try_from((self.vector_offset)(caller, to_client)?).map_err(|_| EINVAL)
     }
 
-    fn pin_regular_file(&mut self, fd: u32) -> Result<(u32, u32), u32> {
+    fn pin_file_for_io(&mut self, fd: u32, sync: bool) -> Result<(u32, u32), u32> {
         let file = self.descriptors.get(fd)?;
-        let OpenFile::Filesystem(index) = file else { return Err(ESPIPE); };
-        let description = *self.files.file_ref(index);
-        if description.fifo.is_some()
-            || !description.node.supports_async_io(self.fs.stat(description.node)?.st_mode)
-        {
-            return Err(ESPIPE);
+        if sync {
+            self.files.sync_node(file)?;
+        } else {
+            let OpenFile::Filesystem(index) = file else { return Err(ESPIPE); };
+            let description = *self.files.file_ref(index);
+            if description.fifo.is_some()
+                || !description.node.supports_async_io(self.fs.stat(description.node)?.st_mode)
+            {
+                return Err(ESPIPE);
+            }
         }
         self.descriptors.pin_io(file, self.files).map(|key| (key, io_description(file)))
     }

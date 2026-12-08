@@ -116,7 +116,7 @@ pub(crate) fn reset_in_child() {
     RUNTIME.lock.reset_in_child();
 }
 
-/// Submit a request for the regular file currently associated with `fd`.
+/// Submit a request for the file currently associated with `fd`.
 ///
 /// # Safety
 /// Nonempty read buffers must be writable and exclusive, and nonempty write
@@ -140,7 +140,10 @@ fn submit_locked(
     state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation,
     notification: Option<Notification>, group: Option<usize>,
 ) -> Result<(), u32> {
-    let (file, description) = FileIoPin::from_fd_with_description(fd)?;
+    let (file, description) = match operation {
+        Operation::Sync { .. } => FileIoPin::for_sync(fd),
+        _ => FileIoPin::from_fd_with_description(fd),
+    }?;
     let target = Target { fd, description };
     if !state.worker {
         // A library worker inherits the blocked signal mask.

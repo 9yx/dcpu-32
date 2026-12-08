@@ -1,10 +1,10 @@
-//! A reference to a regular file description for delayed I/O.
+//! A reference to an open file description for delayed I/O.
 use core::ffi::c_void;
 
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR};
 
 use crate::{
-    protocol::{IO_DESCRIPTION, IO_PIN, IO_PIN_FOR_MAPPING, IO_PIN_READ, IO_PIN_SYNC, IO_PIN_WRITE, IO_UNPIN},
+    protocol::{IO_DESCRIPTION, IO_PIN, IO_PIN_FOR_MAPPING, IO_PIN_FOR_SYNC, IO_PIN_READ, IO_PIN_SYNC, IO_PIN_WRITE, IO_UNPIN},
     transport::call_words,
     uio::{call_vector_at, IoVec},
     EINVAL,
@@ -22,7 +22,15 @@ impl FileIoPin {
     }
 
     pub(crate) fn from_fd_with_description(fd: i32) -> Result<(Self, u32), u32> {
-        call_words([IO_PIN, fd as u32, 0, 0])
+        Self::pin(fd, 0)
+    }
+
+    pub(crate) fn for_sync(fd: i32) -> Result<(Self, u32), u32> {
+        Self::pin(fd, IO_PIN_FOR_SYNC)
+    }
+
+    fn pin(fd: i32, mode: u32) -> Result<(Self, u32), u32> {
+        call_words([IO_PIN, fd as u32, mode, 0])
             .map(|words| (Self { key: words[1] }, words[2]))
     }
 

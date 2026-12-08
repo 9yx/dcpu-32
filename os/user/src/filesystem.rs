@@ -651,6 +651,14 @@ impl Node {
         mode & S_IFMT == S_IFREG && !self.is_device_mount()
     }
 
+    pub(crate) fn supports_file_sync(self) -> bool {
+        match self {
+            Self::Archive(_) | Self::Tmp(..) => true,
+            Self::Remote(stat, Some(_)) => !self.is_device_mount() || stat.st_mode & S_IFMT == S_IFREG,
+            _ => false,
+        }
+    }
+
     pub(crate) fn supports_async_io(self, mode: u32) -> bool {
         mode & S_IFMT == S_IFREG && !self.is_device_stream()
     }
@@ -1874,7 +1882,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
         match node {
-            Node::Remote(stat, Some(handle)) if !node.is_device_mount() || stat.st_mode & S_IFMT == S_IFREG => {
+            Node::Remote(_, Some(handle)) if node.supports_file_sync() => {
                 self.mount_at(node.backing_mount())?.sync(handle, data_only)
             }
             Node::Remote(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),

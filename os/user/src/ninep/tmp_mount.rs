@@ -910,6 +910,41 @@ mod tests {
     }
 
     #[test]
+    fn directory_sync_pins_the_9p_handle_after_close() {
+        use crate::{
+            protocol::{CLOSE, IO_PIN, IO_PIN_FOR_SYNC, IO_PIN_SYNC, IO_UNPIN, OPEN_BEGIN, OPEN_CHUNK},
+            server::Server, EBADF, ESPIPE, O_DIRECTORY, O_RDONLY,
+        };
+        use super::super::wire::TFSYNC;
+
+        let storage = std::boxed::Box::leak(std::vec![0; 2 * 64 * 1024].into_boxed_slice());
+        SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
+        let mut frame = [0; 512];
+        let mut scratch = [0; 16];
+        let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_archive(&mut mount);
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+
+        assert_eq!(call([OPEN_BEGIN | 4 << 16, O_RDONLY | O_DIRECTORY, 0, 0]), [0; 4]);
+        let [0, fd, 0, 0] = call([OPEN_CHUNK | 4 << 16, 0, u32::from_le_bytes(*b"/tmp"), 0]) else {
+            panic!("unable to open /tmp");
+        };
+        assert_eq!(call([IO_PIN, fd, 0, 0]), [ESPIPE, 0, 0, 0]);
+        let [0, pin, _, 0] = call([IO_PIN, fd, IO_PIN_FOR_SYNC, 0]) else {
+            panic!("unable to pin directory for synchronization");
+        };
+        assert_eq!(call([CLOSE, fd, 0, 0]), [0; 4]);
+        assert_eq!(call([IO_PIN, fd, IO_PIN_FOR_SYNC, 0]), [EBADF, 0, 0, 0]);
+        for data_only in [0, 1] {
+            assert_eq!(call([IO_PIN_SYNC, pin, data_only, 0]), [0; 4]);
+            assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, data_only)]);
+        }
+        assert_eq!(call([IO_UNPIN, pin, 0, 0]), [0; 4]);
+        assert_eq!(call([IO_PIN_SYNC, pin, 0, 0]), [EBADF, 0, 0, 0]);
+    }
+
+    #[test]
     fn sync_without_descriptors_flushes_the_boot_export() {
         use crate::{protocol::SYNC, server::Server};
         use super::super::wire::TFSYNC;

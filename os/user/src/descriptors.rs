@@ -545,6 +545,15 @@ impl OpenFiles {
         self.release_reference(file, Some(pid))
     }
 
+    pub(crate) fn sync_node(&self, file: OpenFile) -> Result<Node, u32> {
+        let OpenFile::Filesystem(index) = file else { return Err(EINVAL); };
+        let file = self.file_ref(index);
+        if file.fifo.is_some() || !file.node.supports_file_sync() {
+            return Err(EINVAL);
+        }
+        Ok(file.node)
+    }
+
     pub(crate) fn release_io(&mut self, file: OpenFile) {
         self.release_reference(file, None);
     }

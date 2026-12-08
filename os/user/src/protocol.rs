@@ -316,6 +316,7 @@ pub(crate) const SYSLOG_WRITE: u32 = 175;
 // or until the process exits or executes a new image.
 pub(crate) const IO_PIN: u32 = 176;
 pub(crate) const IO_PIN_FOR_MAPPING: u32 = 1;
+pub(crate) const IO_PIN_FOR_SYNC: u32 = 2;
 pub(crate) const IO_UNPIN: u32 = 177;
 pub(crate) const IO_PIN_READ: u32 = 178;
 pub(crate) const IO_PIN_WRITE: u32 = 179;

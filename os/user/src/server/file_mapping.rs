@@ -179,14 +179,9 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub(super) fn sync_file(&mut self, slot: usize, target: super::FileTarget, data_only: bool) -> Result<(), u32> {
-        let OpenFile::Filesystem(index) = target.resolve(&self.processes[slot].descriptors)? else {
-            return Err(EINVAL);
-        };
-        let file = *self.files.file_ref(index);
-        if file.fifo.is_some() {
-            return Err(EINVAL);
-        }
-        self.mapping_writes().sync(&self.files, &mut self.fs, file.node, data_only)
+        let file = target.resolve(&self.processes[slot].descriptors)?;
+        let node = self.files.sync_node(file)?;
+        self.mapping_writes().sync(&self.files, &mut self.fs, node, data_only)
     }
 
     pub(super) fn sync_mapped_range(

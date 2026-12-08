@@ -2,7 +2,11 @@
 #![no_main]
 
 use dcpu32_guest::{Args, StartBlock};
-use dcpu32_user::config::{fpathconf, pathconf, sysconf, PC_SYNC_IO, SC_FSYNC};
+use dcpu32_user::{
+    aio::{self, Operation},
+    config::{fpathconf, pathconf, sysconf, PC_SYNC_IO, SC_FSYNC},
+    stat::Timespec,
+};
 use dcpu32_user::{
     close, dup, exit, fcntl, fdatasync, fork, fsync, lseek, open, open_mode, pipe, pwrite,
     posix_close, pread, preadv, read, readv, unlink, waitpid, write, writev, EBADF, F_GETFL, F_SETFL, O_APPEND,
@@ -105,13 +109,25 @@ fn run() -> i32 {
     let directory = open(b"/tmp", O_RDONLY).unwrap();
     assert_eq!(fcntl(directory, F_SETFL, O_RSYNC), Err(EINVAL));
     assert_eq!(fcntl(directory, F_GETFL, 0), Ok(0));
+    assert_eq!(fsync(directory), Ok(()));
+    assert_eq!(fdatasync(directory), Ok(()));
+    for (key, data_only) in [(1, false), (2, true)] {
+        assert_eq!(unsafe { aio::submit(key, directory, Operation::Sync { data_only }) }, Ok(()));
+    }
     close(directory).unwrap();
+    for key in [1, 2] {
+        aio::wait(&[key], Some(Timespec::new(1, 0))).unwrap();
+        assert_eq!(aio::take(key), Ok(Ok(0)));
+    }
+    let sync = Operation::Sync { data_only: false };
+    assert_eq!(unsafe { aio::submit(1, directory, sync) }, Err(EBADF));
     let (input, output) = pipe().unwrap();
     assert_eq!(fpathconf(input, PC_SYNC_IO), Ok(None));
     assert_eq!(fpathconf(-1, PC_SYNC_IO), Err(EBADF));
     assert_eq!(fsync(-1), Err(EBADF));
     assert_eq!(fsync(input), Err(EINVAL));
     assert_eq!(fdatasync(output), Err(EINVAL));
+    assert_eq!(unsafe { aio::submit(1, input, sync) }, Err(EINVAL));
     assert_eq!(dcpu32_user::ffi::posix_close(output, 0), 0);
     assert_eq!(read(input, &mut [0]), Ok(0));
     close(input).unwrap();
