@@ -32,6 +32,7 @@ pub use float_parse::{atof, strtod, strtof, strtold, wcstod, wcstof, wcstold};
 mod group;
 mod hash_search;
 mod iconv;
+pub(crate) use iconv::reset_lock_in_child as reset_iconv_lock_in_child;
 mod integer;
 mod linux_process;
 mod prctl;

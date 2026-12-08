@@ -6,7 +6,7 @@ use core::{
     ptr, slice,
 };
 
-use crate::{encoding::conversion::{Converter, Stream}, E2BIG, EBADF, EINVAL};
+use crate::{encoding::conversion::{Converter, Stream}, pthread::Mutex, E2BIG, EBADF, EINVAL};
 
 use super::{failure, free, malloc};
 
@@ -15,9 +15,20 @@ struct Descriptor {
     next: *mut Descriptor,
 }
 
-// Each guest address space has one thread. The API is not async-signal-safe.
+static LOCK: Mutex = Mutex::new();
 static mut OPEN: *mut Descriptor = ptr::null_mut();
 const INVALID: *mut c_void = ptr::without_provenance_mut(usize::MAX);
+
+pub(crate) fn reset_lock_in_child() {
+    LOCK.reset_in_child();
+}
+
+fn with_descriptors<T>(operation: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
+    LOCK.lock()?;
+    let result = operation();
+    let _ = LOCK.unlock();
+    result
+}
 
 /// # Safety
 /// Both names must point to readable NUL-terminated strings.
@@ -33,12 +44,19 @@ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_ch
     if storage.is_null() {
         return INVALID;
     }
-    unsafe {
-        storage.write(Descriptor {
-            stream: converter.stream(),
-            next: OPEN,
-        });
-        OPEN = storage;
+    if let Err(errno) = with_descriptors(|| {
+        unsafe {
+            storage.write(Descriptor {
+                stream: converter.stream(),
+                next: OPEN,
+            });
+            OPEN = storage;
+        }
+        Ok(())
+    }) {
+        unsafe { free(storage.cast()) };
+        failure(errno as c_int);
+        return INVALID;
     }
     storage.cast()
 }
@@ -58,16 +76,21 @@ fn find_link(cd: *mut c_void) -> *mut *mut Descriptor {
 
 #[no_mangle]
 pub extern "C" fn iconv_close(cd: *mut c_void) -> c_int {
-    let link = find_link(cd);
-    let descriptor = unsafe { link.read() };
-    if descriptor.is_null() {
-        return failure(EBADF as c_int) as c_int;
+    match with_descriptors(|| {
+        let link = find_link(cd);
+        let descriptor = unsafe { link.read() };
+        if descriptor.is_null() {
+            return Err(EBADF);
+        }
+        unsafe { link.write((*descriptor).next) };
+        Ok(descriptor)
+    }) {
+        Ok(descriptor) => {
+            unsafe { free(descriptor.cast()) };
+            0
+        }
+        Err(errno) => failure(errno as c_int) as c_int,
     }
-    unsafe {
-        link.write((*descriptor).next);
-        free(descriptor.cast());
-    }
-    0
 }
 
 /// # Safety
@@ -82,22 +105,34 @@ pub unsafe extern "C" fn iconv(
     outbuf: *mut *mut c_char,
     outbytesleft: *mut usize,
 ) -> usize {
+    with_descriptors(|| unsafe { convert(cd, inbuf, inbytesleft, outbuf, outbytesleft) })
+        .unwrap_or_else(|errno| failure(errno as c_int) as usize)
+}
+
+// The registry lock keeps the descriptor live and protects its stream state.
+unsafe fn convert(
+    cd: *mut c_void,
+    inbuf: *mut *mut c_char,
+    inbytesleft: *mut usize,
+    outbuf: *mut *mut c_char,
+    outbytesleft: *mut usize,
+) -> Result<usize, u32> {
     let descriptor = unsafe { find_link(cd).read() };
     if descriptor.is_null() {
-        return failure(EBADF as c_int) as usize;
+        return Err(EBADF);
     }
     let input = if inbuf.is_null() { ptr::null_mut() } else { unsafe { inbuf.read() } };
     let stream = unsafe { &mut (*descriptor).stream };
     if input.is_null() {
         stream.reset();
-        return 0;
+        return Ok(0);
     }
     let input_len = unsafe { inbytesleft.read() };
     if input_len == 0 {
-        return 0;
+        return Ok(0);
     }
     if outbuf.is_null() {
-        return failure(E2BIG as c_int) as usize;
+        return Err(E2BIG);
     }
     let output = unsafe { outbuf.read() };
     let output_len = unsafe { outbytesleft.read() };
@@ -105,7 +140,7 @@ pub unsafe extern "C" fn iconv(
         &mut []
     } else {
         if output.is_null() {
-            return failure(E2BIG as c_int) as usize;
+            return Err(E2BIG);
         }
         unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), output_len) }
     };
@@ -121,7 +156,7 @@ pub unsafe extern "C" fn iconv(
         }
     }
     match progress.error {
-        None => progress.nonidentical,
-        Some(errno) => failure(errno as c_int) as usize,
+        None => Ok(progress.nonidentical),
+        Some(errno) => Err(errno),
     }
 }

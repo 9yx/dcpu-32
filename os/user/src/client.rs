@@ -505,6 +505,7 @@ pub(crate) fn fork_with_flags(flags:u32) -> Result<i32,u32> {
         crate::ffi::reset_crypt_lock_in_child();
         crate::ffi::reset_syslog_lock_in_child();
         crate::ffi::reset_catalog_lock_in_child();
+        crate::ffi::reset_iconv_lock_in_child();
         crate::dynamic::registry::reset_in_child();
         crate::ffi::reset_gettext_lock_in_child();
         crate::ffi::reset_locale_lock_in_child();
