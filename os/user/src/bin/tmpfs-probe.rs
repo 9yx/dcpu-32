@@ -241,12 +241,22 @@ fn check_names() {
 }
 
 fn check_full_namespace() {
+    use dcpu32_user::{config::{fpathconf, PC_LINK_MAX}, EMLINK};
     let name = |index: u8| [b'l', b'a' + index / 26, b'a' + index % 26];
     let fd = open(b"full", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    assert_eq!(fpathconf(fd, PC_LINK_MAX), Ok(Some(32)));
     for index in 0..31 {
         assert_eq!(link(b"full", &name(index)), Ok(()));
     }
-    assert_eq!(link(b"full", b"extra"), Err(ENOSPC));
+    assert_eq!(link(b"full", b"extra"), Err(EMLINK));
+    assert_eq!(link(b"full", &name(0)), Err(EEXIST));
+    let spare = open(b"spare", O_CREAT | O_EXCL | O_RDWR).unwrap();
+    for index in 31..61 {
+        assert_eq!(link(b"spare", &name(index)), Ok(()));
+    }
+    close(open(b"filler", O_CREAT | O_EXCL | O_RDWR).unwrap()).unwrap();
+    assert_eq!(fstat(spare).unwrap().st_nlink, 31);
+    assert_eq!(link(b"spare", b"extra"), Err(ENOSPC));
     assert_eq!(open(b"extra", O_CREAT | O_RDWR), Err(ENOSPC));
     assert_eq!(stat(b"extra"), Err(ENOENT));
     assert_eq!(fstat(fd).unwrap().st_nlink, 32);
@@ -255,9 +265,15 @@ fn check_full_namespace() {
     assert_eq!(stat(b"full"), Err(ENOENT));
     assert_eq!(stat(b"renamed"), fstat(fd));
     assert_eq!(fstat(fd).unwrap().st_nlink, 32);
-    for index in 0..31 {
+    unlink(b"filler").unwrap();
+    assert_eq!(link(b"spare", b"extra"), Ok(()));
+    assert_eq!(fstat(spare).unwrap().st_nlink, 32);
+    for index in 0..61 {
         unlink(&name(index)).unwrap();
     }
+    unlink(b"spare").unwrap();
+    unlink(b"extra").unwrap();
+    close(spare).unwrap();
     unlink(b"renamed").unwrap();
     close(fd).unwrap();
 }

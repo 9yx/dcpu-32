@@ -97,7 +97,7 @@ A single write to a regular file transfers up to 4096 bytes. With a larger buffe
 
 `mkdir(path, mode)` creates an empty directory. `rmdir(path)` removes an empty directory. After removal, metadata with `st_nlink = 0` is available to an open descriptor, and enumeration immediately returns the end of the directory. `rename` can move a subtree and replace an empty directory. An attempt to move a directory into itself, replace a non-empty directory, or make a descendant path longer than the limit fails before any names are changed. In C, `mkdir` is declared in `<sys/stat.h>`, and `rmdir` in `<unistd.h>`.
 
-The volume holds 32 names and 16 directories besides the root `/tmp`. Regular files and symbolic links share 16 slots, each 64 KiB in size. Objects without names count toward the limit while they are in use by descriptors, working directories or preparation of `execve`. The data disappears on reboot. [Guest example](src/bin/tmpfs-probe.rs) · [Internal volume](src/tmpfs.rs)
+The volume holds 64 names and 16 directories besides the root `/tmp`. A file can have at most 32 hard links. Regular files and symbolic links share 16 slots, each 64 KiB in size. Objects without names count toward the limit while they are in use by descriptors, working directories or preparation of `execve`. The data disappears on reboot. [Guest example](src/bin/tmpfs-probe.rs) · [Internal volume](src/tmpfs.rs)
 
 `statvfs("/tmp")` and `fstatvfs` for an open file or directory show the state of the shared tmpfs pool, including the exports `shm` and `sem`. One block corresponds to a slot in 64 KiB. Directories consume an inode, and files consume an inode and a block. In the 9P profile, the POSIX service requests these counters from the pool owner via `Tstatfs`.
 

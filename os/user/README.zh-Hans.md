@@ -103,7 +103,7 @@ target/release/dcpu32 run target/os/system.bin 500000 --ram-mib 16 --disk-ro tar
 
 `mkdir(path, mode)` 创建空目录。`rmdir(path)` 移除空目录。移除后，带有 `st_nlink = 0` 的元数据可供已打开的描述符使用，枚举立即返回目录末尾。`rename` 可以移动子树并替换空目录。尝试将目录移入自身、替换非空目录或使后代路径超过限制，会在更改任何名称之前失败。在 C 中，`mkdir` 在 `<sys/stat.h>` 中声明，`rmdir` 在 `<unistd.h>` 中声明。
 
-该卷除根目录 `/tmp` 外还包含 32 个名称和 16 个目录。常规文件和符号链接共享 16 个槽位，每个大小为 64 KiB。无名称对象在被描述符、工作目录或 `execve` 的准备使用期间计入限制。数据在重启后消失。[客户机示例](src/bin/tmpfs-probe.rs) · [内部卷](src/tmpfs.rs)
+该卷可容纳 64 个名称和根目录 `/tmp` 以外的 16 个目录。每个文件最多可有 32 个硬链接。常规文件和符号链接共享 16 个槽位，每个大小为 64 KiB。无名称对象在被描述符、工作目录或 `execve` 的准备使用期间计入限制。数据在重启后消失。[客户机示例](src/bin/tmpfs-probe.rs) · [内部卷](src/tmpfs.rs)
 
 对已打开文件或目录的 `statvfs("/tmp")` 和 `fstatvfs` 显示共享 tmpfs 池的状态，包括导出 `shm` 和 `sem`。一个块对应 64 KiB 中的一个槽。目录消耗一个 inode，文件消耗一个 inode 和一个块。在 9P 配置文件中，POSIX 服务通过 `Tstatfs` 从池所有者请求这些计数器。
 

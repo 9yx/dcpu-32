@@ -5,7 +5,7 @@ use crate::{
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
     stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
-    EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
+    EEXIST, EFBIG, EINVAL, EISDIR, EMLINK, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 mod memfd;
 mod ram;
@@ -17,7 +17,8 @@ pub(crate) const NODES: usize = FILES + 16;
 const _: () = assert!(NODES <= u32::BITS as usize);
 pub(crate) const FILE_BYTES: usize = 64 * 1024;
 pub const TMPFS_BYTES: usize = FILES * FILE_BYTES;
-const ENTRIES: usize = 32;
+const ENTRIES: usize = 64;
+const LINK_MAX: u32 = 32;
 pub(crate) const NAME_BYTES: usize = 255;
 pub(crate) const ROOTS: usize = 4;
 const EXPORTS: [&[u8]; ROOTS] = [b"tmp", b"shm", b"sem", b"mqueue"];
@@ -49,7 +50,7 @@ impl TmpNode {
             VolumeLimit::NameBytes => NAME_BYTES as u32,
             VolumeLimit::Links if self == Self::ROOT => (2 + NODES - FILES) as u32,
             VolumeLimit::Links if self.is_directory() => (1 + NODES - FILES) as u32,
-            VolumeLimit::Links => ENTRIES as u32,
+            VolumeLimit::Links => LINK_MAX,
             VolumeLimit::SymlinkBytes => FILE_BYTES.min(crate::PATH_MAX - 1) as u32,
             VolumeLimit::FileSizeBits => signed_file_size_bits(FILE_BYTES as u64),
             VolumeLimit::TimestampResolution => 1,
@@ -360,6 +361,10 @@ impl<'a> TmpFs<'a> {
         }
         if self.find_entry(parent, name).is_some() {
             return Err(EEXIST);
+        }
+        if self.inode(node).links >= LINK_MAX {
+            Self::check_name(name)?;
+            return Err(EMLINK);
         }
         let entry = self.vacant_entry(name)?;
         let now = self.now()?;
