@@ -11,15 +11,20 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 
 
 def french_libc_catalog():
-    keys = [b"", b"No such file or directory"]
-    values = [b"Content-Type: text/plain; charset=UTF-8\n", "Entrée introuvable".encode()]
+    keys = [b"", b"Broken pipe", b"No such file or directory"]
+    values = [b"Content-Type: text/plain; charset=UTF-8\n", "Tube brisé".encode(), "Entrée introuvable".encode()]
+    count = len(keys)
+    originals = 28
+    translations = originals + 8 * count
+    start = translations + 8 * count
     strings = bytearray()
     tables = []
     for entries in keys, values:
         for entry in entries:
-            tables.extend([len(entry), 60 + len(strings)])
+            tables.extend([len(entry), start + len(strings)])
             strings.extend(entry + b"\0")
-    return pack("<15I", 0x950412DE, 0, 2, 28, 44, 0, 0, *tables) + strings
+    words = [0x950412DE, 0, count, originals, translations, 0, 0, *tables]
+    return pack(f"<{len(words)}I", *words) + strings
 
 
 script = b"""mkdir -p /tmp/locales/fr/LC_MESSAGES /tmp/locales/it/LC_MESSAGES || exit 98
@@ -78,6 +83,8 @@ msgstr[2] "des pommes"
 }
 expected = b"""$ sh /checks
 catalog: Entr\xe9e introuvable
+psignal: Tube bris\xe9
+psiginfo: Tube bris\xe9
 gettext probe passed
 gettext-exit:0
 [bonjour]

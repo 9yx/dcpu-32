@@ -3,12 +3,14 @@
 
 use core::{ffi::{c_char, CStr}, ptr};
 use dcpu32_programs::{io::write_all, startup::Startup};
+use dcpu32_user::signal::{SIGPIPE, SigInfo};
 use dcpu32_user::{exit, fork, waitpid};
 use dcpu32_user::ffi::{
     __dcpu_errno_location, bind_textdomain_codeset, bindtextdomain, dcgettext, dgettext_l,
     duplocale, freelocale, getlocalename_l, gettext, ngettext, ngettext_l, newlocale,
-    perror, setenv, setlocale, strerror, strerror_l, strerror_r, textdomain, unsetenv,
-    uselocale, LC_ALL, LC_CTYPE, LC_GLOBAL_LOCALE, LC_MESSAGES, LC_MESSAGES_MASK,
+    perror, psiginfo, psignal, setenv, setlocale, strerror, strerror_l, strerror_r,
+    strsignal, textdomain, unsetenv, uselocale, LC_ALL, LC_CTYPE, LC_GLOBAL_LOCALE,
+    LC_MESSAGES, LC_MESSAGES_MASK,
 };
 
 dcpu32_programs::entry!(run; allocator);
@@ -40,6 +42,13 @@ fn run(_: &Startup<'_>) -> i32 {
         perror(c"catalog".as_ptr());
         assert_eq!(errno.read(), missing);
 
+        let signal = strsignal(SIGPIPE);
+        check(signal, b"Tube bris\xe9");
+        psignal(SIGPIPE, c"psignal".as_ptr());
+        let info = SigInfo { si_signo: SIGPIPE, ..SigInfo::EMPTY };
+        psiginfo(&info, c"psiginfo".as_ptr());
+        assert_eq!(errno.read(), missing);
+
         check(gettext(c"hello".as_ptr()), b"bonjour");
         check(gettext(c"coffee".as_ptr()), b"caf\xe9");
         check(bind_textdomain_codeset(c"app".as_ptr(), c"UTF-8".as_ptr()), b"UTF-8");
@@ -67,6 +76,8 @@ fn run(_: &Startup<'_>) -> i32 {
         check(getlocalename_l(LC_MESSAGES, copy), b"fr");
         check(setlocale(LC_MESSAGES, c"es".as_ptr()), b"es");
         check(strerror(missing), b"No such file or directory");
+        check(strsignal(SIGPIPE), b"Broken pipe");
+        check(signal, b"Tube bris\xe9");
         check(strerror_l(missing, copy), b"Entr\xe9e introuvable");
         check(error, b"Entr\xe9e introuvable");
         assert_eq!(errno.read(), 123);
@@ -80,6 +91,7 @@ fn run(_: &Startup<'_>) -> i32 {
         check(strerror(missing), b"No such file or directory");
         assert_eq!(uselocale(copy), alternate);
         check(strerror(missing), b"Entr\xe9e introuvable");
+        check(strsignal(SIGPIPE), b"Tube bris\xe9");
         assert_eq!(uselocale(alternate), copy);
         assert_eq!(uselocale(LC_GLOBAL_LOCALE), alternate);
         freelocale(alternate);

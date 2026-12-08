@@ -191,7 +191,7 @@ pub extern "C" fn strsignal(signal: c_int) -> *mut c_char {
 
 fn signal_text(signal: c_int) -> &'static CStr {
     use dcpu32_os_abi::signal::*;
-    match signal {
+    let description = match signal {
         SIGHUP => c"Hangup",
         SIGINT => c"Interrupt",
         SIGQUIT => c"Quit",
@@ -218,5 +218,6 @@ fn signal_text(signal: c_int) -> &'static CStr {
         SIGSYS => c"Bad system call",
         SIGRTMIN..=SIGRTMAX => c"Real-time signal",
         _ => c"Unknown signal",
-    }
+    };
+    current_message(description)
 }

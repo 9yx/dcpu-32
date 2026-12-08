@@ -238,3 +238,78 @@ msgstr "Zustand kann nicht wiederhergestellt werden"
 
 msgid "Unknown error"
 msgstr "Unbekannter Fehler"
+
+msgid "Hangup"
+msgstr "Aufgelegt"
+
+msgid "Interrupt"
+msgstr "Unterbrochen"
+
+msgid "Quit"
+msgstr "Beendet"
+
+msgid "Illegal instruction"
+msgstr "Ungültiger Maschinenbefehl"
+
+msgid "Trace trap"
+msgstr "Haltepunkt ausgelöst"
+
+msgid "Aborted"
+msgstr "Abgebrochen"
+
+msgid "Bus error"
+msgstr "Busfehler"
+
+msgid "Floating-point exception"
+msgstr "Gleitkomma-Ausnahme"
+
+msgid "Killed"
+msgstr "Gewaltsam beendet"
+
+msgid "User signal 1"
+msgstr "Benutzersignal 1"
+
+msgid "Segmentation fault"
+msgstr "Speicherzugriffsfehler"
+
+msgid "User signal 2"
+msgstr "Benutzersignal 2"
+
+msgid "Alarm clock"
+msgstr "Wecker"
+
+msgid "Terminated"
+msgstr "Beendigung angefordert"
+
+msgid "Stopped"
+msgstr "Angehalten"
+
+msgid "Continued"
+msgstr "Fortgesetzt"
+
+msgid "Child exited"
+msgstr "Kindprozess beendet"
+
+msgid "Stopped (terminal input)"
+msgstr "Angehalten (Terminaleingabe)"
+
+msgid "Stopped (terminal output)"
+msgstr "Angehalten (Terminalausgabe)"
+
+msgid "CPU time limit exceeded"
+msgstr "CPU-Zeitlimit überschritten"
+
+msgid "File size limit exceeded"
+msgstr "Dateigrößenlimit überschritten"
+
+msgid "Window size changed"
+msgstr "Fenstergröße geändert"
+
+msgid "Bad system call"
+msgstr "Ungültiger Systemaufruf"
+
+msgid "Real-time signal"
+msgstr "Echtzeitsignal"
+
+msgid "Unknown signal"
+msgstr "Unbekanntes Signal"
