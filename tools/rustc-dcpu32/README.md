@@ -12,15 +12,15 @@ The port adds the built-in target `dcpu32-unknown-none-elf` to rustc 1.100.0. Th
 
 The host being checked is x86_64 Linux. Requires Python 3, GNU Make, patch, C/C++17, Cargo for host utilities, a shared library and LLVM tools **23.1.6**. System Rust build tools, including CMake, Ninja and the linker, are used for bootstrap. Bootstrap may download an initial Rust; for an offline build, specify `--stage0 /путь/к/установленному/rust-1.99.0`. [Rust guide to adding targets](https://rustc-dev-guide.rust-lang.org/building/new-target.html)
 
-Run from the repository root. The script applies patches to the specified Rust source directory, so allocate a separate copy for it. Build artifacts are located by default in `target/rustc-dcpu32`.
+Run from the repository root. Use a disposable Rust source tree outside this Cargo workspace so Cargo can build Rust's standalone bootstrap package. Build artifacts are located by default in `target/rustc-dcpu32`.
 
 ```sh
-mkdir -p target/rust-source
+mkdir -p ../rust-source
 curl -fL https://static.rust-lang.org/dist/rustc-1.100.0-src.tar.xz \
-    -o target/rust-source/rustc-1.100.0-src.tar.xz
-(cd target/rust-source && echo '90dab90b8084eb57c35ae2b1d0b70c8e5138ace6023b22c60a5a400f586f63b2  rustc-1.100.0-src.tar.xz' | sha256sum -c - && tar -xf rustc-1.100.0-src.tar.xz)
+    -o ../rust-source/rustc-1.100.0-src.tar.xz
+(cd ../rust-source && echo '90dab90b8084eb57c35ae2b1d0b70c8e5138ace6023b22c60a5a400f586f63b2  rustc-1.100.0-src.tar.xz' | sha256sum -c - && tar -xf rustc-1.100.0-src.tar.xz)
 export LLVM_CONFIG=llvm-config-23
-python3 tools/rustc-dcpu32/build.py target/rust-source/rustc-1.100.0-src
+python3 tools/rustc-dcpu32/build.py ../rust-source/rustc-1.100.0-src
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
 "$RUSTC" --print target-list | grep -x dcpu32-unknown-none-elf
 "$RUSTC" --print cfg --target dcpu32-unknown-none-elf
@@ -43,3 +43,5 @@ target/release/dcpu32 run target/handler.bin 100000 \
 ```
 
 Expected output is `hello: RUST`. To produce assembly or a relocatable object, rustc supports the usual `--emit=asm` and `--emit=obj`. Guest programs use `#![no_std]`; for `alloc` the environment provides a global allocator. The SDK system interface uses the assembly gateway `SYS`. The built-in Rust syntax `asm!` for DCPU-32 registers is outside the current profile. [SDK](../../docs/guest-sdk.md) · [Backend checks and constraints](../../docs/llvm.md)
+
+The built-in target uses LLVM's emulated TLS for `#[thread_local]`. A guest program that uses this unstable Rust attribute needs the `__emutls_get_address` runtime from `dcpu32-user` or `libdcpu32c.a`. With the updated compiler, `make -C os pthread-emutls-check` checks Rust and C TLS together in two guest threads and across `fork`.

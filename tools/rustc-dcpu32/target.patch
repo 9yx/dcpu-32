@@ -133,9 +133,10 @@
              | Arch::Wasm32
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/dcpu32_unknown_none_elf.rs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,33 @@
 +use crate::spec::{
 +    Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelocModel, Target, TargetMetadata, TargetOptions,
++    TlsModel,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -158,6 +159,8 @@
 +            atomic_cas: true,
 +            panic_strategy: PanicStrategy::Abort,
 +            relocation_model: RelocModel::Static,
++            has_thread_local: true,
++            tls_model: TlsModel::Emulated,
 +            emit_debug_gdb_scripts: false,
 +            eh_frame_header: false,
 +            ..Default::default()

@@ -657,11 +657,15 @@ $(OUT)/guest-c/pthread-emutls.o $(OUT)/guest-c/pthread-emutls-dynamic.o: $(OUT)/
 $(OUT)/guest-c/pthread-emutls-module.o: user/tests/pthread-emutls-module.c $(GUEST_C_TOOLCHAIN) Makefile
 	$(call compile-guest-c,-emulated-tls -code-model=large)
 
+$(OUT)/guest-c/pthread-emutls-rust.o: user/tests/pthread-emutls-rust.rs $(GUEST_RUSTC) $(GUEST_C_TOOLCHAIN) Makefile
+	DCPU32_LLVM_PLUGIN="$$(sed -n '2p' "$(GUEST_C_TOOLCHAIN)")" "$(GUEST_RUSTC)" \
+	    --target $(TARGET) --edition 2021 --crate-type lib -C opt-level=2 --emit=obj "$<" -o "$@"
+
 -include $(addprefix $(OUT)/guest-c/,$(addsuffix .o.d,pthread-emutls pthread-emutls-dynamic pthread-emutls-module))
 
 .PHONY: pthread-emutls-check
-pthread-emutls-check: $(addprefix $(OUT)/guest-c/,$(addsuffix .o,pthread-emutls pthread-emutls-dynamic pthread-emutls-module)) c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
-	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --gc-sections -o "$(OUT)/pthread-emutls.elf" "$<" "$(BINS)/examples/libdcpu32c.a"
+pthread-emutls-check: $(addprefix $(OUT)/guest-c/,$(addsuffix .o,pthread-emutls pthread-emutls-rust pthread-emutls-dynamic pthread-emutls-module)) c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
+	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --gc-sections -o "$(OUT)/pthread-emutls.elf" "$<" "$(OUT)/guest-c/pthread-emutls-rust.o" "$(BINS)/examples/libdcpu32c.a"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server" "$(OUT)/pthread-emutls.bin"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-emutls.elf" "$(BINS)/posix-server-9p" "$(OUT)/pthread-emutls-9p.bin" --archive "$(BINS)/archive-server"
 	@set -e; for image in "$(OUT)/pthread-emutls.bin" "$(OUT)/pthread-emutls-9p.bin"; do \
