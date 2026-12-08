@@ -42,6 +42,9 @@ deep_before = b"/tmp/before" + deep_suffix
 deep_after = b"/tmp/after" + deep_suffix
 deep_case = (b"( . /deep )", b"diff -r " + deep_before + b"/changed " + deep_after + b"/changed\n"
              b"1c1\n< before\n---\n> after\nOnly in " + deep_before + b": extra\n", 1)
+deep_stdin_case = (b"diff -r - /tmp/after </tmp/before",
+                   b"diff -r -" + deep_suffix + b"/changed " + deep_after + b"/changed\n"
+                   b"1c1\n< before\n---\n> after\nOnly in -" + deep_suffix + b": extra\n", 1)
 cases = (
     (b"diff /old /old", b"", 0),
     (b"diff /old /new", normal, 1),
@@ -84,6 +87,14 @@ cases = (
      b"> changed after several input blocks\n", 1),
     (br"""printf 'left\n' | diff - /match""", b"1c1\n< left\n---\n> same\n", 1),
     (b"diff /match /treeB", b"", 0),
+    (b"diff - /treeB </treeA", b"Common subdirectories: -/common and /treeB/common\nOnly in -: lone\n", 1),
+    (b"diff -r /treeB - </treeA", b"diff -r /treeB/common/value -/common/value\n"
+     b"1c1\n< second\n---\n> first\nOnly in -: lone\n", 1),
+    (b"diff /match - </treeB", b"", 0),
+    (b"diff - /match </treeB", b"", 0),
+    (b"diff - - </treeB", b"", 0),
+    (b"diff /match - <&-", b"diff: cannot compare files or write differences\n", 2),
+    (b"diff -- -/match /match", b"", 0),
     (b"diff /treeA /treeB", b"Common subdirectories: /treeA/common and /treeB/common\nOnly in /treeA: lone\n", 1),
     (b"diff -r /treeA /treeB", b"diff -r /treeA/common/value /treeB/common/value\n"
      b"1c1\n< first\n---\n> second\nOnly in /treeA: lone\n", 1),
@@ -117,6 +128,7 @@ files = {
     "binary2": b"prefix\x00b\n",
     "partial": b"partial",
     "match": b"same\n",
+    "-/match": b"same\n",
     "treeA/match": b"same\n",
     "treeB/match": b"same\n",
     "treeA/lone": b"only here\n",
@@ -137,9 +149,9 @@ with TemporaryDirectory() as directory:
     volume = Path(directory) / "diff.ustar"
     events = Path(directory) / "uart.events"
     # Give the deep fixture a fresh writable filesystem.
-    groups = (("checks", cases), ("checks-deep", (deep_case,)))
+    groups = (("checks", cases), ("checks-deep", (deep_case, deep_stdin_case)))
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for folder in ("bin", "treeA", "treeB", "treeA/common", "treeB/common",
+        for folder in ("bin", "-", "treeA", "treeB", "treeA/common", "treeB/common",
                        "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/America"):
             entry = tarfile.TarInfo(folder)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
@@ -160,8 +172,8 @@ with TemporaryDirectory() as directory:
         invocation = f"sh /{script}".encode()
         events.write_text("".join(f"0 rx {byte}\n" for byte in invocation + b"\nexit\n"))
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
+            [emulator, "run", image, "1400000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=100,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[-300:])
         opening = b"$ " + invocation + b"\n"
@@ -173,4 +185,4 @@ with TemporaryDirectory() as directory:
             output = output[len(expected):]
         assert output == b"$ exit\nconsole: stopped\n", output
 
-print(f"POSIX diff passed {len(cases) + 1} guest cases in each filesystem profile")
+print(f"POSIX diff passed {len(cases) + 2} guest cases in each filesystem profile")

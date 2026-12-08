@@ -17,9 +17,9 @@ mod time_locale;
 
 use alloc::vec::Vec;
 use core::{cmp::Ordering, iter::Peekable};
-use dcpu32_programs::{calendar::resolve_timezone, io::diagnostic, path::with_path_at, startup::Startup};
+use dcpu32_programs::{calendar::resolve_timezone, io::diagnostic, path::with_path_from, startup::Startup};
 use dcpu32_user::{
-    EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOMEM, EINTR, O_CLOEXEC, O_DIRECTORY,
+    AT_FDCWD, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOMEM, EINTR, O_CLOEXEC, O_DIRECTORY,
     O_RDONLY, allocator::Buffer, calendar::TimeZone, close, dirent::DirEntry, fstat, fstatat,
     encoding::case::CaseMapping,
     openat, read, read_dir, stat, stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG, Stat, Timespec},
@@ -137,45 +137,49 @@ struct Diff<'a> {
 
 impl Diff<'_> {
     fn compare(&mut self, left: &[u8], right: &[u8]) -> Result<bool, u32> {
-        let a = metadata(left)?;
-        let b = metadata(right)?;
+        let left = Operand::new(left);
+        let right = Operand::new(right);
+        let a = left.root_metadata()?;
+        if left.is_stdin() && right.is_stdin() {
+            return Ok(false);
+        }
+        let b = right.root_metadata()?;
         match (kind(a), kind(b)) {
             (S_IFDIR, S_IFDIR) => self.directories(left, right, a, b),
             (S_IFDIR, _) => {
-                let name = join(left, basename(right))?;
-                self.files(&name, right, descendant_stat(&name)?, b, false)
+                let name = join(left.path, basename(right.path))?;
+                let child = left.descendant(&name);
+                self.files(child, right, child.metadata()?, b, false)
             }
             (_, S_IFDIR) => {
-                let name = join(right, basename(left))?;
-                self.files(left, &name, a, descendant_stat(&name)?, false)
+                let name = join(right.path, basename(left.path))?;
+                let child = right.descendant(&name);
+                self.files(left, child, a, child.metadata()?, false)
             }
             _ => self.files(left, right, a, b, false),
         }
     }
 
-    fn files(&mut self, left: &[u8], right: &[u8], a: Stat, b: Stat, nested: bool) -> Result<bool, u32> {
-        if left == b"-" && right == b"-" {
-            return Ok(false);
-        }
-        let a_bytes = read_operand(left)?;
-        let b_bytes = read_operand(right)?;
+    fn files(&mut self, left: Operand<'_>, right: Operand<'_>, a: Stat, b: Stat, nested: bool) -> Result<bool, u32> {
+        let a_bytes = left.with_fd(O_RDONLY, read_file)?;
+        let b_bytes = right.with_fd(O_RDONLY, read_file)?;
         let difference = compare::files(&a_bytes, &b_bytes, self.options.format, self.ctype)?;
         if matches!(difference, Difference::Same) { return Ok(false); }
         if nested {
-            self.command(left, right)?;
+            self.command(left.path, right.path)?;
         }
         let context = self.options.format.has_header()
             && matches!(difference, Difference::Text { .. });
         difference.write(
             &mut self.output, self.options.format, self.zone.as_ref(),
-            (left, stamp(left, a, context)?), (right, stamp(right, b, context)?),
+            (left.path, stamp(left, a, context)?), (right.path, stamp(right, b, context)?),
         )?;
         Ok(true)
     }
 
-    fn directories(&mut self, left: &[u8], right: &[u8], a: Stat, b: Stat) -> Result<bool, u32> {
+    fn directories(&mut self, left: Operand<'_>, right: Operand<'_>, a: Stat, b: Stat) -> Result<bool, u32> {
         let mut stack = Vec::new();
-        push(&mut stack, Directory::new(copy_path(left)?, copy_path(right)?, a, b)?)?;
+        push(&mut stack, Directory::new(copy_path(left.path)?, copy_path(right.path)?, [left, right], a, b)?)?;
         let mut different = false;
         while let Some(frame) = stack.last_mut() {
             let order = match (frame.before.peek(), frame.after.peek()) {
@@ -199,20 +203,22 @@ impl Diff<'_> {
                 Ordering::Equal => {
                     let x = join(&frame.left, &frame.before.next().unwrap())?;
                     let y = join(&frame.right, &frame.after.next().unwrap())?;
-                    let a = descendant_stat(&x)?;
-                    let b = descendant_stat(&y)?;
+                    let before = left.descendant(&x);
+                    let after = right.descendant(&y);
+                    let a = before.metadata()?;
+                    let b = after.metadata()?;
                     match (kind(a), kind(b)) {
                         (S_IFDIR, S_IFDIR) if self.options.recursive => {
                             let (before, after) = (identity(a), identity(b));
                             if stack.iter().any(|parent| parent.a == before || parent.b == after) {
                                 return Err(ELOOP);
                             }
-                            push(&mut stack, Directory::new(x, y, a, b)?)?;
+                            push(&mut stack, Directory::new(x, y, [left, right], a, b)?)?;
                         }
                         (S_IFDIR, S_IFDIR) => {
                             self.print(&[b"Common subdirectories: ", &x, b" and ", &y, b"\n"])?;
                         }
-                        (S_IFREG, S_IFREG) => different |= self.files(&x, &y, a, b, true)?,
+                        (S_IFREG, S_IFREG) => different |= self.files(before, after, a, b, true)?,
                         (a_kind, b_kind) if same_special_file(a_kind, b_kind, a, b) => (),
                         _ => {
                             self.print(&[b"Files ", &x, b" and ", &y, b" have different types or devices\n"])?;
@@ -249,10 +255,62 @@ struct Directory {
 }
 
 impl Directory {
-    fn new(left: Vec<u8>, right: Vec<u8>, a: Stat, b: Stat) -> Result<Self, u32> {
-        let before = directory_names(&left)?.into_iter().peekable();
-        let after = directory_names(&right)?.into_iter().peekable();
+    fn new(left: Vec<u8>, right: Vec<u8>, roots: [Operand<'_>; 2], a: Stat, b: Stat) -> Result<Self, u32> {
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+        let before = roots[0].descendant(&left).with_fd(flags, directory_names)?.into_iter().peekable();
+        let after = roots[1].descendant(&right).with_fd(flags, directory_names)?.into_iter().peekable();
         Ok(Self { left, right, before, after, a: identity(a), b: identity(b) })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Operand<'a> {
+    path: &'a [u8],
+    stdin_root: bool,
+}
+
+impl<'a> Operand<'a> {
+    fn new(path: &'a [u8]) -> Self {
+        Self { path, stdin_root: path == b"-" }
+    }
+
+    fn descendant<'b>(self, path: &'b [u8]) -> Operand<'b> {
+        Operand { path, stdin_root: self.stdin_root }
+    }
+
+    fn is_stdin(self) -> bool {
+        self.stdin_root && self.path == b"-"
+    }
+
+    fn at<T>(self, access: impl FnMut(i32, &[u8]) -> Result<T, u32>) -> Result<T, u32> {
+        if self.stdin_root {
+            // Keep the '-' prefix for display. Lookup starts at the inherited directory.
+            with_path_from(0, self.path.strip_prefix(b"-/").ok_or(EINVAL)?, access)
+        } else {
+            with_path_from(AT_FDCWD, self.path, access)
+        }
+    }
+
+    fn root_metadata(self) -> Result<Stat, u32> {
+        if self.is_stdin() {
+            fstat(0)
+        } else {
+            stat(self.path)
+        }
+    }
+
+    fn metadata(self) -> Result<Stat, u32> {
+        self.at(|directory, name| fstatat(directory, name, 0))
+    }
+
+    fn with_fd<T>(self, flags: u32, read: impl FnOnce(i32) -> Result<T, u32>) -> Result<T, u32> {
+        if self.is_stdin() {
+            return read(0);
+        }
+        let fd = self.at(|directory, name| openat(directory, name, flags, 0))?;
+        let result = read(fd);
+        let closed = close(fd);
+        result.and_then(|value| closed.map(|()| value))
     }
 }
 
@@ -268,20 +326,12 @@ fn copy_path(path: &[u8]) -> Result<Vec<u8>, u32> {
     Ok(copy)
 }
 
-fn stamp(path: &[u8], stat: Stat, context: bool) -> Result<Timespec, u32> {
-    if path == b"-" && context {
+fn stamp(operand: Operand<'_>, stat: Stat, context: bool) -> Result<Timespec, u32> {
+    if operand.is_stdin() && context {
         clock_gettime(CLOCK_REALTIME)
     } else {
         Ok(stat.st_mtim)
     }
-}
-
-fn metadata(path: &[u8]) -> Result<Stat, u32> {
-    if path == b"-" { fstat(0) } else { stat(path) }
-}
-
-fn descendant_stat(path: &[u8]) -> Result<Stat, u32> {
-    with_path_at(path, |directory, name| fstatat(directory, name, 0))
 }
 
 fn kind(stat: Stat) -> u32 {
@@ -310,33 +360,26 @@ fn join(parent: &[u8], child: &[u8]) -> Result<Vec<u8>, u32> {
 }
 
 #[inline(never)]
-fn directory_names(path: &[u8]) -> Result<Vec<Vec<u8>>, u32> {
-    let fd = with_path_at(path, |directory, name| {
-        openat(directory, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
-    })?;
-    let result = (|| {
-        let mut entries = Vec::new();
-        let mut batch = [DirEntry::EMPTY; 4];
-        loop {
-            let count = read_dir(fd, &mut batch, 0)?;
-            if count == 0 {
-                entries.sort_unstable();
-                return Ok(entries);
-            }
-            for entry in &batch[..count] {
-                let bytes = entry.name();
-                if matches!(bytes, b"." | b"..") {
-                    continue;
-                }
-                if bytes.is_empty() || bytes.contains(&b'/') {
-                    return Err(EIO);
-                }
-                push(&mut entries, copy_path(bytes)?)?;
-            }
+fn directory_names(fd: i32) -> Result<Vec<Vec<u8>>, u32> {
+    let mut entries = Vec::new();
+    let mut batch = [DirEntry::EMPTY; 4];
+    loop {
+        let count = read_dir(fd, &mut batch, 0)?;
+        if count == 0 {
+            entries.sort_unstable();
+            return Ok(entries);
         }
-    })();
-    let closed = close(fd);
-    result.and_then(|entries| closed.map(|()| entries))
+        for entry in &batch[..count] {
+            let bytes = entry.name();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            if bytes.is_empty() || bytes.contains(&b'/') {
+                return Err(EIO);
+            }
+            push(&mut entries, copy_path(bytes)?)?;
+        }
+    }
 }
 
 fn read_file(fd: i32) -> Result<Buffer<u8>, u32> {
@@ -350,14 +393,4 @@ fn read_file(fd: i32) -> Result<Buffer<u8>, u32> {
             Err(error) => return Err(error),
         }
     }
-}
-
-fn read_operand(path: &[u8]) -> Result<Buffer<u8>, u32> {
-    if path == b"-" {
-        return read_file(0);
-    }
-    let fd = with_path_at(path, |directory, name| openat(directory, name, O_RDONLY, 0))?;
-    let contents = read_file(fd);
-    let closed = close(fd);
-    contents.and_then(|data| closed.map(|()| data))
 }

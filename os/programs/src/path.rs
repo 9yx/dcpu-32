@@ -5,7 +5,7 @@ pub use dcpu32_user::path_component::parent_component;
 #[cfg(target_arch = "dcpu32")]
 mod guest {
     use dcpu32_user::{
-        chdir, close, fchdir, fstatat, open, openat, stat, stat::Stat, AT_FDCWD, EINVAL, ENAMETOOLONG,
+        chdir, close, fchdir, fstatat, openat, stat, stat::Stat, AT_FDCWD, EINVAL, ENAMETOOLONG,
         O_CLOEXEC, O_CLOFORK, O_DIRECTORY, O_SEARCH, PATH_MAX,
     };
 
@@ -19,12 +19,12 @@ mod guest {
         }
     }
 
-    fn open_directory(path: &[u8]) -> Result<Directory, u32> {
+    fn open_directory(base: i32, path: &[u8]) -> Result<Directory, u32> {
         if path.contains(&0) {
             return Err(EINVAL);
         }
         let start = if path.starts_with(b"/") { b"/" } else { b"." };
-        let mut directory = Directory(open(start, FLAGS)?);
+        let mut directory = Directory(openat(base, start, FLAGS, 0)?);
         for name in path.split(|&byte| byte == b'/').filter(|name| !name.is_empty()) {
             directory = Directory(openat(directory.0, name, FLAGS, 0)?);
         }
@@ -35,7 +35,7 @@ mod guest {
         if path.len() < PATH_MAX {
             return chdir(path);
         }
-        let directory = open_directory(path)?;
+        let directory = open_directory(AT_FDCWD, path)?;
         fchdir(directory.0)
     }
 
@@ -46,7 +46,7 @@ mod guest {
         let end = path.iter().rposition(|&byte| byte != b'/').map_or(0, |last| last + 1);
         let path = &path[..end];
         if let Some(slash) = path.iter().rposition(|&byte| byte == b'/') {
-            let parent = open_directory(&path[..=slash])?;
+            let parent = open_directory(AT_FDCWD, &path[..=slash])?;
             fstatat(parent.0, &path[slash + 1..], 0)
         } else {
             stat(if path.is_empty() { b"/" } else { path })
@@ -56,9 +56,16 @@ mod guest {
     /// Access a descendant path, resolving its parent a component at a time
     /// if the complete name cannot be passed to the filesystem.
     pub fn with_path_at<T>(
-        path: &[u8], mut access: impl FnMut(i32, &[u8]) -> Result<T, u32>,
+        path: &[u8], access: impl FnMut(i32, &[u8]) -> Result<T, u32>,
     ) -> Result<T, u32> {
-        match access(AT_FDCWD, path) {
+        with_path_from(AT_FDCWD, path, access)
+    }
+
+    /// Resolve a potentially long path relative to the supplied directory.
+    pub fn with_path_from<T>(
+        base: i32, path: &[u8], mut access: impl FnMut(i32, &[u8]) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        match access(base, path) {
             Err(ENAMETOOLONG) => (),
             result => return result,
         }
@@ -67,7 +74,7 @@ mod guest {
             Some(slash) => path.split_at(slash + 1),
             None => (b".".as_slice(), path),
         };
-        let directory = open_directory(parent)?;
+        let directory = open_directory(base, parent)?;
         access(directory.0, name)
     }
 }
@@ -75,7 +82,7 @@ mod guest {
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use guest::{directory_stat, enter_directory};
 #[cfg(target_arch = "dcpu32")]
-pub use guest::with_path_at;
+pub use guest::{with_path_at, with_path_from};
 
 /// Build an absolute logical path, checking each directory discarded by `..`.
 /// Reserve the final byte for the pathname terminator.
