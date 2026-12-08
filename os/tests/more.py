@@ -40,7 +40,7 @@ def send(master, command, marker):
 def verify(image, volume):
     master, slave = pty.openpty()
     guest = subprocess.Popen(
-        [emulator, "run", image, "260000000", "--ram-mib", "16",
+        [emulator, "run", image, "650000000", "--ram-mib", "32",
          "--console", "--disk-ro", volume], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
     )
     os.close(slave)
@@ -48,6 +48,25 @@ def verify(image, volume):
         receive(master, b"$ ")
         filtered = send(master, b"sh /filter\n", b"$ ")
         assert b"more filter passed\r\n" in filtered, filtered
+
+        locale_prompt = b"\r\n/locale-pages: "
+        localized = send(master, "LC_ALL=C.UTF-8 more -i -n3 -p '/^ж$' /locale-pages\n".encode(), locale_prompt)
+        assert "Ж\r\nch\r\n".encode() in localized and b"before\r\n" not in localized, localized
+        missed = send(master, b"/^missing\n", locale_prompt)
+        assert b"pattern not found\r\n" in missed, missed
+        repeated = send(master, b"n", locale_prompt)
+        assert b"pattern not found\r\n" in repeated, repeated
+        send(master, b"q", b"$ ")
+        startup_miss = send(master, b"more -n3 -p '/^missing$' -p '/^following$' /locale-pages\n", locale_prompt)
+        assert b"pattern not found\r\n" in startup_miss and b"before\r\n" in startup_miss, startup_miss
+        send(master, b"q", b"$ ")
+
+        compiled = send(master, b"localedef -i /collation -f UTF-8 /tmp/more-locale && echo locale-ready\n", b"$ ")
+        assert b"\r\nlocale-ready\r\n" in compiled, compiled
+        collated = send(master, b"LOCPATH=/tmp LC_COLLATE=more-locale LC_CTYPE=C.UTF-8 more -n3 -p '/^[[.ch.]]$' /locale-pages\n",
+                        locale_prompt)
+        assert b"ch\r\nfollowing\r\n" in collated and b"before\r\n" not in collated, collated
+        send(master, b"q", b"$ ")
 
         first = send(master, b"more -n3 /pages /other\n", b"/pages: ")
         assert b"alpha\r\nbeta\r\n" in first, first
@@ -199,7 +218,7 @@ with TemporaryDirectory() as temporary:
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
         files = [(f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
-                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo", "mv", "stty", "sleep")]
+                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo", "mv", "stty", "sleep", "localedef", "echo")]
         files += [
             ("filter", br"""set -e
 more /plain - </suffix >/tmp/unchanged
@@ -215,6 +234,9 @@ printf 'more filter passed\n'
             ("all", b"first\n\n\nmiddle\r\n\n\nlast", 0o644),
             ("expected", b"first\n\nmiddle\r\n\nlast", 0o644),
             ("pages", b"alpha\nbeta\ngamma\ndelta\nlast\nomega\n", 0o644),
+            ("locale-pages", "before\nЖ\nch\nfollowing\nend\n".encode(), 0o644),
+            ("collation", b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
+                          b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n', 0o644),
             ("other", b"other\n", 0o644),
             ("spaced name", b"with spaces\n", 0o644),
             ("editor-source", b"start\n\n\nabcdefghijklm\nomega\nlast\n", 0o644),

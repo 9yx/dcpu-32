@@ -16,10 +16,11 @@ mod resize;
 mod tags;
 
 use alloc::{ffi::CString, format, vec, vec::Vec};
-use dcpu32_programs::{io::{diagnostic, input, read_byte, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, read_byte, select_pattern_locale, write_all}, startup::Startup};
 use dcpu32_user::{
     EBADF, EINTR, EINVAL, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
     close, fstat, isatty, lseek, open, read,
+    ffi::{collation_profile, locale_regex_case, locale_regex_class},
     regex::{MatchOptions, Regex, Syntax}, stat::{S_IFMT, S_IFREG},
     tcgetattr, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
 };
@@ -108,6 +109,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         return status;
     }
+    select_pattern_locale(start);
     let startup_tag = match opts.tag.map(tags::find).transpose() {
         Ok(tag) => tag,
         Err(_) => {
@@ -574,6 +576,7 @@ enum Action {
     Edit,
     Position,
     Quit,
+    SearchMiss,
     Again,
 }
 
@@ -613,17 +616,21 @@ fn select(
         [direction @ (b'/' | b'?'), tail @ ..] => {
             if !tail.is_empty() {
                 let inverted = tail.starts_with(b"!");
-                let pattern = Regex::compile(if inverted { &tail[1..] } else { tail }, Syntax::Basic).map_err(|_| EINVAL)?;
+                let collation = unsafe { collation_profile(core::ptr::null_mut()) }.pattern_record();
+                let pattern = Regex::compile_with_ctype(
+                    if inverted { &tail[1..] } else { tail }, Syntax::Basic,
+                    locale_regex_class, collation, locale_regex_case(), file.opts.insensitive,
+                ).map_err(|_| EINVAL)?;
                 *search = Some(Search { pattern, inverted, backward: *direction == b'?' });
             } else if let Some(search) = search {
                 search.backward = *direction == b'?';
             }
             let search = search.as_ref().ok_or(EINVAL)?;
-            file.search(search, screen.top, default, false)?.map(Action::Move).ok_or(EINVAL)
+            Ok(file.search(search, screen.top, default, false)?.map_or(Action::SearchMiss, Action::Move))
         }
         [direction @ (b'n' | b'N')] => {
             let search = search.as_ref().ok_or(EINVAL)?;
-            file.search(search, screen.top, default, *direction == b'N')?.map(Action::Move).ok_or(EINVAL)
+            Ok(file.search(search, screen.top, default, *direction == b'N')?.map_or(Action::SearchMiss, Action::Move))
         }
         [key] => {
             let eof = file.eof && screen.end == file.rows.len();
@@ -813,6 +820,14 @@ fn interactive(
                             initial = [].iter().copied();
                         } else if result.is_err() {
                             diagnostic(NAME, &source.name, b"cannot run editor");
+                        }
+                        continue;
+                    }
+                    Ok(Action::SearchMiss) => {
+                        diagnostic(NAME, &source.name, b"pattern not found");
+                        if startup.is_some() {
+                            initial = [].iter().copied();
+                            redraw = true;
                         }
                         continue;
                     }
