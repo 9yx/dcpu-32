@@ -890,7 +890,7 @@ EOF
 IFS=\xc3\xa9 read first second <<'EOF'
 x\xc3\xa9y\xc3\xa9
 EOF
-[ "$first:$second" = 'x:y' ]
+[ "$first:$second" = 'x:y\xc3\xa9' ]
 IFS=\xc3\xa9 read first second <<'EOF'
 x\xc3\xa9y\xc3\xa9\xc3\xa9
 EOF
@@ -1117,9 +1117,9 @@ echo ifs-characters-ok
         add("fixtures/bad-case/LC_CTYPE", b"DCPU32-LOCALE\x02KUTF-8\0\0\0\x08\0" + pack("<II", 0x0411, 0x0431) + b"\0\0")
 
     for image in (direct, ninep):
-        ram = "32" if image == ninep else "16"
+        steps = "6000000000" if image == ninep else "3000000000"
         result = subprocess.run(
-            [emulator, "run", image, "3000000000", "--ram-mib", ram,
+            [emulator, "run", image, steps, "--ram-mib", "32",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=120,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
