@@ -5,8 +5,8 @@ use core::{ffi::c_int, ptr, slice};
 use crate::{encoding::multibyte::{decode, encode}, ffi::{wcslen, Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
 
 use super::{
-    get_byte, orient, report, stdin, stdout, with_file, with_oriented_file, write_bytes, Backing, File,
-    Orientation, EOF, READ,
+    get_byte, orient, report, stdin, stdout, with_file, with_oriented_file, with_reading_file, write_bytes,
+    Backing, File, Orientation, CANCEL_PENDING, EOF, READ,
 };
 
 #[no_mangle]
@@ -48,7 +48,7 @@ pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wcha
                 let restored = file.state.push_back_bytes(&prefix[..length]);
                 debug_assert!(restored, "a partial character cannot leave unread pushback");
             }
-            file.state.error = true;
+            file.state.error |= error != CANCEL_PENDING;
             Err(error)
         }
     }
@@ -56,7 +56,7 @@ pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wcha
 
 #[no_mangle]
 pub unsafe extern "C" fn fgetwc(stream: *mut File) -> Wint {
-    let result = with_oriented_file(stream, Orientation::Wide, get_character);
+    let result = with_reading_file(stream, Orientation::Wide, get_character);
     report(result.map(|value| value.map_or(WEOF, |character| character as Wint)), WEOF)
 }
 
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn fgetws(output: *mut Wchar, size: c_int, stream: *mut Fi
     if size <= 0 || output.is_null() {
         return report(Err(EINVAL), ptr::null_mut());
     }
-    report(with_oriented_file(stream, Orientation::Wide, |file, index| {
+    report(with_reading_file(stream, Orientation::Wide, |file, index| {
         if file.state.eof {
             return Ok(ptr::null_mut());
         }

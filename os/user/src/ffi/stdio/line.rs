@@ -3,14 +3,14 @@ use core::{ffi::{c_char, c_int}, mem::MaybeUninit, slice};
 
 use crate::{EBADF, EINVAL, EOVERFLOW};
 
-use super::{report, with_oriented_file, Orientation, READ};
+use super::{report, with_reading_file, Orientation, CANCEL_PENDING, READ};
 use crate::ffi::allocation::grow_buffer;
 
 #[no_mangle]
 pub unsafe extern "C" fn getdelim(
     line: *mut *mut c_char, capacity: *mut usize, delimiter: c_int, stream: *mut super::File,
 ) -> isize {
-    let result = with_oriented_file(stream, Orientation::Byte, |file, index| {
+    let result = with_reading_file(stream, Orientation::Byte, |file, index| {
         let result = (|| {
             if line.is_null() || capacity.is_null() {
                 return Err(EINVAL);
@@ -59,9 +59,7 @@ pub unsafe extern "C" fn getdelim(
                 }
             }
         })();
-        if result.is_err() {
-            file.state.error = true;
-        }
+        file.state.error |= matches!(result, Err(error) if error != CANCEL_PENDING);
         result
     });
     report(result, -1)

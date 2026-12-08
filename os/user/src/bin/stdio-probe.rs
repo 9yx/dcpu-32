@@ -50,6 +50,7 @@ fn run() -> i32 {
         reopen_existing_descriptor();
         file_mode_modifiers();
         pipe_streams();
+        canceled_stream_input();
         process_streams();
         system_commands();
         abnormal_termination();
@@ -70,6 +71,82 @@ fn run() -> i32 {
     }
     let message = b"stdio ok\n";
     i32::from(write(1, message) != Ok(message.len()))
+}
+
+unsafe fn canceled_stream_input() {
+    use core::{ffi::c_void, sync::atomic::{AtomicBool, Ordering}};
+    use dcpu32_user::{
+        ffi::{flockfile, ftrylockfile, funlockfile, pthread_create, pthread_join, pthread_self},
+        process::sched_yield,
+    };
+
+    extern "C" {
+        fn pthread_cancel(thread: u32) -> i32;
+    }
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn read_stream(argument: *mut c_void) -> *mut c_void {
+        STARTED.store(true, Ordering::Release);
+        let mut bytes = [0u8; 2];
+        unsafe { fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), argument.cast()) };
+        argument
+    }
+
+    extern "C" fn read_buffered(argument: *mut c_void) -> *mut c_void {
+        assert_eq!(unsafe { pthread_cancel(pthread_self()) }, 0);
+        unsafe { fgetc(argument.cast()) };
+        argument
+    }
+
+    let mut buffer = *b"xy";
+    let stream = unsafe { fmemopen(buffer.as_mut_ptr().cast(), buffer.len(), c"r".as_ptr()) };
+    assert!(!stream.is_null());
+    assert_eq!(unsafe { fgetc(stream) }, i32::from(b'x'));
+    let mut thread = 0;
+    let mut returned = ptr::null_mut();
+    assert_eq!(unsafe { pthread_create(&mut thread, ptr::null(), read_buffered, stream.cast()) }, 0);
+    assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+    assert_eq!(returned as usize, usize::MAX);
+    assert_eq!(unsafe { fgetc(stream) }, i32::from(b'y'));
+    assert_eq!(unsafe { fclose(stream) }, 0);
+
+    for hold_lock in [false, true] {
+        let (reader, writer) = pipe().unwrap();
+        let stream = unsafe { fdopen(reader, c"r".as_ptr()) };
+        assert!(!stream.is_null());
+        if hold_lock {
+            unsafe { flockfile(stream) };
+        }
+        STARTED.store(false, Ordering::Relaxed);
+        let mut thread = 0;
+        assert_eq!(unsafe { pthread_create(&mut thread, ptr::null(), read_stream, stream.cast()) }, 0);
+        while !STARTED.load(Ordering::Acquire) {
+            sched_yield().unwrap();
+        }
+        if !hold_lock {
+            while unsafe { ftrylockfile(stream) } == 0 {
+                unsafe { funlockfile(stream) };
+                sched_yield().unwrap();
+            }
+        }
+        sched_yield().unwrap();
+        assert_eq!(unsafe { pthread_cancel(thread) }, 0);
+        let mut returned = ptr::null_mut();
+        // Keep the pipe writer open and the contended lock held until join.
+        // The worker has no other means of completing its current wait.
+        assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+        assert_eq!(returned as usize, usize::MAX);
+        if hold_lock {
+            unsafe { funlockfile(stream) };
+        }
+        assert_eq!(unsafe { ftrylockfile(stream) }, 0);
+        unsafe { funlockfile(stream) };
+        assert_eq!(unsafe { ferror(stream) }, 0);
+        assert_eq!(write(writer, b"z"), Ok(1));
+        assert_eq!(unsafe { fgetc(stream) }, i32::from(b'z'));
+        assert_eq!(unsafe { fclose(stream) }, 0);
+        close(writer).unwrap();
+    }
 }
 
 unsafe fn stream_capacity() {

@@ -25,9 +25,11 @@ use core::{
     slice,
     sync::atomic::{AtomicU32, Ordering},
 };
+use dcpu32_os_abi::process::CANCEL_PENDING;
 
 use crate::{
     config::STREAM_MAX,
+    pthread::cancellation::{checkpoint, pthread_testcancel},
     stdio::{Descriptor, Stream},
     EBADF, EINVAL, EMFILE, EOVERFLOW, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT,
@@ -244,6 +246,25 @@ fn with_oriented_file<T>(
     })
 }
 
+fn with_reading_file<T>(
+    stream: *mut File,
+    orientation: Orientation,
+    action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
+) -> Result<T, u32> {
+    pthread_testcancel();
+    let result = (|| {
+        let index = stream_index(stream)?;
+        LOCKS[index].lock_stream()?;
+        let _guard = StreamGuard(index);
+        unsafe { with_unlocked(index, |file, index| {
+            orient(file, orientation)?;
+            action(file, index)
+        }) }
+    })();
+    // Drop the internal acquisition and all borrows before application cleanup.
+    checkpoint(result)
+}
+
 fn orient(file: &mut File, orientation: Orientation) -> Result<(), u32> {
     if file.orientation == Orientation::Unoriented {
         file.orientation = orientation;
@@ -270,7 +291,9 @@ impl Descriptor for Io<'_> {
                 if self.flush_lines {
                     let _ = flush_streams(true, Some(self.index));
                 }
-                unsafe { crate::client::read_into(*fd, bytes.as_mut_ptr().cast(), bytes.len(), 0) }
+                unsafe { crate::client::read_into(
+                    *fd, bytes.as_mut_ptr().cast(), bytes.len(), crate::protocol::CANCELLABLE_IO,
+                ) }
             }
             Backing::Memory(buffer) => buffer.read(bytes),
             Backing::Memstream(_) | Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),
@@ -684,10 +707,17 @@ pub unsafe extern "C" fn fread(output: *mut c_void, size: usize, elements: usize
     report((|| {
         let length = transfer_size(output, size, elements)?;
         if length == 0 {
+            pthread_testcancel();
             return Ok(0);
         }
         let output = unsafe { slice::from_raw_parts_mut(output.cast(), length) };
-        with_oriented_file(stream, Orientation::Byte, |file, index| Ok(count(read_bytes(file, index, output)) / size))
+        with_reading_file(stream, Orientation::Byte, |file, index| {
+            let result = read_bytes(file, index, output);
+            if matches!(result, Err((_, CANCEL_PENDING))) {
+                return Err(CANCEL_PENDING);
+            }
+            Ok(count(result) / size)
+        })
     })(), 0)
 }
 
@@ -714,7 +744,7 @@ fn get_byte(file: &mut File, index: usize) -> Result<Option<u8>, u32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
-    report(with_oriented_file(stream, Orientation::Byte, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
+    report(with_reading_file(stream, Orientation::Byte, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
 }
 
 #[no_mangle]
@@ -729,10 +759,12 @@ pub unsafe extern "C" fn getchar() -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn getc_unlocked(stream: *mut File) -> c_int {
-    report(stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
+    pthread_testcancel();
+    let result = stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
         orient(file, Orientation::Byte)?;
         Ok(get_byte(file, index)?.map_or(EOF, c_int::from))
-    }) }), EOF)
+    }) });
+    report(checkpoint(result), EOF)
 }
 
 #[no_mangle]
@@ -757,7 +789,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut File) -> *mut c_char {
-    report(with_oriented_file(stream, Orientation::Byte, |file, index| {
+    report(with_reading_file(stream, Orientation::Byte, |file, index| {
         if size <= 0 || output.is_null() {
             return Err(EINVAL);
         }

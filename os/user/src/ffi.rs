@@ -366,7 +366,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: usize) -> isize 
     }
     // C permits an uninitialized destination.
     let result = unsafe { crate::client::read_into(fd, buf.cast(), len, crate::protocol::CANCELLABLE_IO) };
-    match result {
+    match crate::pthread::cancellation::checkpoint(result) {
         Ok(done) => done as isize,
         Err(errno) => failure(errno as c_int),
     }

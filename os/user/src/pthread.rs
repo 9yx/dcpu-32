@@ -4,7 +4,7 @@ use dcpu32_os_abi::process::SCHED_RT_MAX;
 use dcpu32_os_abi::sync::{
     ACQUIRE_CEILING, CHANGE_CEILING, MUTEX_CEILING_MASK, MUTEX_CEILING_SHIFT, RELEASE_CEILING,
     CURRENT_TASK_ID, MONOTONIC, MUTEX_WAITERS as WAITERS, NO_DEADLINE, REALTIME, RELEASE_WORD, ROBUST_CHECK,
-    ROBUST_NOT_RECOVERABLE, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_WORD,
+    ROBUST_NOT_RECOVERABLE, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_WORD, WAIT_WORD_CANCELABLE,
 };
 
 use crate::{
@@ -511,6 +511,10 @@ impl Mutex {
 
     pub fn lock(&self) -> Result<(), u32> {
         self.acquire(NO_DEADLINE, None)
+    }
+
+    pub(crate) fn lock_stream(&self) -> Result<(), u32> {
+        self.acquire(NO_DEADLINE | WAIT_WORD_CANCELABLE, None)
     }
 
     pub fn timed_lock(&self, deadline: Timespec) -> Result<(), u32> {

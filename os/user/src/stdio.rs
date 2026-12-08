@@ -2,6 +2,7 @@
 use core::mem::MaybeUninit;
 
 use crate::{EIO, EOVERFLOW, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET};
+use dcpu32_os_abi::process::CANCEL_PENDING;
 
 pub(crate) trait Descriptor {
     fn read(&mut self, bytes: &mut [MaybeUninit<u8>]) -> Result<usize, u32>;
@@ -203,7 +204,7 @@ impl Stream {
                 }
                 Ok(count) => self.end = count,
                 Err(error) => {
-                    self.error = true;
+                    self.error |= error != CANCEL_PENDING;
                     return Err((done, error));
                 }
             }

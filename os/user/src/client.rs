@@ -120,7 +120,9 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_IO) }
+    crate::pthread::cancellation::checkpoint(unsafe {
+        read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_IO)
+    })
 }
 
 /// Read one byte while temporarily applying the calling thread's signal mask.
@@ -191,7 +193,8 @@ pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: 
 }
 
 /// Safety: the buffer must be writable for len bytes for the duration of the
-/// call. The destination may contain uninitialized storage.
+/// call. The destination may contain uninitialized storage. Cancellation
+/// returns to the caller so it can release any resources before exiting.
 #[cfg(target_arch = "dcpu32")]
 pub(crate) unsafe fn read_into(
     fd: i32, buffer: *mut u8, len: usize, cancel_flag: u32,
@@ -211,8 +214,10 @@ pub(crate) unsafe fn read_into(
         loop {
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
             let operation = if done == 0 { READ_BUFFER | cancel_flag } else { READ_BUFFER };
-            let result = restart_deferred(|| unsafe {
-                crate::transport::call_buffer(operation, fd, buffer.wrapping_add(done), size)
+            let result = restart_deferred(|| {
+                crate::transport::call_posix_deferred(dcpu32_os_abi::CALL_WRITE_BUFFER, [
+                    operation, fd as u32, buffer.wrapping_add(done) as u32, size as u32,
+                ]).map(|words| words[1] as usize)
             });
             let count = match result {
                 Ok(result) if result & READ_PIPE as usize != 0 => {
@@ -245,7 +250,9 @@ fn read_inline(fd: i32, len: usize, cancel_flag: u32, mut copy: impl FnMut(usize
     loop {
         let size = INLINE.min(len - done);
         let flag = if done == 0 { cancel_flag } else { 0 };
-        let [_, result, lo, hi] = match call_words([operation | flag | ((size as u32) << 16), fd as u32, 0, 0]) {
+        let [_, result, lo, hi] = match crate::transport::call_posix_deferred(
+            1, [operation | flag | ((size as u32) << 16), fd as u32, 0, 0],
+        ) {
             Ok(reply) => reply,
             Err(_) if done != 0 => return Ok(done),
             Err(errno) => return Err(errno),
