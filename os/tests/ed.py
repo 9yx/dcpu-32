@@ -42,6 +42,10 @@ sh /interrupt
 ed -s /lines < /edit
 printf 'edit:%s\n' "$?"
 cat /tmp/edited
+ed -s /lines < /join
+printf 'join:%s\n' "$?"
+printf 'j\n' | ed -s /lines
+printf 'join-last:%s\n' "$?"
 ed -s /lines < /global
 printf 'global:%s\n' "$?"
 printf 'g/beta/p\\\n' | ed -s /lines
@@ -73,6 +77,7 @@ fixtures = {
     "old": b"remove\nsame\nwrong\nend\n",
     "new": b"same\n.\nright\nend\n.\n",
     "lines": b"alpha\nbeta\ngamma\nbeta\n",
+    "join": b"1j\n.=\n1,1j\n.=\n1\nj\n.=\n,p\nQ\n",
     "utf8": "start\nЖ🙂\né🙂\n".encode(),
     "utf8-edit": r"""/^[[:upper:]]/p
 g🙂[🙂]🙂p
@@ -366,6 +371,16 @@ xxxxx
 alalpha
 beta
 beta
+4
+4
+alpha
+1
+alphabeta
+gamma
+beta
+join:0
+?
+join-last:1
 2\tbeta
 5\tbeta
 alpha

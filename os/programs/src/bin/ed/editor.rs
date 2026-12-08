@@ -287,7 +287,7 @@ impl<'a> Editor<'a> {
             }
             b'j' => {
                 let display = suffix(args)?;
-                let end = if count < 2 { end.saturating_add(1).min(len) } else { end };
+                let end = if explicit { end } else { end.saturating_add(1) };
                 if start == 0 || end < start || end > len {
                     return Err("invalid line address");
                 }
@@ -301,8 +301,8 @@ impl<'a> Editor<'a> {
                     first.bytes = Rc::from(joined);
                     first.selected = false;
                     self.buffer.lines.drain(start..end);
+                    self.buffer.current = start;
                 }
-                self.buffer.current = start;
                 self.print_suffix(io, display)?;
             }
             b'm' | b't' => {
@@ -1087,7 +1087,7 @@ fn number_line(io: &mut impl Io, value: usize) -> Result<()> {
 
 fn list(io: &mut impl Io, bytes: &[u8]) -> Result<()> {
     let mut output = Vec::new();
-    super::escaped_line::write(bytes, 71, true, |chunk| {
+    super::escaped_line::write(bytes, 71, true, |chunk| -> Result<()> {
         output.try_reserve(chunk.len()).map_err(|_| "cannot prepare line output")?;
         output.extend_from_slice(chunk);
         Ok(())
