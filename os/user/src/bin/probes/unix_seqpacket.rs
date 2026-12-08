@@ -3,7 +3,7 @@
 use core::sync::atomic::Ordering::Relaxed;
 use dcpu32_user::{
     close, fcntl, pipe, read, unlink, write,
-    poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
+    poll::{poll, ppoll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
     select::{select, FdSet, Timeval},
     socket::{
         accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, recvfrom,
@@ -12,6 +12,7 @@ use dcpu32_user::{
         SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM,
         SOL_SOCKET, SO_ACCEPTCONN, SO_ERROR, SO_TYPE,
     },
+    time::Timespec,
     EAGAIN, ECONNREFUSED, ECONNRESET, EINPROGRESS, EMSGSIZE, ENOTCONN, EPIPE, EPROTOTYPE, FD_CLOEXEC, F_GETFD,
 };
 
@@ -50,7 +51,15 @@ fn records() {
     assert_eq!(send(b, b"reply", 0), Ok(5));
     assert_eq!(recv(a, &mut tail, 0), Ok(5));
     close(b).unwrap();
-    assert_eq!(socket_events(a), POLLIN | POLLOUT | POLLHUP);
+    assert_eq!(socket_events(a), POLLIN | POLLHUP);
+    let mut entry = [PollFd::new(a, POLLOUT)];
+    assert_eq!(ppoll(&mut entry, Some(Timespec::new(0, 0)), None), Ok(1));
+    assert_eq!(entry[0].revents, POLLHUP);
+    let mut writers = FdSet::new();
+    writers.insert(a);
+    let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+    assert_eq!(select(a + 1, None, Some(&mut writers), None, zero), Ok(1));
+    assert!(writers.contains(a));
     super::BROKEN_PIPE.store(false, Relaxed);
     assert_eq!(send(a, b"closed", 0), Err(EPIPE));
     assert!(!super::BROKEN_PIPE.load(Relaxed));
@@ -127,7 +136,7 @@ fn names_and_backlog() {
     assert_eq!(&bytes, b"before a");
     assert_eq!(recv(second, &mut bytes, MSG_DONTWAIT), Ok(0));
     close(listener).unwrap();
-    assert_eq!(socket_events(excess), POLLIN | POLLOUT | POLLHUP | POLLERR);
+    assert_eq!(socket_events(excess), POLLIN | POLLHUP | POLLERR);
     assert_eq!(recv(excess, &mut bytes, MSG_DONTWAIT), Err(ECONNRESET));
     assert_eq!(getsockopt(excess, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(recv(excess, &mut bytes, MSG_DONTWAIT), Ok(0));

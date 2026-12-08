@@ -238,6 +238,7 @@ impl<D: BlockDevice> Server<'_, D> {
                         terminal_events, terminal_write, &mut network_events, &mut watches_network)
                 }
             }) & (item.events | extras);
+            let events = if !select && events & POLLHUP != 0 { events & !POLLOUT } else { events };
             bytes.copy_from_slice(&events.to_le_bytes());
             ready += u32::from(events != 0);
         }
