@@ -5,7 +5,7 @@ use dcpu32_programs::{
     io::{diagnostic, input_pair, number, write_all},
     startup::Startup,
 };
-use dcpu32_user::{EOVERFLOW, read};
+use dcpu32_user::{EOVERFLOW, ESPIPE, SEEK_CUR, lseek, read};
 
 dcpu32_programs::entry!(run; allocator);
 
@@ -72,6 +72,17 @@ impl Block {
         }
         Ok(&self.bytes[self.from..self.end])
     }
+
+    fn rewind_uncompared(&self, fd: i32, consumed: usize) -> Result<(), u32> {
+        let unread = self.end - self.from - consumed;
+        if unread != 0 {
+            match lseek(fd, -(unread as i64), SEEK_CUR) {
+                Ok(_) | Err(ESPIPE) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn compare(fds: [i32; 2], names: [&[u8]; 2], mode: Mode) -> Result<bool, u32> {
@@ -87,9 +98,12 @@ fn compare(fds: [i32; 2], names: [&[u8]; 2], mode: Mode) -> Result<bool, u32> {
             if a.is_empty() == b.is_empty() {
                 return Ok(different);
             }
+            let shorter = usize::from(!a.is_empty());
+            left.rewind_uncompared(fds[0], 0)?;
+            right.rewind_uncompared(fds[1], 0)?;
             if mode != Mode::Silent {
                 write_all(2, b"cmp: EOF on ")?;
-                write_all(2, names[usize::from(!a.is_empty())])?;
+                write_all(2, names[shorter])?;
                 write_all(2, b"\n")?;
             }
             return Ok(true);
@@ -99,11 +113,16 @@ fn compare(fds: [i32; 2], names: [&[u8]; 2], mode: Mode) -> Result<bool, u32> {
         let (a, b) = (&a[..length], &b[..length]);
         if a != b {
             match mode {
-                Mode::Silent => return Ok(true),
-                Mode::First => {
+                Mode::First | Mode::Silent => {
                     if let Some(index) = a.iter().zip(b).position(|(a, b)| a != b) {
-                        line = add_lines(line, &a[..index])?;
-                        first_difference(names, offset + index as u64 + 1, line)?;
+                        if mode == Mode::First {
+                            line = add_lines(line, &a[..index])?;
+                        }
+                        left.rewind_uncompared(fds[0], index + 1)?;
+                        right.rewind_uncompared(fds[1], index + 1)?;
+                        if mode == Mode::First {
+                            first_difference(names, offset + index as u64 + 1, line)?;
+                        }
                         return Ok(true);
                     }
                 }

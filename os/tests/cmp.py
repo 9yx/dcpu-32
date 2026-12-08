@@ -24,6 +24,11 @@ cases = [
     (b"cmp /missing /left", b"cmp: cannot compare inputs\n", 2),
     (b"(printf 'abc\\n'; cat /rest) | cmp - /left", b"", 0),
     (b"cat /right | cmp /left -", b"/left - differ: char 4097, line 2\n", 1),
+    (b"(cmp /cmp-base -; cat) </cmp-offset",
+     b"/cmp-base - differ: char 2, line 1\ntail\n", 0),
+    (b"""(cmp -s - /cmp-base; printf 'cmp:%s\\n' "$?"; cat) </cmp-offset""",
+     b"cmp:1\ntail\n", 0),
+    (b"(cmp /cmp-prefix -; cat) </cmp-offset", b"cmp: EOF on /cmp-prefix\ntail\n", 0),
     (b"cmp /left - <&-", b"cmp: cannot compare inputs\n", 2),
     (b"cmp -s /empty - <&-", b"", 2),
     (b"cmp - /left <&-", b"cmp: cannot compare inputs\n", 2),
@@ -58,11 +63,12 @@ with TemporaryDirectory() as temporary:
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         for name, contents in (("left", left), ("right", right), ("short", right[:4097]),
                                ("prefix", prefix), ("rest", left[4:]), ("empty", b""),
-                               ("checks", script)):
+                               ("cmp-base", b"abother\n"), ("cmp-offset", b"aBtail\n"),
+                               ("cmp-prefix", b"aB"), ("checks", script)):
             add(archive, name, contents)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "180000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "300000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
