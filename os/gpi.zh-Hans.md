@@ -10,6 +10,26 @@
 
 公共 PMGPI 操作变换坐标并检查裁剪。[PMGRE 光栅核心](gpi/src/pmgre.rs) 寻址表面像素，选择物理调色板颜色，并将颜色与像素内容混合。颜色混合和最近颜色查找由单独的 [PMGRE 包](pmgre/src/lib.rs) 执行，该包静态链接到 GPI 用户库中。[PMGRE 表](pmgre-exports.tsv) 列出了原始 DLL 的 19 个命名导出（SHA-256 `48fc473e8633d8fe9b64c4de41a54af6566a096d58e8722d4d0d9a7e7821f70b`）。加载 NE DLL 并按序号调用原始 GREENTRY 入口点尚不可用。
 
+FillPath、EndArea、矩形填充和区域填充使用 [Vello CPU](gpi/src/path/vector_fill.rs) 分块计算路径的像素覆盖率。斜边处保留 GPI 的整数像素规则。坐标超出亚像素范围时，Vello 光栅化裁剪后的离散区域。GPI 应用设备裁剪和填充图案，PMGRE 按所选混合模式写入结果。 轴对齐矩形直接使用 Vello 的矩形图元，包括区域和描边中使用的矩形并集。
+
+Vello CPU 对水平、垂直和斜线段的几何描边进行光栅化，支持平端、方端和圆端，以及斜角、圆角和斜接。轮廓边界附近沿用 GPI 的整数像素规则。源坐标超出 Vello 亚像素范围时，GPI 在光栅化前将展开的描边轮廓裁剪到设备绘制区域。混合前先合并覆盖区域，因此相交线段只会改变每个像素一次。
+
+Vello CPU 也光栅化 FOCA 轮廓文字、字体标记和不透明的标记背景。文字背景和修饰线使用 Vello 的矩形图元。遇到缩放、旋转或倾斜时，GPI 先用原有的整数逆变换计算设备像素区段，再将其光栅化。GPI 在轮廓边界保留 EGA 像素规则，并对覆盖结果应用字符裁剪、半色调和混合模式。
+
+Vello 分别计算光栅标记的前景和背景覆盖率，包括内置 EGA 标记。轴对齐的标记将位图单元直接映射到设备矩形。对于旋转或倾斜的标记，GPI 从原始位图采样生成设备像素区段。
+
+Vello 也计算位图字形的覆盖率。如果变换将字形的多个像素映射到同一设备像素，GPI 会按源位图的行顺序应用前景和背景混合模式。
+
+绘制单像素宽的线条时，Vello 沿主轴对实线或虚线区段进行光栅化。GPI 将覆盖的样本映射到精确的设备坐标，并保留 EGA 的中点规则、虚线相位和共享端点行为。
+
+`GpiImage` 和 GOCA 图像回放使用 Vello 对有限大小的位图块进行最近邻采样。GPI 对打包的行进行裁剪，并对采样像素应用前景和背景混合模式。
+
+`GpiBitBlt` 和 `GpiWCBitBlt` 将精确的 RGB 样本和目标像素覆盖交给 Vello。GPI 计算整数源坐标和 AND/OR 压缩，再应用 ROP3 和目标调色板。重叠复制使用原始源位图的快照。
+
+设备矩形、边框、AND/XOR 掩码和清除操作使用 Vello 计算矩形两个轴上的覆盖率。GPI 应用各操作的裁剪和调色板规则。索引位图填充与清除可以连续写入每行中被覆盖的区段。
+
+`GpiSetPel` 在坐标转换后使用 Vello 计算单个设备像素的覆盖率。GPI 保留裁剪、混合、边界累积和命中报告。
+
 `make -C os gpi-check` 命令构建 DCPU-32 可加载模块，并将它们放入客户机磁盘的 `/native` 目录中。[PMGPI.DLL](gpi/examples/pmgpi.rs) 导出 GPISETDRAWCONTROL（17）、GPIQUERYDRAWCONTROL（18）、GPISETCOLOR 和 GPIQUERYCOLOR（108–109）、GPISETBACKCOLOR 和 GPIQUERYBACKCOLOR（110–111）、GPISETMIX 和 GPIQUERYMIX（112–113）、GPISETBACKMIX 和 GPIQUERYBACKMIX（114–115）。序号 116–125 设置和查询线型与线宽、端点形状以及连接形状。设置类型和连接时，将 LINEBUNDLE 传递给 GREENTRY7，选择器为 0x4218，掩码为 0x40 和 0x100。类型和连接的原生查询接受 SegmentStore 以检查开放段模式。[PMGRE.DLL](gpi/examples/pmgre.rs) 导出 GREENTRY3 用于查询绘图标志（选择器 0x4205），以及 GREENTRY6 用于更改颜色和混合模式（选择器 0x4219，属性 1–4）。GPISETCURRENTPOSITION（126）和 GPIMOVE（128）将两个有符号 32 位坐标的点传递给 GREENTRY4（序号 14，选择器 0x4018）。GPISETARCPARAMS（134）通过 GREENTRY4 以选择器 0x4001 传递四个有符号 32 位系数 P、Q、R、S。GPIQUERYARCPARAMS（135）按相同顺序将它们写入应用程序结构。GPIFULLARC（137）使用 GREENTRY4，选择器为 0x4004–0x4006，GPIPARTIALARC（138）将中心、缩放和角度传递给 GREENTRY7，选择器为 0x4003。GPIQUERYCURRENTPOSITION（127）将两个坐标写入应用程序缓冲区。两个模式设置函数都调用 PMGRE 序号 16。零模式恢复默认值。[客户机加载器](programs/src/gpi_files_native.rs) 通过 POSIX 和 9P 打开文件，以读和执行权限映射它们，并通过 ELF32 符号表中的名称或 OS/2 序号查找函数。序号存储在每个导出函数的代码段名称中。为了查询 DCTL_DISPLAY 和 DCTL_BOUNDARY，PMGPI 模块导入 PMGRE 模块的序号 13。加载器在 PMGPI 的私有副本中绑定此 DCPU-32 相对调用（PC26），然后将页面从写模式切换为读和执行模式。PMGRE 在 PMGPI 的整个生命周期内保持加载。DCTL_ERASE 从呈现空间读取。呈现空间由同一构建的应用程序通过引用传递。用于验证名称、序号和导入的原始 NE 文件可以在 `/OS2/DLL` 中单独连接。
 
 在原生 PMGPI 中，序号 195–198 以 16.16 格式设置和查询标记符号及其单元格尺寸。对于写入，PMGPI 将 MARKERBUNDLE 结构传递给 GREENTRY7（PMGRE 序号 17），选择器为 0x4218，图元类型为 3，符号的掩码为 0x20 或尺寸的掩码为 0x40。

@@ -4,7 +4,7 @@
 //! changes through GPI calls: the logical colour table, the foreground and
 //! background colours, the mix mode, the current position, line attributes and a bounded save/restore stack. Drawing
 //! primitives rasterise into a borrowed, packed 8-bit-per-pel surface that
-//! the caller owns. The core is device-neutral and the default build is allocator-free.
+//! the caller owns. The core is device-neutral.
 //!
 //! With the identity transform world coordinates coincide with device coordinates with the origin at the bottom-left
 //! corner, `x` growing right and `y` growing up. Every entry point
@@ -254,6 +254,9 @@ pub fn resolve_point(
 }
 pub use pmgre::DeviceContext;
 pub mod font;
+#[cfg(feature = "fontations")]
+pub mod opentype;
+mod coverage;
 pub mod logical_font;
 pub mod marker;
 pub mod metafile;
@@ -265,7 +268,6 @@ pub mod segments;
 pub mod transform;
 use region::{ClipRegion, Region};
 
-#[cfg(feature = "pm-paint")]
 extern crate alloc;
 #[cfg(feature = "pm-paint")]
 use alloc::boxed::Box;
@@ -1533,7 +1535,7 @@ impl<'a> Gpi<'a> {
                 } else {
                     ps.state.palette[0].nearest
                 };
-                ps.clear_device_rect(ps.drawable_bounds(), ps.surface.pel_for(background));
+                ps.clear_device_rect(&mut coverage::Coverage::new(), ps.drawable_bounds(), ps.surface.pel_for(background));
                 Ok(())
             });
             return;
@@ -1547,19 +1549,22 @@ impl<'a> Gpi<'a> {
             self.state.palette[0].nearest
         };
         let pel = self.surface.pel_for(background);
+        let mut coverage = coverage::Coverage::new();
         let mut fill = |rect: Rect| {
             let Some(rect) = bounds.intersection(rect) else { return };
-            for y in rect.bottom..rect.top {
-                let row = (self.surface.height - 1 - y) as usize * self.surface.width as usize;
-                let range = row + rect.left as usize..row + rect.right as usize;
-                if self.surface.selected_bitmap.is_some() || self.surface.printer.is_some() {
-                    for index in range {
-                        self.surface.store_pel(index, pel);
+            coverage.visit_device_rectangle(rect, |covered| {
+                for y in covered.bottom..covered.top {
+                    let row = (self.surface.height - 1 - y) as usize * self.surface.width as usize;
+                    let range = row + covered.left as usize..row + covered.right as usize;
+                    if self.surface.selected_bitmap.is_some() || self.surface.printer.is_some() {
+                        for index in range {
+                            self.surface.store_pel(index, pel);
+                        }
+                    } else {
+                        self.surface.pixels[range].fill(pel);
                     }
-                } else {
-                    self.surface.pixels[range].fill(pel);
                 }
-            }
+            });
         };
         let mut fill_in_update_region = |rect: Rect| {
             #[cfg(feature = "pm-paint")]
@@ -1583,23 +1588,25 @@ impl<'a> Gpi<'a> {
         });
     }
 
-    fn clear_device_rect(&mut self, rect: Rect, background: u8) {
+    fn clear_device_rect(&mut self, coverage: &mut coverage::Coverage, rect: Rect, background: u8) {
         if !self.display_enabled || self.picking.is_some() {
             return;
         }
         let Some(bounds) = rect.intersection(self.drawable_bounds()) else {
             return;
         };
-        for y in bounds.bottom..bounds.top {
-            for x in bounds.left..bounds.right {
-                let p = Point::new(x, y);
-                if self.device_visible(p) {
-                    if let Some(index) = self.surface.index(p) {
-                        self.surface.store_pel(index, background);
+        coverage.visit_device_rectangle(bounds, |covered| {
+            for y in covered.bottom..covered.top {
+                for x in covered.left..covered.right {
+                    let p = Point::new(x, y);
+                    if self.device_visible(p) {
+                        if let Some(index) = self.surface.index(p) {
+                            self.surface.store_pel(index, background);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     // ----- primitives ---------------------------------------------------
@@ -1607,14 +1614,16 @@ impl<'a> Gpi<'a> {
     /// Draw from the current position. Clip on the major axis before walking
     /// the line, retaining both the Bresenham phase and the dash phase.
     pub fn line(&mut self, end: Point) -> GpiResult<()> {
-        self.draw_window(|ps| ps.trace_line(end, true, true))
+        self.draw_window(|ps| ps.trace_line(&mut None, end, true, true))
     }
 
     fn line_with_endpoint(&mut self, end: Point, include_end: bool) -> GpiResult<()> {
-        self.trace_line(end, include_end, false)
+        self.trace_line(&mut None, end, include_end, false)
     }
 
-    fn trace_line(&mut self, end: Point, include_end: bool, joins_line_orders: bool) -> GpiResult<()> {
+    fn trace_line(
+        &mut self, coverage: &mut Option<coverage::Coverage>, end: Point, include_end: bool, joins_line_orders: bool,
+    ) -> GpiResult<()> {
         if !self.path.capturing() {
             let start = self.state.position;
             if let Some(recorder) = self.record_graphics()? {
@@ -1637,7 +1646,7 @@ impl<'a> Gpi<'a> {
         } else {
             self.include_world_points(&[self.position(), end])?;
             let skip_start = joins_line_orders && self.state.line_joint == Some(start);
-            self.raster_line(start, device_end, skip_start, include_end)?;
+            self.raster_line(coverage, start, device_end, skip_start, include_end)?;
             self.state.line_joint =
                 (joins_line_orders && self.display_enabled && self.picking.is_none()).then_some(device_end);
         }
@@ -1645,19 +1654,22 @@ impl<'a> Gpi<'a> {
         Ok(())
     }
 
-    fn device_line(&mut self, start: Point, end: Point) -> GpiResult<()> {
-        self.raster_line(start, end, false, false)
+    fn device_line(&mut self, coverage: &mut Option<coverage::Coverage>, start: Point, end: Point) -> GpiResult<()> {
+        self.raster_line(coverage, start, end, false, false)
     }
 
-    fn raster_line(&mut self, start: Point, end: Point, skip_start: bool, include_end: bool) -> GpiResult<()> {
+    fn raster_line(
+        &mut self, coverage: &mut Option<coverage::Coverage>, start: Point, end: Point, skip_start: bool, include_end: bool,
+    ) -> GpiResult<()> {
         let (ink, _) = self.paint_colors()?;
         let dx = i64::from(end.x) - i64::from(start.x);
         let dy = i64::from(end.y) - i64::from(start.y);
         let horizontal = dx.abs() >= dy.abs();
+        let bounds = self.drawable_bounds();
         let (origin, major, minor, low, high) = if horizontal {
-            (start.x, dx, dy, self.clip().left, self.clip().right)
+            (start.x, dx, dy, bounds.left, bounds.right)
         } else {
-            (start.y, dy, dx, self.clip().bottom, self.clip().top)
+            (start.y, dy, dx, bounds.bottom, bounds.top)
         };
         let major_len = major.unsigned_abs();
         let (first, past) = if major >= 0 {
@@ -1686,46 +1698,80 @@ impl<'a> Gpi<'a> {
         let phase = u64::from(self.state.phase);
         let minor_len = minor.unsigned_abs();
         self.state.phase = ((phase + major_len * major_weight + minor_len * minor_weight) % modulus) as u32;
-        if style == LineStyle::Invisible {
+        if style == LineStyle::Invisible || bounds.is_empty() || self.mix() == MixMode::Leave
+            || (!self.display_enabled && self.picking.is_none() && self.direct_pick.is_none())
+        {
             return Ok(());
         }
         let length = major_len + u64::from(include_end);
         let divisor = major_len.max(1);
         // The EGA driver takes the lower device coordinate at the midpoint.
         let bias = major_len.saturating_sub(u64::from(ega && minor >= 0)) / 2;
-        for step in first.max(i64::from(skip_start)) as u64..(past.max(0) as u64).min(length) {
-            let across = (step * minor_len + bias) / divisor;
-            if style != LineStyle::Solid {
-                let index = ((phase + step * major_weight + across * minor_weight) % modulus) / PHASE_UNIT;
-                let on = match style {
-                    LineStyle::Dashed { on, .. } => index < u64::from(on),
-                    _ => mask & (1 << index) != 0,
-                };
-                if !on {
-                    continue;
-                }
-            }
+        let first = first.max(i64::from(skip_start)) as u64;
+        let end = (past.max(0) as u64).min(length);
+        if first >= end { return Ok(()); }
+        let across_at = |step: u64| (step * minor_len + bias) / divisor;
+        let point_at = |step: u64| {
             let along = step as i64 * major.signum();
-            let across = across as i64 * minor.signum();
+            let across = across_at(step) as i64 * minor.signum();
             let (x, y) = if horizontal {
                 (along, across)
             } else {
                 (across, along)
             };
-            self.plot(
-                Point::new(
-                    (i64::from(start.x) + x) as i32,
-                    (i64::from(start.y) + y) as i32,
-                ),
-                ink,
-            );
+            Point::new(
+                (i64::from(start.x) + x) as i32,
+                (i64::from(start.y) + y) as i32,
+            )
+        };
+        let is_ink = |step: u64| {
+            let minor_phase = if minor_weight == 0 { 0 } else { across_at(step) * minor_weight };
+            let index = ((phase + step * major_weight + minor_phase) % modulus) / PHASE_UNIT;
+            match style {
+                LineStyle::Dashed { on, .. } => index < u64::from(on),
+                _ => mask & (1 << index) != 0,
+            }
+        };
+        let coverage = coverage.get_or_insert_with(coverage::Coverage::new);
+        const STRIP_WIDTH: usize = 4096;
+        for origin in (first..end).step_by(STRIP_WIDTH) {
+            let width = (end - origin).min(STRIP_WIDTH as u64) as u16;
+            let scanline = if style == LineStyle::Solid {
+                coverage.solid_scanline(width)
+            } else {
+                let mut path = vello_cpu::kurbo::BezPath::new();
+                let mut start = None;
+                for offset in 0..=width {
+                    if offset < width && is_ink(origin + u64::from(offset)) {
+                        start.get_or_insert(offset);
+                    } else if let Some(left) = start.take() {
+                        let left = f64::from(left);
+                        let right = f64::from(offset);
+                        path.move_to((left, 0.0));
+                        path.line_to((right, 0.0));
+                        path.line_to((right, 1.0));
+                        path.line_to((left, 1.0));
+                        path.close_path();
+                    }
+                }
+                if path.elements().is_empty() { continue; }
+                coverage.render(&path, [0, 0], [width, 1], vello_cpu::peniko::Fill::NonZero).data()
+            };
+            // The one-pel stroke's coverage is sampled along the major axis.
+            // Device coordinates follow the exact integer staircase, including EGA ties.
+            for (offset, pixel) in scanline.iter().enumerate() {
+                if pixel.a != 0 {
+                    self.plot(point_at(origin + offset as u64), ink);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn poly_line(&mut self, ends: &[Point]) -> GpiResult<()> {
+        let mut coverage = None;
         for &end in ends {
-            self.line(end)?;
+            self.draw_window(|ps| ps.trace_line(&mut coverage, end, true, true))?;
         }
         Ok(())
     }
@@ -1779,6 +1825,7 @@ impl<'a> Gpi<'a> {
                 } else {
                     None
                 };
+                let mut coverage = None;
                 let n = 1i64 << shift;
                 let mut previous = a;
                 for step in 1..=n as i32 {
@@ -1796,7 +1843,7 @@ impl<'a> Gpi<'a> {
                         if self.path.capturing() {
                             self.path.line(origin, previous, point)?;
                         } else {
-                            self.device_line(previous, point)?;
+                            self.device_line(&mut coverage, previous, point)?;
                         }
                     }
                     previous = point;
@@ -1872,14 +1919,12 @@ impl<'a> Gpi<'a> {
         }
         self.include_world_points(&world)?;
         if style != BoxStyle::Frame {
-            let polygon = corners.map(|p| dcpu32_gdi::Point::new(p.x, p.y));
-            let region = dcpu32_gdi::Region::polygon(&polygon, dcpu32_gdi::FillMode::Alternate)
-                .map_err(|_| GpiError::CAPACITY)?;
-            self.paint_rectangles(region.rectangles().iter().copied().map(Rect::from))?;
+            self.paint_device_polygon(&corners, dcpu32_gdi::FillMode::Alternate)?;
         }
         if style != BoxStyle::Fill {
+            let mut coverage = None;
             for i in 0..N {
-                self.device_line(corners[i], corners[(i + 1) % N])?;
+                self.device_line(&mut coverage, corners[i], corners[(i + 1) % N])?;
             }
         }
         Ok(())

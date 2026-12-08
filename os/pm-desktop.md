@@ -4,7 +4,11 @@ English · [Русский](pm-desktop.ru.md) · [简体中文](pm-desktop.zh-Ha
 
 Run `make -C os pm-desktop` with the [guest toolchain](../tools/rustc-dcpu32/README.md) and SDL3. The image boots into Desktop Tasks. Choose **Starter** to open the other applications. To build the image and archive without opening SDL, run `make -C os pm-desktop-image`. Run `make -C os pm-desktop-check` for the headless guest check.
 
-Run `make -C os pm-desktop-gpu` to open the Hercules and VirtIO GPU views of the same desktop. PM paints opaque controls into local buffers and publishes changed rectangles through Sysmem and 9P. The graphics service presents the monochrome composition on Hercules and transfers changed rectangles to the optional GPU in XRGB8888.
+Run `make -C os pm-desktop-gpu` to open the desktop in a single VirtIO GPU window. PM paints opaque controls into local buffers and publishes changed rectangles through Sysmem and 9P. The graphics service presents the monochrome composition on Hercules and transfers changed rectangles to the optional GPU in XRGB8888.
+
+When VirtIO-GPU provides overlay positioning, the service can put the frontmost eligible opaque layer on a hardware plane. Moving an unchanged layer updates the plane position without uploading its pixels again. To install an OpenType desktop font, pass `PM_SYSTEM_FONT=/absolute/path/to/font.ttf` to either desktop target. [PM system font and locale](gdi.md)
+
+The graphics server groups PM scanout updates for up to 1 ms before submitting them to VirtIO-GPU. It still presents hardware input and caret blink updates immediately.
 
 | Program | Actions |
 | --- | --- |

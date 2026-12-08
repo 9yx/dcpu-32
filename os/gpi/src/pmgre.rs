@@ -545,7 +545,12 @@ pub fn gre_entry4(ps: &mut Gpi<'_>, point: Point, reserved: u32, selector: u32) 
             let (ink, _) = ps.paint_colors()?;
             let device = ps.to_device(point)?;
             ps.include_world_points(&[point])?;
-            ps.plot(device, ink);
+            if ps.mix() != MixMode::Leave && ps.device_visible(device) {
+                let mut coverage = crate::coverage::Coverage::new();
+                if coverage.solid_scanline(1)[0].a != 0 {
+                    ps.plot(device, ink);
+                }
+            }
             Ok(())
         }),
         _ => Err(GpiError::UNSUPPORTED),

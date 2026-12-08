@@ -89,6 +89,12 @@ struct PlacedPmSurface {
     bounds: [i32; 4],
 }
 
+pub(super) struct PmPlaneSource<'a> {
+    pub window: u32,
+    pub bounds: [i32; 4],
+    pub packed: &'a [u8],
+}
+
 pub struct ChildLayers {
     surfaces: [Option<Surface>; LAYER_LIMIT],
     surface_end: usize,
@@ -101,6 +107,7 @@ pub struct ChildLayers {
     base_coverage_count: [usize; 2],
     visible_base: Option<usize>,
     pm_output: bool,
+    front_pm: Option<(usize, PlacedPmSurface)>,
     #[cfg(test)]
     upload: Option<Upload>,
     #[cfg(test)]
@@ -121,6 +128,7 @@ impl ChildLayers {
             base_coverage_count: [0; 2],
             visible_base: None,
             pm_output: false,
+            front_pm: None,
             #[cfg(test)]
             upload: None,
             #[cfg(test)]
@@ -625,6 +633,7 @@ impl ChildLayers {
     }
 
     pub(super) fn reset_display(&mut self) {
+        self.front_pm = None;
         self.visible_base = None;
         self.base_coverage_count = [0; 2];
         for (entry, pixels) in self.surfaces[..FOREIGN_LAYER_LIMIT].iter_mut().zip(&mut self.pixels) {
@@ -723,13 +732,29 @@ impl ChildLayers {
         })
     }
 
-    pub(super) fn present(&self, windows: &SessionWindows, display: &mut impl FrameSink) {
+    /// Only the last composed PM layer can cover underlying pixels wholesale.
+    pub(super) fn front_pm_plane(&self) -> Option<PmPlaneSource<'_>> {
+        let (slot, placed) = self.front_pm?;
+        let surface = self.surfaces[slot]?;
+        let bounds @ [left, top, right, bottom] = placed.bounds;
+        if surface.window != placed.window || surface.window == PM_DESKTOP_SURFACE || surface.masked
+            || right - left != surface.bounds[2] - surface.bounds[0]
+            || bottom - top != surface.bounds[3] - surface.bounds[1]
+            || right - left > 512 || bottom - top > 512
+        {
+            return None;
+        }
+        Some(PmPlaneSource { window: surface.window, bounds, packed: &self.pixels[slot][..surface.len()] })
+    }
+
+    pub(super) fn present(&mut self, windows: &SessionWindows, display: &mut impl FrameSink) {
         self.present_region(windows, display, None);
     }
 
-    pub(super) fn present_region(&self, windows: &SessionWindows, display: &mut impl FrameSink, damage: Option<[i32; 4]>) {
+    pub(super) fn present_region(&mut self, windows: &SessionWindows, display: &mut impl FrameSink, damage: Option<[i32; 4]>) {
         let [x0, y0, x1, y1] = damage.unwrap_or(SCREEN);
         if x0 >= x1 || y0 >= y1 { return; }
+        self.front_pm = None;
         let base = self.visible_base.map(|index| &self.base[index]);
         if base.is_none() && !self.pm_output { return }
         let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); FOREIGN_LAYER_LIMIT];
@@ -769,6 +794,7 @@ impl ChildLayers {
         pm_order[..pm_count].sort_unstable_by(|&(_, a), &(_, b)| {
             windows.compare_pm_surfaces((a.window, a.depth), (b.window, b.depth))
         });
+        self.front_pm = pm_order[..pm_count].last().copied();
         order[..count].sort_unstable_by(|&(a_depth, a_id, a_slot, a_root, ..), &(b_depth, b_id, b_slot, b_root, ..)| {
             a_root.cmp(&b_root).then_with(|| windows.compare_branches(
                 (a_depth, a_id, self.surfaces[a_slot].unwrap().owner),

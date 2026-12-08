@@ -16,6 +16,9 @@ const CELL: i32 = 8;
 const PADDING: i32 = 4;
 const MIN_HEIGHT: i32 = 12;
 
+#[cfg(feature = "fontations")]
+use crate::opentype::SystemText;
+
 pub(in crate::pmwin_abi) fn bar_height(hwnd: u32, width: i32, height: i32) -> Option<i32> {
     WINDOWS.with_table(|table| {
         let items = items(table, hwnd)?;
@@ -77,7 +80,21 @@ pub(super) fn mnemonic(item: &Item, key: u8) -> bool {
 }
 
 fn text_width(text: &[u8]) -> i32 {
+    #[cfg(feature = "fontations")]
+    if let Some(width) = SystemText::load().and_then(|system| {
+        system.extent(&plain_label(text)?).ok().map(|(bounds, _)| bounds.width())
+    }) {
+        return width;
+    }
     i32::try_from(label(text).count()).unwrap_or(i32::MAX).saturating_mul(CELL)
+}
+
+#[cfg(feature = "fontations")]
+fn plain_label(text: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = Vec::new();
+    plain.try_reserve_exact(text.len()).ok()?;
+    plain.extend(label(text).map(|(byte, _)| byte));
+    Some(plain)
 }
 
 fn item_width(item: &Item) -> i32 {
@@ -94,8 +111,19 @@ fn fill(ps: &mut Gpi<'_>, rect: RectL, color: i32) {
     let _ = ps.fill_device_rectangle(Rect::new(rect.left, rect.bottom, rect.right, rect.top), color);
 }
 
-fn draw_label(ps: &mut Gpi<'_>, text: &[u8], x: i32, baseline: i32, width: i32, color: i32) {
-    let cells = (width / CELL).max(0) as usize;
+fn draw_label(ps: &mut Gpi<'_>, text: &[u8], clip: RectL, color: i32) {
+    let width = clip.right.saturating_sub(clip.left);
+    if text.is_empty() || width <= 0 {
+        return;
+    }
+    let center = clip.bottom + (clip.top - clip.bottom) / 2;
+    #[cfg(feature = "fontations")]
+    if draw_system_label(ps, text, clip, center, color).is_some() {
+        return;
+    }
+    let x = clip.left;
+    let baseline = center - CELL / 2 + 1;
+    let cells = (width / CELL) as usize;
     let mut plain = super::super::alloc::vec::Vec::new();
     if plain.try_reserve_exact(cells.min(text.len())).is_err() { return; }
     plain.extend(label(text).take(cells).map(|(byte, _)| byte));
@@ -107,6 +135,43 @@ fn draw_label(ps: &mut Gpi<'_>, text: &[u8], x: i32, baseline: i32, width: i32, 
             fill(ps, RectL::new(x, baseline, x + CELL - 1, baseline + 1), color);
         }
     }
+}
+
+#[cfg(feature = "fontations")]
+fn draw_system_label(ps: &mut Gpi<'_>, text: &[u8], clip: RectL, center: i32, color: i32) -> Option<()> {
+    use dcpu32_gpi::font::FormattedText;
+
+    if !ps.uses_device_system_text() {
+        return None;
+    }
+    let system = SystemText::load()?;
+    let plain = plain_label(text)?;
+    let (extent, _) = system.extent(&plain).ok()?;
+    let x = clip.left;
+    let baseline = center.saturating_sub(extent.top.saturating_add(extent.bottom).div_euclid(2));
+    let line = FormattedText {
+        text: &plain,
+        start: Point::new(x, baseline),
+        clip: Rect::new(clip.left, clip.bottom, clip.right, clip.top),
+        colors: Some((color, -3)),
+        erase: None,
+        halftone: false,
+        underline: None,
+        strikeout: false,
+    };
+    // A paint can fail after modifying the raster. Leave recovery to the
+    // ordinary invalidation path rather than drawing a second font over it.
+    if system.paint(ps, &line).is_ok() {
+        for (index, (_, marked)) in label(text).enumerate() {
+            if marked {
+                if let Some((from, to)) = system.mnemonic_span(&plain, index) {
+                    fill(ps, RectL::new(x.saturating_add(from).max(clip.left), baseline.max(clip.bottom),
+                        x.saturating_add(to).min(clip.right), baseline.saturating_add(1).min(clip.top)), color);
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 fn draw_item(ps: &mut Gpi<'_>, item: &Item, rect: RectL, bar: bool) {
@@ -125,16 +190,16 @@ fn draw_item(ps: &mut Gpi<'_>, item: &Item, rect: RectL, bar: bool) {
         fill(ps, rect, -18);
     }
     let color = if highlighted { -21 } else { -18 };
-    let baseline = center - CELL / 2 + 1;
     let mut left = rect.left + PADDING;
     let right = rect.right - PADDING;
+    let text_rect = |left, right| RectL::new(left, rect.bottom, right, rect.top);
     if !bar {
         if item.info.attributes & MIA_CHECKED != 0 {
-            draw_label(ps, b"+", left, baseline, CELL, color);
+            draw_label(ps, b"+", text_rect(left, left + CELL), color);
         }
         left += CELL;
         if item.info.style & MIS_SUBMENU != 0 {
-            draw_label(ps, b">", right - CELL, baseline, CELL, color);
+            draw_label(ps, b">", text_rect(right - CELL, right), color);
         }
     }
     if let Some(bitmap) = item.bitmap.as_ref().and_then(|bmp| bmp.view()) {
@@ -158,11 +223,11 @@ fn draw_item(ps: &mut Gpi<'_>, item: &Item, rect: RectL, bar: bool) {
     if !bar {
         if let Some(shortcut) = parts.next() {
             let x = label_right.saturating_sub(text_width(shortcut)).max(left);
-            draw_label(ps, shortcut, x, baseline, label_right - x, color);
+            draw_label(ps, shortcut, text_rect(x, label_right), color);
             label_right = x - PADDING;
         }
     }
-    draw_label(ps, title, left, baseline, label_right - left, color);
+    draw_label(ps, title, text_rect(left, label_right), color);
 }
 
 pub(super) fn row_height() -> i32 {
@@ -183,6 +248,9 @@ pub(super) fn popup_size(items: &[Item], row_height: i32) -> Point {
 }
 
 fn measured_height(items: &[Item], default: i32) -> i32 {
+    #[cfg(feature = "fontations")]
+    let default = SystemText::load().and_then(|system| system.extent(b"").ok())
+        .map_or(default, |(bounds, _)| default.max(bounds.height().saturating_add(2)));
     items.iter().fold(default, |height, item| {
         let owner = item.owner_size.map_or(0, |size| size.y);
         let bitmap = item.bitmap.as_ref().map_or(0, |b| i32::from(b.info.height) + 2);

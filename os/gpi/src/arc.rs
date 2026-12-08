@@ -1,5 +1,6 @@
 //! ARCPARAMS maps a unit circle into world space before the PS transforms.
 use crate::{
+    coverage::Coverage,
     path::{FillMode, Path},
     transform::MatrixLf, BoxStyle, Gpi, GpiError, GpiResult, Point, Rect,
 };
@@ -384,7 +385,7 @@ impl Gpi<'_> {
     }
 
     fn curve_piece<F>(
-        &mut self, lo: i32, hi: i32, end: Point, endpoint: CurveEndpoint, point: &F,
+        &mut self, coverage: &mut Option<Coverage>, lo: i32, hi: i32, end: Point, endpoint: CurveEndpoint, point: &F,
     ) -> GpiResult<()>
     where
         F: Fn(i32) -> GpiResult<Point>,
@@ -402,13 +403,13 @@ impl Gpi<'_> {
                     CurveEndpoint::Shared => CurveEndpoint::Shared,
                     _ => CurveEndpoint::Excluded,
                 };
-                self.curve_piece(lo, mid, middle, join, point)?;
-                return self.curve_piece(mid, hi, end, endpoint, point);
+                self.curve_piece(coverage, lo, mid, middle, join, point)?;
+                return self.curve_piece(coverage, mid, hi, end, endpoint, point);
             }
         }
         let include_end = !matches!(endpoint, CurveEndpoint::Excluded);
         if self.position() != end || include_end {
-            self.trace_line(end, include_end, matches!(endpoint, CurveEndpoint::Shared))?;
+            self.trace_line(coverage, end, include_end, matches!(endpoint, CurveEndpoint::Shared))?;
         }
         Ok(())
     }
@@ -422,10 +423,11 @@ impl Gpi<'_> {
     ) -> GpiResult<()> {
         let params = self.state.arc;
         let point = |angle| params.point(center, scale, angle);
+        let mut coverage = None;
         while sweep > 0 {
             let step = sweep.min(QUARTER - angle % QUARTER);
             let end = point(angle + step)?;
-            self.curve_piece(angle, angle + step, end, CurveEndpoint::Excluded, &point)?;
+            self.curve_piece(&mut coverage, angle, angle + step, end, CurveEndpoint::Excluded, &point)?;
             sweep -= step;
             angle = (angle + step) % TURN;
         }
@@ -524,16 +526,17 @@ impl Gpi<'_> {
         let middle_offset = sweep(initial, middle);
         let end_offset = middle_offset + sweep(middle, final_angle);
         let mut angle = 0;
+        let mut coverage = None;
         for (limit, last, endpoint) in [
             (middle_offset, through, CurveEndpoint::Excluded),
             (end_offset, end, CurveEndpoint::Included),
         ] {
             while limit - angle > QUARTER {
                 let next = angle + QUARTER;
-                self.curve_piece(angle, next, point(next)?, CurveEndpoint::Excluded, &point)?;
+                self.curve_piece(&mut coverage, angle, next, point(next)?, CurveEndpoint::Excluded, &point)?;
                 angle = next;
             }
-            self.curve_piece(angle, limit, last, endpoint, &point)?;
+            self.curve_piece(&mut coverage, angle, limit, last, endpoint, &point)?;
             angle = limit;
         }
         Ok(())
@@ -552,7 +555,7 @@ impl Gpi<'_> {
                 return Ok(());
             }
         }
-        self.curve_piece(0, ONE, end, CurveEndpoint::Shared, &|t| {
+        self.curve_piece(&mut None, 0, ONE, end, CurveEndpoint::Shared, &|t| {
             Ok(fillet_point(world, sharpness, t))
         })
     }

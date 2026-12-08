@@ -1,6 +1,6 @@
 //! FOCA image and outline font records, Microsoft OS/2 Programmer's Reference 1.1,
 //! volume 2, chapter 5. Offsets in character records are font-relative.
-use crate::metafile::{CoordinateFormat, Metafile};
+use crate::{coverage::Coverage, metafile::{CoordinateFormat, Metafile}};
 use crate::transform::MatrixLf;
 use crate::{Gpi, GpiError, GpiResult, MixMode, Point, Rect, Rgb};
 
@@ -427,6 +427,225 @@ pub struct FormattedText<'a> {
     pub strikeout: bool,
 }
 
+#[derive(Default)]
+struct BitmapText {
+    bounds: Rect,
+    spans: alloc::vec::Vec<(Rect, usize)>,
+    mask: alloc::vec::Vec<u8>,
+}
+
+impl BitmapText {
+    fn push(&mut self, ps: &mut Gpi<'_>, coverage: &mut Option<Coverage>, colors: [(Rgb, MixMode); 2],
+        device: Point, kind: usize,
+    ) {
+        let pel = Rect::new(device.x, device.y, device.x + 1, device.y + 1);
+        let extended = if self.bounds.is_empty() { pel } else { self.bounds.enclosing(pel) };
+        if extended.width() > 128 || extended.height() > 128 || self.spans.len() == 4096 {
+            self.paint(ps, coverage, colors);
+            self.bounds = pel;
+        } else {
+            self.bounds = extended;
+        }
+        if let Some((run, _)) = self.spans.last_mut()
+            .filter(|(r, run_kind)| *run_kind == kind && r.bottom == pel.bottom && r.right == pel.left)
+        {
+            run.right = pel.right;
+        } else {
+            self.spans.push((pel, kind));
+        }
+    }
+
+    fn paint(&mut self, ps: &mut Gpi<'_>, coverage: &mut Option<Coverage>, colors: [(Rgb, MixMode); 2]) {
+        if self.spans.is_empty() { return; }
+        let bounds = core::mem::take(&mut self.bounds);
+        let width = bounds.width() as usize;
+        let height = bounds.height() as usize;
+        self.mask.resize(width * height, 0);
+        for (r, _) in &self.spans {
+            let row = (r.bottom - bounds.bottom) as usize * width;
+            self.mask[row + (r.left - bounds.left) as usize..row + (r.right - bounds.left) as usize].fill(1);
+        }
+        let mut path = vello_cpu::kurbo::BezPath::new();
+        let mut bottom = 0;
+        while bottom < height {
+            let row = &self.mask[bottom * width..(bottom + 1) * width];
+            let mut top = bottom + 1;
+            while top < height && row == &self.mask[top * width..(top + 1) * width] {
+                top += 1;
+            }
+            let mut right = 0;
+            while right < width {
+                let Some(skip) = row[right..].iter().position(|&pel| pel != 0) else { break; };
+                let left = right + skip;
+                right = left + row[left..].iter().position(|&pel| pel == 0).unwrap_or(width - left);
+                path.move_to((left as f64, bottom as f64));
+                path.line_to((right as f64, bottom as f64));
+                path.line_to((right as f64, top as f64));
+                path.line_to((left as f64, top as f64));
+                path.close_path();
+            }
+            bottom = top;
+        }
+        self.mask.clear();
+        let image = coverage.get_or_insert_with(Coverage::new).render(
+            &path, [0, 0], [width as u16, height as u16], vello_cpu::peniko::Fill::NonZero,
+        );
+        // The coverage is a union. Apply the covered spans in source order so
+        // coincident pels still receive every foreground or background mix.
+        for (r, kind) in self.spans.drain(..) {
+            let (color, mix) = colors[kind];
+            let row = (r.bottom - bounds.bottom) as usize * width;
+            for x in r.left..r.right {
+                if image.data()[row + (x - bounds.left) as usize].a != 0 {
+                    ps.plot_mix(Point::new(x, r.bottom), color, mix);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn formatted_text_rectangle_preserves_clip_halftone_and_mix() {
+    use crate::transform::{MatrixLf, MatrixMode};
+
+    const WIDTH: usize = 149;
+    const HEIGHT: usize = 43;
+    let clip = Rect::new(4, 3, 144, 40);
+    for (translation, scale) in [(0, 1), (7, 1), (0, 2)] {
+        let mut pixels = [0; WIDTH * HEIGHT];
+        let mut ps = Gpi::new(&mut pixels, WIDTH as u32, HEIGHT as u32, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+        ps.set_clip(clip).unwrap();
+        let mut matrix = MatrixLf::IDENTITY.0;
+        matrix[0] *= scale;
+        matrix[6] = translation;
+        ps.set_model_transform(&matrix, MatrixMode::Replace).unwrap();
+        let rect = Rect::new(1 - translation, 2, 146 - translation, 39);
+        ps.paint_text_rectangle(rect, Rgb::WHITE, MixMode::Xor, true).unwrap();
+        for (index, &pel) in ps.pixels().iter().enumerate() {
+            let x = (index % WIDTH) as i32;
+            let y = (HEIGHT - 1 - index / WIDTH) as i32;
+            let on = clip.contains(Point::new(x, y)) && y < 39 && (x ^ y) & 1 != 0;
+            assert_eq!(pel, u8::from(on), "pixel ({x}, {y}), translation {translation}, scale {scale}");
+        }
+        ps.paint_text_rectangle(rect, Rgb::WHITE, MixMode::Xor, true).unwrap();
+        assert!(ps.pixels().iter().all(|&pel| pel == 0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires OS/2 1.10 build 4.99 FONTS.DLL"]
+fn bitmap_text_preserves_order_for_overlapping_device_pels() {
+    use crate::transform::MatrixMode;
+
+    let file = std::fs::read(std::env::var_os("OS2_FONTS_DLL").unwrap()).unwrap();
+    let font = ImageFont::from_module(&file, 1002).unwrap();
+    let glyph = font.glyph(u16::from(b'A'));
+    let start = Point::new(8, 8);
+    let clip = Rect::new(9, 8, 16, 16);
+    let palette = [Rgb::BLACK, Rgb::WHITE];
+    for (matrix, collisions) in [
+        (MatrixLf::IDENTITY.0, false),
+        ([32768, 0, 0, 8192, 32768, 0, 2, 3, 1], true),
+        ([0, 65536, 0, -65536, 0, 0, 24, 0, 1], false),
+    ] {
+        for halftone in [false, true] {
+            let mut actual = [1; 32 * 32];
+            let mut expected = actual;
+            let mut ps = Gpi::new(&mut actual, 32, 32, &palette).unwrap();
+            let mut reference = Gpi::new(&mut expected, 32, 32, &palette).unwrap();
+            for target in [&mut ps, &mut reference] {
+                target.set_model_transform(&matrix, MatrixMode::Replace).unwrap();
+                target.set_clip(Rect::new(2, 2, 30, 30)).unwrap();
+                target.set_mix(MixMode::Xor).unwrap();
+                target.set_back_mix(2);
+            }
+            let format = FormattedText {
+                start,
+                text: b"A",
+                clip,
+                colors: None,
+                erase: None,
+                halftone,
+                underline: None,
+                strikeout: false,
+            };
+            ps.render_positioned_text(start, &font, b"A", CHS_CLIP, Some(clip), None, Some(&format)).unwrap();
+            let top = start.y + i32::from(short(font.header, 26) as i16) - 1;
+            let mut source_pels = std::collections::BTreeMap::new();
+            let mut different_mixes_overlap = false;
+            for row in 0..glyph.height {
+                for col in 0..glyph.width {
+                    let world = Point::new(start.x + glyph.left + i32::from(col), top - i32::from(row));
+                    if !clip.contains(world) { continue; }
+                    let device = reference.to_device(world).unwrap();
+                    let ink = glyph.pixel(col, row);
+                    if ink && halftone && (device.x ^ device.y) & 1 == 0 { continue; }
+                    different_mixes_overlap |= source_pels.insert((device.x, device.y), ink).is_some_and(|prev| prev != ink);
+                    let (color, mix) = if ink { (Rgb::WHITE, MixMode::Xor) } else { (Rgb::BLACK, MixMode::Overwrite) };
+                    reference.plot_mix(device, color, mix);
+                }
+            }
+            if !halftone {
+                assert_eq!(different_mixes_overlap, collisions);
+            }
+            assert_ne!(reference.pixels(), [1; 32 * 32]);
+            assert_eq!(ps.pixels(), reference.pixels(), "{matrix:?}, halftone {halftone}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transformed_text_rectangle_matches_the_integer_sampler() {
+    use crate::transform::{MatrixMode, Space};
+
+    const WIDTH: usize = 160;
+    const HEIGHT: usize = 73;
+    const ONE: i32 = 1 << 16;
+    let device_clip = Rect::new(0, 0, 155, 72);
+    let text_bounds = Rect::new(0, 0, 100, 54);
+    let matrices = [
+        [0, ONE, 0, -ONE, 0, 0, 94, 2, 1],
+        [ONE, ONE / 3, 0, -ONE / 2, ONE, 0, 31, -6, 1],
+        [-ONE, 0, 0, 0, ONE / 2, 0, 115, 3, 1],
+        [ONE, ONE - 1, 0, ONE - 1, ONE - 2, 0, 0, 0, 1],
+    ];
+    for (case, matrix) in matrices.into_iter().enumerate() {
+        for halftone in [false, true] {
+            let mut pixels = [0; WIDTH * HEIGHT];
+            let mut ps = Gpi::new(&mut pixels, WIDTH as u32, HEIGHT as u32, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+            ps.set_clip(device_clip).unwrap();
+            ps.set_model_transform(&matrix, MatrixMode::Replace).unwrap();
+            let mut corners = [Point::new(0, 0), Point::new(100, 0), Point::new(100, 54), Point::new(0, 54)];
+            ps.convert(Space::World, Space::Device, &mut corners).unwrap();
+            let outer = crate::point_bounds(&corners);
+            let bounds = device_clip.intersection(Rect::new(outer.left, outer.bottom, outer.right + 1, outer.top + 1)).unwrap();
+            let mut expected = [0; WIDTH * HEIGHT];
+            let result = (|| {
+                for y in bounds.bottom..bounds.top {
+                    for x in bounds.left..bounds.right {
+                        if halftone && (x ^ y) & 1 == 0 { continue; }
+                        let mut point = [Point::new(x, y)];
+                        ps.convert(Space::Device, Space::World, &mut point)?;
+                        if text_bounds.contains(point[0]) {
+                            expected[(HEIGHT - 1 - y as usize) * WIDTH + x as usize] = 1;
+                        }
+                    }
+                }
+                Ok::<(), GpiError>(())
+            })();
+            if case == 3 && !halftone {
+                assert_eq!(result, Err(GpiError::INVALID_PARAMETER));
+                assert_eq!(expected.iter().filter(|&&pel| pel != 0).count(), 1);
+            }
+            assert_eq!(ps.paint_text_rectangle(text_bounds, Rgb::WHITE, MixMode::Xor, halftone), result);
+            assert_eq!(ps.pixels(), expected, "matrix {case}, halftone {halftone}");
+        }
+    }
+}
+
 impl ImageFont<'_> {
     /// Emit the requested prefix of the 16-bit PM FONTMETRICS record.
     /// Its LONG measurements widen the corresponding signed FOCA words.
@@ -729,7 +948,7 @@ impl<'a> Gpi<'a> {
             |_, _, _, _| Ok(()))
     }
 
-    fn paint_text_rectangle(&mut self, rect: Rect, color: Rgb, mix: MixMode, halftone: bool) -> GpiResult<()> {
+    pub(super) fn paint_text_rectangle(&mut self, rect: Rect, color: Rgb, mix: MixMode, halftone: bool) -> GpiResult<()> {
         if rect.is_empty() || mix == MixMode::Leave { return Ok(()); }
         use crate::transform::Space;
         let mut corners = [
@@ -738,23 +957,16 @@ impl<'a> Gpi<'a> {
         ];
         self.convert(Space::World, Space::Device, &mut corners)?;
         let bounds = crate::point_bounds(&corners);
-        let bounds = Rect::new(bounds.left, bounds.bottom, bounds.right.saturating_add(1), bounds.top.saturating_add(1));
-        if let Some(bounds) = bounds.intersection(self.drawable_bounds()) {
-            for y in bounds.bottom..bounds.top {
-                for x in bounds.left..bounds.right {
-                    if halftone && (x ^ y) & 1 == 0 { continue; }
-                    let device = Point::new(x, y);
-                    let mut world = [device];
-                    self.convert(Space::Device, Space::World, &mut world)?;
-                    if rect.contains(world[0]) { self.plot_mix(device, color, mix); }
-                }
-            }
+        if self.world_translation_only() {
+            self.paint_device_text_rectangle(bounds, color, mix, halftone);
+            return Ok(());
         }
-        Ok(())
+        let bounds = Rect::new(bounds.left, bounds.bottom, bounds.right.saturating_add(1), bounds.top.saturating_add(1));
+        self.paint_transformed_text_rectangle(rect, bounds, color, mix, halftone)
     }
 
     fn draw_outline_glyph(
-        &mut self, at: Point, font: &ImageFont<'_>, orders: &[u8], color: crate::Rgb,
+        &mut self, coverage: &mut Coverage, at: Point, font: &ImageFont<'_>, orders: &[u8], color: crate::Rgb,
         mix: crate::MixMode, clip: Option<Rect>, halftone: bool,
     ) -> GpiResult<()> {
         let size = self.char_box()?;
@@ -776,7 +988,7 @@ impl<'a> Gpi<'a> {
             fixed(slant(xx) - scale_y(sin))?, fixed(slant(xy) + scale_y(cos))?, 0,
             at.x, at.y, 1,
         ]);
-        self.paint_outline_orders(matrix, orders, color, mix, clip, None, halftone)
+        self.paint_outline_orders(coverage, matrix, orders, color, mix, clip, None, halftone)
     }
 
     pub(super) fn draw_outline_marker(
@@ -800,11 +1012,11 @@ impl<'a> Gpi<'a> {
             (Rect::new(0, -i32::from(short(font.metrics, 82)), glyph.advance,
                 i32::from(short(font.metrics, 80))), background)
         });
-        self.paint_outline_orders(matrix, orders, ink, self.mix(), None, background, false)
+        self.paint_outline_orders(&mut Coverage::new(), matrix, orders, ink, self.mix(), None, background, false)
     }
 
     fn paint_outline_orders(
-        &mut self, matrix: MatrixLf, orders: &[u8], color: crate::Rgb,
+        &mut self, coverage: &mut Coverage, matrix: MatrixLf, orders: &[u8], color: crate::Rgb,
         mix: crate::MixMode, clip: Option<Rect>, background: Option<(Rect, crate::Rgb)>, halftone: bool,
     ) -> GpiResult<()> {
         let model = self.state.model;
@@ -846,7 +1058,7 @@ impl<'a> Gpi<'a> {
             self.state.model = model;
             if saved_path.is_some() {
                 self.end_path()?;
-                self.paint_character_path(color, mix, clip, halftone)?;
+                self.paint_character_path(coverage, color, mix, clip, halftone)?;
             } else {
                 self.path.move_to();
             }
@@ -1177,14 +1389,19 @@ impl<'a> Gpi<'a> {
                     .map_err(|_| GpiError::CAPACITY)?;
                 self.include_world_points(&world)?;
                 let background = self.surface.pel_for(bg);
+                let mut coverage = Coverage::new();
                 for span in region.rectangles() {
-                    self.clear_device_rect((*span).into(), background);
+                    self.clear_device_rect(&mut coverage, (*span).into(), background);
                 }
             }
         }
         let clip = rect.filter(|_| flags & CHS_CLIP != 0);
         let measure_bounds = self.boundary_enabled && self.picking.is_none();
         let measure_user = self.surface.user_bounds_enabled && self.picking.is_none();
+        let mut coverage = None;
+        let mut bitmap = BitmapText::default();
+        let drawable = self.drawable_bounds();
+        let colors = [(bg, back_mix), (fg, mix)];
         let end = font.layout(
             self.text_code_page(),
             self.text_baseline(font),
@@ -1196,7 +1413,9 @@ impl<'a> Gpi<'a> {
             increments,
             |_, _, p, glyph| {
                 if let Some(orders) = glyph.outline {
-                    return self.draw_outline_glyph(p, font, orders, fg, mix, clip, halftone);
+                    bitmap.paint(self, &mut coverage, colors);
+                    return self.draw_outline_glyph(coverage.get_or_insert_with(Coverage::new),
+                        p, font, orders, fg, mix, clip, halftone);
                 }
                 let top = p.y.checked_add(ascent).ok_or(INVALID)?;
                 let left = p.x.checked_add(glyph.left).ok_or(INVALID)?;
@@ -1214,31 +1433,29 @@ impl<'a> Gpi<'a> {
                 for row in 0..glyph.height {
                     for col in 0..glyph.width {
                         let foreground = glyph.pixel(col, row);
-                        if foreground || back_mix != crate::MixMode::Leave {
-                            let p = Point::new(
-                                left.checked_add(i32::from(col)).ok_or(INVALID)?,
-                                top.checked_sub(i32::from(row)).ok_or(INVALID)?,
-                            );
-                            if clip.is_none_or(|r| r.contains(p)) {
-                                let (color, mode) = if foreground {
-                                    (fg, mix)
-                                } else {
-                                    (bg, back_mix)
-                                };
-                                let device = self.to_device(p)?;
-                                if measure_bounds && mode != crate::MixMode::Leave {
-                                    self.include_world_points(&[p])?;
-                                }
-                                if !foreground || !halftone || (device.x ^ device.y) & 1 != 0 {
-                                    self.plot_mix(device, color, mode);
-                                }
-                            }
+                        if !foreground && back_mix == MixMode::Leave { continue; }
+                        let p = Point::new(
+                            left.checked_add(i32::from(col)).ok_or(INVALID)?,
+                            top.checked_sub(i32::from(row)).ok_or(INVALID)?,
+                        );
+                        if clip.is_some_and(|r| !r.contains(p)) { continue; }
+                        let kind = usize::from(foreground);
+                        let device = self.to_device(p)?;
+                        if colors[kind].1 == MixMode::Leave { continue; }
+                        if measure_bounds {
+                            self.include_world_points(&[p])?;
+                        }
+                        if drawable.contains(device) && (!foreground || !halftone || (device.x ^ device.y) & 1 != 0) {
+                            bitmap.push(self, &mut coverage, colors, device, kind);
                         }
                     }
                 }
                 Ok(())
             },
-        )?;
+        );
+        // Preserve drawing already accepted before a coordinate conversion error.
+        bitmap.paint(self, &mut coverage, colors);
+        let end = end?;
         self.set_position(if flags & CHS_LEAVEPOS != 0 {
             start
         } else {

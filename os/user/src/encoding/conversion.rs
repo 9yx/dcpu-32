@@ -208,7 +208,8 @@ impl LocaleCodeset {
         offset
     }
 
-    pub(crate) fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {
+    /// Decode the leading character and return the number of bytes consumed.
+    pub fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {
         bytes.first()?;
         self.0.decode(bytes).ok()
     }

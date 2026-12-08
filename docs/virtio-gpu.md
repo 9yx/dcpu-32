@@ -40,6 +40,10 @@ The owner of the primary frame calls `frame.present_overlay(plane, &source, inde
 
 Capability bit 23 and control command `0x5000` form the DCPU-32 extension. After the 24-byte header come 11 little-endian words. First the plane number and resource ID, then the source region and output region in the `x, y, width, height` format, and finally the opacity. A zero ID removes the plane. The device takes a snapshot of the resource region at the moment of the command, so the driver can free the resource immediately after the response. A repeated command updates one plane at a time. The original screen is restored from the last published primary frame. [Plane implementation](../crates/virtio-gpu/src/overlay.rs)
 
+With device feature bit 22 negotiated alongside bit 23, the lease owner can call `frame.move_overlay(plane, [x, y])`. Command `0x5001` carries three little-endian words after the header: the plane number and the signed destination coordinates. Rescaling and opacity stay as published. Moving the plane reuses its snapshot and repaints the old and new areas.
+
+The PM desktop can assign plane 0 to its frontmost opaque window surface when it fits without cropping. The graphics service keeps the Hercules composition available and skips fully covered bytes when updating the stable GPU primary frame. It refreshes the old primary area before moving or hiding the plane. An overlapping pointer, caret or tracking outline returns that area to primary composition.
+
 <a id="контракт-платы"></a>
 
 ## Board contract

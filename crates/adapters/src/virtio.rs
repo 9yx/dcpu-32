@@ -22,6 +22,9 @@ pub(crate) trait Device {
     fn features(&self) -> u64 {
         0
     }
+    fn valid_features(&self, _accepted: u64) -> bool {
+        true
+    }
     fn reset(&mut self);
     fn read_config(&self, _offset: u32, _width: Width) -> Result<u32, BusError> {
         Err(BusError)
@@ -263,6 +266,7 @@ impl<D: Device> Mmio<D> {
         if next & FEATURES_OK != 0
             && (next & DRIVER == 0
                 || self.accepted() & !self.offered() != 0
+                || !self.device.valid_features(self.accepted())
                 || self.accepted() & (1 << 32) == 0)
         {
             next &= !(FEATURES_OK | DRIVER_OK);

@@ -5,6 +5,7 @@ extern crate alloc;
 use core::num::NonZeroU32;
 mod pointer;
 mod hit_test;
+mod planes;
 mod track;
 use hit_test::{PointerHitTest, PointerRoute};
 use pointer::{DesktopPointer, PointerOverlay};
@@ -424,11 +425,14 @@ struct PmColorFrame {
     layout: crate::sysmem::Layout,
     previous: alloc::vec::Vec<u8>,
     initialized: bool,
+    plane: Option<planes::ActivePlane>,
+    planes_disabled: bool,
 }
 
 /// A color scanout consumes a sysmem allocation directly through the board DMA aperture.
 pub trait ColorScanout {
     fn present(&mut self, layout: crate::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32>;
+    fn supports_overlay_move(&self) -> bool { false }
     /// Upload an XRGB8888 overlay source and show it, or hide the plane when
     /// `source` is `None`.
     fn overlay(
@@ -440,6 +444,9 @@ pub trait ColorScanout {
         _size: [u32; 2],
         _opacity: u8,
     ) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn move_overlay(&mut self, _plane: u32, _origin: [i32; 2]) -> Result<(), u32> {
         Err(crate::ENOTSUP)
     }
     fn release(&mut self);
@@ -1037,7 +1044,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn redraw_child_layers(&mut self, force: bool) {
-        if let Some(layers) = self.child_layers.as_ref() {
+        if let Some(layers) = self.child_layers.as_mut() {
             if self.display.graphics_mode() && (force || layers.has_layers()) {
                 layers.present(&self.windows, &mut self.display);
             }
@@ -1162,72 +1169,127 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.redraw_child_layers(false);
     }
 
+    /// Only batch updates to an already established PM scanout.
+    pub fn can_defer_pm_color(&self) -> bool {
+        self.pm_initialized && self.display.graphics_mode() && self.color_lease.is_none()
+            && self.pm_color.as_ref().is_some_and(|frame| frame.initialized)
+    }
+
     /// Present the final monochrome composition through the optional GPU.
     /// The client-owned color scanout has priority while its lease is open.
     pub fn present_pm_color(&mut self) -> Result<(), u32> {
         use crate::sysmem::{Constraints, XRGB8888};
 
-        let dirty = self.display.take_output_damage();
+        let mut dirty = self.display.take_output_damage();
         if self.color_lease.is_some() { return Ok(()); }
         if !self.pm_initialized || !self.display.graphics_mode() {
             self.release_pm_color();
             return Ok(());
         }
-        let (Some(sink), Some(allocate)) = (self.color.as_mut(), self.color_allocate) else { return Ok(()); };
+        let (Some(sink), Some(allocate)) = (self.color.as_deref_mut(), self.color_allocate) else { return Ok(()); };
         if self.pm_color.is_none() {
             let constraints = Constraints::exact(XRGB8888, HGC_WIDTH as u32, HGC_HEIGHT as u32, 1);
             let layout = constraints.negotiate(constraints)?;
             let mut previous = alloc::vec::Vec::new();
             previous.try_reserve_exact(HGC_FRAME_BYTES).map_err(|_| crate::ENOMEM)?;
             previous.resize(HGC_FRAME_BYTES, 0);
-            self.pm_color = Some(PmColorFrame { ram: allocate(layout.bytes as usize)?, layout, previous, initialized: false });
+            self.pm_color = Some(PmColorFrame {
+                ram: allocate(layout.bytes as usize)?, layout, previous, initialized: false,
+                plane: None, planes_disabled: false,
+            });
         }
         let frame = self.pm_color.as_mut().unwrap();
+        let overlay_allocate = self.standard.video_buffers.as_ref().map(|buffers| buffers.allocator());
+        let candidate = if frame.initialized && !frame.planes_disabled && sink.supports_overlay_move()
+            && overlay_allocate.is_some()
+        {
+            let pointer = self.pm_pointer_overlay.as_ref().map(PointerOverlay::bounds);
+            let caret = self.pm_cursor_overlay.as_ref().map(|_| planes::screen_bounds(self.pm_cursor_clip.bounds()));
+            let track = self.pm_track_overlay.as_ref().map(|_| planes::screen_bounds(self.pm_track_clip.bounds()));
+            self.child_layers.as_ref().and_then(|layers| layers.front_pm_plane())
+                .filter(|layer| [pointer, caret, track].into_iter().flatten()
+                    .all(|bounds| !planes::overlaps(layer.bounds, bounds)))
+        } else {
+            None
+        };
+        let same_image = frame.plane.as_ref().zip(candidate.as_ref())
+            .is_some_and(|(active, candidate)| active.same_image(candidate));
+        let stable = frame.plane.as_ref().zip(candidate.as_ref())
+            .filter(|(active, candidate)| same_image && active.bounds == candidate.bounds)
+            .map(|(active, _)| active.bounds);
+        if let Some(active) = &frame.plane {
+            if stable.is_none() {
+                dirty = Some(planes::restore_damage(dirty, active.bounds));
+            }
+        }
         let [x0, y0, x1, y1] = if !frame.initialized {
             [0, 0, HGC_STRIDE, HGC_HEIGHT]
-        } else if let Some(bounds) = dirty {
-            bounds
         } else {
-            return Ok(());
+            dirty.unwrap_or([0; 4])
         };
         let mut row = [0; HGC_STRIDE];
         let mut pixels = [0; HGC_WIDTH * 4];
         let (mut left, mut top, mut right, mut bottom) = (HGC_STRIDE, HGC_HEIGHT, 0, 0);
         for y in y0..y1 {
-            self.display.read_visible_span(y, x0, &mut row[x0..x1]);
             let old = &mut frame.previous[y * HGC_STRIDE..(y + 1) * HGC_STRIDE];
-            let (first, last) = if frame.initialized {
-                if row[x0..x1] == old[x0..x1] { continue; }
-                let first = (x0..x1).find(|&index| row[index] != old[index]).unwrap();
-                let last = (first..x1).rfind(|&index| row[index] != old[index]).unwrap() + 1;
-                (first, last)
-            } else {
-                (x0, x1)
-            };
-            for (byte, octet) in row[first..last].iter().zip(pixels.chunks_exact_mut(32)) {
-                for (bit, pixel) in octet.chunks_exact_mut(4).enumerate() {
-                    let light = if byte & (0x80 >> bit) != 0 { 0xff } else { 0 };
-                    pixel.copy_from_slice(&[light, light, light, 0]);
-                }
+            for (start, end) in planes::primary_spans(x0, x1, y, stable) {
+                if start == end { continue; }
+                self.display.read_visible_span(y, start, &mut row[start..end]);
+                let (first, last) = if frame.initialized {
+                    if row[start..end] == old[start..end] { continue; }
+                    let first = (start..end).find(|&index| row[index] != old[index]).unwrap();
+                    let last = (first..end).rfind(|&index| row[index] != old[index]).unwrap() + 1;
+                    (first, last)
+                } else {
+                    (start, end)
+                };
+                planes::expand_mono(&row[first..last], &mut pixels);
+                frame.ram.write(y * frame.layout.stride as usize + first * 32, &pixels[..(last - first) * 32]);
+                old[first..last].copy_from_slice(&row[first..last]);
+                (left, top, right, bottom) = (left.min(first), top.min(y), right.max(last), bottom.max(y + 1));
             }
-            frame.ram.write(y * frame.layout.stride as usize + first * 32, &pixels[..(last - first) * 32]);
-            old[first..last].copy_from_slice(&row[first..last]);
-            (left, top, right, bottom) = (left.min(first), top.min(y), right.max(last), bottom.max(y + 1));
         }
         if top < bottom {
             let result = sink.present(frame.layout, [
                 (left * 8) as u32, top as u32, ((right - left) * 8) as u32, (bottom - top) as u32,
             ]);
             frame.initialized = result.is_ok();
+            if !frame.initialized { frame.plane = None; }
             result?;
+        }
+        if stable.is_none() {
+            let result = match candidate {
+                Some(candidate) if same_image => {
+                    let [x, y, _, _] = candidate.bounds;
+                    sink.move_overlay(planes::PM_PLANE, [x, y]).map(|()| {
+                        frame.plane.as_mut().unwrap().bounds = candidate.bounds;
+                    })
+                }
+                Some(candidate) => planes::ActivePlane::upload(sink, candidate, overlay_allocate.unwrap())
+                    .map(|plane| frame.plane = Some(plane)),
+                None if frame.plane.take().is_some() => {
+                    sink.overlay(planes::PM_PLANE, None, [0; 4], [0; 2], [0; 2], 0)
+                }
+                None => Ok(()),
+            };
+            if result.is_err() {
+                // A failed device update may have discarded the hardware plane.
+                // The primary was synchronized above and can be presented alone.
+                sink.release();
+                frame.plane = None;
+                frame.planes_disabled = true;
+                let result = sink.present(frame.layout, [0, 0, HGC_WIDTH as u32, HGC_HEIGHT as u32]);
+                frame.initialized = result.is_ok();
+                result?;
+            }
         }
         Ok(())
     }
 
     fn release_pm_color(&mut self) {
-        if self.pm_color.is_some() {
+        if let Some(mut frame) = self.pm_color.take() {
             if let Some(sink) = self.color.as_mut() { sink.release(); }
-            self.pm_color = None;
+            let _ = frame.ram.release();
         }
     }
 
@@ -5203,6 +5265,12 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let [plane] = sysmem::words(fields)?;
                     self.hide_overlay(id, plane)?;
                 }
+                Some((&sysmem::MOVE_OVERLAY, fields)) if usage == sysmem::GPU_SCANOUT
+                    && offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    let [plane, x, y] = sysmem::words(fields)?;
+                    if self.color_lease != Some(id) { return Err(EACCES); }
+                    self.color.as_mut().ok_or(crate::ENOTSUP)?.move_overlay(plane, [x as i32, y as i32])?;
+                }
                 _ => return Err(EINVAL),
             }
             return Ok(bytes.len());
@@ -6401,6 +6469,111 @@ mod tests {
         enabled: &'a Cell<bool>,
         graphics: bool,
         staging: [u8; HGC_FRAME_BYTES],
+    }
+
+    #[test]
+    fn pm_color_moves_the_front_layer_and_restores_primary_before_hiding() {
+        use crate::sysmem;
+        use std::{boxed::Box, cell::RefCell};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Update {
+            Primary([u32; 4]),
+            Upload([i32; 2]),
+            Move([i32; 2]),
+            Hide,
+        }
+        struct Sink<'a>(&'a RefCell<Vec<Update>>);
+        impl ColorScanout for Sink<'_> {
+            fn supports_overlay_move(&self) -> bool { true }
+            fn present(&mut self, _: sysmem::Layout, rect: [u32; 4]) -> Result<(), u32> {
+                self.0.borrow_mut().push(Update::Primary(rect));
+                Ok(())
+            }
+            fn overlay(
+                &mut self, plane: u32, source: Option<(&crate::SharedRam, sysmem::Layout, u32)>,
+                _: [u32; 4], origin: [i32; 2], _: [u32; 2], _: u8,
+            ) -> Result<(), u32> {
+                assert_eq!(plane, 0);
+                let event = if let Some((ram, layout, 0)) = source {
+                    let mut pixels = [0; 32];
+                    ram.read(0, &mut pixels);
+                    assert_eq!((layout.width, layout.height), (8, 1));
+                    assert_eq!(pixels, [255, 255, 255, 0].repeat(8).as_slice());
+                    Update::Upload(origin)
+                } else {
+                    assert!(source.is_none());
+                    Update::Hide
+                };
+                self.0.borrow_mut().push(event);
+                Ok(())
+            }
+            fn move_overlay(&mut self, plane: u32, origin: [i32; 2]) -> Result<(), u32> {
+                assert_eq!(plane, 0);
+                self.0.borrow_mut().push(Update::Move(origin));
+                Ok(())
+            }
+            fn release(&mut self) {}
+        }
+
+        const OWNER: u32 = 10;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let updates = RefCell::new(Vec::new());
+        let mut sink = Sink(&updates);
+        let mut layers = Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate).with_child_layers(&mut layers);
+        export.attach_color(&mut sink, crate::SharedRam::allocate);
+        export.pm_initialized = true;
+        export.present_pm_color().unwrap();
+        updates.borrow_mut().clear();
+
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let queue = export.open_io(node, O_RDWR, OWNER).unwrap();
+        export.write(queue, 0, &pm_queue::bind(5, 2)).unwrap();
+        export.read(queue, 0, &mut [0; 4]).unwrap();
+        export.write(queue, 0, &pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1)).unwrap();
+        let mut reply = [0; 4];
+        export.read(queue, 0, &mut reply).unwrap();
+        let window = u32::from_le_bytes(reply);
+        let position = |x| {
+            let mut request = [0; 32];
+            sysmem::encode(&mut request, &[1, pm_queue::POSITION_WINDOW, window, x,
+                HGC_HEIGHT as u32 - 1, 8, 1, 3]);
+            request
+        };
+        export.write(queue, 0, &position(0)).unwrap();
+        let control = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemControl), O_RDWR, OWNER).unwrap();
+        let mut request = [0; sysmem::CREATE_BYTES];
+        request[0] = sysmem::CREATE;
+        sysmem::encode(&mut request[1..], &[0, 8, 8, 1, 1, 1, 1, sysmem::MONO1, 1]);
+        export.write(control, 0, &request).unwrap();
+        let mut info = [0; sysmem::INFO_BYTES];
+        export.read(control, sysmem::CREATE_BYTES as u64, &mut info).unwrap();
+        let [id, ..] = sysmem::words::<9>(&info).unwrap();
+        let buffer = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemBuffer(id)), O_RDWR, OWNER).unwrap();
+        export.write(buffer, 0, &[0xff]).unwrap();
+        let mut present = [0; 21];
+        present[0] = sysmem::PRESENT_LAYER;
+        sysmem::encode(&mut present[1..], &[window, 0, 0, 8, 1]);
+        export.write(control, (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64, &present).unwrap();
+        export.present_pm_color().unwrap();
+        assert_eq!(*updates.borrow(), [Update::Upload([0, 0])]);
+        updates.borrow_mut().clear();
+
+        export.write(queue, 0, &position(8)).unwrap();
+        export.present_pm_color().unwrap();
+        assert_eq!(*updates.borrow(), [Update::Move([8, 0])]);
+        updates.borrow_mut().clear();
+
+        let caret = Rect::new(8, HGC_HEIGHT as i32 - 1, 16, HGC_HEIGHT as i32);
+        export.pm_cursor_clip = dcpu32_gdi::Region::rectangle(caret);
+        export.pm_cursor_overlay = Some((caret, 0));
+        export.present_pm_color().unwrap();
+        assert_eq!(*updates.borrow(), [Update::Primary([8, 0, 8, 1]), Update::Hide]);
+        assert_eq!(export.pm_color.as_ref().unwrap().previous[1], 0xff);
     }
 
     #[test]

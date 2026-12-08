@@ -32,7 +32,7 @@ pub(super) unsafe extern "C" fn draw_text(
         0 => &[],
         _ => unsafe { core::slice::from_raw_parts(text, count as usize) },
     };
-    match format_text(ps, text, rect, foreground, background, flags) {
+    match format_text(ps, text, rect, foreground, background, flags, true) {
         Ok(length) => length,
         Err(error) => {
             thread.record_error(0x0008_0000 | u32::from(error.0), &[c"WinDrawText could not format or paint the line."]);
@@ -43,22 +43,33 @@ pub(super) unsafe extern "C" fn draw_text(
 
 fn format_text(
     ps: &mut Gpi<'_>, text: &[u8], rect: &mut RectL, foreground: i32, background: i32,
-    flags: u32,
+    flags: u32, allow_system: bool,
 ) -> GpiResult<i32> {
     crate::gpi_window_dc::select_system_font(ps)?;
     let (text, prefix) = line_text(first_line(text), flags & DT_MNEMONIC != 0)?;
+    #[cfg(feature = "fontations")]
+    let system = if allow_system && ps.uses_device_system_text() { crate::opentype::SystemText::load() } else { None };
+    #[cfg(not(feature = "fontations"))]
+    let _ = allow_system;
+    let measure = |bytes: &[u8]| {
+        #[cfg(feature = "fontations")]
+        if let Some(system) = &system {
+            return system.extent(bytes).map(|(bounds, _)| bounds);
+        }
+        measure_image_font(ps, bytes)
+    };
     let clip = super::device_rect(*rect);
     let width = clip.right.saturating_sub(clip.left);
     let height = clip.top.saturating_sub(clip.bottom);
     let (visible, consumed) = if flags & DT_WORDBREAK != 0 {
-        word_prefix(ps, &text, width)?
+        word_prefix(measure, &text, width)?
     } else {
         (text.len(), text.len())
     };
     let bytes = &text[..visible];
     let consumed = consumed + usize::from(prefix.is_some_and(|index| index < consumed));
     let consumed = i32::try_from(consumed).map_err(|_| GpiError::INVALID_PARAMETER)?;
-    let bounds = measure(ps, bytes)?;
+    let bounds = measure(bytes)?;
     let text_width = bounds.right.saturating_sub(bounds.left);
     let text_height = bounds.top.saturating_sub(bounds.bottom);
     let left = match flags & (DT_CENTER | DT_RIGHT) {
@@ -73,6 +84,13 @@ fn format_text(
     };
     if flags & DT_QUERYEXTENT != 0 {
         let leading = if flags & (DT_EXTERNALLEADING | DT_VCENTER | DT_BOTTOM) == DT_EXTERNALLEADING {
+            #[cfg(feature = "fontations")]
+            if let Some(system) = &system {
+                system.extent(bytes)?.1
+            } else {
+                ps.text_external_leading()?
+            }
+            #[cfg(not(feature = "fontations"))]
             ps.text_external_leading()?
         } else {
             0
@@ -86,7 +104,7 @@ fn format_text(
         if erase.is_some() || [ink, paper].iter().any(|color| (-26..=-10).contains(color)) {
             ps.set_system_colors(super::window::system_colors().ok_or(GpiError::DEVICE_ERROR)?);
         }
-        ps.paint_formatted_text(&FormattedText {
+        let line = FormattedText {
             text: bytes,
             start: Point::new(left.saturating_sub(bounds.left), bottom.saturating_sub(bounds.bottom)),
             clip,
@@ -100,9 +118,19 @@ fn format_text(
                     .map(|index| index..index + 1)
             },
             strikeout: flags & DT_STRIKEOUT != 0,
-        })?;
+        };
+        #[cfg(feature = "fontations")]
+        if let Some(system) = &system {
+            system.paint(ps, &line)?;
+            return Ok(consumed);
+        }
+        ps.paint_formatted_text(&line)?;
     }
     Ok(consumed)
+}
+
+pub(super) fn paint_entry_image_text(ps: &mut Gpi<'_>, bytes: &[u8], mut clip: RectL, ink: i32, paper: i32) {
+    let _ = format_text(ps, bytes, &mut clip, ink, paper, DT_VCENTER, false);
 }
 
 fn first_line(text: &[u8]) -> &[u8] {
@@ -114,6 +142,14 @@ fn first_line(text: &[u8]) -> &[u8] {
 pub(super) fn button_label_size(text: &[u8]) -> Point {
     let line = first_line(text);
     if line.is_empty() { return Point::default(); }
+    #[cfg(feature = "fontations")]
+    if let Some(system) = crate::opentype::SystemText::load() {
+        if let Ok((text, _)) = line_text(line, true) {
+            if let Ok((bounds, _)) = system.extent(&text) {
+                return Point::new(bounds.right, bounds.top.saturating_sub(bounds.bottom));
+            }
+        }
+    }
     let mnemonic = mnemonic_prefix(line).is_some();
     let cell = crate::gpi_window_dc::system_font_cell();
     Point::new(cell.x * (line.len() as i32 - i32::from(mnemonic)), cell.y)
@@ -131,7 +167,7 @@ pub(super) fn mnemonic_matches(text: &[u8], key: u16) -> bool {
     marked != b'~' && u8::try_from(key).is_ok_and(|key| marked.eq_ignore_ascii_case(&key))
 }
 
-fn measure(ps: &Gpi<'_>, text: &[u8]) -> GpiResult<Rect> {
+fn measure_image_font(ps: &Gpi<'_>, text: &[u8]) -> GpiResult<Rect> {
     let mut corners = [Point::default(); 4];
     ps.query_text_box(None, if text.is_empty() { b" " } else { text }, &mut corners)?;
     let bottom = corners.iter().map(|point| point.y).min().unwrap();
@@ -142,14 +178,14 @@ fn measure(ps: &Gpi<'_>, text: &[u8]) -> GpiResult<Rect> {
     Ok(Rect::new(left, bottom, right, top))
 }
 
-fn word_prefix(ps: &Gpi<'_>, text: &[u8], width: i32) -> GpiResult<(usize, usize)> {
+fn word_prefix(measure: impl Fn(&[u8]) -> GpiResult<Rect>, text: &[u8], width: i32) -> GpiResult<(usize, usize)> {
     let spaces = |offset: usize| text[offset..].iter().take_while(|&&byte| byte == b' ').count();
     let mut start = spaces(0);
     if start == text.len() { return Ok((start, start)); }
     let mut selected = (0, 0);
     while start < text.len() {
         let end = start + text[start..].iter().take_while(|&&byte| byte != b' ').count();
-        let bounds = measure(ps, &text[..end])?;
+        let bounds = measure(&text[..end])?;
         if selected.1 != 0 && bounds.right.saturating_sub(bounds.left) > width { break; }
         start = end + spaces(end);
         selected = (end, start);

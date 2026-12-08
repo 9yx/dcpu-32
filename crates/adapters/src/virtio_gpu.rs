@@ -20,7 +20,11 @@ impl Device for Gpu {
     const QUEUES: usize = 2;
 
     fn features(&self) -> u64 {
-        gpu::OVERLAY_FEATURE
+        gpu::OVERLAY_FEATURE | gpu::MOVE_OVERLAY_FEATURE
+    }
+
+    fn valid_features(&self, accepted: u64) -> bool {
+        accepted & gpu::MOVE_OVERLAY_FEATURE == 0 || accepted & gpu::OVERLAY_FEATURE != 0
     }
 
     fn reset(&mut self) {

@@ -70,6 +70,31 @@ impl Desktop {
     fn caption(&mut self, label: &[u8]) {
         self.wait_label(label, CAPTION, (59, 660));
     }
+
+    fn wait_gpu_mirror(&mut self) {
+        if self.machine.bus.virtio_gpu().is_none() {
+            return;
+        }
+        // A CPU slice can end after the Hercules write and before GPU flush.
+        for _ in 0..32 {
+            let gpu = self.machine.bus.virtio_gpu().unwrap();
+            let hgc = self.machine.bus.hgc().unwrap().frame();
+            let matches = gpu.scanout_size() == Some((720, 348))
+                && hgc.pixels.chunks_exact(720).enumerate().all(|(y, row)| {
+                    let start = y * 2560 * 4;
+                    row.iter().enumerate().all(|(x, expected)| {
+                        let rgb = &gpu.screen()[start + 4 * x..start + 4 * x + 3];
+                        let lit = if *expected == Intensity::Off { 0 } else { 255 };
+                        rgb == [lit; 3]
+                    })
+                });
+            if matches {
+                return;
+            }
+            self.run(512);
+        }
+        panic!("GPU never presented the current Hercules composition");
+    }
 }
 
 fn boot(program: &str, gpu: bool) -> Desktop {
@@ -90,28 +115,10 @@ fn open_and_close_starter(desktop: &mut Desktop) {
     desktop.wait_label(b"Launch", ACTIONS, (59, 360));
     let close = desktop.wait_label(b"Close", ACTIONS, (360, 660));
     eprintln!("Starter drawn after {:?}", before.elapsed());
-    if desktop.machine.bus.virtio_gpu().is_some() {
-        let mirror_matches = |desktop: &Desktop| {
-            let gpu = desktop.machine.bus.virtio_gpu().unwrap();
-            let hgc = desktop.machine.bus.hgc().unwrap().frame();
-            gpu.scanout_size() == Some((720, 348)) && hgc.pixels.chunks_exact(720).enumerate().all(|(y, row)| {
-                let start = y * 2560 * 4;
-                row.iter().enumerate().all(|(x, expected)| {
-                    let rgb = &gpu.screen()[start + 4 * x..start + 4 * x + 3];
-                    let lit = if *expected == Intensity::Off { 0 } else { 255 };
-                    rgb == [lit; 3]
-                })
-            })
-        };
-        // One CPU slice can end after the Hercules write and before GPU flush.
-        for _ in 0..32 {
-            if mirror_matches(desktop) { break; }
-            desktop.run(512);
-        }
-        assert!(mirror_matches(desktop), "GPU never presented the current Hercules composition");
-    }
+    desktop.wait_gpu_mirror();
     desktop.click(close);
     desktop.wait_label(b"Starter", ACTIONS, (59, 660));
+    desktop.wait_gpu_mirror();
 }
 
 #[test]

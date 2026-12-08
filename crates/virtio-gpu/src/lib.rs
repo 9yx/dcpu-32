@@ -14,7 +14,9 @@ pub const WIDTH: u32 = 2560;
 pub const HEIGHT: u32 = 1440;
 /// DCPU-32 extension. Commands for independently composited overlay planes.
 pub const OVERLAY_FEATURE: u64 = 1 << 23;
+pub const MOVE_OVERLAY_FEATURE: u64 = 1 << 22;
 const SET_OVERLAY: u32 = 0x5000;
+const MOVE_OVERLAY: u32 = 0x5001;
 const SCREEN: Rect = Rect {
     x: 0,
     y: 0,
@@ -276,6 +278,8 @@ impl Gpu {
                     .detach()?;
             }
             SET_OVERLAY if features & OVERLAY_FEATURE != 0 => self.set_overlay(req)?,
+            MOVE_OVERLAY if features & (OVERLAY_FEATURE | MOVE_OVERLAY_FEATURE)
+                == (OVERLAY_FEATURE | MOVE_OVERLAY_FEATURE) => self.move_overlay(req)?,
             _ => return Err(UNSPEC),
         }
         Ok(OK)
@@ -392,6 +396,33 @@ impl Gpu {
         }
         if self.overlays.iter().all(Option::is_none) {
             self.primary = None;
+        }
+        Ok(())
+    }
+
+    fn move_overlay(&mut self, req: &[u8]) -> Reply<()> {
+        if req.len() != 36 { return Err(INVALID_PARAMETER); }
+        let slot = word(req, 24)? as usize;
+        let origin = [word(req, 28)? as i32, word(req, 32)? as i32];
+        let viewport = self.viewport();
+        let overlay = self.overlays.get_mut(slot).and_then(Option::as_mut).ok_or(INVALID_PARAMETER)?;
+        let old = overlay.bounds(viewport);
+        if !overlay.move_to(origin) {
+            return Ok(());
+        }
+        let new = overlay.bounds(viewport);
+        let redraw_cursor = self.cursor.bounds().is_some_and(|cursor| {
+            [old, new].into_iter().flatten().any(|area| cursor.intersect(area).is_some())
+        });
+        if redraw_cursor {
+            self.cursor.restore(&mut self.screen);
+        }
+        for area in [old, new].into_iter().flatten() {
+            self.repaint_overlays(area);
+            self.dirty(area);
+        }
+        if redraw_cursor {
+            self.cursor.draw(&mut self.screen);
         }
         Ok(())
     }

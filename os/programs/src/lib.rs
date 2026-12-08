@@ -26,6 +26,8 @@ pub mod gpi_path;
 pub mod printf;
 #[cfg(feature = "graphics")]
 pub mod hgc;
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
+pub mod gpu;
 pub mod listing;
 pub mod priority;
 pub mod shell;

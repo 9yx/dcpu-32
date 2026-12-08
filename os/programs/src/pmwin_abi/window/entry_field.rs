@@ -5,7 +5,7 @@ use dcpu32_user::allocator::Buffer;
 use dcpu32_user::ninep::pm_queue::SV_INSERTMODE;
 use dcpu32_win_user::pmwin::{
     ClassInfo, ClipboardBuffer, ClipboardInput, ClipboardOutput, CreateWindow, RectL, Thread,
-    WindowParams, CFI_POINTER, CURSOR_FLASH, CURSOR_FRAME, CURSOR_SETPOS, DT_VCENTER, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
+    WindowParams, CFI_POINTER, CURSOR_FLASH, CURSOR_FRAME, CURSOR_SETPOS, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
     WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_SETFOCUS, WM_SETWINDOWPARAMS,
     WM_SHOW, WM_SIZE, WPM_TEXT,
 };
@@ -18,6 +18,9 @@ use super::{
     set_sys_value, show_cursor, WINDOWS,
 };
 use super::super::{clipboard, draw_border, draw_text, fill_rect, send_window};
+
+mod text;
+use text::Layout;
 
 const ES_ALIGN: u32 = 3;
 const ES_AUTOSCROLL: u32 = 4;
@@ -133,13 +136,14 @@ fn initialize(hwnd: u32, control: usize, create: &CreateWindow) -> bool {
     };
     let bytes = if create.text.is_null() { &[][..] }
         else { line(unsafe { CStr::from_ptr(create.text.cast()) }.to_bytes()) };
+    let layout = Layout::new(RectL::EMPTY, 0, 0, bytes);
     let mut title = Buffer::new();
-    if title.extend(&bytes[..bytes.len().min(limit)]).is_err() { return false; }
+    if title.extend(&bytes[..layout.boundary(limit)]).is_err() { return false; }
     WINDOWS.with_table(|table| {
         let Some(window) = table.procedures.iter_mut().flatten().find(|window| window.hwnd == hwnd)
         else { return false; };
         window.entry_field = Some(EntryField {
-            anchor: anchor.min(title.len()), cursor: cursor.min(title.len()), first: 0, limit,
+            anchor: layout.boundary(anchor.min(title.len())), cursor: layout.boundary(cursor.min(title.len())), first: 0, limit,
             changed: false, focused: false, caret: None,
         });
         window.title = Some(title);
@@ -159,10 +163,12 @@ fn notify(thread: &mut Thread<'_>, hwnd: u32, code: u16) {
 fn refresh(thread: &mut Thread<'_>, hwnd: u32) {
     let style = query_window_ulong(thread, hwnd, -2);
     let width = thread.window_position(hwnd).map_or(0, |position| position.width);
-    let side = if style & ES_MARGIN != 0 { 2 } else { 0 };
-    let cell = crate::gpi_window_dc::system_font_cell().x;
-    let columns = ((width - 2 * side).max(0) / cell).max(1) as usize;
-    let scrolled = with_entry(hwnd, |field, _| field.visible_first(columns, style)).unwrap_or(false);
+    let scrolled = with_entry(hwnd, |field, bytes| {
+        let layout = Layout::new(RectL::new(0, 0, width, 0), style, field.first, bytes);
+        field.anchor = layout.boundary(field.anchor);
+        field.cursor = layout.boundary(field.cursor);
+        layout.scroll(field, style)
+    }).unwrap_or(false);
     invalidate_rect(thread, hwnd, None, 0);
     update_caret(thread, hwnd, style);
     if scrolled { notify(thread, hwnd, EN_SCROLL); }
@@ -171,22 +177,13 @@ fn refresh(thread: &mut Thread<'_>, hwnd: u32) {
 fn caret_geometry(thread: &Thread<'_>, hwnd: u32, style: u32) -> Option<Caret> {
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return None; }
-    let margin = if style & ES_MARGIN != 0 { 2 } else { 0 };
-    let clip = RectL::new(margin, margin, bounds.right - margin, bounds.top - margin);
-    if clip.right <= clip.left || clip.top <= clip.bottom { return None; }
-    let cell = crate::gpi_window_dc::system_font_cell();
     let insert = query_sys_value(HWND_DESKTOP, SV_INSERTMODE) != 0;
     with_entry(hwnd, |field, text| {
-        if !field.selection().is_empty() || field.cursor < field.first { return None; }
-        let start = text_origin(style, bounds.right, text.len(), cell.x);
-        let x = start + (field.cursor - field.first) as i32 * cell.x;
-        if x >= clip.right { return None; }
-        let y = ((bounds.top - cell.y) / 2).max(clip.bottom);
-        let width = if insert { 1 } else { cell.x };
+        if !field.selection().is_empty() { return None; }
+        let layout = Layout::new(bounds, style, field.first, text);
+        let (position, size) = layout.caret(bounds, field.cursor, insert)?;
         Some(Caret {
-            position: Point::new(x, y),
-            size: Point::new(width, cell.y.min(clip.top - y)),
-            clip,
+            position, size, clip: layout.clip,
             flags: CURSOR_FLASH | if insert { 0 } else { CURSOR_FRAME },
         })
     }).flatten()
@@ -237,10 +234,15 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, range: EditRange<'_>, insert: &[u
         let mut selected = field.selection();
         match range {
             EditRange::All => selected = 0..text.len(),
-            EditRange::Before if selected.is_empty() => selected.start = selected.start.saturating_sub(1),
-            EditRange::After if selected.is_empty() => selected.end = (selected.end + 1).min(text.len()),
+            EditRange::Before if selected.is_empty() => {
+                selected.start = Layout::new(RectL::EMPTY, 0, 0, text).previous(selected.start);
+            }
+            EditRange::After if selected.is_empty() => {
+                selected.end = Layout::new(RectL::EMPTY, 0, 0, text).advance(selected.end, 1);
+            }
             EditRange::Overtype if selected.is_empty() => {
-                selected.end = (selected.end + input.len()).min(text.len());
+                let count = Layout::new(RectL::EMPTY, 0, 0, input).character_count();
+                selected.end = Layout::new(RectL::EMPTY, 0, 0, text).advance(selected.end, count);
             }
             EditRange::Cut { selection, bytes } if selection != selected || &text[selected.clone()] != bytes => {
                 // Clipboard callbacks may have edited the field or moved the selection.
@@ -305,8 +307,8 @@ fn character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize, st
                         0x14 => 0,
                         0x15 if !extend && !range.is_empty() => range.start,
                         0x17 if !extend && !range.is_empty() => range.end,
-                        0x15 => field.cursor.saturating_sub(1),
-                        _ => (field.cursor + 1).min(text.len()),
+                        0x15 => Layout::new(RectL::EMPTY, 0, 0, text).previous(field.cursor),
+                        _ => Layout::new(RectL::EMPTY, 0, 0, text).advance(field.cursor, 1),
                     };
                     (if extend { field.anchor } else { cursor }, cursor)
                 }) else { return 0; };
@@ -452,7 +454,9 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         EM_SETFIRSTCHAR => {
             let style = query_window_ulong(thread, hwnd, -2);
             if style & (ES_ALIGN | ES_AUTOSCROLL) != ES_AUTOSCROLL || (first as i16) < 0 { return 0; }
-            if with_entry(hwnd, |field, text| field.first = usize::from(first as u16).min(text.len())).is_none() {
+            if with_entry(hwnd, |field, text| {
+                field.first = Layout::new(RectL::EMPTY, style, 0, text).boundary(usize::from(first as u16));
+            }).is_none() {
                 return 0;
             }
             invalidate_rect(thread, hwnd, None, 0);
@@ -500,13 +504,10 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             }
             if query_capture(thread, HWND_DESKTOP, 0) != hwnd { return 0; }
             let style = query_window_ulong(thread, hwnd, -2);
-            let cell = crate::gpi_window_dc::system_font_cell().x;
             let width = thread.window_position(hwnd).map_or(0, |window| window.width);
             let x = i32::from(first as i16);
             let result = with_entry(hwnd, |field, text| {
-                let origin = text_origin(style, width, text.len(), cell);
-                let offset = ((x - origin + cell / 2).div_euclid(cell)).max(0) as usize;
-                let cursor = (field.first + offset).min(text.len());
+                let cursor = Layout::new(RectL::new(0, 0, width, 0), style, field.first, text).hit(x);
                 (if start { cursor } else { field.anchor }, cursor)
             });
             if let Some((anchor, cursor)) = result { selection(thread, hwnd, anchor, cursor); }
@@ -533,13 +534,17 @@ fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
         if style & ES_MARGIN != 0 {
             draw_border(thread, Some(ps), Some(&bounds), 1, 1, WINDOW_FRAME, WINDOW, 0);
         }
-        with_entry(hwnd, |field, text| paint_text(thread, ps, bounds, style, field, text));
+        with_entry(hwnd, |field, text| paint_text(ps, bounds, style, field, text));
     });
     update_caret(thread, hwnd, style);
     0
 }
 
-fn paint_text(thread: &Thread<'_>, ps: &mut Gpi<'_>, bounds: RectL, style: u32, field: &EntryField, text: &[u8]) {
+fn paint_text(ps: &mut Gpi<'_>, bounds: RectL, style: u32, field: &EntryField, text: &[u8]) {
+    let selection = if field.focused { field.selection() } else { 0..0 };
+    if Layout::new(bounds, style, field.first, text).paint(ps, bounds, style, text, selection, (WINDOW_TEXT, WINDOW)) {
+        return;
+    }
     let cell = crate::gpi_window_dc::system_font_cell();
     let start = text_origin(style, bounds.right, text.len(), cell.x);
     let first = field.first.min(text.len());
@@ -551,8 +556,8 @@ fn paint_text(thread: &Thread<'_>, ps: &mut Gpi<'_>, bounds: RectL, style: u32, 
             &mask
         };
     let clip = RectL { left: start, ..bounds };
-    let write = |ps: &mut Gpi<'_>, mut rect: RectL, bytes: &[u8], ink, paper| unsafe {
-        draw_text::draw_text(thread, Some(ps), bytes.len() as i32, bytes.as_ptr(), Some(&mut rect), ink, paper, DT_VCENTER);
+    let write = |ps: &mut Gpi<'_>, rect: RectL, bytes: &[u8], ink, paper| {
+        draw_text::paint_entry_image_text(ps, bytes, rect, ink, paper);
     };
     write(ps, clip, shown, WINDOW_TEXT, WINDOW);
     if !field.focused { return; }

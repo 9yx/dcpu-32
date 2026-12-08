@@ -7,7 +7,7 @@ license = "MIT"
 [features]
 text-extras = ["dep:miniz_oxide", "dep:num-bigint"]
 graphics = ["dcpu32-user/graphics", "dep:dcpu32-gdi", "dep:dcpu32-gpi", "dep:dcpu32-win-user"]
-fontations = ["graphics", "dep:skrifa", "dep:zeno"]
+fontations = ["graphics", "dcpu32-gpi/fontations"]
 vello-cpu = ["graphics", "dep:vello_cpu"]
 
 [dependencies]
@@ -19,8 +19,6 @@ num-bigint = { version = "0.4.8", default-features = false, optional = true }
 dcpu32-gpi = { path = "../gpi", optional = true }
 dcpu32-gdi = { path = "../gdi", optional = true }
 dcpu32-win-user = { path = "../win-user", optional = true }
-skrifa = { version = "0.47", default-features = false, features = ["libm"], optional = true }
-zeno = { version = "0.3.3", default-features = false, features = ["eval", "libm"], optional = true }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["libm", "u8_pipeline"], optional = true }
 
 [[bin]]

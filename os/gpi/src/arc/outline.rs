@@ -1,6 +1,6 @@
 //! Device-space scan conversion for rational quadratic arcs in bitmaps and FOCA glyphs.
 use super::{fillet_point, ONE};
-use crate::{path::OUTLINE_SAMPLE_LIMIT, Gpi, GpiError, GpiResult, Point};
+use crate::{coverage::Coverage, path::OUTLINE_SAMPLE_LIMIT, Gpi, GpiError, GpiResult, Point};
 
 // Extra parameter precision keeps sub-arc controls stable at half-pel boundaries.
 const PARAMETER: i128 = 1 << 24;
@@ -123,6 +123,7 @@ impl Gpi<'_> {
         } else {
             None
         };
+        let mut coverage = None;
         for pair in breaks[..count].windows(2) {
             let (lo, hi) = (pair[0], pair[1]);
             if lo == hi {
@@ -145,7 +146,7 @@ impl Gpi<'_> {
             }
 
             let rounded = [a, b, c].map(round);
-            self.scan_fillet_octant(world, sharpness, rounded, (lo, hi), weight)?;
+            self.scan_fillet_octant(&mut coverage, world, sharpness, rounded, (lo, hi), weight)?;
         }
         self.state.position = world[2];
         if let Some(bounds) = bounds {
@@ -159,6 +160,7 @@ impl Gpi<'_> {
 
     fn scan_fillet_octant(
         &mut self,
+        coverage: &mut Option<Coverage>,
         world: [Point; 3],
         sharpness: i32,
         [a, b, c]: [Point; 3],
@@ -184,7 +186,7 @@ impl Gpi<'_> {
 
         let world_at = |t| fillet_point(world, sharpness, (t * i128::from(ONE) / PARAMETER) as i32);
         if steps == 0 || alpha[2] == 0 || num == 0 {
-            return self.fillet_scan_line(a, c, || world_at(hi));
+            return self.fillet_scan_line(coverage, a, c, || world_at(hi));
         }
         let dx = dx.signum() as i32;
         let dy = dy.signum() as i32;
@@ -223,7 +225,7 @@ impl Gpi<'_> {
             if outline && from.y == a.y && to.y < from.y && from.x != a.x {
                 self.path.mark_outline_upper_row();
             }
-            self.fillet_scan_line(from, to, || world_at(lo + (hi - lo) * progress.abs() / steps))?;
+            self.fillet_scan_line(coverage, from, to, || world_at(lo + (hi - lo) * progress.abs() / steps))?;
             if outline && to.y == c.y && from.y < to.y && to.x != c.x {
                 self.path.mark_outline_upper_row();
             }
@@ -232,13 +234,15 @@ impl Gpi<'_> {
         Ok(())
     }
 
-    fn fillet_scan_line(&mut self, start: Point, end: Point, world_end: impl FnOnce() -> Point) -> GpiResult<()> {
+    fn fillet_scan_line(
+        &mut self, coverage: &mut Option<Coverage>, start: Point, end: Point, world_end: impl FnOnce() -> Point,
+    ) -> GpiResult<()> {
         if self.path.outline_samples.is_some() {
             let world_end = world_end();
             self.capture_line(start, end, world_end)?;
             self.state.position = world_end;
         } else {
-            self.raster_line(start, end, self.state.line_joint == Some(start), true)?;
+            self.raster_line(coverage, start, end, self.state.line_joint == Some(start), true)?;
             self.state.line_joint = Some(end);
         }
         Ok(())

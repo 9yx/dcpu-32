@@ -169,6 +169,14 @@ impl Gpi<'_> {
         })
     }
 
+    pub(super) fn world_translation_only(&self) -> bool {
+        let viewport = self.state.viewport;
+        [self.state.model, self.state.view, self.state.default_view].into_iter()
+            .all(|matrix| matrix.0[..6] == MatrixLf::IDENTITY.0[..6])
+            && i64::from(viewport.right) - i64::from(viewport.left) == i64::from(self.page_size.x)
+            && i64::from(viewport.top) - i64::from(viewport.bottom) == i64::from(self.page_size.y)
+    }
+
     pub(crate) fn viewport_convert(&self, p: Point, inverse: bool) -> GpiResult<Point> {
         let v = self.state.viewport;
         let axis = |coord: i32, low: i32, high: i32, page: i32| {

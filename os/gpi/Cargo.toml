@@ -10,11 +10,14 @@ path = "src/lib.rs"
 
 [features]
 pm-paint = []
+fontations = ["dep:skrifa"]
 
 [dependencies]
 dcpu32-pmgre = { path = "../pmgre" }
 dcpu32-gdi = { path = "../gdi" }
 dcpu32-ne-resources = { path = "../ne-resources" }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["libm", "u8_pipeline"] }
+skrifa = { version = "0.47", default-features = false, features = ["libm"], optional = true }
 
 [[example]]
 name = "pmgpi"
@@ -23,3 +26,7 @@ crate-type = ["rlib"]
 [[example]]
 name = "pmgre"
 crate-type = ["rlib"]
+
+[[example]]
+name = "pm-system-masks"
+required-features = ["fontations"]

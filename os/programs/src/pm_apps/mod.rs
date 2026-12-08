@@ -87,6 +87,11 @@ struct State<'a> {
 pub fn run(app: App, startup: &Startup<'_>) -> i32 {
     use dcpu32_user::ffi::{pthread_attr_setstacksize, pthread_create, PthreadAttr};
 
+    #[cfg(feature = "fontations")]
+    unsafe {
+        let _ = dcpu32_user::ffi::setlocale(dcpu32_user::ffi::LC_CTYPE, c"".as_ptr());
+    }
+
     // A native paint callback can need nearly the entire 64 KiB process
     // stack while constructing a presentation space. The window thread
     // keeps the standard POSIX guard page and room for its callers.
@@ -110,6 +115,7 @@ pub fn run(app: App, startup: &Startup<'_>) -> i32 {
         }
     }
 }
+
 
 unsafe extern "C" fn window_thread(context: *mut c_void) -> *mut c_void {
     let &(app, startup) = unsafe { &*context.cast::<(App, &Startup<'_>)>() };

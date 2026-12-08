@@ -1,5 +1,5 @@
 //! Built-in marker strike for the DCPU device, in top-down row order.
-use crate::{Gpi, GpiError, GpiResult, Point};
+use crate::{Gpi, GpiError, GpiResult, Point, Rect};
 
 pub(crate) const DEFAULT_MARKER_SIZE: i32 = 7;
 
@@ -17,6 +17,42 @@ const SYMBOLS: [[u8; 7]; 10] = [
 ];
 
 const EGA_MARKER_SIZE: i32 = 9;
+
+/// Half-open device limits of a bitmap cell on a separable marker axis.
+fn marker_cell(axis: i128, center: i32, index: u16, count: u16, low: i32, high: i32) -> (i32, i32) {
+    let count = i128::from(count);
+    let length = axis.abs();
+    let limit = |index: i128| {
+        let numerator = length * (index * 2 - count);
+        -(-numerator).div_euclid(count << 17)
+    };
+    let start = limit(i128::from(index));
+    let end = limit(i128::from(index) + 1);
+    let (start, end) = if axis > 0 { (start, end) } else { (1 - end, 1 - start) };
+    let clip = |offset: i128| (i128::from(center) + offset).clamp(i128::from(low), i128::from(high)) as i32;
+    (clip(start), clip(end))
+}
+
+#[cfg(test)]
+#[test]
+fn marker_cell_limits_match_fractional_and_reflected_sampling() {
+    let clip = -19..33;
+    for axis in [1i128, 65536, 7 * 65536, 9 * 65536 + 32768, 61 * 65536] {
+        for direction in [-1, 1] {
+            for count in [1u16, 7, 9, 23] {
+                for index in 0..count {
+                    let (left, right) = marker_cell(axis * direction, 5, index, count, clip.start, clip.end);
+                    for x in clip.clone() {
+                        let u = (i128::from(x - 5) * direction << 17) + axis;
+                        let hit = (0..2 * axis).contains(&u) && u * i128::from(count) / (2 * axis) == i128::from(index);
+                        assert_eq!((left..right).contains(&x), hit);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // OS/2 4.99 memory DC strikes measured from top to bottom, with the left pel at bit 8.
 const EGA_SYMBOLS: [[u16; EGA_MARKER_SIZE as usize]; 10] = [
     [0x101, 0x082, 0x044, 0x028, 0x010, 0x028, 0x044, 0x082, 0x101],
@@ -172,27 +208,45 @@ impl Gpi<'_> {
                     ..(i64::from(c) + radius + 1).min(i64::from(hi))
             };
             let xs = bounds(center.x, ax, bx, clip.left, clip.right);
+            let ys = bounds(center.y, ay, by, clip.bottom, clip.top);
             let (ink, background) = self.paint_colors()?;
-            for y in bounds(center.y, ay, by, clip.bottom, clip.top) {
-                for x in xs.clone() {
-                    let dx = i128::from(x - i64::from(center.x)) << 17;
-                    let dy = i128::from(y - i64::from(center.y)) << 17;
-                    let u = (dx * by - dy * bx) * det.signum() + det.abs();
-                    let v = (ax * dy - ay * dx) * det.signum() + det.abs();
-                    let range = 2 * det.abs();
-                    if !(0..range).contains(&u) || !(0..range).contains(&v) {
-                        continue;
+            let colors = [(background, self.back_mix()), (ink, self.mix())];
+            let extent = Rect::new(xs.start as i32, ys.start as i32, xs.end as i32, ys.end as i32);
+            if ax != 0 && by != 0 && ay == 0 && bx == 0 {
+                if let Some(extent) = extent.intersection(self.drawable_bounds()) {
+                    let mut rectangles = [alloc::vec::Vec::new(), alloc::vec::Vec::new()];
+                    let columns: alloc::vec::Vec<_> = (0..cols).map(|col| {
+                        marker_cell(ax, center.x, col, cols, extent.left, extent.right)
+                    }).collect();
+                    for row in 0..rows {
+                        let (bottom, top) = marker_cell(by, center.y, rows - 1 - row, rows, extent.bottom, extent.top);
+                        if bottom == top { continue; }
+                        for (col, &(left, right)) in columns.iter().enumerate() {
+                            let kind = usize::from(glyph.pixel(col as u16, row));
+                            if left < right && colors[kind].1 != crate::MixMode::Leave {
+                                rectangles[kind].push(Rect::new(left, bottom, right, top));
+                            }
+                        }
                     }
-                    let col = (u * i128::from(cols) / range) as u16;
-                    let row = rows - 1 - (v * i128::from(rows) / range) as u16;
-                    let p = Point::new(x as i32, y as i32);
-                    if glyph.pixel(col, row) {
-                        self.plot(p, ink);
-                    } else {
-                        self.plot_background(p, background);
-                    }
+                    self.paint_bitmap_rectangles(extent, colors, &rectangles);
                 }
+                return self.set_position(point);
             }
+            let sign = det.signum();
+            let distance = det.abs();
+            let range = 2 * distance;
+            self.paint_bitmap_coverage(extent, colors, |p| {
+                let dx = (i128::from(p.x) - i128::from(center.x)) << 17;
+                let dy = (i128::from(p.y) - i128::from(center.y)) << 17;
+                let u = (dx * by - dy * bx) * sign + distance;
+                let v = (ax * dy - ay * dx) * sign + distance;
+                if !(0..range).contains(&u) || !(0..range).contains(&v) {
+                    return None;
+                }
+                let col = (u * i128::from(cols) / range) as u16;
+                let row = rows - 1 - (v * i128::from(rows) / range) as u16;
+                Some(glyph.pixel(col, row))
+            });
         }
         self.set_position(point)
     }
@@ -211,17 +265,12 @@ impl Gpi<'_> {
         let xs = left.max(i64::from(clip.left))..(left + size).min(i64::from(clip.right));
         let ys = bottom.max(i64::from(clip.bottom))..(bottom + size).min(i64::from(clip.top));
         let (ink, background) = self.paint_colors()?;
-        for y in ys {
-            let mask = rows[(bottom + size - 1 - y) as usize];
-            for x in xs.clone() {
-                let pel = Point::new(x as i32, y as i32);
-                if mask & (1 << (left + size - 1 - x)) != 0 {
-                    self.plot(pel, ink);
-                } else {
-                    self.plot_background(pel, background);
-                }
-            }
-        }
+        let colors = [(background, self.back_mix()), (ink, self.mix())];
+        let extent = Rect::new(xs.start as i32, ys.start as i32, xs.end as i32, ys.end as i32);
+        self.paint_bitmap_coverage(extent, colors, |p| {
+            let row = rows[(bottom + size - 1 - i64::from(p.y)) as usize];
+            Some(row & (1 << (left + size - 1 - i64::from(p.x))) != 0)
+        });
         self.set_position(point)
     }
 

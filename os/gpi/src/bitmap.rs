@@ -122,7 +122,9 @@ impl Gpi<'_> {
             return Ok(());
         }
         self.draw_window(|ps| {
-            ps.draw_device_rectangle(rect, |surface, index, _| surface.store_pel(index, pel));
+            ps.draw_device_rectangle(&mut crate::coverage::Coverage::new(), rect, |surface, index, _| {
+                surface.store_pel(index, pel);
+            });
             Ok(())
         })
     }
@@ -146,15 +148,18 @@ impl Gpi<'_> {
         let raster = self.surface.raster_bounds();
         let stride = self.surface.width as usize;
         let pixels = &mut self.surface.pixels;
+        let mut coverage = crate::coverage::Coverage::new();
         let mut fill = |part: Rect| {
             let Some(part) = bounds.intersection(part) else { return; };
-            let start = (raster.top - part.top) as usize * stride;
-            let end = (raster.top - part.bottom) as usize * stride;
-            let left = (part.left - raster.left) as usize;
-            let right = (part.right - raster.left) as usize;
-            for row in pixels[start..end].chunks_exact_mut(stride) {
-                row[left..right].fill(pel);
-            }
+            coverage.visit_device_rectangle(part, |covered| {
+                let start = (raster.top - covered.top) as usize * stride;
+                let end = (raster.top - covered.bottom) as usize * stride;
+                let left = (covered.left - raster.left) as usize;
+                let right = (covered.right - raster.left) as usize;
+                for row in pixels[start..end].chunks_exact_mut(stride) {
+                    row[left..right].fill(pel);
+                }
+            });
         };
         #[cfg(feature = "pm-paint")]
         if let Some(damage) = self.paint_damage_clip.as_deref() {
@@ -168,7 +173,9 @@ impl Gpi<'_> {
     /// Complement the stored device pels inside a half-open device rectangle.
     pub fn invert_device_rectangle(&mut self, rect: Rect) {
         let _ = self.draw_window(|ps| {
-            ps.draw_device_rectangle(rect, |surface, index, _| surface.invert_pel(index));
+            ps.draw_device_rectangle(&mut crate::coverage::Coverage::new(), rect, |surface, index, _| {
+                surface.invert_pel(index);
+            });
             Ok(())
         });
     }
@@ -198,8 +205,9 @@ impl Gpi<'_> {
             } else {
                 ps.paint_colors()?
             };
+            let mut coverage = crate::coverage::Coverage::new();
             let mut draw = |rect, ink, paper| {
-                ps.draw_device_rectangle(rect, |surface, index, point| {
+                ps.draw_device_rectangle(&mut coverage, rect, |surface, index, point| {
                     if invert {
                         surface.invert_pel(index);
                     } else {
@@ -237,7 +245,7 @@ impl Gpi<'_> {
         let black = self.surface.pel_for(Rgb::new(0, 0, 0));
         let white = self.surface.pel_for(Rgb::new(255, 255, 255));
         self.draw_window(|ps| {
-            ps.draw_device_rectangle(rect, |surface, index, point| {
+            ps.draw_device_rectangle(&mut crate::coverage::Coverage::new(), rect, |surface, index, point| {
                 match masks(point) {
                     (false, false) => surface.store_pel(index, black),
                     (false, true) => surface.store_pel(index, white),
@@ -250,25 +258,28 @@ impl Gpi<'_> {
     }
 
     fn draw_device_rectangle(
-        &mut self, rect: Rect, mut draw: impl FnMut(&mut DeviceContext<'_>, usize, Point),
+        &mut self, coverage: &mut crate::coverage::Coverage, rect: Rect,
+        mut draw: impl FnMut(&mut DeviceContext<'_>, usize, Point),
     ) {
         let Some(bounds) = self.drawable_bounds().intersection(rect) else { return; };
-        for y in bounds.bottom..bounds.top {
-            for x in bounds.left..bounds.right {
-                let point = Point::new(x, y);
-                if !self.device_visible(point) { continue; }
-                if let Some(hit) = &mut self.picking {
-                    *hit = true;
-                } else {
-                    self.note_pick(point);
-                    if self.display_enabled {
-                        if let Some(index) = self.surface.index(point) {
-                            draw(&mut self.surface, index, point);
+        coverage.visit_device_rectangle(bounds, |covered| {
+            for y in covered.bottom..covered.top {
+                for x in covered.left..covered.right {
+                    let point = Point::new(x, y);
+                    if !self.device_visible(point) { continue; }
+                    if let Some(hit) = &mut self.picking {
+                        *hit = true;
+                    } else {
+                        self.note_pick(point);
+                        if self.display_enabled {
+                            if let Some(index) = self.surface.index(point) {
+                                draw(&mut self.surface, index, point);
+                            }
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     /// Transfer from another PS, or use None for a source-independent operation.
@@ -512,72 +523,95 @@ impl Gpi<'_> {
             return Ok(());
         }
         let target_mono = self.device_palette().len() <= 2;
-        for y in bounds.bottom..bounds.top {
-            for x in bounds.left..bounds.right {
-                let p = Point::new(x, y);
-                if !self.device_visible(p) {
-                    continue;
+        let span = |index: i32, origin: i32, src: i64, dst: i32, lo: i32, hi: i32| {
+            let map = |i: i32| i64::from(origin) + i64::from(i) * src / i64::from(dst);
+            let first = map(index);
+            let last = if mode == Compression::Ignore { first + 1 } else { map(index + 1).max(first + 1) };
+            let (lo, hi) = (i64::from(lo), i64::from(hi));
+            (first.clamp(lo, hi) as i32..last.clamp(lo, hi) as i32, first >= lo && last <= hi)
+        };
+        let sample = |image: &Source<'_>, rows, cols: core::ops::Range<i32>, whole: bool| -> GpiResult<Rgb> {
+            // Samples outside the source count as zero, including in AND/OR compression.
+            let mut rgb = if mode == Compression::And && whole { 0xffffff } else { 0 };
+            for row in rows {
+                for col in cols.clone() {
+                    let pel = image.sample(col, row, target_mono, foreground, background)?;
+                    if mode == Compression::And { rgb &= pel; } else { rgb |= pel; }
                 }
-                let mut sample = 0;
-                if let Some((image, start, sw, sh)) = &source {
-                    let span = |index: i32, origin: i32, src: i64, dst: i32, lo: i32, hi: i32| {
-                        let map = |i: i32| i64::from(origin) + i64::from(i) * src / i64::from(dst);
-                        let first = map(index);
-                        let last = if mode == Compression::Ignore {
-                            first + 1
-                        } else {
-                            map(index + 1).max(first + 1)
-                        };
-                        let (lo, hi) = (i64::from(lo), i64::from(hi));
-                        let clipped = first.clamp(lo, hi) as i32..last.clamp(lo, hi) as i32;
-                        (clipped, first >= lo && last <= hi)
-                    };
-                    let source = image.bounds();
-                    let (rows, whole_y) =
-                        span(y - dest.bottom, start.y, *sh, height, source.bottom, source.top);
-                    let (cols, whole_x) =
-                        span(x - dest.left, start.x, *sw, width, source.left, source.right);
-                    // The specification leaves samples outside the source undefined.
-                    // This device supplies zero, including in AND/OR compression.
-                    if mode == Compression::And && whole_x && whole_y {
-                        sample = 0xffffff;
-                    }
-                    for row in rows {
-                        for col in cols.clone() {
-                            let rgb = image.sample(col, row, target_mono, foreground, background)?;
-                            if mode == Compression::And {
-                                sample &= rgb;
-                            } else {
-                                sample |= rgb;
+            }
+            Ok(Rgb::from_u32(rgb))
+        };
+        let mut coverage = crate::coverage::Coverage::new();
+        let mut columns = alloc::vec::Vec::new();
+        let mut rows = alloc::vec::Vec::new();
+        const TILE_WIDTH: i32 = 4096;
+        // A wide surface uses single-row tiles to preserve write order on a source read error.
+        let rows_per_band = if bounds.width() > TILE_WIDTH { 1 } else { (16_384 / bounds.width()).min(32) };
+        for bottom in (bounds.bottom..bounds.top).step_by(rows_per_band as usize) {
+            let top = bottom.saturating_add(rows_per_band).min(bounds.top);
+            if let Some((image, start, _, sh)) = &source {
+                let raster = image.bounds();
+                rows.clear();
+                rows.extend((bottom..top).map(|y| span(y - dest.bottom, start.y, *sh, height, raster.bottom, raster.top)));
+            }
+            for left in (bounds.left..bounds.right).step_by(TILE_WIDTH as usize) {
+                let right = left.saturating_add(TILE_WIDTH).min(bounds.right);
+                let width = (right - left) as u16;
+                let height = (top - bottom) as u16;
+                let size = [width, height];
+                let mut error = None;
+                let image = if let Some((image, start, sw, _)) = &source {
+                    let raster = image.bounds();
+                    columns.clear();
+                    columns.extend((left..right).map(|x| {
+                        span(x - dest.left, start.x, *sw, dest.width(), raster.left, raster.right)
+                    }));
+                    let points = (bottom..top).flat_map(|y| (left..right).map(move |x| Point::new(x, y)));
+                    coverage.render_rgb_image(size, points.map(|p| {
+                        if error.is_some() || !self.device_visible(p) { return None; }
+                        let (ys, whole_y) = &rows[(p.y - bottom) as usize];
+                        let (xs, whole_x) = &columns[(p.x - left) as usize];
+                        match sample(image, ys.clone(), xs.clone(), *whole_x && *whole_y) {
+                            Ok(color) => Some(color),
+                            Err(failure) => {
+                                error = Some(failure);
+                                None
                             }
+                        }
+                    }))
+                } else {
+                    coverage.render_rectangles(core::iter::once(vello_cpu::kurbo::Rect::new(
+                        0.0, 0.0, f64::from(width), f64::from(height),
+                    )), [0, 0], size)
+                };
+                for (dy, row) in image.data().chunks_exact(usize::from(width)).enumerate() {
+                    for (dx, pixel) in row.iter().enumerate() {
+                        if pixel.a == 0 { continue; }
+                        let p = Point::new(left + dx as i32, bottom + dy as i32);
+                        if source.is_none() && !self.device_visible(p) { continue; }
+                        let index = self.surface.index(p).ok_or(GpiError::INVALID_SURFACE)?;
+                        // Dynamic replay XORs a mask independent of the current raster.
+                        let dst = if self.dynamic_mix {
+                            ColorRef::BLACK
+                        } else {
+                            ColorRef::from_raw(self.surface.color_at(index).to_u32())
+                        };
+                        let result = rop.apply(
+                            ColorRef::from_raw(
+                                pattern.as_ref().and_then(|pat| pat.sample(p, foreground)).unwrap_or(background).to_u32(),
+                            ),
+                            ColorRef::from_raw(Rgb::new(pixel.r, pixel.g, pixel.b).to_u32()),
+                            dst,
+                        );
+                        let color = Rgb::from_u32(result.raw());
+                        if self.dynamic_mix {
+                            self.surface.mix_pel(p, color, MixMode::Xor);
+                        } else {
+                            self.surface.store_pel(index, self.surface.pel_for(color));
                         }
                     }
                 }
-                let index = self.surface.index(p).ok_or(GpiError::INVALID_SURFACE)?;
-                // Dynamic replay XORs a mask independent of the current raster,
-                // so that removing the segment applies the same mask again.
-                let dst = if self.dynamic_mix {
-                    ColorRef::BLACK
-                } else {
-                    ColorRef::from_raw(self.surface.color_at(index).to_u32())
-                };
-                let result = rop.apply(
-                    ColorRef::from_raw(
-                        pattern
-                            .as_ref()
-                            .and_then(|pat| pat.sample(p, foreground))
-                            .unwrap_or(background)
-                            .to_u32(),
-                    ),
-                    ColorRef::from_raw(sample),
-                    dst,
-                );
-                let color = Rgb::from_u32(result.raw());
-                if self.dynamic_mix {
-                    self.surface.mix_pel(p, color, crate::MixMode::Xor);
-                } else {
-                    self.surface.store_pel(index, self.surface.pel_for(color));
-                }
+                if let Some(error) = error { return Err(error); }
             }
         }
         Ok(())
@@ -1071,22 +1105,39 @@ impl Gpi<'_> {
         }
         let left = i64::from(origin.x);
         let top = i64::from(origin.y);
-        let clip = self.clip();
+        let clip = self.drawable_bounds();
         let xs =
             left.max(i64::from(clip.left))..(left + i64::from(width)).min(i64::from(clip.right));
         let first = (top + 1 - i64::from(clip.top)).clamp(0, i64::from(height)) as usize;
         let end = (top + 1 - i64::from(clip.bottom)).clamp(0, i64::from(height)) as usize;
-        for (row, data) in rows.enumerate().take(end).skip(first) {
-            let y = top - row as i64;
-            for x in xs.clone() {
-                let col = (x - left) as usize;
-                let p = Point::new(x as i32, y as i32);
-                if data[col / 8] & (0x80 >> (col % 8)) != 0 {
-                    self.plot(p, ink);
-                } else {
-                    self.plot_background(p, background);
+        let colors = [(background, self.back_mix()), (ink, self.mix())];
+        if xs.is_empty() || first == end || colors.iter().all(|&(_, mix)| mix == crate::MixMode::Leave) {
+            return Ok(());
+        }
+        let mut rows = rows.take(end).skip(first);
+        let mut band = [&[][..]; 32];
+        let mut y = top - first as i64;
+        let mut coverage = crate::coverage::Coverage::new();
+        loop {
+            let height = band.iter_mut().zip(&mut rows).map(|(slot, data)| *slot = data).count();
+            if height == 0 { break; }
+            for tile_left in xs.clone().step_by(128) {
+                let width = (xs.end - tile_left).min(128) as u16;
+                let offset = (tile_left - left) as usize;
+                let pels = band[..height].iter().flat_map(|data| {
+                    (offset..offset + usize::from(width)).map(move |col| {
+                        Some(if data[col / 8] & (0x80 >> (col % 8)) != 0 { Rgb::WHITE } else { Rgb::BLACK })
+                    })
+                });
+                let image = coverage.render_rgb_image([width, height as u16], pels);
+                for (dy, row) in image.data().chunks_exact(usize::from(width)).enumerate() {
+                    for (dx, pixel) in row.iter().enumerate() {
+                        let (color, mix) = colors[usize::from(pixel.r != 0)];
+                        self.plot_mix(Point::new((tile_left + dx as i64) as i32, (y - dy as i64) as i32), color, mix);
+                    }
                 }
             }
+            y -= height as i64;
         }
         Ok(())
     }

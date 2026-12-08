@@ -20,6 +20,7 @@ pub const GPU_MAX_BYTES: u32 = dcpu32_os_abi::vm::GPU_DMA_END - GPU_FRAME_ADDRES
 pub(crate) const PRESENT_RECT: u8 = 4;
 pub(crate) const PRESENT_OVERLAY: u8 = 11;
 pub(crate) const HIDE_OVERLAY: u8 = 12;
+pub(crate) const MOVE_OVERLAY: u8 = 13;
 
 pub const MAX_COLLECTION_BYTES: u32 = 8 * 1024 * 1024;
 pub(crate) const CREATE: u8 = 1;
@@ -395,6 +396,14 @@ mod client {
             let mut packet = [0; 5];
             packet[0] = HIDE_OVERLAY;
             encode(&mut packet[1..], &[plane]);
+            send(&self.control, &packet)
+        }
+
+        /// Reposition a published hardware plane without reading its source again.
+        pub fn move_overlay(&self, plane: u32, [x, y]: [i32; 2]) -> Result<(), u32> {
+            let mut packet = [0; 13];
+            packet[0] = MOVE_OVERLAY;
+            encode(&mut packet[1..], &[plane, x as u32, y as u32]);
             send(&self.control, &packet)
         }
     }

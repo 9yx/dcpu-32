@@ -8,6 +8,9 @@ use dcpu32_user::{
 
 dcpu32_user::entry!(run);
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 fn draw() -> Result<(), u32> {
     let mut frame = Collection::create(
         Constraints::exact(XRGB8888, GPU_WIDTH, GPU_HEIGHT, 1),
@@ -49,7 +52,8 @@ fn draw() -> Result<(), u32> {
     layer.write_range(1, 2 * layer_stride + 4, &red)?;
     frame.present_overlay(0, &layer, 1, [1, 1, 2, 2], [-2, 8], [6, 4], 128)?;
     write(1, b"virtio-gpu overlay\n")?;
-    frame.present_overlay(0, &layer, 1, [1, 1, 2, 2], [2559, 8], [6, 4], 255)?;
+    drop(layer);
+    frame.move_overlay(0, [2559, 8])?;
     write(1, b"virtio-gpu overlay moved\n")?;
     frame.hide_overlay(0)?;
     write(1, b"virtio-gpu overlay removed\n")?;

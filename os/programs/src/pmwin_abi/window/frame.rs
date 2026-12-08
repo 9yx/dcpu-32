@@ -577,6 +577,22 @@ pub(super) fn paint_control(
             if matches!(background, -22 | -23) { let _ = ps.set_foreground(-16); }
             let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
             with_title(title, |text| {
+                #[cfg(feature = "fontations")]
+                if ps.uses_device_system_text() {
+                    if let Some(system) = crate::opentype::SystemText::load() {
+                        let _ = system.paint(ps, &dcpu32_gpi::font::FormattedText {
+                            text,
+                            start: baseline,
+                            clip: super::super::device_rect(area),
+                            colors: None,
+                            erase: None,
+                            halftone: false,
+                            underline: None,
+                            strikeout: false,
+                        });
+                        return;
+                    }
+                }
                 let _ = ps.char_string_at(baseline, None, text);
             });
         }

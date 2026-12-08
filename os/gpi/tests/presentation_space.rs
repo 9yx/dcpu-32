@@ -24,6 +24,36 @@ fn clipping_preserves_line_phase_position_and_lower_left_origin() {
 }
 
 #[test]
+fn cosmetic_dash_phase_crosses_vello_strips_in_both_directions() {
+    use dcpu32_gpi::LineStyle;
+
+    const WIDTH: usize = 4200;
+    const HEIGHT: usize = 7;
+    let a = Point::new(-29, 0);
+    let b = Point::new(4231, 6);
+    let length = b.x - a.x;
+    let palette = [Rgb::BLACK, Rgb::WHITE];
+    for (start, end) in [(a, b), (b, a)] {
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        let mut ps = Gpi::new(&mut pixels, WIDTH as u32, HEIGHT as u32, &palette).unwrap();
+        ps.set_line_style(LineStyle::Dashed { on: 27, off: 11 }).unwrap();
+        ps.set_clip(Rect::new(3, 1, 4197, 6)).unwrap();
+        ps.set_position(start).unwrap();
+        ps.line(end).unwrap();
+        assert_eq!(ps.position(), end);
+        for (index, &pel) in ps.pixels().iter().enumerate() {
+            let x = (index % WIDTH) as i32;
+            let y = (HEIGHT - 1 - index / WIDTH) as i32;
+            let step = (x - start.x).abs();
+            let minor = (step * 6 + length / 2) / length;
+            let expected = (3..4197).contains(&x) && (1..6).contains(&y)
+                && step % 38 < 27 && y == start.y + (end.y - start.y).signum() * minor;
+            assert_eq!(pel, u8::from(expected), "pixel ({x}, {y}) from {start:?}");
+        }
+    }
+}
+
+#[test]
 fn gpi_lines_include_the_end_and_mix_a_join_once() {
     let mut surface = [0; 8];
     let mut ps = Gpi::new(&mut surface, 8, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
@@ -144,6 +174,52 @@ fn bitblt_compresses_interior_pels_and_preserves_overlapping_source() {
     dst.bit_blt(Some(&src), &wide, 0xcc, Compression::And)
         .unwrap();
     assert_eq!(dst.pixels()[0], 0);
+}
+
+#[test]
+fn bitblt_preserves_exact_rgb_inputs_to_rop3_across_bands() {
+    use dcpu32_gpi::{bitmap::Compression, region::Region};
+
+    const WIDTH: usize = 135;
+    const HEIGHT: usize = 69;
+    const SOURCE_WIDTH: usize = 7;
+    const SOURCE_HEIGHT: usize = 5;
+    let palette = [
+        Rgb::BLACK, Rgb::new(0xb9, 0x33, 0x6a), Rgb::new(0x25, 0x89, 0xe7),
+        Rgb::new(0xb9 ^ 0x25, 0x33 ^ 0x89, 0x6a ^ 0xe7),
+    ];
+    let mut source = [0; SOURCE_WIDTH * SOURCE_HEIGHT];
+    for (index, pel) in source.iter_mut().enumerate() {
+        *pel = (index % 4) as u8;
+    }
+    let src = Gpi::new(&mut source, SOURCE_WIDTH as u32, SOURCE_HEIGHT as u32, &palette).unwrap();
+    let mut target: Vec<u8> = (0..WIDTH * HEIGHT).map(|i| (i / 3 % 4) as u8).collect();
+    let original = target.clone();
+    let region = Region::from_rects(&[Rect::new(1, 0, 77, 33), Rect::new(37, 33, 135, 69)]).unwrap();
+    let mut dst = Gpi::new(&mut target, WIDTH as u32, HEIGHT as u32, &palette).unwrap();
+    dst.set_clip(Rect::new(2, 1, 134, 68)).unwrap();
+    dst.set_clip_region(Some(&region));
+    dst.bit_blt(
+        Some(&src),
+        &[Point::default(), Point::new(WIDTH as i32, HEIGHT as i32), Point::new(-1, 0), Point::new(7, 5)],
+        0x66,
+        Compression::Ignore,
+    ).unwrap();
+    for (index, &pel) in dst.pixels().iter().enumerate() {
+        let x = index % WIDTH;
+        let y = HEIGHT - 1 - index / WIDTH;
+        let mut expected = original[index];
+        let visible = ((2..77).contains(&x) && (1..33).contains(&y))
+            || ((37..134).contains(&x) && (33..68).contains(&y));
+        if visible {
+            let sx = (x * 8 / WIDTH) as i32 - 1;
+            let sy = SOURCE_HEIGHT - 1 - y * SOURCE_HEIGHT / HEIGHT;
+            if sx >= 0 {
+                expected ^= src.pixels()[sy * SOURCE_WIDTH + sx as usize];
+            }
+        }
+        assert_eq!(pel, expected, "pixel ({x}, {y})");
+    }
 }
 
 #[test]
@@ -3593,6 +3669,41 @@ fn image_keeps_position_and_clips_packed_rows_without_realigning_bits() {
     assert_eq!(&ps.pixels()[..10], &[1, 1, 1, 0, 0, 0, 0, 1, 1, 1]);
     assert_eq!(&ps.pixels()[10..20], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
     assert_eq!(&ps.pixels()[20..], &[1; 10]);
+}
+
+#[test]
+fn bit_image_tiles_keep_packed_offsets_and_distinct_mix_modes() {
+    const WIDTH: usize = 271;
+    const HEIGHT: usize = 73;
+    const SOURCE_WIDTH: usize = 277;
+    const SOURCE_HEIGHT: usize = 79;
+    const STRIDE: usize = SOURCE_WIDTH.div_ceil(8);
+    let data: Vec<u8> = (0..STRIDE * SOURCE_HEIGHT).map(|i| (i * 43 + i / STRIDE * 17) as u8).collect();
+    let mut buffer: Vec<u8> = (0..WIDTH * HEIGHT).map(|i| (i % 3 == 0) as u8).collect();
+    let original = buffer.clone();
+    let palette = [Rgb::BLACK, Rgb::WHITE];
+    let mut ps = Gpi::new(&mut buffer, WIDTH as u32, HEIGHT as u32, &palette).unwrap();
+    let position = Point::new(-3, 75);
+    ps.set_position(position).unwrap();
+    ps.set_clip(Rect::new(1, 2, 270, 72)).unwrap();
+    ps.set_foreground(-2).unwrap();
+    ps.set_background(-1).unwrap();
+    ps.set_mix(MixMode::Xor).unwrap();
+    ps.set_back_mix(2);
+    ps.image(0, SOURCE_WIDTH as i32, SOURCE_HEIGHT as i32, &data).unwrap();
+    assert_eq!(ps.position(), position);
+    for (index, &actual) in ps.pixels().iter().enumerate() {
+        let x = index % WIDTH;
+        let y = HEIGHT - 1 - index / WIDTH;
+        let expected = if (1..270).contains(&x) && (2..72).contains(&y) {
+            let col = x + 3;
+            let row = 75 - y;
+            if data[row * STRIDE + col / 8] >> (7 - col % 8) & 1 == 0 { 0 } else { original[index] ^ 1 }
+        } else {
+            original[index]
+        };
+        assert_eq!(actual, expected, "pixel ({x}, {y})");
+    }
 }
 
 #[test]
@@ -8434,6 +8545,28 @@ fn palette_realization_changes_displayed_pels_and_preserves_logical_entries() {
     assert!(ps.unrealize_color_table().is_err());
     drop(ps);
     assert_eq!(registers, defaults);
+}
+
+#[test]
+fn device_mask_visits_covered_pels_in_row_order_across_wide_tiles() {
+    const WIDTH: usize = 4100;
+    let mut surface = vec![1; WIDTH * 3];
+    let palette = [Rgb::BLACK, Rgb::WHITE];
+    let mut ps = Gpi::new(&mut surface, WIDTH as u32, 3, &palette).unwrap();
+    ps.set_clip(Rect::new(1, 0, WIDTH as i32, 2)).unwrap();
+    let mut calls = 0;
+    ps.draw_device_mask(Rect::new(0, 0, WIDTH as i32, 3), |point| {
+        assert_eq!(point, Point::new(1 + (calls % (WIDTH - 1)) as i32, (calls / (WIDTH - 1)) as i32));
+        calls += 1;
+        (point.x & 2 != 0, point.x & 1 != 0)
+    }).unwrap();
+    assert_eq!(calls, 2 * (WIDTH - 1));
+    for (index, &pel) in ps.pixels().iter().enumerate() {
+        let x = index % WIDTH;
+        let visible = x != 0 && index / WIDTH != 0;
+        let expected = if visible { u8::from(matches!(x % 4, 1 | 2)) } else { 1 };
+        assert_eq!(pel, expected, "index {index}");
+    }
 }
 
 #[test]

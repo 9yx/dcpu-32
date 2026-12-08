@@ -38,7 +38,13 @@ The Hercules on-screen DC converts color via CDMAGDA before the raster operation
 
 ## Fontations and OpenType
 
-The guest adapter `dcpu32_programs::opentype::OpenTypeFace` is built with the feature `fontations`. `open(path, index)` reads the file via POSIX and 9P. The index selects one face in the TTC. `draw_text` maps Unicode characters to glyphs. Skrifa builds the outlines, Zeno rasterizes them into coverage masks, and GDI draws them from the given baseline. Both libraries run in `no_std` mode. In Hercules, output goes via Sysmem. [Fontations adapter](programs/src/opentype.rs) · [Zeno](https://github.com/dfrg/zeno) · [Sysmem](sysmem.md)
+The guest adapter `dcpu32_programs::opentype::OpenTypeFace` is built with the `fontations` feature. `open(path, index)` opens the font through POSIX and 9P and selects a face in the file. Skrifa maps Unicode characters and supplies outlines. The GPI OpenType renderer rasterizes them with Vello CPU. The adapter can write to GDI or decode bytes using the active `LC_CTYPE` and draw into a GPI presentation space. The guest check uses GPI and publishes the resulting Hercules frame through Sysmem. [GPI OpenType](gpi/src/opentype.rs) · [POSIX](programs/src/opentype.rs)
+
+Fontations fits the outlines to the monochrome pixel grid before Vello CPU rasterizes them. Layout continues to use the face’s advance widths.
+
+The desktop can mount an OpenType system face with `make -C os pm-desktop PM_SYSTEM_FONT=/absolute/path/to/font.ttf`. The archive exposes it as `/usr/share/fonts/pm-system.ttf`. Native PM applications initialize `LC_CTYPE` from the process environment. On a standard presentation space, window titles and WinDrawText use the installed face, and WinDrawText uses its advance widths for measurement and wrapping. Menu layout, hit testing, and painting use the same installed face metrics for labels and shortcuts. Entry fields use the same glyph advances for drawing, caret placement, selection, and mouse hit testing. PM messages still report byte offsets. Password fields measure and display one mask glyph per decoded character. The built-in Hercules face is available when the archive has no system face.
+
+When an image includes an OpenType system font, the build prepares 1-bit glyph masks at 12 pixels in `pm-system.masks`. Each PM process loads matching masks through POSIX/9P into its bounded cache. Larger glyphs and cache misses use the regular rasterizer.
 
 This interface draws outline glyphs at the default variation values. It uses monochrome coverage and a separate advance for each glyph. Shaping, kerning, variation selection, color glyphs, and OpenType registration in the GDI system directory require a separate implementation.
 
@@ -47,6 +53,8 @@ make -C os fontations-check FONT_FILE=/absolute/path/to/NotoSans-Regular.ttf
 ```
 
 The check places the specified file into the guest 9P archive as `/font.ttf`, and `font-demo` opens it and draws a string. The host test checks the visible Hercules pixels. [Guest program](programs/src/bin/font-demo.rs) · [End-to-end test](image/tests/fontations.rs)
+
+The same check boots the demo with a VirtIO-GPU device. The guest converts the indexed GPI presentation space into an XRGB8888 Sysmem collection and shows it on hardware overlay plane 0. The host checks both the text and the untouched primary frame immediately outside the plane.
 
 <a id="векторная-графика-с-vello-cpu"></a>
 

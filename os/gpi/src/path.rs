@@ -4,6 +4,7 @@ pub use dcpu32_gdi::FillMode;
 
 mod stroke_bounds;
 mod stroke_outline;
+mod vector_fill;
 
 pub const MPATH_STROKE: i32 = 6;
 
@@ -751,8 +752,7 @@ impl Gpi<'_> {
         match self.path.bracket {
             Bracket::Widened(stroke) => self.paint_stroke(stroke, None)?,
             Bracket::Ready => {
-                let region = self.path.interior(mode)?;
-                self.paint_rectangles(region.rectangles().iter().copied().map(Rect::from))?;
+                self.paint_path_interior(mode)?;
                 self.include_path_output_bounds(self.path.model_bounds)?;
             }
             _ => return Err(GpiError::INVALID_PARAMETER),
@@ -761,9 +761,136 @@ impl Gpi<'_> {
         Ok(())
     }
 
+    pub(super) fn paint_device_text_rectangle(
+        &mut self, rect: Rect, color: crate::Rgb, mix: crate::MixMode, halftone: bool,
+    ) {
+        if mix == crate::MixMode::Leave { return; }
+        let Some(bounds) = rect.intersection(self.drawable_bounds()) else { return; };
+        let path = vector_fill::VectorPath::from_rects(core::iter::once(bounds), bounds);
+        vector_fill::rasterize(&path, bounds, FillMode::Winding, None, |x, y| {
+            if !halftone || (x ^ y) & 1 != 0 {
+                self.plot_mix(Point::new(x, y), color, mix);
+            }
+        });
+    }
+
+    /// Rasterize a sampled image with disjoint foreground and background coverage.
+    pub(super) fn paint_bitmap_coverage(
+        &mut self, rect: Rect, colors: [(crate::Rgb, crate::MixMode); 2],
+        mut sample: impl FnMut(Point) -> Option<bool>,
+    ) {
+        self.paint_bitmap_mask(rect, colors, |tile, spans| {
+            for y in tile.bottom..tile.top {
+                let mut run = None;
+                let mut left = tile.left;
+                for x in tile.left..tile.right {
+                    let pel = sample(Point::new(x, y)).map(usize::from)
+                        .filter(|&kind| colors[kind].1 != crate::MixMode::Leave);
+                    if pel == run { continue; }
+                    if let Some(kind) = run {
+                        spans[kind].push(vello_cpu::kurbo::Rect::new(
+                            f64::from(left), f64::from(y), f64::from(x), f64::from(y + 1),
+                        ));
+                    }
+                    run = pel;
+                    left = x;
+                }
+                if let Some(kind) = run {
+                    spans[kind].push(vello_cpu::kurbo::Rect::new(
+                        f64::from(left), f64::from(y), f64::from(tile.right), f64::from(y + 1),
+                    ));
+                }
+            }
+        });
+    }
+
+    pub(super) fn paint_bitmap_rectangles(
+        &mut self, rect: Rect, colors: [(crate::Rgb, crate::MixMode); 2], rectangles: &[alloc::vec::Vec<Rect>; 2],
+    ) {
+        self.paint_bitmap_mask(rect, colors, |tile, spans| {
+            for (kind, rectangles) in rectangles.iter().enumerate() {
+                if colors[kind].1 == crate::MixMode::Leave { continue; }
+                spans[kind].extend(rectangles.iter().filter_map(|&bounds| tile.intersection(bounds)).map(|bounds| {
+                    vello_cpu::kurbo::Rect::new(f64::from(bounds.left), f64::from(bounds.bottom),
+                        f64::from(bounds.right), f64::from(bounds.top))
+                }));
+            }
+        });
+    }
+
+    fn paint_bitmap_mask(
+        &mut self, rect: Rect, colors: [(crate::Rgb, crate::MixMode); 2],
+        mut collect: impl FnMut(Rect, &mut [alloc::vec::Vec<vello_cpu::kurbo::Rect>; 2]),
+    ) {
+        let Some(bounds) = rect.intersection(self.drawable_bounds()) else { return; };
+        let mut coverage = crate::coverage::Coverage::new();
+        let mut spans = [alloc::vec::Vec::new(), alloc::vec::Vec::new()];
+        for tile in vector_fill::coverage_tiles(bounds) {
+            collect(tile, &mut spans);
+            let [paper, ink] = &mut spans;
+            if paper.is_empty() && ink.is_empty() { continue; }
+            let width = tile.width() as u16;
+            let image = coverage.render_bitmap_mask(
+                ink.drain(..), paper.drain(..), [tile.left, tile.bottom], [width, tile.height() as u16],
+            );
+            for (dy, row) in image.data().chunks_exact(usize::from(width)).enumerate() {
+                for (dx, pixel) in row.iter().enumerate() {
+                    if pixel.a == 0 { continue; }
+                    let (color, mix) = colors[usize::from(pixel.r != 0)];
+                    self.plot_mix(Point::new(tile.left + dx as i32, tile.bottom + dy as i32), color, mix);
+                }
+            }
+        }
+    }
+
+    pub(super) fn paint_transformed_text_rectangle(
+        &mut self, world: Rect, extent: Rect, color: crate::Rgb, mix: crate::MixMode, halftone: bool,
+    ) -> GpiResult<()> {
+        use crate::transform::Space;
+
+        let Some(bounds) = extent.intersection(self.drawable_bounds()) else { return Ok(()); };
+        let mut coverage = crate::coverage::Coverage::new();
+        let mut spans = alloc::vec::Vec::new();
+        for band in vector_fill::coverage_bands(bounds) {
+            let result = (|| {
+                for y in band.bottom..band.top {
+                    let mut start = None;
+                    for x in band.left..band.right {
+                        if halftone && (x ^ y) & 1 == 0 { continue; }
+                        let point = self.convert_point(Space::Device, Space::World, Point::new(x, y));
+                        if point.is_ok_and(|point| world.contains(point)) {
+                            start.get_or_insert(x);
+                        } else if let Some(left) = start.take() {
+                            spans.push(Rect::new(left, y, x, y + 1));
+                        }
+                        point?;
+                    }
+                    if let Some(left) = start {
+                        spans.push(Rect::new(left, y, band.right, y + 1));
+                    }
+                }
+                Ok::<(), GpiError>(())
+            })();
+            if !spans.is_empty() {
+                let path = vector_fill::VectorPath::from_rects(spans.drain(..), band);
+                // If conversion failed, the collected intervals are the same
+                // pixels the row-major GPI sampler would already have painted.
+                vector_fill::try_rasterize_candidates(&mut coverage, &path, band, FillMode::Winding, false, |p, _| {
+                    if !halftone || (p.x ^ p.y) & 1 != 0 {
+                        self.plot_mix(p, color, mix);
+                    }
+                    Ok::<(), GpiError>(())
+                })?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
     pub(super) fn paint_outline_background(&mut self, corners: [Point; 4], color: crate::Rgb) {
         let extent = crate::point_bounds(&corners);
-        let bounds = self.drawable_bounds();
+        let extent = Rect::new(extent.left, extent.bottom, extent.right.saturating_add(1), extent.top.saturating_add(1));
+        let Some(bounds) = extent.intersection(self.drawable_bounds()) else { return; };
         let side = |a: Point, b: Point, p: Point| {
             let delta = |x, y| i128::from(x) - i128::from(y);
             delta(b.x, a.x) * delta(p.y, a.y) - delta(b.y, a.y) * delta(p.x, a.x)
@@ -772,48 +899,74 @@ impl Gpi<'_> {
         if direction == 0 {
             return;
         }
-        for y in extent.bottom.max(bounds.bottom)..=extent.top.min(bounds.top.saturating_sub(1)) {
-            for x in extent.left.max(bounds.left)..=extent.right.min(bounds.right.saturating_sub(1)) {
-                let point = Point::new(x, y);
-                if (0..4).all(|i| direction * side(corners[i], corners[(i + 1) % 4], point) >= 0) {
-                    self.plot_background(point, color);
-                }
+        let mut paint = |point: Point, edge: bool| {
+            if !edge || (0..4).all(|i| direction * side(corners[i], corners[(i + 1) % 4], point) >= 0) {
+                self.plot_background(point, color);
+            }
+        };
+        if let Some(vector) = vector_fill::prepare_character_background(&corners) {
+            vector_fill::rasterize_candidates(&vector, bounds, FillMode::Winding, true, paint);
+        } else {
+            for tile in vector_fill::coverage_tiles(bounds) {
+                let vector = vector_fill::clip_character_background(&corners, tile);
+                vector_fill::rasterize_candidates(&vector, tile, FillMode::Winding, true, &mut paint);
             }
         }
     }
 
     pub(super) fn paint_character_path(
-        &mut self, color: crate::Rgb, mix: crate::MixMode, clip: Option<Rect>, halftone: bool,
+        &mut self, coverage: &mut crate::coverage::Coverage, color: crate::Rgb, mix: crate::MixMode,
+        clip: Option<Rect>, halftone: bool,
     ) -> GpiResult<()> {
         if self.path.len < 3 || mix == crate::MixMode::Leave {
             return Ok(());
         }
-        let bounds = self.drawable_bounds();
         let vertices = &self.path.vertices[..self.path.len];
-        let bottom = vertices.iter().map(|p| p.y).min().unwrap().max(bounds.bottom);
-        let top = vertices.iter().map(|p| p.y).max().unwrap().min(bounds.top.saturating_sub(1));
-        let mut spans = [(0, 0); LIMIT];
-        for y in bottom..=top {
-            let len = self.path.character_spans(y, &mut spans);
-            let mut next = bounds.left;
-            for &(left, right) in &spans[..len] {
-                let end = bounds.right.min(right.saturating_add(1));
-                for x in left.max(next)..end {
-                    let point = Point::new(x, y);
-                    if halftone && (x ^ y) & 1 == 0 {
-                        continue;
-                    }
-                    if let Some(clip) = clip {
-                        let mut world = [point];
-                        self.convert(crate::transform::Space::Device, crate::transform::Space::World, &mut world)?;
-                        if !clip.contains(world[0]) {
-                            continue;
+        let extent = crate::point_bounds(vertices);
+        let extent = Rect::new(extent.left, extent.bottom, extent.right.saturating_add(1), extent.top.saturating_add(1));
+        if let Some(bounds) = extent.intersection(self.drawable_bounds()) {
+            let paint = |ps: &mut Self, point: Point| {
+                if halftone && (point.x ^ point.y) & 1 == 0 { return Ok(()); }
+                if let Some(clip) = clip {
+                    use crate::transform::Space;
+                    let mut world = [point];
+                    ps.convert(Space::Device, Space::World, &mut world)?;
+                    if !clip.contains(world[0]) { return Ok(()); }
+                }
+                ps.plot_mix(point, color, mix);
+                Ok::<(), GpiError>(())
+            };
+            if let Some(vector) = vector_fill::prepare_character(&self.path) {
+                let mut row = None;
+                let mut spans = [(0, 0); LIMIT];
+                let mut len = 0;
+                vector_fill::try_rasterize_candidates(coverage, &vector, bounds, FillMode::Alternate, true, |point, edge| {
+                    if edge {
+                        if row != Some(point.y) {
+                            len = self.path.character_spans(point.y, &mut spans);
+                            row = Some(point.y);
+                        }
+                        if !spans[..len].iter().any(|&(left, right)| (left..=right).contains(&point.x)) {
+                            return Ok(());
                         }
                     }
-                    self.plot_mix(point, color, mix);
+                    paint(self, point)
+                })?;
+            } else {
+                // Large coordinates enter Vello as a clipped union of the
+                // exact glyph spans, bounded to one tile at a time.
+                for tile in vector_fill::coverage_tiles(bounds) {
+                    let rectangles = (tile.bottom..tile.top).flat_map(|y| {
+                        let mut spans = [(0, 0); LIMIT];
+                        let len = self.path.character_spans(y, &mut spans);
+                        spans.into_iter().take(len).map(move |(left, right)| {
+                            Rect::new(left, y, right.saturating_add(1), y + 1)
+                        })
+                    });
+                    let vector = vector_fill::VectorPath::from_rects(rectangles, tile);
+                    vector_fill::try_rasterize_candidates(coverage, &vector, tile, FillMode::Winding, false,
+                        |point, _| paint(self, point))?;
                 }
-                // A horizontal edge can overlap a filled span. Apply the mix only once.
-                next = next.max(end);
             }
         }
         self.include_path_output_bounds(self.path.filled_bounds())?;
@@ -891,20 +1044,30 @@ impl Gpi<'_> {
     }
 
     fn paint_stroke(&mut self, stroke: Stroke, outline: Option<&Path>) -> GpiResult<()> {
-        let bounds = stroke.bounds(outline.unwrap_or(&self.path));
+        let path = outline.unwrap_or(&self.path);
+        let bounds = stroke.bounds(path);
         if let Some(bounds) = bounds.intersection(self.drawable_bounds()) {
             let pattern = self.fill_pattern()?;
             let (ink, background) = self.paint_colors()?;
-            for y in bounds.bottom..bounds.top {
-                for x in bounds.left..bounds.right {
-                    let p = Point::new(x, y);
-                    if self.device_visible(p) && stroke.contains(outline.unwrap_or(&self.path), p) {
-                        if let Some(color) = pattern.sample(p, ink) {
-                            self.plot(p, color);
-                        } else {
-                            self.note_pick(p);
-                            self.plot_background(p, background);
-                        }
+            // Even on a very large memory PS, bound the coordinates Vello
+            // sees after it translates the clip to each local tile.
+            const BAND: i32 = 32_752;
+            for y in (bounds.bottom..bounds.top).step_by(BAND as usize) {
+                for x in (bounds.left..bounds.right).step_by(BAND as usize) {
+                    let band = Rect::new(x, y, x.saturating_add(BAND).min(bounds.right),
+                        y.saturating_add(BAND).min(bounds.top));
+                    let path = outline.unwrap_or(&self.path);
+                    if let Some(coverage) = vector_fill::prepare_axis_stroke(path, stroke, band) {
+                        vector_fill::rasterize(&coverage, band, FillMode::Winding, None, |x, y| {
+                            self.paint_pattern_pel(&pattern, ink, background, Point::new(x, y));
+                        });
+                    } else {
+                        let coverage = vector_fill::prepare_stroke(path, stroke, band);
+                        vector_fill::rasterize_candidates(&coverage, band, FillMode::Winding, true, |point, edge| {
+                            if !edge || stroke.contains(outline.unwrap_or(&self.path), point) {
+                                self.paint_pattern_pel(&pattern, ink, background, point);
+                            }
+                        });
                     }
                 }
             }
@@ -939,9 +1102,9 @@ impl Gpi<'_> {
         let Bracket::Area(mode, boundary) = self.path.bracket else {
             return Err(GpiError::INVALID_PARAMETER);
         };
-        let region = self.path.interior(mode)?;
-        self.paint_rectangles(region.rectangles().iter().copied().map(Rect::from))?;
+        self.paint_path_interior(mode)?;
         if boundary {
+            let mut coverage = None;
             let mut start = 0;
             for i in 0..self.path.len {
                 if self.path.flags[i] == FIGURE_START {
@@ -952,7 +1115,7 @@ impl Gpi<'_> {
                 } else {
                     i + 1
                 };
-                self.device_line(self.path.vertices[i], self.path.vertices[next])?;
+                self.device_line(&mut coverage, self.path.vertices[i], self.path.vertices[next])?;
             }
         }
         self.include_path_output_bounds(self.path.model_bounds)?;
@@ -971,30 +1134,74 @@ impl Gpi<'_> {
     }
 
     pub fn paint_region(&mut self, region: &crate::region::Region) -> GpiResult<()> {
-        self.paint_rectangles(region.rectangles())
-    }
-
-    pub(crate) fn paint_rectangles(&mut self, rects: impl Iterator<Item = Rect>) -> GpiResult<()> {
         let pattern = self.fill_pattern()?;
         let (ink, background) = self.paint_colors()?;
-        for r in rects {
-            if let Some(bounds) = self.clip().intersection(r) {
-                for y in bounds.bottom..bounds.top {
-                    for x in bounds.left..bounds.right {
-                        let p = Point::new(x, y);
-                        if let Some(color) = pattern.sample(p, ink) {
-                            self.plot(p, color);
-                        } else {
-                            if self.direct_pick.is_some() && self.device_visible(p) {
-                                self.note_pick(p);
-                            }
-                            self.plot_background(p, background);
-                        }
-                    }
-                }
-            }
+        if let Some(bounds) = self.drawable_bounds().intersection(region.bounds()) {
+            let path = vector_fill::VectorPath::from_rects(region.rectangles(), bounds);
+            vector_fill::rasterize(&path, bounds, FillMode::Winding, None, |x, y| {
+                self.paint_pattern_pel(&pattern, ink, background, Point::new(x, y));
+            });
         }
         Ok(())
+    }
+
+    fn paint_path_interior(&mut self, mode: FillMode) -> GpiResult<()> {
+        let path = vector_fill::prepare(&self.path);
+        let region = path.as_ref().is_none_or(vector_fill::VectorPath::needs_region)
+            .then(|| self.path.interior(mode)).transpose()?;
+        let extent = crate::point_bounds(&self.path.vertices[..self.path.len]);
+        self.paint_vector_interior(path, region.as_ref(), extent, mode)
+    }
+
+    pub(crate) fn paint_device_polygon<const N: usize>(
+        &mut self, vertices: &[Point; N], mode: FillMode,
+    ) -> GpiResult<()> {
+        if let [a, b, c, d] = vertices.as_slice() {
+            if (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
+                || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+            {
+                let extent = crate::point_bounds(vertices);
+                let path = vector_fill::VectorPath::from_rects(core::iter::once(extent), extent);
+                return self.paint_vector_interior(Some(path), None, extent, mode);
+            }
+        }
+        let path = vector_fill::prepare_polygon(vertices);
+        let region = if path.as_ref().is_none_or(vector_fill::VectorPath::needs_region) {
+            let points = vertices.map(|p| dcpu32_gdi::Point::new(p.x, p.y));
+            Some(dcpu32_gdi::Region::polygon(&points, mode).map_err(|_| GpiError::CAPACITY)?)
+        } else {
+            None
+        };
+        self.paint_vector_interior(path, region.as_ref(), crate::point_bounds(vertices), mode)
+    }
+
+    fn paint_vector_interior(
+        &mut self, path: Option<vector_fill::VectorPath>, region: Option<&dcpu32_gdi::Region>,
+        extent: Rect, mode: FillMode,
+    ) -> GpiResult<()> {
+        let pattern = self.fill_pattern()?;
+        let (ink, background) = self.paint_colors()?;
+        let Some(bounds) = self.drawable_bounds().intersection(extent) else { return Ok(()); };
+        let path = path.unwrap_or_else(|| {
+            let rects = region.unwrap().rectangles().iter().copied().map(Rect::from);
+            vector_fill::VectorPath::from_rects(rects, bounds)
+        });
+        let edge_rule = region.filter(|_| path.needs_edge_rule());
+        vector_fill::rasterize(&path, bounds, mode, edge_rule, |x, y| {
+            self.paint_pattern_pel(&pattern, ink, background, Point::new(x, y));
+        });
+        Ok(())
+    }
+
+    fn paint_pattern_pel(&mut self, pattern: &crate::pattern::FillPattern, ink: crate::Rgb, background: crate::Rgb, p: Point) {
+        if let Some(color) = pattern.sample(p, ink) {
+            self.plot(p, color);
+        } else {
+            if self.direct_pick.is_some() && self.device_visible(p) {
+                self.note_pick(p);
+            }
+            self.plot_background(p, background);
+        }
     }
 
     pub(crate) fn capture_box(&mut self, corners: &[Point], model: &[Point], style: BoxStyle) -> GpiResult<()> {

@@ -147,6 +147,25 @@ fn overlay_command_requires_the_negotiated_device_feature() {
 }
 
 #[test]
+fn move_overlay_cannot_be_negotiated_without_overlay() {
+    let mut board = Board::new(16 << 20, &[]).unwrap();
+    board.attach_virtio_gpu();
+    let movement = gpu::MOVE_OVERLAY_FEATURE as u32;
+    let overlay = gpu::OVERLAY_FEATURE as u32;
+    assert_eq!(read(&mut board, VIRTIO_GPU + 0x010) & movement, movement);
+    for (enabled, status) in [(movement, 3), (movement | overlay, 11)] {
+        write(&mut board, VIRTIO_GPU + 0x070, 0);
+        write(&mut board, VIRTIO_GPU + 0x070, 3);
+        write(&mut board, VIRTIO_GPU + 0x024, 0);
+        write(&mut board, VIRTIO_GPU + 0x020, enabled);
+        write(&mut board, VIRTIO_GPU + 0x024, 1);
+        write(&mut board, VIRTIO_GPU + 0x020, 1);
+        write(&mut board, VIRTIO_GPU + 0x070, 11);
+        assert_eq!(read(&mut board, VIRTIO_GPU + 0x070), status);
+    }
+}
+
+#[test]
 fn user_dma_cannot_reach_the_kernel_through_queue_or_descriptor_addresses() {
     let mut board = Board::new(USER_DMA_END, &[]).unwrap();
     board.attach_virtio_gpu();

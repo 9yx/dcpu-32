@@ -703,7 +703,7 @@ impl SessionWindows {
     fn pm_slot(&self, hwnd: u32) -> Option<usize> {
         if hwnd & PM_HWND == 0 { return None; }
         let id = hwnd & !PM_HWND;
-        self.windows.iter().position(|window| window.is_some_and(|window| window.id == id && window.pm.is_some()))
+        self.windows.iter().position(|window| window.as_ref().is_some_and(|window| window.id == id && window.pm.is_some()))
     }
 
     pub(crate) fn pm_class_name(&self, hwnd: u32) -> Option<&[u8]> {
@@ -764,12 +764,12 @@ impl SessionWindows {
         Ok((data, offset))
     }
 
-    fn pm_entry(&self, hwnd: u32) -> Option<(&Window, PmWindow)> {
+    fn pm_entry(&self, hwnd: u32) -> Option<(&Window, &PmWindow)> {
         let window = self.windows[self.pm_slot(hwnd)?].as_ref()?;
-        Some((window, window.pm?))
+        Some((window, window.pm.as_ref()?))
     }
 
-    fn pm_window(&self, hwnd: u32) -> Option<PmWindow> {
+    fn pm_window(&self, hwnd: u32) -> Option<&PmWindow> {
         Some(self.pm_entry(hwnd)?.1)
     }
 
@@ -1666,7 +1666,7 @@ impl SessionWindows {
         Ok(changed)
     }
 
-    fn pm_parent_coverage(&self, child: PmWindow) -> Option<[i32; 4]> {
+    fn pm_parent_coverage(&self, child: &PmWindow) -> Option<[i32; 4]> {
         if !child.visible { return None; }
         let parent = self.pm_window(child.parent)?;
         let placement = self.pm_surface_placement(child.parent)?;
@@ -1679,8 +1679,8 @@ impl SessionWindows {
     }
 
     fn pm_invalidate_exposure(&mut self, hwnd: u32, old: PmWindow, new: PmWindow) {
-        let old_cover = self.pm_parent_coverage(old);
-        let new_cover = self.pm_parent_coverage(new);
+        let old_cover = self.pm_parent_coverage(&old);
+        let new_cover = self.pm_parent_coverage(&new);
         if let Some(exposed) = old_cover.and_then(|cover| pm_uncovered(cover, new_cover)) {
             self.invalidate_pm_placement(old.parent, exposed);
         }
@@ -1810,7 +1810,7 @@ impl SessionWindows {
     pub(crate) fn position_pm(
         &mut self, hwnd: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32,
     ) -> Result<(), u32> {
-        let Some(old) = self.pm_window(hwnd) else { return Err(ENOENT); };
+        let Some(old) = self.pm_window(hwnd).copied() else { return Err(ENOENT); };
         if behind != 0 {
             let mut siblings = [(0, 0); MAX_WINDOWS];
             let mut len = 0;
@@ -1854,7 +1854,7 @@ impl SessionWindows {
             }
         }
         if redraw {
-            self.pm_invalidate_exposure(hwnd, old, self.pm_window(hwnd).unwrap());
+            self.pm_invalidate_exposure(hwnd, old, *self.pm_window(hwnd).unwrap());
         }
         Ok(())
     }
@@ -2190,11 +2190,11 @@ impl SessionWindows {
     }
 
     pub(crate) fn reparent_pm_window(&mut self, hwnd: u32, parent: u32, redraw: bool) -> Result<(), u32> {
-        let old = self.pm_window(hwnd).ok_or(ENOENT)?;
+        let old = self.pm_window(hwnd).copied().ok_or(ENOENT)?;
         if !self.pm_exists(parent) || self.pm_in_subtree(hwnd, parent) { return Err(EINVAL); }
         if old.parent == parent { return Ok(()); }
 
-        let old_coverage = if redraw { self.pm_parent_coverage(old) } else { None };
+        let old_coverage = if redraw { self.pm_parent_coverage(&old) } else { None };
         self.pm_window_mut(hwnd).unwrap().parent = parent;
         self.position_pm(hwnd, old.bounds, old.visible, false, 3)?;
 

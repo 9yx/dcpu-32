@@ -48,6 +48,15 @@ impl Overlay {
         })
     }
 
+    pub(super) fn move_to(&mut self, [x, y]: [i32; 2]) -> bool {
+        let origin = (i64::from(x), i64::from(y));
+        if self.origin == origin {
+            return false;
+        }
+        self.origin = origin;
+        true
+    }
+
     pub(super) fn composite(&self, screen: &mut [u8], area: Rect) {
         for y in area.y..area.y + area.height {
             let src_y = ((i64::from(y) - self.origin.1) * i64::from(self.source.height) / self.size.1) as u32;

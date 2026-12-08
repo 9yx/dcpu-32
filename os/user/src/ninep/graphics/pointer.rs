@@ -108,6 +108,15 @@ pub(super) struct PointerOverlay {
 }
 
 impl PointerOverlay {
+    pub(super) fn bounds(&self) -> [i32; 4] {
+        [
+            (self.first_byte * 8) as i32,
+            self.first_row as i32,
+            ((self.first_byte + self.width) * 8) as i32,
+            (self.first_row + self.rows) as i32,
+        ]
+    }
+
     pub(super) fn compose(display: &mut impl FrameSink, [x, y]: [i32; 2], shape: &PointerShape) -> Option<Self> {
         let left = x - i32::from(shape.hotspot[0]);
         let top = y - (SIDE - 1 - i32::from(shape.hotspot[1]));

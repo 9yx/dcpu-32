@@ -1497,6 +1497,8 @@ static QUERY_CAPS: QueryCaps = query_caps;
 static DC_CAPS: extern "C" fn(
     &dcpu32_gpi::device::NativeDc<'_>, &mut core::mem::MaybeUninit<dcpu32_gpi::device::DeviceCaps>,
 ) -> i32 = dc_caps;
+static QUERY_DC_LIFECYCLE: extern "C" fn(&dcpu32_gpi::device::NativeDc<'_>) -> i32 = query_dc_lifecycle;
+static SET_DC_LIFECYCLE: extern "C" fn(&dcpu32_gpi::device::NativeDc<'_>, u32) -> i32 = set_dc_lifecycle;
 static DC_ESCAPE: for<'a> extern "C" fn(
     &dcpu32_gpi::device::NativeDc<'a>, i32, &mut dcpu32_gpi::device::DeviceEscape<'_, 'a>,
 ) -> i32 = dc_escape;
@@ -1514,6 +1516,14 @@ extern "C" fn dc_caps(
     let Some(caps) = dc.capabilities() else { return 0; };
     out.write(caps);
     1
+}
+
+extern "C" fn query_dc_lifecycle(dc: &dcpu32_gpi::device::NativeDc<'_>) -> i32 {
+    dc.lifecycle_flags().map_or(-1, |flags| flags as i32)
+}
+
+extern "C" fn set_dc_lifecycle(dc: &dcpu32_gpi::device::NativeDc<'_>, flags: u32) -> i32 {
+    i32::from(dc.set_lifecycle_flags(flags))
 }
 
 unsafe extern "C" fn query_caps(
@@ -2154,6 +2164,8 @@ fn relocate(file: &[u8], output: &mut [u8], dependency: Option<&NativeModule<'_>
                             b"DCPU32_GPI_BITMAP_SCANS" if bind_raster => core::ptr::addr_of!(BITMAP_SCANS) as usize,
                             b"DCPU32_GPI_DEVICE_NAMES" if bind_raster => core::ptr::addr_of!(DEVICE_NAMES) as usize,
                             b"DCPU32_GPI_DEVICE_MODES" if bind_raster => core::ptr::addr_of!(DEVICE_MODES) as usize,
+                            b"DCPU32_GPI_QUERY_DC_LIFECYCLE" if bind_raster => core::ptr::addr_of!(QUERY_DC_LIFECYCLE) as usize,
+                            b"DCPU32_GPI_SET_DC_LIFECYCLE" if bind_raster => core::ptr::addr_of!(SET_DC_LIFECYCLE) as usize,
                             b"DCPU32_GPI_DC_ESCAPE" if bind_raster => core::ptr::addr_of!(DC_ESCAPE) as usize,
                             b"DCPU32_GPI_DRIVER_INFO" if bind_raster => core::ptr::addr_of!(DRIVER_INFO) as usize,
                             b"DCPU32_GRE_INITIALIZE" if bind_raster => core::ptr::addr_of!(GRE_INITIALIZE) as usize,

@@ -50,6 +50,10 @@ pub(super) struct VideoBuffers {
 }
 
 impl VideoBuffers {
+    pub(super) fn allocator(&self) -> fn(usize) -> Result<SharedRam, u32> {
+        self.allocate
+    }
+
     pub(super) const fn new(allocate: fn(usize) -> Result<SharedRam, u32>) -> Self {
         Self { slots: [const { None }; SLOTS], next_id: 1, allocate }
     }

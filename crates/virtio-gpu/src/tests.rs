@@ -83,9 +83,27 @@ fn cursor_stays_above_overlay_and_its_underlay_tracks_plane_removal() {
     assert_eq!(run(&mut gpu, &ram, 0x105, &[0, 0, 1, 1, 0, 0, 2, 0]), OK);
     assert_eq!(overlay(&mut gpu, &[0, 2, 0, 0, 1, 1, 0, 0, 1, 1, 255]), OK);
     assert_eq!(pixel(&gpu, 0, 0), &[125, 70, 125]);
-    assert_eq!(overlay(&mut gpu, &[0; 11]), OK);
+    assert_eq!(run(&mut gpu, &ram, 0x102, &[2, 0]), OK); // The plane owns its snapshot.
+    let position = packet(MOVE_OVERLAY, &[0, 3, 0]);
+    let features = OVERLAY_FEATURE | MOVE_OVERLAY_FEATURE;
+    let status = |gpu: &mut Gpu, request: &[u8], negotiated| {
+        word(&gpu.command_negotiated(0, request, &[], 0, negotiated), 0).unwrap()
+    };
+    gpu.take_damage();
+    assert_eq!(status(&mut gpu, &position, OVERLAY_FEATURE), UNSPEC);
+    assert_eq!(gpu.take_damage(), None);
+    assert_eq!(status(&mut gpu, &position, features), OK);
     assert_eq!(pixel(&gpu, 0, 0), cursor);
+    assert_eq!(pixel(&gpu, 3, 0), &[200, 40, 100]);
+    assert_eq!(gpu.take_damage(), Some(Rect { x: 0, y: 0, width: 4, height: 1 }));
+    assert_eq!(status(&mut gpu, &position, features), OK);
+    assert_eq!(gpu.take_damage(), None);
+    assert_eq!(status(&mut gpu, &packet(MOVE_OVERLAY, &[1, 3, 0]), features), INVALID_PARAMETER);
+    assert_eq!(gpu.take_damage(), None);
     gpu.command(1, &packet(0x301, &[0, 3, 0, 0, 0, 0, 0, 0]), &ram, 0);
+    assert_eq!(pixel(&gpu, 3, 0), &[125, 70, 125]);
+    assert_eq!(overlay(&mut gpu, &[0; 11]), OK);
+    assert_eq!(pixel(&gpu, 3, 0), cursor);
     assert_eq!(pixel(&gpu, 0, 0), &[0, 0, 0]);
 }
 

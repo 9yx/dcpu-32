@@ -31,6 +31,8 @@ unsafe extern "C" {
     static DCPU32_GPI_UNLOAD_FONTS: for<'a> extern "C" fn(&mut Gpi<'a>, &mut Option<&'a [ImageFont<'a>]>) -> i32;
     static DCPU32_GPI_DEVICE_NAMES: extern "C" fn(&mut dcpu32_gpi::device::DeviceNames<'_>) -> i32;
     static DCPU32_GPI_DEVICE_MODES: extern "C" fn(&mut dcpu32_gpi::device::DeviceModes<'_>) -> i32;
+    static DCPU32_GPI_QUERY_DC_LIFECYCLE: extern "C" fn(&NativeDc<'_>) -> i32;
+    static DCPU32_GPI_SET_DC_LIFECYCLE: extern "C" fn(&NativeDc<'_>, u32) -> i32;
     static DCPU32_GPI_DC_ESCAPE: for<'a> extern "C" fn(
         &dcpu32_gpi::device::NativeDc<'a>, i32, &mut dcpu32_gpi::device::DeviceEscape<'_, 'a>,
     ) -> i32;
@@ -132,7 +134,10 @@ pub extern "C" fn POSTDEVICEMODES(request: Option<&mut dcpu32_gpi::device::Devic
 #[link_section = ".text.os2.12"]
 #[no_mangle]
 pub extern "C" fn GREENTRY2(dc: Option<&NativeDc<'_>>, selector: u32) -> i32 {
-    pmgre::gre_entry2(dc, selector)
+    if selector == 0x020a && dc.is_some_and(|dc| unsafe { DCPU32_GPI_QUERY_DC_LIFECYCLE(dc) } != -1) {
+        return 0;
+    }
+    pmgre::gre_entry2(None, selector)
 }
 
 /// # Safety
@@ -393,7 +398,7 @@ pub unsafe extern "C" fn GREENTRY4(
     if selector == pmgre::QUERY_DC_DATA {
         if reserved != 0 || argument.addr() != pmgre::DC_LIFECYCLE_SLOT as usize { return -1; }
         return unsafe { handle.cast::<NativeDc<'_>>().as_ref() }
-            .and_then(NativeDc::lifecycle_flags).map_or(-1, |flags| flags as i32);
+            .map_or(-1, |dc| unsafe { DCPU32_GPI_QUERY_DC_LIFECYCLE(dc) });
     }
     if handle.is_null() { return if selector == pmgre::QUERY_PEL { -1 } else { 0 }; }
     if selector == pmgre::QUERY_BITMAP_HANDLE {
@@ -729,8 +734,8 @@ pub unsafe extern "C" fn GREENTRY5(
 ) -> i32 {
     if selector == pmgre::SET_DC_DATA {
         if reserved != 0 || count != pmgre::DC_LIFECYCLE_SLOT { return 0; }
-        return i32::from(unsafe { handle.cast::<NativeDc<'_>>().as_ref() }
-            .is_some_and(|dc| dc.set_lifecycle_flags(argument.addr() as u32)));
+        return unsafe { handle.cast::<NativeDc<'_>>().as_ref() }
+            .map_or(0, |dc| unsafe { DCPU32_GPI_SET_DC_LIFECYCLE(dc, argument.addr() as u32) });
     }
     if matches!(selector, pmgre::QUERY_COLOR_DATA | pmgre::QUERY_NEAREST_COLOR
         | pmgre::QUERY_COLOR_INDEX | pmgre::QUERY_RGB_COLOR)

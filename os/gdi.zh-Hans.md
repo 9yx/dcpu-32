@@ -44,7 +44,13 @@ Hercules 屏幕 DC 在光栅操作之前通过 CDMAGDA 转换颜色。白色在 
 
 ## Fontations 和 OpenType
 
-客户机适配器 `dcpu32_programs::opentype::OpenTypeFace` 使用特性 `fontations` 构建。`open(path, index)` 通过 POSIX 和 9P 读取文件。索引在 TTC 中选择一个字体面。`draw_text` 将 Unicode 字符映射到字形。Skrifa 构建轮廓，Zeno 将它们光栅化为覆盖率掩码，GDI 从给定基线绘制它们。两个库都在 `no_std` 模式下运行。在 Hercules 中，输出通过 Sysmem。[Fontations 适配器](programs/src/opentype.rs) · [Zeno](https://github.com/dfrg/zeno) · [Sysmem](sysmem.zh-Hans.md)
+客户机适配器 `dcpu32_programs::opentype::OpenTypeFace` 通过 `fontations` 特性构建。`open(path, index)` 通过 POSIX 和 9P 打开字体文件并选择一个字体面。Skrifa 将 Unicode 字符映射到字形并提供轮廓。GPI 的 OpenType 渲染器使用 Vello CPU 将轮廓光栅化。适配器可以绘制到 GDI，也可以使用当前 `LC_CTYPE` 解码字节并绘制到 GPI 表示空间。客户机测试使用 GPI 并通过 Sysmem 输出 Hercules 帧。 [GPI OpenType](gpi/src/opentype.rs) · [POSIX](programs/src/opentype.rs)
+
+在 Vello CPU 光栅化之前，Fontations 将轮廓对齐到单色像素网格。布局仍使用该字体面的字形前进宽度。
+
+可用 `make -C os pm-desktop PM_SYSTEM_FONT=/absolute/path/to/font.ttf` 为桌面安装 OpenType 系统字体。归档将字体提供为 `/usr/share/fonts/pm-system.ttf`。原生 PM 应用程序从进程环境初始化 `LC_CTYPE`。在标准表示空间中，窗口标题和 WinDrawText 使用已安装的字体，WinDrawText 还使用该字体的前进宽度来测量文本和换行。菜单布局、点击区域和绘制使用同一已安装字体的度量来处理标签和快捷键。输入框使用同一字形前进宽度来绘制文本、放置光标、标记选区和定位点击。PM 消息仍返回字节偏移。密码框为每个解码后的字符测量并绘制一个遮盖字形。归档中没有系统字体时使用内置的 Hercules 字体。
+
+构建包含 OpenType 系统字体的镜像时，会在 `pm-system.masks` 中生成 12 像素的 1 位字形掩码。每个 PM 进程通过 POSIX/9P 将匹配的掩码加载到容量有限的缓存中。较大的字形和缓存未命中的字形仍由常规光栅化器处理。
 
 此接口以默认变体值绘制轮廓字形。它使用单色覆盖和每个字形的单独步进。整形、字距调整、变体选择、彩色字形以及在 GDI 系统目录中注册 OpenType 需要单独实现。
 
@@ -53,6 +59,8 @@ make -C os fontations-check FONT_FILE=/absolute/path/to/NotoSans-Regular.ttf
 ```
 
 检查将指定文件作为 `/font.ttf` 放入客户机 9P 归档，`font-demo` 打开它并绘制字符串。主机测试检查可见的 Hercules 像素。[客户机程序](programs/src/bin/font-demo.rs) · [端到端测试](image/tests/fontations.rs)
+
+同一检查还在 VirtIO-GPU 上启动示例。客户机将 GPI 索引色表示空间转换为 XRGB8888 Sysmem 集合，并显示在硬件叠加平面 0 上。宿主机验证文字和紧邻叠加平面边界之外的主画面像素。
 
 <a id="векторная-графика-с-vello-cpu"></a>
 

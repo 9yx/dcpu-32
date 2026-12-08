@@ -33,7 +33,7 @@ fn sysmem_color_frame_damage_and_overlay() {
                 let expected = if phase == 2 && x < 4 && (8..12).contains(&y) {
                     [0, 0, 128]
                 } else if phase == 3 && x == 2559 && (8..12).contains(&y) {
-                    [0, 0, 255]
+                    [127, 127, 255]
                 } else if phase >= 1 && (64..192).contains(&x) && (64..128).contains(&y) {
                     [255, 255, 0]
                 } else {

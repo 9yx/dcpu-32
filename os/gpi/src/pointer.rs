@@ -10,9 +10,13 @@ pub fn arrow_mask(x: i32, y: i32) -> (bool, bool) {
     if !(0..ARROW_SIDE).contains(&x) || !(0..ARROW_SIDE).contains(&y) {
         return (true, false);
     }
-    let ink = |x, y| {
-        ((2..=13).contains(&y) && (2..=15 - y).contains(&x) && x <= 10 && y >= x - 2)
-            || ((2..=7).contains(&y) && x == 9 - y / 2)
+    const INK: [u16; 14] = [
+        0x2000, 0x3000, 0x3800, 0x3c00, 0x3e00, 0x3f00, 0x3f80,
+        0x3fc0, 0x3fe0, 0x3e00, 0x3600, 0x2300, 0x0300, 0x0180,
+    ];
+    let ink = |x: i32, y: i32| {
+        (0..ARROW_SIDE).contains(&x)
+            && INK.get((ARROW_HOTSPOT.y - y) as usize).is_some_and(|row| row & (0x8000 >> x) != 0)
     };
     if ink(x, y) {
         (false, false)
@@ -68,7 +72,7 @@ pub fn system_masks(id: i16) -> Option<(Point, bool, [u8; DESKTOP_MASK_BYTES * 2
         for x in 0..DESKTOP_POINTER_SIDE {
             let (px, py) = ((x / 2) as i32, (y / 2) as i32);
             let (keep, flip) = if id == SPTR_ARROW {
-                arrow_mask(px, py)
+                arrow_mask(x as i32, y as i32)
             } else {
                 let ink = glyph(id, px, py);
                 let edge = !ink && [(px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1)]
@@ -81,7 +85,28 @@ pub fn system_masks(id: i16) -> Option<(Point, bool, [u8; DESKTOP_MASK_BYTES * 2
             if flip { xor[byte] |= bit; }
         }
     }
-    Some((Point::new(hotspot.x * 2, hotspot.y * 2), pointer_size, masks))
+    let hotspot = if id == SPTR_ARROW { hotspot } else { Point::new(hotspot.x * 2, hotspot.y * 2) };
+    Some((hotspot, pointer_size, masks))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_arrow_uses_unscaled_pels_with_the_hotspot_on_the_tip() {
+    let (hotspot, pointer_size, masks) = system_masks(SPTR_ARROW).unwrap();
+    assert!(pointer_size);
+    assert_eq!(hotspot, ARROW_HOTSPOT);
+    let (and, xor) = masks.split_at(DESKTOP_MASK_BYTES);
+    for y in 0..DESKTOP_POINTER_SIDE {
+        for x in 0..DESKTOP_POINTER_SIDE {
+            let byte = y * (DESKTOP_POINTER_SIDE / 8) + x / 8;
+            let bit = 0x80 >> (x % 8);
+            assert_eq!(
+                (and[byte] & bit != 0, xor[byte] & bit != 0),
+                arrow_mask(x as i32, y as i32),
+            );
+        }
+    }
+    assert_eq!(arrow_mask(hotspot.x, hotspot.y), (false, false));
 }
 
 pub(super) fn outline(x: i32, y: i32, left: i32, right: i32, bottom: i32, top: i32) -> bool {

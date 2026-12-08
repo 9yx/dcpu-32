@@ -17,6 +17,7 @@ const OVERLAY_STAGING: u32 = GPU_FRAME_START + 2560 * 1440 * 4;
 const OVERLAY_STAGING_BYTES: u32 = 1024 * 1024;
 // Feature selector 0, bit 23: the host implements the overlay plane command.
 const OVERLAY_FEATURE: u32 = 1 << 23;
+const MOVE_OVERLAY_FEATURE: u32 = 1 << 22;
 const CREATE: u32 = 0x101;
 const SET_SCANOUT: u32 = 0x103;
 const FLUSH: u32 = 0x104;
@@ -25,6 +26,7 @@ const ATTACH: u32 = 0x106;
 const DETACH: u32 = 0x107;
 const UNREF: u32 = 0x102;
 const SET_OVERLAY: u32 = 0x5000;
+const MOVE_OVERLAY: u32 = 0x5001;
 const OK: u32 = 0x1100;
 const READY: u32 = 15; // ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK
 
@@ -113,10 +115,15 @@ impl Driver {
             return Err(ENODEV);
         }
         write(0x14, 0);
-        let overlay = read(0x10) & OVERLAY_FEATURE;
+        let offered = read(0x10);
+        let overlay = if offered & OVERLAY_FEATURE != 0 {
+            offered & (OVERLAY_FEATURE | MOVE_OVERLAY_FEATURE)
+        } else {
+            0
+        };
         for (selector, features) in [(0, overlay), (1, 1)] {
             write(0x24, selector);
-            write(0x20, features); // Overlay bit 23 when offered, plus VIRTIO_F_VERSION_1.
+            write(0x20, features);
         }
         write(0x70, 11);
         if read(0x70) != 11 {
@@ -329,6 +336,16 @@ impl Driver {
 
     fn hide_overlay(&mut self, plane: u32) -> Result<(), u32> {
         self.command(SET_OVERLAY, &[plane, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], OK, 24)
+    }
+
+    pub fn supports_overlay_move(&self) -> bool {
+        self.overlay & MOVE_OVERLAY_FEATURE != 0
+    }
+
+    pub fn move_overlay(&mut self, plane: u32, [x, y]: [i32; 2]) -> Result<(), u32> {
+        if !self.supports_overlay_move() { return Err(EOPNOTSUPP); }
+        if plane >= OVERLAY_SLOTS { return Err(EINVAL); }
+        self.command(MOVE_OVERLAY, &[plane, x as u32, y as u32], OK, 24)
     }
 
     fn reset(&mut self) {

@@ -20,8 +20,12 @@ mod virtio_media;
 #[path = "platform/virtio_gpu.rs"]
 mod virtio_gpu;
 static mut GPU: virtio_gpu::Driver = virtio_gpu::Driver::new();
+const PM_PRESENT_DELAY_US: u64 = 1_000;
 
 impl dcpu32_user::ninep::ColorScanout for virtio_gpu::Driver {
+    fn supports_overlay_move(&self) -> bool {
+        virtio_gpu::Driver::supports_overlay_move(self)
+    }
     fn present(&mut self, layout: dcpu32_user::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32> {
         virtio_gpu::Driver::present(self, layout, rect)
     }
@@ -35,6 +39,9 @@ impl dcpu32_user::ninep::ColorScanout for virtio_gpu::Driver {
         opacity: u8,
     ) -> Result<(), u32> {
         virtio_gpu::Driver::set_overlay(self, plane, source, src, dst, size, opacity)
+    }
+    fn move_overlay(&mut self, plane: u32, origin: [i32; 2]) -> Result<(), u32> {
+        virtio_gpu::Driver::move_overlay(self, plane, origin)
     }
     fn release(&mut self) { virtio_gpu::Driver::release(self) }
 }
@@ -311,20 +318,30 @@ fn run() -> i32 {
     static mut OUTPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
     let input = unsafe { &mut *core::ptr::addr_of_mut!(INPUT) };
     let output = unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) };
+    let mut present_at = None;
     loop {
-        let event = match session.export_mut().pm_cursor_deadline() {
+        let cursor_at = session.export_mut().pm_cursor_deadline();
+        let deadline = cursor_at.into_iter().chain(present_at).min();
+        let event = match deadline {
             Some(deadline) => receive_event_until(false, Some(deadline)),
             None => receive().map(|(caller, request)| ServerEvent::Call(caller, request)),
         };
         let Some(event) = event else { break; };
+        if matches!(event, ServerEvent::Deadline) && present_at == deadline && cursor_at != deadline {
+            present_at = None;
+            let _ = session.export_mut().present_pm_color();
+            continue;
+        }
         session.export_mut().erase_pm_cursor_overlay();
         let ServerEvent::Call(caller, [request, origin, _, capacity]) = event else {
             session.export_mut().compose_pm_cursor_overlay();
+            present_at = None;
             let _ = session.export_mut().present_pm_color();
             continue;
         };
         let request = request as usize;
         let capacity = capacity as usize;
+        let mut present_now = false;
         let result = if caller != SERVER_PID {
             Err(EPERM)
         } else if !(1..=capacity).contains(&request) || capacity > IO_BUFFER_MAX {
@@ -338,11 +355,13 @@ fn run() -> i32 {
                         if input != [0] || process == 0 {
                             return Err(EINVAL);
                         }
+                        present_now = true;
                         session.export_mut().reset_process(process);
                         output[0] = 0;
                         return Ok(1);
                     }
                     if origin == 0 && input == [0] {
+                        present_now = true;
                         loop {
                             let word = unsafe { KEYBOARD_DATA.read_volatile() };
                             if word == 0 {
@@ -375,8 +394,23 @@ fn run() -> i32 {
                 })
                 .and_then(|size| copy_to_caller(caller, &output[..size]).map(|()| size as u32))
         };
-        session.export_mut().compose_pm_cursor_overlay();
-        let _ = session.export_mut().present_pm_color();
+        let graphics = session.export_mut();
+        graphics.compose_pm_cursor_overlay();
+        if present_now || !graphics.can_defer_pm_color() {
+            present_at = None;
+            let _ = graphics.present_pm_color();
+        } else {
+            match monotonic_micros() {
+                Ok(now) if present_at.is_none_or(|at| now < at) => {
+                    present_at.get_or_insert(now.saturating_add(PM_PRESENT_DELAY_US));
+                }
+                // Backend receive can prioritize queued calls over the deadline.
+                _ => {
+                    present_at = None;
+                    let _ = graphics.present_pm_color();
+                }
+            }
+        }
         let words = match result {
             Ok(size) => [0, size, 0, 0],
             Err(errno) => [errno, 0, 0, 0],

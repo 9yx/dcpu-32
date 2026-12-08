@@ -4,7 +4,11 @@
 
 准备好[客户机工具链](../tools/rustc-dcpu32/README.md)和 SDL3 后，运行 `make -C os pm-desktop`。系统启动后显示桌面任务窗口。通过 **Starter** 打开其他程序。仅构建映像和归档时，运行 `make -C os pm-desktop-image`。 运行 `make -C os pm-desktop-check` 可执行无界面的客户机检查。
 
-运行 `make -C os pm-desktop-gpu` 可在 Hercules 和 VirtIO GPU 窗口中查看同一桌面。PM 将不透明控件绘制到本地缓冲区，再通过 Sysmem 和 9P 提交发生变化的矩形。图形服务将单色合成结果显示在 Hercules 上，并将发生变化的矩形以 XRGB8888 格式传输到可选的 GPU 输出。
+运行 `make -C os pm-desktop-gpu` 可在单个 VirtIO GPU 窗口中查看桌面。PM 将不透明控件绘制到本地缓冲区，再通过 Sysmem 和 9P 提交发生变化的矩形。图形服务将单色合成结果显示在 Hercules 上，并将发生变化的矩形以 XRGB8888 格式传输到可选的 GPU 输出。
+
+如果 VirtIO-GPU 支持调整叠加平面的位置，图形服务可以将符合条件的最上层不透明图层放到硬件平面上。移动内容未变的图层时，只需更新平面坐标。运行上述任一桌面启动命令时，可添加 `PM_SYSTEM_FONT=/absolute/path/to/font.ttf` 来安装 OpenType 桌面字体。[PM 系统字体和区域设置](gdi.zh-Hans.md)
+
+图形服务会在最多 1 毫秒内合并 PM 扫描输出更新，再提交给 VirtIO-GPU。硬件输入和文本光标闪烁引起的更新仍会立即提交。
 
 | 程序 | 操作 |
 | --- | --- |

@@ -1,16 +1,18 @@
-//! Fontations adapter for OpenType files and GDI raster surfaces.
+//! POSIX font loading and locale decoding for the GPI OpenType renderer.
 
 extern crate alloc;
 
+#[cfg(any(target_arch = "dcpu32", test))]
+use alloc::string::String;
 use alloc::vec::Vec;
 use dcpu32_gdi::{ColorRef, DcHandle, Gdi, Point};
-use skrifa::{instance::{LocationRef, Size}, outline::{DrawSettings, OutlinePen}, FontRef, MetadataProvider};
-use zeno::{Command, Mask, Point as PathPoint, Scratch};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_gpi::Gpi;
+use dcpu32_gpi::{opentype, GpiError};
+#[cfg(any(target_arch = "dcpu32", test))]
+use dcpu32_user::encoding::conversion::LocaleCodeset;
 
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PPEM: u16 = 256;
-const MAX_GLYPH_DIMENSION: u32 = 1024;
-const MAX_COMMANDS: usize = 65536;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -21,6 +23,20 @@ pub enum Error {
     Bounds,
     Memory,
     Gdi(dcpu32_gdi::Error),
+    Gpi(GpiError),
+    Encoding,
+}
+
+impl From<opentype::Error> for Error {
+    fn from(error: opentype::Error) -> Self {
+        match error {
+            opentype::Error::InvalidFont => Self::InvalidFont,
+            opentype::Error::InvalidSize => Self::InvalidSize,
+            opentype::Error::Outline => Self::Outline,
+            opentype::Error::Bounds => Self::Bounds,
+            opentype::Error::Memory => Self::Memory,
+        }
+    }
 }
 
 pub struct OpenTypeFace {
@@ -33,143 +49,174 @@ impl OpenTypeFace {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(Error::Bounds);
         }
-        let font = FontRef::from_index(&bytes, index).map_err(|_| Error::InvalidFont)?;
-        if font.outline_glyphs().format().is_none() {
-            return Err(Error::InvalidFont);
-        }
+        opentype::OpenTypeFace::from_bytes(&bytes, index)?;
         Ok(Self { bytes, index })
     }
 
     #[cfg(target_arch = "dcpu32")]
     pub fn open(path: &[u8], index: u32) -> Result<Self, Error> {
-        use dcpu32_user::{stat, ENOMEM};
-        let length = usize::try_from(stat(path).map_err(Error::File)?.st_size)
-            .map_err(|_| Error::Bounds)?;
-        if !(1..=MAX_FILE_BYTES).contains(&length) {
-            return Err(Error::Bounds);
-        }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(length).map_err(|_| Error::File(ENOMEM))?;
-        bytes.resize(length, 0);
-        let received = crate::io::read_bounded_file(path, &mut bytes).map_err(Error::File)?
-            .ok_or(Error::Bounds)?;
-        bytes.truncate(received);
-        Self::from_bytes(bytes, index)
+        Self::from_bytes(read_asset(path, MAX_FILE_BYTES)?, index)
     }
 
-    /// Draw unshaped Unicode text from a baseline and return the final x position.
+    /// Draw unshaped Unicode text on a GDI surface and return the final x position.
     pub fn draw_text(
         &self, gdi: &mut Gdi<'_>, dc: DcHandle, baseline: Point, text: &str,
         pixels_per_em: u16, color: ColorRef,
     ) -> Result<i32, Error> {
-        if !(1..=MAX_PPEM).contains(&pixels_per_em) {
-            return Err(Error::InvalidSize);
-        }
-        let font = FontRef::from_index(&self.bytes, self.index).map_err(|_| Error::InvalidFont)?;
-        let cmap = font.charmap();
-        let outlines = font.outline_glyphs();
-        let size = Size::new(f32::from(pixels_per_em));
-        let location = LocationRef::default();
-        let metrics = font.glyph_metrics(size, location);
-        let mut advance = 0.0;
-        let mut path = GlyphPath::default();
-        let mut scratch = Scratch::new();
-        let mut coverage = Vec::new();
+        let font = self.face()?;
+        let advance = font.rasterize::<Error>(text, pixels_per_em, |pel| {
+            let x = baseline.x.checked_add(pel.x).ok_or(Error::Bounds)?;
+            // GDI's destination rows grow downwards.
+            let y = baseline.y.checked_sub(pel.y + 1).ok_or(Error::Bounds)?;
+            gdi.draw_pixel_clipped(dc, Point::new(x, y), color).map_err(Error::Gdi)
+        })?;
+        baseline.x.checked_add(advance).ok_or(Error::Bounds)
+    }
 
-        for ch in text.chars() {
-            let id = cmap.map(ch).unwrap_or_default();
-            if let Some(glyph) = outlines.get(id) {
-                path.commands.clear();
-                path.error = None;
-                glyph.draw(DrawSettings::unhinted(size, location), &mut path).map_err(|_| Error::Outline)?;
-                if let Some(error) = path.error {
-                    return Err(error);
-                }
-                let mut mask = Mask::with_scratch(path.commands.as_slice(), &mut scratch);
-                let mut dimensions = (0, 0);
-                mask.inspect(|_, width, height| dimensions = (width, height));
-                let (width, height) = dimensions;
-                if width > MAX_GLYPH_DIMENSION || height > MAX_GLYPH_DIMENSION {
-                    return Err(Error::Bounds);
-                }
-                if width != 0 && height != 0 {
-                    let bytes = (width * height) as usize;
-                    coverage.clear();
-                    coverage.try_reserve(bytes).map_err(|_| Error::Memory)?;
-                    coverage.resize(bytes, 0);
-                    let placement = mask.render_into(&mut coverage, None);
-                    let x = baseline.x.checked_add(rounded(advance)).and_then(|x| x.checked_add(placement.left))
-                        .ok_or(Error::Bounds)?;
-                    let y = baseline.y.checked_add(placement.top).ok_or(Error::Bounds)?;
-                    x.checked_add(width as i32).ok_or(Error::Bounds)?;
-                    y.checked_add(height as i32).ok_or(Error::Bounds)?;
-                    for (dy, row) in coverage.chunks_exact(width as usize).enumerate() {
-                        for (dx, &alpha) in row.iter().enumerate() {
-                            if alpha >= 128 {
-                                gdi.draw_pixel_clipped(dc, Point::new(x + dx as i32, y + dy as i32), color)
-                                    .map_err(Error::Gdi)?;
-                            }
-                        }
+    #[cfg(target_arch = "dcpu32")]
+    pub fn draw_gpi_locale_text(
+        &self, ps: &mut Gpi<'_>, baseline: dcpu32_gpi::Point, text: &[u8], pixels_per_em: u16,
+    ) -> Result<i32, Error> {
+        let text = decode(text, dcpu32_user::ffi::ctype_codeset())?;
+        let font = self.face()?;
+        ps.draw_device_opentype(&font, baseline, &text, pixels_per_em).map_err(Error::Gpi)
+    }
+
+    fn face(&self) -> Result<opentype::OpenTypeFace<'_>, opentype::Error> {
+        opentype::OpenTypeFace::from_bytes(&self.bytes, self.index)
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn read_asset(path: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    use dcpu32_user::{close, fstat, open, O_CLOEXEC, O_RDONLY};
+
+    let fd = open(path, O_RDONLY | O_CLOEXEC).map_err(Error::File)?;
+    let result = (|| {
+        let length = usize::try_from(fstat(fd).map_err(Error::File)?.st_size)
+            .map_err(|_| Error::Bounds)?;
+        if !(1..=limit).contains(&length) {
+            return Err(Error::Bounds);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| Error::Memory)?;
+        bytes.resize(length, 0);
+        let received = crate::io::read_bounded(fd, &mut bytes).map_err(Error::File)?
+            .ok_or(Error::Bounds)?;
+        bytes.truncate(received);
+        Ok(bytes)
+    })();
+    let closed = close(fd).map_err(Error::File);
+    result.and_then(|bytes| closed.map(|()| bytes))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) struct SystemText {
+    face: &'static opentype::OpenTypeFace<'static>,
+    codeset: LocaleCodeset,
+}
+
+#[cfg(target_arch = "dcpu32")]
+impl SystemText {
+    const SIZE: u16 = opentype::SYSTEM_FONT_PPEM;
+
+    pub(crate) fn load() -> Option<Self> {
+        use alloc::boxed::Box;
+        use core::{ptr, sync::atomic::{AtomicPtr, Ordering}};
+        static INITIALIZE: dcpu32_user::pthread::Once = dcpu32_user::pthread::Once::new();
+        static FONT: AtomicPtr<opentype::OpenTypeFace<'static>> = AtomicPtr::new(ptr::null_mut());
+        INITIALIZE.call(|| {
+            if let Ok(font) = OpenTypeFace::open(b"/usr/share/fonts/pm-system.ttf", 0) {
+                let font = Box::leak(Box::new(font));
+                if let Ok(face) = font.face() {
+                    let face = face.with_mono_cache(Self::SIZE);
+                    if let Ok(masks) = read_asset(
+                        b"/usr/share/fonts/pm-system.masks", opentype::MAX_PREPARED_MASK_BYTES,
+                    ) {
+                        face.seed_mono_cache(&masks);
                     }
+                    FONT.store(Box::into_raw(Box::new(face)), Ordering::Release);
                 }
             }
-            advance += metrics.advance_width(id).unwrap_or(0.0);
-            if !advance.is_finite() || advance.abs() >= i32::MAX as f32 {
-                return Err(Error::Bounds);
+        }).ok()?;
+        // The published face borrows process-lifetime font bytes.
+        let face = unsafe { FONT.load(Ordering::Acquire).as_ref() }?;
+        Some(Self { face, codeset: dcpu32_user::ffi::ctype_codeset() })
+    }
+
+    pub(crate) fn extent(&self, bytes: &[u8]) -> Result<(dcpu32_gpi::Rect, i32), GpiError> {
+        self.face.line_extent(&decode(bytes, self.codeset).map_err(decode_error)?, Self::SIZE)
+            .map_err(|_| GpiError::INVALID_PARAMETER)
+    }
+
+    pub(crate) fn mnemonic_span(&self, bytes: &[u8], at: usize) -> Option<(i32, i32)> {
+        let (_, count) = self.codeset.decode_first(bytes.get(at..)?)?;
+        let start = self.extent(bytes.get(..at)?).ok()?.0.right;
+        let end = self.extent(bytes.get(..at.checked_add(count)?)?).ok()?.0.right;
+        Some((start, end))
+    }
+
+    pub(crate) fn positions(&self, bytes: &[u8], masked: bool) -> Option<Vec<(usize, i32)>> {
+        let mut positions = Vec::new();
+        positions.try_reserve_exact(bytes.len().checked_add(1)?).ok()?;
+        positions.push((0, 0));
+        let mut offset = 0;
+        let chars = core::iter::from_fn(|| {
+            let (ch, consumed) = self.codeset.decode_first(&bytes[offset..])?;
+            offset += consumed;
+            Some((offset, if masked { '*' } else { ch }))
+        });
+        self.face.advances(chars, Self::SIZE, |offset, x| {
+            positions.push((offset, x));
+            Ok::<(), opentype::Error>(())
+        }).ok()?;
+        (offset == bytes.len()).then_some(positions)
+    }
+
+    pub(crate) fn paint(&self, ps: &mut Gpi<'_>, line: &dcpu32_gpi::font::FormattedText<'_>) -> Result<(), GpiError> {
+        let text = decode(line.text, self.codeset).map_err(decode_error)?;
+        let underline = match &line.underline {
+            None => None,
+            Some(range) if range.start == 0 && range.end == line.text.len() => Some(0..text.len()),
+            Some(range) => {
+                let start = decode(&line.text[..range.start], self.codeset).map_err(decode_error)?.len();
+                let (character, _) = self.codeset.decode_first(&line.text[range.start..])
+                    .ok_or(GpiError::INVALID_PARAMETER)?;
+                Some(start..start + character.len_utf8())
             }
-        }
-        baseline.x.checked_add(rounded(advance)).ok_or(Error::Bounds)
+        };
+        ps.paint_formatted_opentype(self.face, &dcpu32_gpi::font::FormattedText {
+            text: text.as_bytes(), underline, ..*line
+        }, Self::SIZE)
     }
 }
 
-fn rounded(value: f32) -> i32 {
-    (value + if value < 0.0 { -0.5 } else { 0.5 }) as i32
+#[cfg(target_arch = "dcpu32")]
+fn decode_error(error: Error) -> GpiError {
+    if error == Error::Memory { GpiError::CAPACITY } else { GpiError::INVALID_PARAMETER }
 }
 
-#[derive(Default)]
-struct GlyphPath {
-    commands: Vec<Command>,
-    error: Option<Error>,
+#[cfg(any(target_arch = "dcpu32", test))]
+fn decode(mut input: &[u8], codeset: LocaleCodeset) -> Result<String, Error> {
+    let mut text = String::new();
+    while !input.is_empty() {
+        let (ch, consumed) = codeset.decode_first(input).ok_or(Error::Encoding)?;
+        text.try_reserve(ch.len_utf8()).map_err(|_| Error::Memory)?;
+        text.push(ch);
+        input = &input[consumed..];
+    }
+    Ok(text)
 }
 
-impl GlyphPath {
-    fn push<const N: usize>(&mut self, points: [PathPoint; N], command: impl FnOnce([PathPoint; N]) -> Command) {
-        if self.error.is_some() {
-            return;
-        }
-        let in_range = |value| (-32768.0..=32768.0).contains(&value);
-        if self.commands.len() == MAX_COMMANDS
-            || points.iter().any(|point| !in_range(point.x) || !in_range(point.y))
-        {
-            self.error = Some(Error::Bounds);
-        } else if self.commands.try_reserve(1).is_err() {
-            self.error = Some(Error::Memory);
-        } else {
-            self.commands.push(command(points));
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl OutlinePen for GlyphPath {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.push([PathPoint::new(x, -y)], |[point]| Command::MoveTo(point));
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.push([PathPoint::new(x, -y)], |[point]| Command::LineTo(point));
-    }
-
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.push([PathPoint::new(cx, -cy), PathPoint::new(x, -y)],
-            |[control, end]| Command::QuadTo(control, end));
-    }
-
-    fn curve_to(&mut self, cx: f32, cy: f32, dx: f32, dy: f32, x: f32, y: f32) {
-        self.push([PathPoint::new(cx, -cy), PathPoint::new(dx, -dy), PathPoint::new(x, -y)],
-            |[first, second, end]| Command::CurveTo(first, second, end));
-    }
-
-    fn close(&mut self) {
-        self.push([], |[]| Command::Close);
+    #[test]
+    fn font_text_decodes_using_the_selected_codeset() {
+        assert_eq!(decode("Шрифт".as_bytes(), LocaleCodeset::UTF8).unwrap(), "Шрифт");
+        let cp1251 = LocaleCodeset::named(b"CP1251").unwrap();
+        assert_eq!(decode(b"\xd8\xf0\xe8\xf4\xf2", cp1251).unwrap(), "Шрифт");
+        assert_eq!(decode(b"\xd8\xf0\xe8\xf4\xf2", LocaleCodeset::UTF8), Err(Error::Encoding));
     }
 }

@@ -44,7 +44,13 @@ Hercules のオンスクリーン DC は、ラスタ操作の前に CDMAGDA を�
 
 ## Fontations と OpenType
 
-ゲストアダプタ `dcpu32_programs::opentype::OpenTypeFace` は機能 `fontations` でビルドされる。`open(path, index)` は POSIX と 9P を介してファイルを読み取る。インデックスは TTC 内の1つのフェイスを選択する。`draw_text` は Unicode 文字をグリフにマップする。Skrifa がアウトラインを構築し、Zeno がそれらをカバレッジマスクにラスタライズし、GDI が指定されたベースラインからそれらを描画する。両方のライブラリは `no_std` モードで動作する。Hercules では、出力は Sysmem を経由する。[Fontations アダプタ](programs/src/opentype.rs) · [Zeno](https://github.com/dfrg/zeno) · [Sysmem](sysmem.ja.md)
+ゲストアダプタ `dcpu32_programs::opentype::OpenTypeFace` は機能 `fontations` でビルドされます。`open(path, index)` は POSIX と 9P を介してフォントを開き、ファイル内のフェイスを選択します。Skrifa が Unicode 文字をグリフに割り当てて輪郭を取得し、GPI の OpenType レンダラーが Vello CPU でラスタライズします。アダプタは GDI への描画と、現在の `LC_CTYPE` でデコードしたテキストの GPI プレゼンテーション空間への描画に対応します。ゲストテストは GPI を使い、Sysmem を介して Hercules にフレームを出力します。 [GPI OpenType](gpi/src/opentype.rs) · [POSIX](programs/src/opentype.rs)
+
+Vello CPU がラスタライズする前に、Fontations が輪郭をモノクロのピクセルグリッドに合わせます。レイアウトにはフォントの字送り幅を使います。
+
+`make -C os pm-desktop PM_SYSTEM_FONT=/absolute/path/to/font.ttf` で、デスクトップに OpenType システムフォントを用意できます。ゲストのアーカイブでは `/usr/share/fonts/pm-system.ttf` として参照できます。ネイティブ PM アプリはプロセス環境から `LC_CTYPE` を初期化します。標準のプレゼンテーション空間では、ウィンドウのタイトルと WinDrawText がこのフォントを使い、WinDrawText は文字送り幅を行の測定と折り返しにも使います。メニューの配置、クリック判定、描画では、ラベルとショートカットに同じシステムフォントのメトリクスを使います。入力欄では、描画、キャレット、選択範囲、クリック位置の計算に同じ字送り幅を使います。PM メッセージは引き続きバイトオフセットを返します。パスワード欄ではデコードした各文字を一つのマスクグリフとして測定し、描画します。システムフォントがアーカイブにない場合は、内蔵 Hercules フォントを使います。
+
+OpenType システムフォントを含むイメージをビルドすると、12 ピクセルの 1 ビットグリフマスクが `pm-system.masks` に生成されます。各 PM プロセスは対応するマスクを POSIX/9P 経由で容量制限付きのキャッシュに読み込みます。大きなグリフやキャッシュにないグリフは通常どおりラスタライズされます。
 
 このインターフェースはデフォルトのバリエーション値でアウトライングリフを描画する。モノクロカバレッジとグリフごとの個別のアドバンスを使用する。シェーピング、カーニング、バリエーション選択、カラーグリフ、および GDI システムディレクトリへの OpenType 登録には別個の実装が必要である。
 
@@ -53,6 +59,8 @@ make -C os fontations-check FONT_FILE=/absolute/path/to/NotoSans-Regular.ttf
 ```
 
 チェックは指定されたファイルをゲスト 9P アーカイブに `/font.ttf` として配置し、`font-demo` がそれを開いて文字列を描画する。ホストテストは可視 Hercules ピクセルをチェックする。[ゲストプログラム](programs/src/bin/font-demo.rs) · [エンドツーエンドテスト](image/tests/fontations.rs)
+
+同じテストは VirtIO-GPU でもデモを起動します。ゲストは GPI のインデックス付きプレゼンテーション空間を XRGB8888 の Sysmem コレクションへ変換し、ハードウェアオーバーレイのプレーン 0 に表示します。ホストはテキストと、プレーンのすぐ外側にある主画面のピクセルを確認します。
 
 <a id="векторная-графика-с-vello-cpu"></a>
 

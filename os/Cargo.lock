@@ -170,6 +170,8 @@ dependencies = [
  "dcpu32-gdi",
  "dcpu32-ne-resources",
  "dcpu32-pmgre",
+ "skrifa 0.47.0",
+ "vello_cpu",
 ]
 
 [[package]]
@@ -220,9 +222,7 @@ dependencies = [
  "dcpu32-win-user",
  "miniz_oxide",
  "num-bigint",
- "skrifa 0.47.0",
  "vello_cpu",
- "zeno",
 ]
 
 [[package]]
@@ -1019,15 +1019,6 @@ dependencies = [
  "quote",
  "syn",
  "synstructure",
-]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
-dependencies = [
- "libm",
 ]
 
 [[package]]

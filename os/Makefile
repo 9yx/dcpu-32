@@ -281,8 +281,9 @@ fontations-check: boot-9p-binaries image-tool
 		--features dcpu32-programs/fontations --bin font-demo --bin hgc-server
 	install -D -m 644 "$(FONT_FILE)" "$(OUT)/fontations-root/font.ttf"
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/fontations.ustar" -C rootfs etc -C "$(OUT)/fontations-root" font.ttf
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/font-demo" "$(BINS)/posix-server-9p" "$(OUT)/fontations.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
-	DCPU32_FONT_IMAGE="$(OUT)/fontations.bin" DCPU32_FONT_ARCHIVE="$(OUT)/fontations.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test fontations -- --ignored
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/font-demo" "$(BINS)/posix-server-9p" "$(OUT)/fontations.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server" --env LC_CTYPE=C.UTF-8 --arg /font.ttf --arg 'Fontations Шрифт'
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/font-demo" "$(BINS)/posix-server-9p" "$(OUT)/fontations-overlay.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server" --env LC_CTYPE=C.UTF-8 --arg /font.ttf --arg 'Fontations Шрифт' --arg overlay
+	DCPU32_FONT_IMAGE="$(OUT)/fontations.bin" DCPU32_FONT_GPU_IMAGE="$(OUT)/fontations-overlay.bin" DCPU32_FONT_ARCHIVE="$(OUT)/fontations.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test fontations -- --ignored
 
 .PHONY: vello-check
 vello-check: boot-9p-binaries image-tool
@@ -304,8 +305,9 @@ gpi-root:
 	mkdir -p "$(OUT)/gpi-modules/native"
 	# Keep the executable within the guest's exec image limit.
 	CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(GPI_SPOOLER_OUT)" --release --target $(TARGET) -p dcpu32-programs --features graphics --bin gpi-spooler
-	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgpi -- -C codegen-units=1
-	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgre -- -C codegen-units=1
+	# The native client exchanges Rust presentation spaces and device contexts with these modules.
+	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --features pm-paint --example pmgpi -- -C codegen-units=1
+	$(GUEST) rustc $(FLAGS) -p dcpu32-gpi --features pm-paint --example pmgre -- -C codegen-units=1
 	@set -e; for pair in pmgpi:PMGPI pmgre:PMGRE; do \
 	    archive="$(BINS)/examples/lib$${pair%:*}.rlib"; \
 	    set -- $$(ar t "$$archive" | sed -n '/\.o$$/p'); test "$$#" -eq 1; \
@@ -368,14 +370,22 @@ PM_DESKTOP_BINS := $(PM_DESKTOP_OUT)/$(TARGET)/release
 
 .PHONY: pm-desktop pm-desktop-gpu pm-desktop-image pm-desktop-binaries pm-desktop-check
 pm-desktop-binaries:
-	CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(PM_DESKTOP_OUT)" --release --target $(TARGET) $(GRAPHICS_CLIENTS) $(addprefix --bin ,$(PM_DESKTOP_APPS) $(PM_DESKTOP_TOOLS)) --bin hgc-server
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(PM_DESKTOP_OUT)" --release --target $(TARGET) $(GRAPHICS_CLIENTS) --features dcpu32-programs/fontations $(addprefix --bin ,$(PM_DESKTOP_APPS) $(PM_DESKTOP_TOOLS)) --bin hgc-server
 
 pm-desktop-image: boot-9p-binaries image-tool pm-desktop-binaries
 	install -d "$(PM_DESKTOP_ROOT)/bin"
 	install -m 755 $(foreach program,$(PM_DESKTOP_APPS) $(PM_DESKTOP_TOOLS),"$(PM_DESKTOP_BINS)/$(program)") "$(PM_DESKTOP_ROOT)/bin"
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(PM_DESKTOP_OUT)/desktop.ustar" -C "$(PM_DESKTOP_ROOT)" bin
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(PM_DESKTOP_OUT)/desktop.ustar" -C rootfs etc
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(PM_DESKTOP_BINS)/pmshell" "$(BINS)/posix-server-9p" "$(PM_DESKTOP_OUT)/desktop.bin" --archive "$(BINS)/archive-server" --graphics "$(PM_DESKTOP_BINS)/hgc-server" --env PATH=/bin
+	@if test -n "$(PM_SYSTEM_FONT)"; then \
+	    install -D -m 644 "$(PM_SYSTEM_FONT)" "$(PM_DESKTOP_ROOT)/usr/share/fonts/pm-system.ttf" && \
+	    cargo run --locked --target-dir "$(OUT)" --release -p dcpu32-gpi --features fontations --example pm-system-masks -- \
+	        "$(PM_DESKTOP_ROOT)/usr/share/fonts/pm-system.ttf" "$(PM_DESKTOP_ROOT)/usr/share/fonts/pm-system.masks" && \
+	    chmod 644 "$(PM_DESKTOP_ROOT)/usr/share/fonts/pm-system.masks" && \
+	    tar --format=ustar --numeric-owner --owner=0 --group=0 --no-recursion -rf "$(PM_DESKTOP_OUT)/desktop.ustar" -C "$(PM_DESKTOP_ROOT)" \
+	        usr usr/share usr/share/fonts usr/share/fonts/pm-system.ttf usr/share/fonts/pm-system.masks; \
+	fi
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(PM_DESKTOP_BINS)/pmshell" "$(BINS)/posix-server-9p" "$(PM_DESKTOP_OUT)/desktop.bin" --archive "$(BINS)/archive-server" --graphics "$(PM_DESKTOP_BINS)/hgc-server" --env PATH=/bin --env LANG=C.UTF-8
 
 pm-desktop: pm-desktop-image emulator-sdl
 	"$(SDL_EMU)" run "$(PM_DESKTOP_OUT)/desktop.bin" $(INTERACTIVE_STEPS) --block-cache --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(PM_DESKTOP_OUT)/desktop.ustar"
