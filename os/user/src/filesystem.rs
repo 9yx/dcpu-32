@@ -666,6 +666,12 @@ impl Node {
     pub(crate) fn terminal_device(self) -> Option<TerminalDevice> {
         self.connected_device().and_then(TerminalDevice::from_rdev)
     }
+
+    pub(crate) fn is_terminal_alias(self, device: u32) -> bool {
+        matches!(self, Self::Tmp(..) | Self::Remote(..))
+            && self.backing_mount() == 0
+            && device == TTY_RDEV
+    }
 }
 
 mod notifications;

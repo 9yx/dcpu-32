@@ -19,6 +19,14 @@
 
 #define CHECK(condition) do { if (!(condition)) _Exit(__LINE__); } while (0)
 
+static void check_terminal_limits(const char *path, int fd) {
+    errno = EBUSY;
+    CHECK(pathconf(path, _PC_MAX_CANON) == 256 && fpathconf(fd, _PC_MAX_CANON) == 256);
+    CHECK(pathconf(path, _PC_MAX_INPUT) == 1024 && fpathconf(fd, _PC_MAX_INPUT) == 1024);
+    CHECK(pathconf(path, _PC_VDISABLE) == 0 && fpathconf(fd, _PC_VDISABLE) == 0);
+    CHECK(errno == EBUSY);
+}
+
 static volatile sig_atomic_t caught;
 static void interrupt_read(int signal) { caught = signal; }
 
@@ -185,9 +193,11 @@ static void check_controlling_pty(void) {
         CHECK(strcmp(ctermid(name), "/dev/tty") == 0);
         int alias = open("/dev/tty", O_RDWR | O_NOCTTY);
         CHECK(alias >= 0 && ttyname_r(alias, name, sizeof name) == 0 && strcmp(name, path) == 0);
+        check_terminal_limits("/dev/tty", alias);
         CHECK(tcgetsid(alias) == getsid(0) && close(alias) == 0);
         alias = open(alias_path, O_RDWR | O_NOCTTY);
         CHECK(alias >= 0 && isatty(alias) && tcgetsid(alias) == getsid(0));
+        check_terminal_limits(alias_path, alias);
         CHECK(ttyname_r(alias, name, sizeof name) == 0 && strcmp(name, path) == 0);
         struct stat opened;
         CHECK(fstat(alias, &opened) == 0 && S_ISCHR(opened.st_mode));
@@ -444,10 +454,12 @@ static void check_terminal_controls(int master, int slave) {
 }
 
 void _start(void) {
+    check_terminal_limits("/dev/tty", STDIN_FILENO);
     check_controlling_pty();
     CHECK(posix_openpt(O_RDONLY) == -1 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_CLOFORK);
     CHECK(master >= 0);
+    check_terminal_limits("/dev/ptmx", master);
     CHECK(fcntl(master, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
     CHECK(ptsname_r(-1, (char[TTY_NAME_MAX]){0}, TTY_NAME_MAX) == EBADF);
     CHECK(ptsname_r(master, NULL, 0) == EINVAL);
@@ -480,6 +492,8 @@ void _start(void) {
     CHECK(other >= 0);
     CHECK(grantpt(other) == -1 && errno == EINVAL);
     CHECK(ttyname_r(other, name, sizeof name) == ENOTTY);
+    CHECK(pathconf("/dev/null", _PC_MAX_CANON) == -1 && errno == EINVAL);
+    CHECK(fpathconf(other, _PC_MAX_INPUT) == -1 && errno == EINVAL);
     CHECK(close(other) == 0);
 
     CHECK(open(path, O_RDWR | O_NOCTTY) == -1 && errno == EACCES);
@@ -499,6 +513,7 @@ void _start(void) {
     CHECK(seteuid(getuid()) == 0);
     int slave = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     CHECK(slave >= 0);
+    check_terminal_limits(path, slave);
     CHECK(ttyname_r(slave, name, sizeof name) == 0 && strcmp(name, path) == 0);
     terminal_name = ttyname(slave);
     CHECK(terminal_name && strcmp(terminal_name, path) == 0);

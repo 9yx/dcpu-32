@@ -3065,12 +3065,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let object = if node.is_directory() {
             PathObject::Directory
-        } else if node.terminal_device().is_some() {
+        } else if node.is_pty() || node.terminal_device().is_some() {
             PathObject::Terminal
         } else {
-            match fs.stat(node)?.st_mode & S_IFMT {
+            let stat = fs.stat(node)?;
+            match stat.st_mode & S_IFMT {
                 S_IFIFO => PathObject::Fifo,
                 crate::stat::S_IFREG => PathObject::Regular,
+                S_IFCHR if node.is_terminal_alias(stat.st_rdev) => PathObject::Terminal,
                 _ => PathObject::Other,
             }
         };
