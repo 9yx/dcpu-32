@@ -1513,7 +1513,7 @@ POSIX 服务从工作目录或根目录解析组件，在处理 `..` 之前检�
 
 ### 系统限制
 
-在 C 中，包含 `<unistd.h>` 并调用 `sysconf(_SC_OPEN_MAX)`。在 Rust 中，使用 `dcpu32_user::config::sysconf(SC_OPEN_MAX)`，从同一模块导入 `SC_OPEN_MAX`。在两种情况下，都会返回当前进程的文件描述符软限制。已知参数但没有可用值时，例如 `_SC_THREADS`，会产生 `-1`，同时在 Rust 中保留 `errno` 或 `Ok(None)`。未知编号会产生 `EINVAL`。[C header](include/unistd.h) · [Implementation](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)
+在 C 中，包含 `<unistd.h>` 并调用 `sysconf(_SC_OPEN_MAX)`。在 Rust 中，使用 `dcpu32_user::config::sysconf(SC_OPEN_MAX)`，从同一模块导入 `SC_OPEN_MAX`。在两种情况下，都会返回当前进程的文件描述符软限制。已知参数但没有可用值时，例如 `_SC_V8_LP64_OFF64`，会产生 `-1`，同时在 Rust 中保留 `errno` 或 `Ok(None)`。未知编号会产生 `EINVAL`。[C header](include/unistd.h) · [Implementation](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)
 
 C 中的 `getrlimit(RLIMIT_NOFILE, &limit)` 和 `setrlimit(RLIMIT_NOFILE, &limit)` 使用 `<sys/resource.h>`。在 Rust 中，它们可在 `dcpu32_user::resource` 中使用。软限制定义了从零到但不包括限制的编号范围。降低限制时，已打开的描述符继续工作。两个限制的初始值都是 32。有效 UID 为 0 的进程可以在表的容量范围内提高硬限制。子进程在 `fork` 时继承两个值，而 `exec` 会保留它们。POSIX 服务在两种文件配置文件中应用这些规则。[Descriptor table](src/descriptors.rs) · [Guest test](src/bin/file-probe.rs)
 

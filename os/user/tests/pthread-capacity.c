@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+_Static_assert(_POSIX_THREADS == 202405L, "Issue 8 threads option");
+
 #define WORKERS (_POSIX_THREAD_THREADS_MAX - 1)
 
 static pthread_barrier_t started, finished;
@@ -42,6 +44,7 @@ void _start(void) {
     pthread_t threads[WORKERS];
     struct worker_context workers[WORKERS] = {0};
     pthread_attr_t attributes;
+    assert(sysconf(_SC_THREADS) == _POSIX_THREADS);
     assert(pipe(channel) == 0);
     assert(pthread_barrier_init(&started, NULL, _POSIX_THREAD_THREADS_MAX) == 0);
     assert(pthread_barrier_init(&finished, NULL, _POSIX_THREAD_THREADS_MAX) == 0);

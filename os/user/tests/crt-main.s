@@ -399,7 +399,7 @@ sysconf_abi:
     BNE A, B, fail
     LI A, 89 ; _SC_THREADS
     CALL sysconf
-    LI B, -1
+    LI B, 202405
     BNE A, B, fail
     CALL __dcpu_errno_location
     LDW A, [A]

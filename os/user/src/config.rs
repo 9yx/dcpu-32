@@ -143,7 +143,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK | SC_MEMLOCK | SC_MEMLOCK_RANGE
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
         | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
-        | SC_THREAD_CPUTIME | SC_THREAD_PROCESS_SHARED | SC_DEVICE_CONTROL
+        | SC_THREADS | SC_THREAD_CPUTIME | SC_THREAD_PROCESS_SHARED | SC_DEVICE_CONTROL
         | SC_THREAD_PRIO_INHERIT | SC_THREAD_ROBUST_PRIO_INHERIT
         | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO
         | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF | SC_MESSAGE_PASSING | SC_SPAWN
@@ -182,6 +182,7 @@ mod tests {
     fn configuration_names_resolve_to_their_abi_selectors() {
         assert_eq!(sysconf_selector(b"PAGE_SIZE"), Some(SC_PAGESIZE));
         assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
+        assert_eq!(sysconf(SC_THREADS), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"_POSIX_CPUTIME"), Some(SC_CPUTIME));
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"SS_REPL_MAX"), Some(SC_SS_REPL_MAX));
@@ -384,7 +385,6 @@ mod tests {
 
     #[test]
     fn unavailable_values_are_distinct_from_invalid_selectors() {
-        assert_eq!(sysconf(SC_THREADS), Ok(None));
         assert_eq!(sysconf(SC_VERSION), Ok(None));
         assert_eq!(sysconf(SC_XOPEN_VERSION), Ok(None));
         assert_eq!(sysconf(0), Err(EINVAL));

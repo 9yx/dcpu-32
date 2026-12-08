@@ -1513,7 +1513,7 @@ Rustでは、`dcpu32_user::utsname::uname()`を呼び出し、`machine()`また�
 
 ### システム制限
 
-Cでは、`<unistd.h>`をインクルードし、`sysconf(_SC_OPEN_MAX)`を呼び出します。Rustでは、`dcpu32_user::config::sysconf(SC_OPEN_MAX)`を使用し、同じモジュールから`SC_OPEN_MAX`をインポートします。どちらの場合も、現在のプロセスのファイルディスクリプタのソフトリミットが返されます。利用可能な値がない既知のパラメータ、例えば`_SC_THREADS`は、Rustで`errno`または`Ok(None)`を保持しつつ`-1`を返します。未知の番号は`EINVAL`を返します。[Cヘッダー](include/unistd.h) · [実装](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)
+Cでは、`<unistd.h>`をインクルードし、`sysconf(_SC_OPEN_MAX)`を呼び出します。Rustでは、`dcpu32_user::config::sysconf(SC_OPEN_MAX)`を使用し、同じモジュールから`SC_OPEN_MAX`をインポートします。どちらの場合も、現在のプロセスのファイルディスクリプタのソフトリミットが返されます。利用可能な値がない既知のパラメータ、例えば`_SC_V8_LP64_OFF64`は、Rustで`errno`または`Ok(None)`を保持しつつ`-1`を返します。未知の番号は`EINVAL`を返します。[Cヘッダー](include/unistd.h) · [実装](src/config.rs) · [POSIX sysconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sysconf.html)
 
 Cの`getrlimit(RLIMIT_NOFILE, &limit)`と`setrlimit(RLIMIT_NOFILE, &limit)`は`<sys/resource.h>`を使用する。Rustでは`dcpu32_user::resource`で利用できる。ソフト制限は、ゼロから制限未満までの番号の範囲を定義する。制限が引き下げられても、既に開いているディスクリプタは動作し続ける。両方の制限の初期値は32である。ハード制限は、実効UID0を持つプロセスがテーブルの容量内で引き上げることができる。子プロセスは`fork`で両方の値を継承し、`exec`はそれらを保持する。POSIXサービスは両方のファイルプロファイルで規則を適用する。[ディスクリプタテーブル](src/descriptors.rs) · [ゲストテスト](src/bin/file-probe.rs)
 

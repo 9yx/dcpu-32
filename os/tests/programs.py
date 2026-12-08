@@ -1088,7 +1088,7 @@ test "$(getconf POSIX2_LOCALEDEF)" = 202405 || exit 28
 test "$(getconf _POSIX_SPAWN)" = 202405 || exit 29
 test "$(getconf _POSIX_MESSAGE_PASSING)" = 202405 || exit 30
 test "$(getconf MQ_PRIO_MAX)" = 32 || exit 31
-test "$(getconf _POSIX_THREADS)" = undefined || exit 9
+test "$(getconf _POSIX_THREADS)" = 202405 || exit 9
 test "$(getconf _POSIX_V8_ILP32_OFFBIG)" = undefined || exit 10
 test "$(getconf POSIX_V8_ILP32_OFFBIG_CFLAGS)" = undefined || exit 11
 test "$(getconf -v DCPU32_ILP32_OFFBIG -- OPEN_MAX)" -ge 20 || exit 12
