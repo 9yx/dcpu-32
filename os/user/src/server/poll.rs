@@ -280,6 +280,15 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 }
 
+fn pipe_access_ready(end: End, select: bool) -> i16 {
+    // Access through the wrong end fails immediately with EBADF.
+    match (select, end) {
+        (true, End::Read) => POLLOUT,
+        (true, End::Write) => READ_EVENTS,
+        _ => 0,
+    }
+}
+
 pub(super) fn file_events<D: BlockDevice>(
     file: Result<OpenFile, u32>,
     files: &mut crate::descriptors::OpenFiles,
@@ -313,6 +322,7 @@ pub(super) fn file_events<D: BlockDevice>(
             let file = files.file(index);
             if let Some(fifo) = file.fifo {
                 files.pipes.get(fifo.queue).fifo_events(fifo.end)
+                    | pipe_access_ready(fifo.end, select)
             } else if let Some(mut events) = fs.pty_poll(file.node) {
                 if !file.can_read() {
                     events &= !READ_EVENTS;
@@ -396,13 +406,7 @@ pub(super) fn file_events<D: BlockDevice>(
                 }
         }
         Ok((OpenFile::Pipe(index, end), None)) => {
-            let events = files.pipes.get(index).poll_events(end);
-            events
-                | match (select, end) {
-                    (true, End::Read) => POLLOUT,
-                    (true, End::Write) => READ_EVENTS,
-                    _ => 0,
-                }
+            files.pipes.get(index).poll_events(end) | pipe_access_ready(end, select)
         }
     }
 }

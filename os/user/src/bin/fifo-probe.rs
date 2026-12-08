@@ -6,7 +6,7 @@ use dcpu32_user::{
     close, dup, exit, fcntl, fork, fstat, fstatvfs, ftruncate, link, lseek, mkfifo, open, openat, pipe,
     pread, read, stat, statvfs, unlink, waitpid, write, AT_FDCWD, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, ENXIO,
     ESPIPE, F_GETFL, F_SETFL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_SET, WNOHANG,
-    poll::{poll, PollFd, POLLHUP, POLLIN},
+    poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
     select::{select, FdSet, Timeval},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     stat::{S_IFIFO, S_IFMT},
@@ -104,6 +104,20 @@ fn inode_and_stream() {
     assert_eq!(ftruncate(output, 0), Err(EINVAL));
     assert_eq!(read(input, &mut bytes), Err(EAGAIN));
     assert_ready(input, 0);
+    assert_eq!(read(output, &mut bytes), Err(EBADF));
+    let mut readers = FdSet::new();
+    readers.insert(input);
+    readers.insert(output);
+    let mut writers = readers;
+    let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+    assert_eq!(select(input.max(output) + 1, Some(&mut readers), Some(&mut writers), None, zero), Ok(3));
+    assert!(!readers.contains(input));
+    assert!(readers.contains(output));
+    assert!(writers.contains(input));
+    assert!(writers.contains(output));
+    let mut wrong_end = [PollFd::new(input, POLLOUT), PollFd::new(output, POLLIN)];
+    assert_eq!(poll(&mut wrong_end, 0), Ok(0));
+    assert!(wrong_end.iter().all(|fd| fd.revents == 0));
     let independent = open(FIFO, O_RDONLY | O_NONBLOCK).unwrap();
     let duplicate = dup(input).unwrap();
     fcntl(input, F_SETFL, 0).unwrap();
