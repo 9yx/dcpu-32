@@ -38,6 +38,15 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 const NAME: &[u8] = b"more";
+const HELP_NAME: &[u8] = b"help";
+const HELP_TEXT: &[u8] = b"f/Space advance one page   b back one page
+j/Enter scroll down   k scroll up   s skip forward
+d/u scroll half a page   g/G go to first/last line or numbered line
+/ and ? search forward/backward   n/N repeat or reverse search
+m mark a line   ' return to a mark   '' return to the previous position
+= show position   r/Ctrl-L redraw   R reload   v edit
+:e examine another file   :t find tag   :n/:p next or previous file
+h show help   q/:q/ZZ quit   advance at the end to exit help";
 
 #[derive(Default)]
 struct Options<'a> {
@@ -325,14 +334,31 @@ struct File<'a> {
 
 impl<'a> File<'a> {
     fn new(fd: i32, owned: bool, opts: &'a Options<'a>, columns: usize, styling: bool) -> Self {
-        let origin = if fstat(fd).is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFREG) {
+        let mut file = Self::empty(fd, owned, opts, columns, styling);
+        file.origin = if fstat(fd).is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFREG) {
             lseek(fd, 0, SEEK_CUR).ok()
         } else {
             None
         };
+        file.next_offset = file.origin.unwrap_or_default() as u64;
+        file
+    }
+
+    fn empty(fd: i32, owned: bool, opts: &'a Options<'a>, columns: usize, styling: bool) -> Self {
         Self { fd, owned, reader: LineReader::new(), lines: vec![], rows: vec![],
-            opts, columns, styling, eof: false, origin, empty: false, line_count: 0,
-            next_offset: origin.unwrap_or_default() as u64 }
+            opts, columns, styling, eof: false, origin: None, empty: false, line_count: 0, next_offset: 0 }
+    }
+
+    fn help(&self) -> Result<Self, u32> {
+        let mut help = Self::empty(-1, false, self.opts, self.columns, self.styling);
+        for (index, text) in HELP_TEXT.split(|&byte| byte == b'\n').enumerate() {
+            let line = Line { text: text.to_vec(), number: index + 1, offset: help.next_offset };
+            append_rows(&mut help.rows, &line, index, help.columns, false, help.styling)?;
+            help.next_offset += text.len() as u64 + 1;
+            help.lines.push(line);
+        }
+        help.eof = true;
+        Ok(help)
     }
 
     fn reload(&mut self, screen: &mut Screen) -> Result<(), u32> {
@@ -372,10 +398,10 @@ impl<'a> File<'a> {
         Ok(())
     }
 
-    fn position(&mut self, screen: &Screen, source: &Source, index: usize, total: usize) -> Result<(), u32> {
-        write_all(2, &source.name)?;
+    fn position(&mut self, screen: &Screen, path: &[u8], stdin: bool, index: usize, total: usize) -> Result<(), u32> {
+        write_all(2, path)?;
         write_all(2, format!(" ({}/{total})", index + 1).as_bytes())?;
-        if !source.stdin && self.origin.is_some() {
+        if !stdin && self.origin.is_some() {
             let end = screen.top.saturating_add(screen.height);
             self.fill(end.saturating_add(1))?;
             if self.rows.len() >= screen.height {
@@ -592,6 +618,7 @@ struct Search {
 enum Action {
     Move(usize),
     Scroll(usize),
+    Help,
     File(usize),
     Examine(Vec<u8>),
     Tag(Vec<u8>),
@@ -623,10 +650,7 @@ fn select(
         [b'R'] => Ok(Action::Reload),
         [b'v'] => Ok(Action::Edit),
         [b'=' | 7] => Ok(Action::Position),
-        [b'h'] => {
-            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   :t tag   r/R redraw/reload   v edit   q quit\n")?;
-            Ok(Action::Again)
-        }
+        [b'h'] => Ok(Action::Help),
         [b'm', key] => {
             screen.mark(*key);
             Ok(Action::Again)
@@ -704,20 +728,28 @@ fn interactive(
             source.stdin = false;
         }
         let result = (|| {
-            let mut file = source.open(opts, dimensions.columns, styling, tag.is_some())?;
-            let mut screen = Screen::new(dimensions.height);
+            let mut document = source.open(opts, dimensions.columns, styling, tag.is_some())?;
+            let mut document_screen = Screen::new(dimensions.height);
             let mut initial = opts.commands.iter().copied();
             if let Some(tag) = tag {
-                if let Some(row) = file.tag_row(&tag.address)? {
-                    screen.move_to(row);
+                if let Some(row) = document.tag_row(&tag.address)? {
+                    document_screen.move_to(row);
                 } else {
                     diagnostic(NAME, &source.name, b"tag address not found");
                     initial = [].iter().copied();
                 }
             }
+            let mut help = None;
             let mut redraw = true;
             loop {
-                let startup = initial.next();
+                let in_help = help.is_some();
+                let (file, screen, current_search, current_path, current_files, current_index) =
+                    if let Some((file, screen, search)) = &mut help {
+                        (file, screen, search, HELP_NAME, &[HELP_NAME][..], 0)
+                    } else {
+                        (&mut document, &mut document_screen, &mut search, source.name.as_slice(), files, index)
+                    };
+                let startup = if in_help { None } else { initial.next() };
                 let command;
                 let command = if let Some(startup) = startup {
                     let end = screen.top.saturating_add(screen.height);
@@ -729,29 +761,29 @@ fn interactive(
                         if opts.clear && styling {
                             write_all(1, b"\x1b[H\x1b[2J")?;
                         }
-                        file.show(&mut screen, true)?;
+                        file.show(screen, true)?;
                     }
                     let eof = file.eof && screen.end == file.rows.len();
-                    let next = files.get(index + 1);
-                    if eof && opts.exit && next.is_none() {
+                    let next = current_files.get(current_index + 1);
+                    if !in_help && eof && opts.exit && next.is_none() {
                         return Ok(Action::Quit);
                     }
-                    prompt(&file, &screen, &source.name, next)?;
+                    prompt(file, screen, current_path, next)?;
                     if commands.is_none() {
                         commands = Some(Commands::open().map_err(|_| EBADF)?);
                     }
                     command = commands.as_ref().unwrap().command(&signals, |force| {
                         dimensions.update();
                         if force || screen.height != dimensions.height || file.columns != dimensions.columns {
-                            file.resize(&mut screen, dimensions.columns)?;
+                            file.resize(screen, dimensions.columns)?;
                             screen.height = dimensions.height;
                             if styling {
                                 write_all(1, b"\x1b[H\x1b[2J")?;
                             } else {
                                 write_all(2, b"\n")?;
                             }
-                            file.show(&mut screen, false)?;
-                            prompt(&file, &screen, &source.name, next)?;
+                            file.show(screen, false)?;
+                            prompt(file, screen, current_path, next)?;
                         }
                         Ok(())
                     })?;
@@ -764,10 +796,26 @@ fn interactive(
                     &command
                 };
                 let eof = file.eof && screen.end == file.rows.len();
-                let result = select(command, &mut file, &mut screen, &mut search, index, files);
+                let result = select(command, file, screen, current_search, current_index, current_files);
                 let file_command = matches!(result, Ok(Action::Examine(_) | Action::Reload));
                 let scroll = startup.is_none() && matches!(result, Ok(Action::Scroll(_)));
                 let error = match result {
+                    Ok(Action::Help) => {
+                        if in_help {
+                            *screen = Screen::new(dimensions.height);
+                        } else {
+                            help = Some((file.help()?, Screen::new(dimensions.height), None));
+                        }
+                        redraw = true;
+                        continue;
+                    }
+                    Ok(Action::Quit) if in_help => {
+                        help = None;
+                        document.resize(&mut document_screen, dimensions.columns)?;
+                        document_screen.height = dimensions.height;
+                        redraw = true;
+                        continue;
+                    }
                     Ok(Action::Move(row) | Action::Scroll(row)) => {
                         let needed = row.saturating_add(1);
                         file.fill(needed)?;
@@ -783,15 +831,16 @@ fn interactive(
                         } else {
                             let row = if file.eof { row.min(file.rows.len().saturating_sub(screen.height)) } else { row };
                             if scroll {
-                                file.write_scroll_gap(&screen, row)?;
+                                file.write_scroll_gap(screen, row)?;
                             }
                             screen.move_to(row);
                             redraw = true;
                             continue;
                         }
                     }
+                    Ok(Action::Examine(_) | Action::Tag(_) | Action::Edit) if in_help => EINVAL,
                     Ok(Action::Examine(argument)) => {
-                        match examine(&argument, &mut source, &mut previous, &mut file, &mut screen, environment) {
+                        match examine(&argument, &mut source, &mut previous, file, screen, environment) {
                             Ok(()) => {
                                 if startup.is_none() {
                                     initial = opts.commands.iter().copied();
@@ -804,7 +853,7 @@ fn interactive(
                     }
                     Ok(Action::Tag(name)) => {
                         match tags::find(&name).and_then(|tag| {
-                            go_to_tag(tag, &mut source, &mut previous, &mut file, &mut screen)
+                            go_to_tag(tag, &mut source, &mut previous, file, screen)
                         }) {
                             Ok((changed, true)) => {
                                 if changed && startup.is_none() {
@@ -827,7 +876,7 @@ fn interactive(
                         continue;
                     }
                     Ok(Action::Reload) => {
-                        match file.reload(&mut screen) {
+                        match file.reload(screen) {
                             Ok(()) => {
                                 redraw = true;
                                 continue;
@@ -837,7 +886,7 @@ fn interactive(
                     }
                     Ok(Action::Edit) if source.stdin => EINVAL,
                     Ok(Action::Position) => {
-                        file.position(&screen, &source, index, files.len())?;
+                        file.position(screen, current_path, in_help || source.stdin, current_index, current_files.len())?;
                         continue;
                     }
                     Ok(Action::Edit) => {
@@ -859,7 +908,7 @@ fn interactive(
                         continue;
                     }
                     Ok(Action::SearchMiss) => {
-                        diagnostic(NAME, &source.name, b"pattern not found");
+                        diagnostic(NAME, current_path, b"pattern not found");
                         if startup.is_some() {
                             initial = [].iter().copied();
                             redraw = true;

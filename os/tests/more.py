@@ -100,6 +100,19 @@ def verify(image, volume):
         assert skipped.endswith(b"r19\r\nr20" + end_prompt), skipped
         send(master, b"q", b"$ ")
 
+        help_source_prompt = b"\r\n/scroll-pages: "
+        send(master, b"more -n3 /scroll-pages\n", help_source_prompt)
+        send(master, b"4g", help_source_prompt)
+        os.write(master, b"h")
+        help_page = receive(master, b": ")
+        assert help_page.endswith(b"\r\nhelp: "), help_page
+        assert b"f/Space" in help_page and b"next file" not in help_page, help_page
+        help_end = send(master, b"G", b"\r\nhelp (END): ")
+        assert b"exit help" in help_end, help_end
+        restored = send(master, b"f", help_source_prompt)
+        assert restored.endswith(b"r04\r\nr05" + help_source_prompt), restored
+        send(master, b"q", b"$ ")
+
         first = send(master, b"more -n3 /pages /other\n", b"/pages: ")
         assert b"alpha\r\nbeta\r\n" in first, first
         after_page = send(master, b" ", b"/pages: ")
