@@ -1077,7 +1077,7 @@ impl Kernel {
     fn private_sighand_group(&self, slot: usize) -> u8 {
         let used = self.tasks[..self.slot_end].iter().enumerate()
             .filter(|(index, task)| *index != slot && task.state != State::Dead && task.pid == task.process_id)
-            .fold(0u32, |used, (_, task)| used | (1 << task.sighand_group));
+            .fold(0 as process_abi::TaskMask, |used, (_, task)| used | (1 << task.sighand_group));
         used.trailing_ones() as u8
     }
 
@@ -5869,6 +5869,17 @@ mod tests {
         command: [b'n'; NAME_BYTES],
         arguments: LaunchArguments::EMPTY,
     };
+
+    #[test]
+    fn private_signal_handlers_use_groups_above_64_processes() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x2000, 0x400000, 0x7000]; 65], 0);
+
+        assert_eq!(kernel.private_sighand_group(65), 65);
+        assert_eq!(kernel.private_sighand_group(64), 64);
+        kernel.tasks[32].state = State::Dead;
+        assert_eq!(kernel.private_sighand_group(65), 32);
+    }
 
     fn exec(k: &mut Kernel, pid: u32, load: impl FnMut(ExecRequest) -> Result<ExecImage, u32>) {
         k.current = SERVER;
