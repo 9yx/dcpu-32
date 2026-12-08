@@ -69,7 +69,7 @@ pub(super) const RLERROR: u8 = 7;
 /// Minimum negotiated frame size, including the full Rlopen/Rlcreate reply.
 pub const MIN_MSIZE: usize = 24;
 pub(super) const MAX_WALK: usize = 16;
-pub(super) const EPROTO: u32 = 71;
+pub(super) use crate::EPROTO;
 
 /// Object identity as published by the export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

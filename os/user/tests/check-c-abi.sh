@@ -184,6 +184,11 @@ _Static_assert(_Generic(&swab, void (*)(const void *, void *, ssize_t): 1, defau
 #include <locale.h>
 #include <langinfo.h>
 #include <errno.h>
+_Static_assert(EWOULDBLOCK == EAGAIN && ETXTBSY == 26 && ENOLINK == 67 &&
+               EPROTO == 71 && EMULTIHOP == 72 && EBADMSG == 74 &&
+               ESOCKTNOSUPPORT == 94 && ENETDOWN == 100 && ENETRESET == 102 &&
+               EHOSTUNREACH == 113 && ESTALE == 116 && EDQUOT == 122,
+               "POSIX errno values");
 #include <sys/wait.h>
 #include <sys/ipc.h>
 #include <sys/msg.h>

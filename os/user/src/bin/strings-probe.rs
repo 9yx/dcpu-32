@@ -310,6 +310,22 @@ fn errors() {
         assert_eq!(strerror_r(4096, message.as_mut_ptr().cast(), message.len()), EINVAL as i32);
         assert_eq!(CStr::from_ptr(message.as_ptr().cast()), c"Unknown error");
         assert_eq!(errno.read(), ENOENT as i32);
+        use dcpu32_user::{
+            EBADMSG, ECANCELED, EDQUOT, EHOSTUNREACH, EMULTIHOP, ENETDOWN, ENETRESET,
+            ENETUNREACH, ENOLINK, ENOTRECOVERABLE, EOWNERDEAD, EPROTO, ESOCKTNOSUPPORT,
+            ESTALE, ETXTBSY, EWOULDBLOCK,
+        };
+        for code in [
+            EBADMSG, ECANCELED, EDQUOT, EHOSTUNREACH, EMULTIHOP, ENETDOWN, ENETRESET,
+            ENETUNREACH, ENOLINK, ENOTRECOVERABLE, EOWNERDEAD, EPROTO, ESOCKTNOSUPPORT,
+            ESTALE, ETXTBSY, EWOULDBLOCK,
+        ] {
+            let description = CStr::from_ptr(strerror(code as i32));
+            assert_ne!(description, c"Unknown error");
+            assert_eq!(strerror_r(code as i32, message.as_mut_ptr().cast(), message.len()), 0);
+            assert_eq!(CStr::from_ptr(message.as_ptr().cast()), description);
+            assert_eq!(errno.read(), ENOENT as i32);
+        }
         assert_eq!(CStr::from_ptr(strsignal(SIGPIPE)), c"Broken pipe");
         perror(c"strings".as_ptr());
         assert_eq!(errno.read(), ENOENT as i32);
