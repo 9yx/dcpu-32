@@ -844,8 +844,8 @@ mod tests {
     #[test]
     fn write_completion_syncs_once_and_reports_storage_failure() {
         use crate::{
-            protocol::{FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, PWRITE_VECTOR, WRITE, WRITE_VECTOR},
-            server::Server, O_CREAT, O_DSYNC, O_SYNC, SEEK_CUR,
+            protocol::{FCNTL, FSYNC, LSEEK, OPEN_BEGIN, OPEN_CHUNK, PWRITE_VECTOR, WRITE, WRITE_VECTOR},
+            server::Server, F_SETFL, O_CREAT, O_DSYNC, O_SYNC, SEEK_CUR,
         };
         use dcpu32_os_abi::IO_BUFFER_MAX;
         use super::super::wire::{TFSYNC, TWRITE};
@@ -901,6 +901,12 @@ mod tests {
         FAIL_SYNC.set(false);
         assert_eq!(call([FSYNC, full, 1, 0]), [0; 4]);
         assert_eq!(WRITE_EVENTS.take(), [(TFSYNC, 1)]);
+        assert_eq!(call([FCNTL, full, F_SETFL, O_DSYNC]), [0; 4]);
+        assert_eq!(call([WRITE | 2 << 16, full, 0, 0]), [0, 2, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0), (TFSYNC, 1)]);
+        assert_eq!(call([FCNTL, full, F_SETFL, 0]), [0; 4]);
+        assert_eq!(call([WRITE | 2 << 16, full, 0, 0]), [0, 2, 0, 0]);
+        assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
     }
 
     #[test]
@@ -926,8 +932,8 @@ mod tests {
     #[test]
     fn synchronized_reads_order_9p_requests_and_preserve_offset_on_error() {
         use crate::{
-            protocol::{LSEEK, OPEN_BEGIN, OPEN_CHUNK, READ, READ_REGULAR, WRITE},
-            server::Server, O_CREAT, O_DSYNC, O_RSYNC, O_SYNC, SEEK_CUR, SEEK_SET,
+            protocol::{FCNTL, LSEEK, OPEN_BEGIN, OPEN_CHUNK, READ, READ_REGULAR, WRITE},
+            server::Server, F_SETFL, O_CREAT, O_DSYNC, O_RSYNC, O_SYNC, SEEK_CUR, SEEK_SET,
         };
         use super::super::wire::TFSYNC;
         use dcpu32_os_abi::IO_BUFFER_MAX;
@@ -941,7 +947,7 @@ mod tests {
             .with_archive(&mut mount);
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         let mut open_file = |name: u8, flags: u32| {
-            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT | O_RSYNC | flags, 0o600, 0]), [0; 4]);
+            assert_eq!(call([OPEN_BEGIN | 6 << 16, O_RDWR | O_CREAT | flags, 0o600, 0]), [0; 4]);
             let word = u32::from_le_bytes([b'/', name, 0, 0]);
             let reply = call([OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), word]);
             assert_eq!(reply[0], 0);
@@ -949,9 +955,10 @@ mod tests {
             assert_eq!(call([LSEEK | SEEK_SET << 16, reply[1], 0, 0]), [0; 4]);
             reply[1]
         };
-        let data = open_file(b'd', O_DSYNC);
-        let full = open_file(b'f', O_SYNC);
+        let data = open_file(b'd', 0);
+        let full = open_file(b'f', O_RSYNC | O_SYNC);
         WRITE_EVENTS.take();
+        assert_eq!(call([FCNTL, data, F_SETFL, O_RSYNC | O_DSYNC]), [0; 4]);
         TRACE_SYNC_READ.set(true);
 
         assert_eq!(call([READ | 2 << 16, data, 0, 0]), [0, READ_REGULAR | 2, 0x6261, 0]);

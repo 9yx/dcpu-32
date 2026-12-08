@@ -670,7 +670,7 @@ POSIX 服务通过 9P 将 `join группа интерфейс` 或 `leave гр
 
 标志 `O_SYNC` 和 `O_DSYNC` 适用于 `write`、`pwrite` 和 `writev`。该标志存储在打开描述中，并在 `dup` 或 `fork` 后可通过 `F_GETFL` 看到。如果两者都设置，则应用 `O_SYNC`。多块 `writev` 会在接受数据后发送单个 `Tfsync`。发生刷新错误时，该调用返回错误并保留先前的偏移量。存储可能已经接受了数据。[客户机示例](src/bin/sync-probe.rs) · [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html)
 
-`O_RSYNC` 可用于常规文件。在 `read`、`pread`、`readv` 和 `preadv` 之前，文件服务完成待处理的写入，包括通过共享映射的写入。默认情况下以及使用 `O_DSYNC` 时，数据与读取所需的元数据同步。使用 `O_SYNC` 时，服务在返回字节之前还会保存读取时更新的元数据。在 9P 配置文件中，为此使用 `Tfsync`。`F_SETFL` 保留打开时设置的同步标志。[客户机检查](src/bin/sync-probe.rs) · [POSIX open](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
+`O_RSYNC` 可用于常规文件。在 `read`、`pread`、`readv` 和 `preadv` 之前，文件服务完成待处理的写入，包括通过共享映射的写入。默认情况下以及使用 `O_DSYNC` 时，数据与读取所需的元数据同步。使用 `O_SYNC` 时，服务在返回字节之前还会保存读取时更新的元数据。在 9P 配置文件中，为此使用 `Tfsync`。`F_SETFL` 设置共享打开文件描述上的同步标志。[客户机检查](src/bin/sync-probe.rs) · [POSIX open](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
 
 对于支持同步 I/O 的文件，`pathconf(path, _PC_SYNC_IO)` 和 `fpathconf(fd, _PC_SYNC_IO)` 返回 `1`。对于目录、管道和其他不支持的对象，Rust 返回 `None`，C 返回 `-1` 并保留 `errno`，而 `getconf _POSIX_SYNC_IO путь` 输出 `undefined`。路径解析和文件描述符错误按通常方式返回。[POSIX pathconf](https://man7.org/linux/man-pages/man3/fpathconf.3p.html)
 

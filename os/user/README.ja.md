@@ -670,7 +670,7 @@ Cでは、宛先または送信元アドレスは`sendmsg`と`recvmsg`内の`msg
 
 フラグ `O_SYNC` と `O_DSYNC` は `write`、`pwrite`、および `writev` に適用される。フラグはオープン記述に保存され、`dup` または `fork` の後に `F_GETFL` を介して可視になる。両方が設定されている場合、`O_SYNC` が適用される。マルチブロック `writev` は、受け入れられたデータの後に単一の `Tfsync` を送信する。フラッシュエラー時には、呼び出しはエラーを返し、以前のオフセットを保持する。ストレージはすでにデータを受け入れている可能性がある。[ゲスト例](src/bin/sync-probe.rs) · [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html)
 
-`O_RSYNC` は通常ファイルで利用可能です。`read`、`pread`、`readv`、および `preadv` の前に、ファイルサービスは共有マッピングを介した書き込みを含む保留中の書き込みを完了します。デフォルトおよび `O_DSYNC` では、データと読み取りに必要なメタデータが同期されます。`O_SYNC` では、サービスはバイトを返す前に読み取り時に更新されたメタデータも保存します。9P プロファイルでは、このために `Tfsync` が使用されます。`F_SETFL` は、オープン時に設定された同期フラグを保持します。[ゲスト側チェック](src/bin/sync-probe.rs) · [POSIX open](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
+`O_RSYNC` は通常ファイルで利用可能です。`read`、`pread`、`readv`、および `preadv` の前に、ファイルサービスは共有マッピングを介した書き込みを含む保留中の書き込みを完了します。デフォルトおよび `O_DSYNC` では、データと読み取りに必要なメタデータが同期されます。`O_SYNC` では、サービスはバイトを返す前に読み取り時に更新されたメタデータも保存します。9P プロファイルでは、このために `Tfsync` が使用されます。`F_SETFL` は共有のオープンファイル記述の同期フラグを設定します。[ゲスト側チェック](src/bin/sync-probe.rs) · [POSIX open](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
 
 `pathconf(path, _PC_SYNC_IO)` と `fpathconf(fd, _PC_SYNC_IO)` は、同期 I/O をサポートするファイルに対して `1` を返します。ディレクトリ、パイプ、およびその他のサポートされていないオブジェクトの場合、Rust は `None` を返し、C は `-1` を返して `errno` を保持し、`getconf _POSIX_SYNC_IO путь` は `undefined` を出力します。パス解決とディスクリプタのエラーは通常どおり返されます。[POSIX pathconf](https://man7.org/linux/man-pages/man3/fpathconf.3p.html)
 

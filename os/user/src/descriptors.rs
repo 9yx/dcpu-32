@@ -977,7 +977,8 @@ impl Descriptors {
                 files.set_nonblocking(file, arg & O_NONBLOCK != 0);
                 if let OpenFile::Filesystem(index) = file {
                     let description = files.file(index);
-                    description.flags = (description.flags & !O_APPEND) | (arg & O_APPEND);
+                    let mutable = O_APPEND | O_DSYNC | O_RSYNC | O_SYNC;
+                    description.flags = (description.flags & !mutable) | (arg & mutable);
                 }
                 Ok(0)
             }

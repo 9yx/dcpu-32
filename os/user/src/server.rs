@@ -22,7 +22,7 @@ use crate::{
     },
     AT_EACCESS, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EACCES, EBADF, EINVAL,
     EIO, ENAMETOOLONG, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ENXIO, EOVERFLOW, EPERM, ERANGE, ESPIPE,
-    NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SEARCH, O_TRUNC,
+    F_SETFL, NGROUPS_MAX, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_RSYNC, O_SEARCH, O_TRUNC,
     R_OK, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
     W_OK, X_OK,
 };
@@ -2502,7 +2502,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
             MEMFD_CREATE if header == MEMFD_CREATE => self.create_memfd(caller, fd, hi as usize),
             FCNTL if matches!(lo, crate::memfd::F_ADD_SEALS | crate::memfd::F_GET_SEALS) => self.file_seals(fd, lo, hi),
-            FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
+            FCNTL => self.fcntl(fd, lo, hi),
             IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => {
                 return match self.pin_regular_file(fd) {
                     Ok((key, description)) => [0, key, description, 0],
@@ -3429,6 +3429,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let length = u64::try_from(length).map_err(|_| EINVAL)?;
         self.fs.resize(file.node, length, &mut self.size_limit)
+    }
+
+    fn fcntl(&mut self, fd: u32, command: u32, flags: u32) -> Result<u32, u32> {
+        if command == F_SETFL && flags & O_RSYNC != 0 {
+            let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+                return Err(EINVAL);
+            };
+            let node = self.files.file_ref(index).node;
+            if !node.supports_synchronized_io(self.fs.stat(node)?.st_mode) {
+                return Err(EINVAL);
+            }
+        }
+        self.descriptors.fcntl(fd, command, flags, self.files)
     }
 
     fn fadvise(&self, caller: u32, fd: u32) -> Result<(), u32> {

@@ -41,12 +41,13 @@ fn run() -> i32 {
         let fd = open_mode(path, O_CREAT | O_RDWR | O_TRUNC | flags, 0o600).unwrap();
         let alias = dup(fd).unwrap();
         assert_eq!(fcntl(alias, F_GETFL, 0), Ok((O_RDWR | flags) as i32));
-        fcntl(alias, F_SETFL, O_APPEND | O_DSYNC | O_SYNC).unwrap();
-        assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | flags) as i32));
+        let changed = flags ^ (O_DSYNC | O_SYNC);
+        fcntl(alias, F_SETFL, O_RDONLY | O_APPEND | changed).unwrap();
+        assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | changed) as i32));
 
         let child = fork().unwrap();
         if child == 0 {
-            assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | flags) as i32));
+            assert_eq!(fcntl(fd, F_GETFL, 0), Ok((O_RDWR | O_APPEND | changed) as i32));
             assert_eq!(write(fd, b"child"), Ok(5));
             exit(0);
         }
@@ -72,8 +73,8 @@ fn run() -> i32 {
     assert_eq!(write(fd, b"abcdef"), Ok(6));
     for level in [0, O_DSYNC, O_SYNC] {
         let flags = O_RSYNC | level;
-        let reader = open(path, O_RDONLY | flags).unwrap();
-        fcntl(reader, F_SETFL, 0).unwrap();
+        let reader = open(path, O_RDONLY).unwrap();
+        fcntl(reader, F_SETFL, flags).unwrap();
         assert_eq!(fcntl(reader, F_GETFL, 0), Ok(flags as i32));
         let mut first = [0; 2];
         let mut second = [0; 2];
@@ -86,6 +87,8 @@ fn run() -> i32 {
         assert_eq!(lseek(reader, 0, SEEK_CUR), Ok(2));
         assert_eq!(readv(reader, &mut [&mut first, &mut second]), Ok(4));
         assert_eq!((&first, &second), (b"cd", b"ef"));
+        fcntl(reader, F_SETFL, 0).unwrap();
+        assert_eq!(fcntl(reader, F_GETFL, 0), Ok(0));
         assert_eq!(lseek(reader, 0, SEEK_SET), Ok(0));
         close(reader).unwrap();
     }
@@ -99,6 +102,10 @@ fn run() -> i32 {
     assert_eq!(pathconf(path, PC_SYNC_IO), Err(dcpu32_user::ENOENT));
     assert_eq!(pathconf(b"/tmp", PC_SYNC_IO), Ok(None));
     assert_eq!(open(b"/tmp", O_RDONLY | O_RSYNC), Err(EINVAL));
+    let directory = open(b"/tmp", O_RDONLY).unwrap();
+    assert_eq!(fcntl(directory, F_SETFL, O_RSYNC), Err(EINVAL));
+    assert_eq!(fcntl(directory, F_GETFL, 0), Ok(0));
+    close(directory).unwrap();
     let (input, output) = pipe().unwrap();
     assert_eq!(fpathconf(input, PC_SYNC_IO), Ok(None));
     assert_eq!(fpathconf(-1, PC_SYNC_IO), Err(EBADF));
