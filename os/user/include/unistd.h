@@ -62,6 +62,7 @@ long syscall(long, ...);
 #define _POSIX_THREAD_PROCESS_SHARED 202405L
 #define _POSIX_THREAD_ROBUST_PRIO_PROTECT 202405L
 #define _XOPEN_CRYPT 1
+#define _XOPEN_SHM 1
 /* Guest selector values for sysconf. */
 #define _SC_2_C_BIND 1
 #define _SC_2_C_DEV 2

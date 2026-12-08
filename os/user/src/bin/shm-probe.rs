@@ -4,7 +4,8 @@
 use core::{panic::PanicInfo, ptr::null};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
-    execve, exit, fexecve, fork, getpid, open, waitpid, write, EACCES, EINVAL, ENOENT, O_RDONLY,
+    execve, exit, fexecve, ffi, fork, getpid, open, waitpid, write, EACCES, EINVAL, ENOENT, O_RDONLY,
+    config::SC_XOPEN_SHM,
     sysv_shared_memory::{self as shm, IPC_CREAT, IPC_EXCL, SHM_RDONLY, SHM_RND, SHMLBA},
     vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE},
 };
@@ -47,6 +48,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 
 fn exercise() {
+    assert_eq!(ffi::sysconf(SC_XOPEN_SHM), 1);
     let id = shm::shmget(KEY, PAGE + 1, IPC_CREAT | IPC_EXCL | 0o600).unwrap();
     let status = shm::status(id).unwrap();
     assert_eq!(status.size, PAGE as u32 + 1);
