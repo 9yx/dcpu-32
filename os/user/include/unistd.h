@@ -227,6 +227,7 @@ size_t confstr(int name, char *buffer, size_t length);
 #define _PC_REC_MAX_XFER_SIZE 20
 #define _PC_REC_MIN_XFER_SIZE 21
 #define _PC_REC_XFER_ALIGN 22
+#define _PC_PRIO_IO 23
 long pathconf(const char *path, int name);
 long fpathconf(int fd, int name);
 

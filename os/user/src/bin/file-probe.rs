@@ -320,6 +320,8 @@ fn check_pathconf() {
     let archived = open(b"/docs/first-note.txt", O_RDONLY).unwrap();
     assert_eq!(pathconf(b"/docs/first-note.txt", PC_ALLOC_SIZE_MIN), Ok(Some(512)));
     assert_eq!(fpathconf(archived, PC_ALLOC_SIZE_MIN), Ok(Some(512)));
+    assert_eq!(pathconf(b"/docs/first-note.txt", PC_PRIO_IO), Ok(None));
+    assert_eq!(fpathconf(archived, PC_PRIO_IO), Ok(None));
     assert_eq!(pathconf(b"/docs/first-note.txt", PC_REC_MIN_XFER_SIZE), Ok(Some(512)));
     assert_eq!(fpathconf(archived, PC_REC_INCR_XFER_SIZE), Ok(Some(512)));
     assert_eq!(fpathconf(archived, PC_REC_MAX_XFER_SIZE), Ok(Some(4096)));
@@ -354,6 +356,8 @@ fn check_pathconf() {
     assert_eq!(ffi::fpathconf(reader, PC_ASYNC_IO), -1);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     assert_eq!(ffi::fpathconf(reader, PC_FALLOC), -1);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    assert_eq!(ffi::fpathconf(directory, PC_PRIO_IO), -1);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     assert_eq!(ffi::fpathconf(reader, 999), -1);
     assert_eq!(unsafe { errno.read() }, EINVAL as i32);

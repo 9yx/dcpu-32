@@ -25,11 +25,12 @@ pub const PC_REC_INCR_XFER_SIZE: i32 = 19;
 pub const PC_REC_MAX_XFER_SIZE: i32 = 20;
 pub const PC_REC_MIN_XFER_SIZE: i32 = 21;
 pub const PC_REC_XFER_ALIGN: i32 = 22;
+pub const PC_PRIO_IO: i32 = 23;
 
 pub(crate) const PATH_CONF_UNAVAILABLE: u32 = u32::MAX;
 
 pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
-    if (PC_NAME_MAX..=PC_REC_XFER_ALIGN).contains(&name) { Ok(()) } else { Err(EINVAL) }
+    if (PC_NAME_MAX..=PC_PRIO_IO).contains(&name) { Ok(()) } else { Err(EINVAL) }
 }
 
 #[derive(Clone, Copy)]
@@ -81,7 +82,7 @@ pub(crate) fn path_value(
         (PC_VDISABLE, Terminal) => Ok(0),
         (PC_CHOWN_RESTRICTED | PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
         (PC_CHOWN_RESTRICTED, Regular | Other | Fifo) => Ok(1),
-        (PC_ASYNC_IO | PC_SYNC_IO | PC_FALLOC, _) => Ok(PATH_CONF_UNAVAILABLE),
+        (PC_ASYNC_IO | PC_SYNC_IO | PC_FALLOC | PC_PRIO_IO, _) => Ok(PATH_CONF_UNAVAILABLE),
         _ => Err(EINVAL),
     }
 }
