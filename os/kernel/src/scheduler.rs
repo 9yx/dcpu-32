@@ -375,14 +375,14 @@ pub struct Kernel {
     thread_exit_process: [u32; MAX_TASKS],
     released_mappings: [u64; vm::MAPPING_BANKS],
     mapped_write_notice: bool,
-    deferred_interrupts: u32,
+    deferred_interrupts: process_abi::TaskMask,
     foreground_group: u32,
     terminal_sessions: [Option<process::TerminalSession>; MAX_TASKS],
-    sleeping: u32,
+    sleeping: process_abi::TaskMask,
     // Elapsed-time countdowns, or Unix deadlines for slots in realtime_sleeping.
     sleep_time: [u64; MAX_TASKS],
-    realtime_sleeping: u32,
-    alarming: u32,
+    realtime_sleeping: process_abi::TaskMask,
+    alarming: process_abi::TaskMask,
     alarm_time: [u64; MAX_TASKS],
     timers: Timers,
     realtime_queue: RealtimeQueue,
@@ -2210,8 +2210,8 @@ impl Kernel {
                 self.tasks[caller].frame.complete(0, 0, [0; 4]);
             }
             (process_abi::SCHEDULING_INFO, SERVER) if frame.regs[A] == process_abi::SCHED_DEFERRED_PRIORITY => {
-                let ready = self.highest_deferred_priority(frame.regs[B]);
-                self.tasks[SERVER].frame.complete(0, 0, [ready, 0, 0, 0]);
+                let ready = self.highest_deferred_priority(process_abi::task_mask_from_words(frame.payload()));
+                self.tasks[SERVER].frame.complete(0, 0, process_abi::task_mask_words(ready));
             }
             (process_abi::SCHEDULING_INFO, SERVER) if frame.regs[A] == process_abi::SCHED_DEFERRED_CPU => {
                 let ready = self.set_deferred_cpu_client(frame.regs[B]);
@@ -4038,10 +4038,12 @@ mod tests {
             k.tasks[slot].state = State::DeferredReply { restart: true };
         }
         let candidates = (1 << CLIENT) | (1 << 3);
-        let request = [candidates | (1 << SERVER), 0, 0, 0];
+        let request = [candidates | (1 << SERVER), 0, 0, 1 << 31];
         let query = |k: &mut Kernel| {
             run(k, SERVER, SCHEDULING_INFO, SCHED_DEFERRED_PRIORITY, request);
-            k.tasks[SERVER].frame.payload()[0]
+            let [ready, second, third, fourth] = k.tasks[SERVER].frame.payload();
+            assert_eq!([second, third, fourth], [0; 3]);
+            ready
         };
         assert_eq!(query(&mut k), candidates);
         k.set_scheduling(3, Scheduling::new(SCHED_FIFO, 2).unwrap(), false);

@@ -1,5 +1,6 @@
 //! Process timers driven by wall clocks or by charged process and thread CPU time.
 use super::{signal::SignalOrigin, task_slot, Kernel, State, EAGAIN, EINVAL, ESRCH, MAX_TASKS};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::signal::{signal_bit, SIGALRM, SI_TIMER};
 use dcpu32_os_abi::{
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL,
@@ -359,7 +360,7 @@ impl Kernel {
     }
 
     pub(super) fn expire_timers_before_wait(
-        &mut self, monotonic: u64, realtime: u64, owner: usize, wait_duration: u64, unvisited: u32,
+        &mut self, monotonic: u64, realtime: u64, owner: usize, wait_duration: u64, unvisited: TaskMask,
     ) {
         let armed = self.timers.armed & self.timers.owned[owner];
         self.expire_armed_timers(armed, monotonic, realtime, wait_duration, unvisited);
@@ -370,7 +371,7 @@ impl Kernel {
     }
 
     fn expire_armed_timers(
-        &mut self, mut armed: u64, monotonic: u64, realtime: u64, horizon: u64, unvisited: u32,
+        &mut self, mut armed: u64, monotonic: u64, realtime: u64, horizon: u64, unvisited: TaskMask,
     ) {
         let mut notified = false;
         while armed != 0 {

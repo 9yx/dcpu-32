@@ -1,6 +1,7 @@
 //! Streams of timer and scheduler observations. Sessions belong to an exact process
 //! generation. Every member loses access on exit, exec or authority transitions.
 use super::{capability::Sets, BufferOperation, Context, Kernel, Task, A, B, C, EAGAIN, EINVAL, EPERM, ESRCH, EX, MAX_TASKS, SERVER, SP};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::{profile::{self, Module, Sample, MODULES, STACK_WORDS}, task_slot, vm::PAGE_SIZE};
 
 const RECORDS: usize = 64;
@@ -33,7 +34,7 @@ struct Session {
     flags: u32,
     stack_words: usize,
     /// Process leader slots; exit clears the bit before reuse.
-    members: u32,
+    members: TaskMask,
     armed: bool,
     head: usize,
     len: usize,

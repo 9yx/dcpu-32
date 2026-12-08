@@ -1,6 +1,7 @@
 //! User and group IDs in tasks and filesystem credentials are canonical.
 //! Map extents translate namespace IDs directly to those canonical IDs.
 use super::{BufferOperation, Kernel, State, Task, EINVAL, EPERM, ESRCH, MAX_TASKS};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::{capability as cap, process::id_map as abi};
 
 const EXTENTS: usize = abi::MAX_EXTENTS;
@@ -124,7 +125,7 @@ impl Kernel {
         if maps[0].local(task.user_ids.effective).is_none() || maps[1].local(task.group_ids[1]).is_none() {
             return Err(EPERM);
         }
-        let mut used = 1u32;
+        let mut used: TaskMask = 1;
         let tasks = self.tasks[..self.slot_end].iter().filter(|task| task.state != State::Dead)
             .map(|task| task.user_namespace);
         let files = self.map_files.iter().filter(|file| file.open).flat_map(|file| [file.target, file.opener.namespace]);

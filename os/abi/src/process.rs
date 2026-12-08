@@ -1,6 +1,26 @@
 //! Bounded process status snapshot shared by the kernel and guest.
 use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 
+/// Bit positions identify task slots, with the low word first on IPC.
+pub type TaskMask = u128;
+
+pub const fn task_mask_from_words([low, mid_low, mid_high, high]: [u32; 4]) -> TaskMask {
+    low as TaskMask | (mid_low as TaskMask) << 32
+        | (mid_high as TaskMask) << 64 | (high as TaskMask) << 96
+}
+
+pub const fn task_mask_words(mask: TaskMask) -> [u32; 4] {
+    [mask as u32, (mask >> 32) as u32, (mask >> 64) as u32, (mask >> 96) as u32]
+}
+
+#[test]
+fn task_mask_uses_all_four_ipc_words() {
+    let mask = (1 << 2) | (1 << 39) | (1 << 64) | (1 << 127);
+    let words = [1 << 2, 1 << 7, 1, 1 << 31];
+    assert_eq!(task_mask_words(mask), words);
+    assert_eq!(task_mask_from_words(words), mask);
+}
+
 /// Query a generation-sensitive process ID. B=0 while running, 1 when zombie.
 pub const PIDFD_STATE: u32 = 120;
 /// POSIX service PIDFD_STATE mode. A authenticates the blocked caller, C is
@@ -187,7 +207,8 @@ pub const SCHED_THREAD_GET: u32 = 2;
 pub const SCHED_THREAD_SET: u32 = 3;
 pub const SCHED_PROCESS_PRIORITY: u32 = 4;
 pub const SCHED_THREAD_PRIORITY: u32 = 5;
-/// POSIX service only. B is a candidate task mask. B returns its highest-priority deferred clients.
+/// POSIX service only. The payload is a candidate task mask. The reply masks
+/// the highest-priority deferred clients, using the same four-word layout.
 pub const SCHED_DEFERRED_PRIORITY: u32 = 6;
 /// POSIX service only. B identifies the ready deferred caller, or zero to end
 /// an unfinished attempt. B in the reply reports whether the attempt may proceed.

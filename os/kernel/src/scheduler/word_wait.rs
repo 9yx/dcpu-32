@@ -1,7 +1,7 @@
 //! Scheduler policy for blocking on a validated user word.
 
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
-use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
+use dcpu32_os_abi::{process::{CANCEL_PENDING, TaskMask}, sync::{
     CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, MUTEX_WAITERS, NO_DEADLINE, REALTIME, ROBUST_CHECK,
     RELEASE_CEILING_SHIFT, ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE, WAIT_WORD, WAIT_WORD_CANCELABLE,
 }, task_slot};
@@ -15,8 +15,8 @@ pub(super) struct WaitOrder {
     semaphore_addresses: [Option<u32>; MAX_TASKS],
     robust_owners: [u32; MAX_TASKS],
     inheritance_owners: [u32; MAX_TASKS],
-    inheritance_waiters: u32,
-    cancelable: u32,
+    inheritance_waiters: TaskMask,
+    cancelable: TaskMask,
 }
 
 enum WaitKind {
@@ -52,7 +52,7 @@ impl WaitOrder {
             self.inheritance_owners[slot] = owner;
             self.inheritance_waiters |= 1 << slot;
         }
-        self.cancelable = (self.cancelable & !(1 << slot)) | (u32::from(kind.cancelable()) << slot);
+        self.cancelable = (self.cancelable & !(1 << slot)) | (TaskMask::from(kind.cancelable()) << slot);
         self.semaphore_addresses[slot] = match kind {
             WaitKind::Semaphore(address) => Some(address),
             _ => None,
@@ -350,7 +350,7 @@ impl Kernel {
             })
     }
 
-    pub(super) fn inherited_mutex_priorities(&self) -> (u32, [u8; MAX_TASKS]) {
+    pub(super) fn inherited_mutex_priorities(&self) -> (TaskMask, [u8; MAX_TASKS]) {
         let mut boosted = 0;
         let mut priorities = [0; MAX_TASKS];
         let mut waiters = self.word_wait_order.inheritance_waiters;

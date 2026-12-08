@@ -1,5 +1,6 @@
 //! Signal dispositions and delivery at the boundary of user execution.
 use super::{process::listed, Context, Kernel, State, Task, WaitTarget, A, B, C, EAGAIN, EINVAL, EPERM, ESRCH, SP};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::signal::*;
 use dcpu32_os_abi::TIMER_MAX;
 
@@ -1063,14 +1064,14 @@ impl Kernel {
     }
 
     pub(super) fn queue_process_signal(
-        &mut self, leader: usize, number: i32, excluded_waiters: u32, origin: SignalOrigin,
+        &mut self, leader: usize, number: i32, excluded_waiters: TaskMask, origin: SignalOrigin,
     ) -> Result<(), u32> {
         let bit = signal_bit(number).ok_or(EINVAL)?;
         let recipient = self.process_signal_recipient(leader, bit, excluded_waiters);
         self.queue_signal_scoped(recipient, number, origin, true)
     }
 
-    fn process_signal_recipient(&self, leader: usize, bit: u32, excluded_waiters: u32) -> usize {
+    fn process_signal_recipient(&self, leader: usize, bit: u32, excluded_waiters: TaskMask) -> usize {
         let pid = self.tasks[leader].process_id;
         self.tasks[..self.slot_end].iter().enumerate().find(|&(slot, task)| {
             excluded_waiters & (1 << slot) == 0 && task.process_id == pid && task.thread_alive()

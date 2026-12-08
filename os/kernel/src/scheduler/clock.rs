@@ -1,5 +1,6 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
 use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, GRAPHICS_SLOT, SERVER};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_SPORADIC};
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
@@ -149,7 +150,7 @@ impl Kernel {
         }
     }
 
-    pub(super) fn waits_expiring_before(&self, mut unsampled_waits: u32, deadline: u64) -> u32 {
+    pub(super) fn waits_expiring_before(&self, mut unsampled_waits: TaskMask, deadline: u64) -> TaskMask {
         // The unvisited slots still hold their pre-sample wait durations.
         let mut expired = 0;
         while unsampled_waits != 0 {
@@ -162,7 +163,7 @@ impl Kernel {
         expired
     }
 
-    fn fire_alarm(&mut self, leader: usize, unsampled_waits: u32) {
+    fn fire_alarm(&mut self, leader: usize, unsampled_waits: TaskMask) {
         self.alarming &= !(1 << leader);
         let excluded = self.waits_expiring_before(unsampled_waits, self.alarm_time[leader]);
         self.queue_process_signal(leader, SIGALRM, excluded, super::signal::SignalOrigin::KERNEL)

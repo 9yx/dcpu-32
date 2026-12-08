@@ -1,6 +1,7 @@
 //! Process groups, sessions and group-aware waits. Task identities outlive
 //! image replacement and are stored independently of the syscall registers.
 use super::{task_slot, BufferOperation, Kernel, State, Task, ARCHIVE_SLOT, ECHILD, EINVAL, SERVER};
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::process::{
     ImageBounds, ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
     PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, SNAPSHOT_PROCFS_LOCAL, LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
@@ -500,7 +501,7 @@ impl Kernel {
             let value = if relative { i32::from(nice).saturating_add(value) } else { value };
             value.clamp(-NZERO, NZERO - 1) as i8
         };
-        let mut matches = 0u32;
+        let mut matches: TaskMask = 0;
         let mut lowest = NZERO as i8;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
             if self.is_service(slot) || !task.alive() || key(task) != id || self.visible_tid(self.current, slot) == 0 {
@@ -950,12 +951,13 @@ impl Kernel {
 
     pub(super) fn terminal_readers(&mut self, waiters: u32) {
         let (mut ready, mut denied) = (0, 0);
-        for slot in 0..self.tasks.len() {
+        // TTY_READERS still assigns one word to each of these masks.
+        for slot in 0..self.tasks.len().min(u32::BITS as usize) {
             let task = &self.tasks[slot];
             let bit = 1 << slot;
             let pending = matches!(task.state, State::DeferredReply { .. })
                 || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
-            if !pending || task.stopped || self.deferred_interrupts & bit != 0 {
+            if !pending || task.stopped || self.deferred_interrupts & TaskMask::from(bit) != 0 {
                 continue;
             }
             if !self.in_console_background(task.membership) {

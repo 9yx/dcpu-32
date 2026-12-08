@@ -1,6 +1,7 @@
 //! POSIX realtime run order and priority inheritance for synchronous IPC.
 use super::{backend_enabled, backend_slots, Kernel, SERVER, SERVER_PID, State};
 use super::sporadic::SporadicBudget;
+use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::process::{SporadicParams, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC};
 
 const RR_QUANTUM_US: u32 = 10_000;
@@ -94,8 +95,8 @@ impl Scheduling {
 }
 
 pub(super) struct RealtimeQueue {
-    tasks: u32,
-    sporadic: u32,
+    tasks: TaskMask,
+    sporadic: TaskMask,
     broker_admission: Option<usize>,
     broker_deferred: Option<u32>,
     head: i64,
@@ -109,7 +110,7 @@ impl RealtimeQueue {
 type Rank = (u8, core::cmp::Reverse<i64>);
 
 impl Kernel {
-    pub(super) fn highest_deferred_priority(&self, candidates: u32) -> u32 {
+    pub(super) fn highest_deferred_priority(&self, candidates: TaskMask) -> TaskMask {
         let (_, inherited) = self.inherited_mutex_priorities();
         let mut candidates = candidates & !self.deferred_interrupts;
         let mut selected = 0;
@@ -118,7 +119,7 @@ impl Kernel {
             let slot = candidates.trailing_zeros() as usize;
             let bit = 1 << slot;
             candidates &= !bit;
-            let task = &self.tasks[slot];
+            let Some(task) = self.tasks.get(slot) else { break };
             if matches!(task.state, State::DeferredReply { .. }) {
                 let effective = self.mutex_priority_floor(slot).max(inherited[slot]);
                 if effective > priority {

@@ -2,7 +2,7 @@
 
 use super::{BufferOperation, Kernel, EAGAIN, EINVAL, EPERM, MAX_TASKS};
 use dcpu32_os_abi::{
-    process::SCHED_RT_MAX,
+    process::{SCHED_RT_MAX, TaskMask},
     sync::{MUTEX_CEILING_MASK, MUTEX_CEILING_SHIFT, MUTEX_KIND_OFFSET, MUTEX_WAITERS,
         ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD},
     task_slot,
@@ -22,13 +22,13 @@ impl HeldCeilings {
 
 pub(super) struct PriorityCeilings {
     held: [HeldCeilings; MAX_TASKS],
-    active: u32,
+    active: TaskMask,
 }
 
 impl PriorityCeilings {
     pub(super) const EMPTY: Self = Self { held: [HeldCeilings::EMPTY; MAX_TASKS], active: 0 };
 
-    pub(super) fn active(&self) -> u32 { self.active }
+    pub(super) fn active(&self) -> TaskMask { self.active }
 
     pub(super) fn clear(&mut self, slot: usize) {
         if self.active & (1 << slot) != 0 {
