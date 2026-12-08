@@ -17,14 +17,14 @@ use dcpu32_os_abi::{
 use std::{env, fs, path::Path, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
-// The archive shell profile runs with 32 MiB in os/Makefile.
-const ARCHIVE_RAM: u32 = 32 << 20;
+// Both POSIX test profiles run with 32 MiB.
+const POSIX_RAM: u32 = 32 << 20;
 // The emulator and Hercules checks use GRAPHICS_RAM_MIB in os/Makefile.
 const GRAPHICS_RAM: u32 = 40 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
-// exFAT link transactions retain several directory and sector records on the stack.
-const ARCHIVE_STACK_BYTES: u32 = 256 * 1024;
+// The archive service constructs the tmpfs and its 9P session on the stack.
+const ARCHIVE_STACK_BYTES: u32 = 1024 * 1024;
 // Private smoltcp stack construction also needs more than an application stack.
 const NETWORK_STACK_BYTES: u32 = 128 * 1024;
 
@@ -112,10 +112,8 @@ fn build_with_clients(
     let jump = assembler::assemble(&format!("JMP {}", (kernel.entry() - 4) / 4))?;
     let ram = if isolated_graphics {
         GRAPHICS_RAM
-    } else if isolated_archive {
-        ARCHIVE_RAM
     } else {
-        MIN_RAM
+        POSIX_RAM
     };
     let mut board = Board::new(ram as usize, &jump)?;
     for segment in kernel.segments() {
@@ -544,20 +542,22 @@ mod tests {
     }
 
     #[test]
-    fn archive_boot_can_preload_more_than_sixteen_mib() {
+    fn posix_boot_can_preload_more_than_sixteen_mib() {
         let small = example(PROGRAM_BASE, b"boot", PAGE);
         let large = example(PROGRAM_BASE, b"app!", MIN_RAM);
-        let image = build_with_clients(
-            &small, &large, &small, Some(&small), None, &[], b"/", None, None,
-        ).unwrap();
-        assert!(image.len() > MIN_RAM as usize && image.len() < ARCHIVE_RAM as usize);
-        assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
+        for archive in [None, Some(small.as_slice())] {
+            let image = build_with_clients(
+                &small, &large, &small, archive, None, &[], b"/", None, None,
+            ).unwrap();
+            assert!(image.len() > MIN_RAM as usize && image.len() < POSIX_RAM as usize);
+            assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
+        }
     }
 
     #[test]
-    fn graphics_boot_can_preload_more_than_sixteen_mib() {
+    fn graphics_boot_can_preload_more_than_posix_boot() {
         let small = example(PROGRAM_BASE, b"boot", PAGE);
-        let large = example(PROGRAM_BASE, b"app!", MIN_RAM);
+        let large = example(PROGRAM_BASE, b"app!", POSIX_RAM);
         assert_eq!(
             build(&small, &large, &small).unwrap_err(),
             "insufficient guest RAM for ELF",
@@ -565,7 +565,7 @@ mod tests {
         let image = build_with_clients(
             &small, &large, &small, Some(&small), Some(&small), &[], b"/", None, None,
         ).unwrap();
-        assert!(image.len() > MIN_RAM as usize && image.len() < GRAPHICS_RAM as usize);
+        assert!(image.len() > POSIX_RAM as usize && image.len() < GRAPHICS_RAM as usize);
         assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
     }
 
@@ -582,6 +582,7 @@ mod tests {
         assert!(build(&valid, &stack_collision, &valid).is_err());
         assert!(build(&valid, &vm_collision, &valid).is_err());
         assert!(build(&too_large, &valid, &valid).is_err());
-        assert!(build(&valid, &too_large, &valid).is_err());
+        let client_too_large = example(PROGRAM_BASE, b"test", POSIX_RAM);
+        assert!(build(&valid, &client_too_large, &valid).is_err());
     }
 }

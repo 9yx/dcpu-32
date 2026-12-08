@@ -168,30 +168,30 @@ fn capacity_and_reuse() {
     }
 
     let reported = sysconf(SC_SEM_NSEMS_MAX).unwrap();
-    let capacity = reported.map_or(POSIX_MINIMUM, |n| (n as usize).min(POSIX_MINIMUM));
-    assert_ne!(capacity, 0);
+    assert!(reported.is_none_or(|count| count >= POSIX_MINIMUM as i32));
     let file_count = statvfs(b"/tmp").unwrap().f_blocks as usize;
     for index in 0..file_count {
         close(open_mode(&file_name(index), CREATE | O_RDWR, 0o600).unwrap()).unwrap();
     }
     let mut handles = [const { None }; POSIX_MINIMUM];
-    for (index, handle) in handles[..capacity].iter_mut().enumerate() {
+    for (index, handle) in handles.iter_mut().enumerate() {
         *handle = Some(NamedSemaphore::open(&name(index), CREATE, 0o600, index as u32).unwrap());
     }
-    let first = handles[0].as_ref().unwrap();
-    let alias = NamedSemaphore::open(&name(0), 0, 0, 0).unwrap();
-    assert!(ptr::eq::<Semaphore>(&**first, &*alias));
+    let last = POSIX_MINIMUM - 1;
+    let original = handles[last].as_ref().unwrap();
+    let alias = NamedSemaphore::open(&name(last), 0, 0, 0).unwrap();
+    assert!(ptr::eq::<Semaphore>(&**original, &*alias));
     drop(alias);
-    NamedSemaphore::unlink(&name(0)).unwrap();
-    first.post().unwrap();
-    assert_eq!(first.value(), 1);
-    if reported == Some(capacity as i32) {
-        assert!(matches!(NamedSemaphore::open(&name(0), CREATE, 0o600, 0), Err(EMFILE)));
+    NamedSemaphore::unlink(&name(last)).unwrap();
+    original.post().unwrap();
+    assert_eq!(original.value(), POSIX_MINIMUM as u32);
+    if reported == Some(POSIX_MINIMUM as i32) {
+        assert!(matches!(NamedSemaphore::open(&name(last), CREATE, 0o600, 0), Err(EMFILE)));
     }
-    drop(handles[0].take());
-    handles[0] = Some(NamedSemaphore::open(&name(0), CREATE, 0o600, 7).unwrap());
-    assert_eq!(handles[0].as_ref().unwrap().value(), 7);
-    for (index, handle) in handles[..capacity].iter_mut().enumerate() {
+    drop(handles[last].take());
+    handles[last] = Some(NamedSemaphore::open(&name(last), CREATE, 0o600, 7).unwrap());
+    assert_eq!(handles[last].as_ref().unwrap().value(), 7);
+    for (index, handle) in handles.iter_mut().enumerate() {
         NamedSemaphore::unlink(&name(index)).unwrap();
         drop(handle.take());
     }

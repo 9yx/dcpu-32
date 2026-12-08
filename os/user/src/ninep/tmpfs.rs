@@ -1,5 +1,6 @@
 //! Writable export of the same inode store used by the local POSIX tmpfs.
 
+use crate::tmpfs::TmpPins;
 use super::{
     wire::{ACCESS_MODE, OPEN_LARGEFILE, OPEN_READ_ONLY, OPEN_READ_WRITE, OPEN_WRITE_ONLY},
     Create, DirectoryEntry, Qid, SetAttributes, StatFs, Tree,
@@ -20,7 +21,7 @@ pub struct TmpExport<'a> {
     subject: AccessSubject<'a>,
     uid: u32,
     gid: u32,
-    references: [u8; crate::tmpfs::NODES],
+    references: [u16; crate::tmpfs::NODES],
 }
 
 #[derive(Clone, Copy)]
@@ -110,10 +111,14 @@ impl<'a> TmpExport<'a> {
         self.fs.write(node, offset, input, append).map(|(count, _)| count)
     }
 
-    fn live(references: &[u8]) -> u64 {
-        references.iter().enumerate().fold(0, |mask, (index, &count)| {
-            mask | (u64::from(count != 0) << index)
-        })
+    fn live(references: &[u16]) -> TmpPins {
+        let mut pins = TmpPins::EMPTY;
+        for (index, &count) in references.iter().enumerate() {
+            if count != 0 {
+                pins.insert(TmpNode(index));
+            }
+        }
+        pins
     }
 }
 
@@ -405,13 +410,13 @@ impl Tree for TmpExport<'_> {
 
     fn retain(&mut self, ExportNode(node): ExportNode) {
         if !node.is_root() {
-            self.references[node.pin().trailing_zeros() as usize] += 1;
+            self.references[node.0] += 1;
         }
     }
 
     fn release(&mut self, ExportNode(node): ExportNode) {
         if !node.is_root() {
-            let references = &mut self.references[node.pin().trailing_zeros() as usize];
+            let references = &mut self.references[node.0];
             *references -= 1;
             if *references == 0 {
                 self.fs.release_memfd(node);

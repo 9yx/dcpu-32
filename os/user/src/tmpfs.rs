@@ -14,9 +14,8 @@ pub use ram::{SharedExtent, SharedTmpRam};
 
 pub(crate) const FILES: usize = 16;
 pub(crate) const DIRECTORY_END: usize = FILES + 16;
-pub(crate) const SEMAPHORES: usize = 32;
+pub(crate) const SEMAPHORES: usize = dcpu32_os_abi::vm::VOLATILE_MAPPING_SLOTS;
 pub(crate) const NODES: usize = DIRECTORY_END + SEMAPHORES;
-const _: () = assert!(NODES <= u64::BITS as usize);
 pub(crate) const FILE_BYTES: usize = 64 * 1024;
 const SEMAPHORE_PAGE: usize = dcpu32_os_abi::vm::PAGE_SIZE as usize;
 const FILE_RAM_BYTES: usize = FILES * FILE_BYTES;
@@ -27,6 +26,45 @@ pub(crate) const NAME_BYTES: usize = 255;
 pub(crate) const ROOTS: usize = 4;
 const EXPORTS: [&[u8]; ROOTS] = [b"tmp", b"shm", b"sem", b"mqueue"];
 const DEVICE: u32 = 4;
+
+/// Temporary inodes with a live name-independent reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TmpPins([u64; NODES.div_ceil(64)]);
+
+impl TmpPins {
+    pub(crate) const EMPTY: Self = Self([0; NODES.div_ceil(64)]);
+
+    pub(crate) fn insert(&mut self, node: TmpNode) {
+        if !node.is_root() {
+            self.0[node.0 / 64] |= 1 << (node.0 % 64);
+        }
+    }
+
+    pub(crate) fn contains(&self, node: TmpNode) -> bool {
+        !node.is_root() && self.0[node.0 / 64] & (1 << (node.0 % 64)) != 0
+    }
+
+    pub(crate) fn ordinary_files(self) -> u64 {
+        self.0[0] & ((1 << FILES) - 1)
+    }
+}
+
+impl core::ops::BitOr for TmpPins {
+    type Output = Self;
+
+    fn bitor(mut self, other: Self) -> Self {
+        self |= other;
+        self
+    }
+}
+
+impl core::ops::BitOrAssign for TmpPins {
+    fn bitor_assign(&mut self, other: Self) {
+        for (word, other) in self.0.iter_mut().zip(other.0) {
+            *word |= other;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TmpNode(pub(crate) usize);
@@ -67,8 +105,10 @@ impl TmpNode {
         self.is_root() || (FILES..DIRECTORY_END).contains(&self.0)
     }
 
-    pub(crate) fn pin(self) -> u64 {
-        if self.is_root() { 0 } else { 1u64 << self.0 }
+    pub(crate) fn pin(self) -> TmpPins {
+        let mut pins = TmpPins::EMPTY;
+        pins.insert(self);
+        pins
     }
 
     pub(crate) fn is_semaphore(self) -> bool {
@@ -178,10 +218,10 @@ impl<'a> TmpFs<'a> {
         FILES.min(self.ram.len() / FILE_BYTES)
     }
 
-    pub(crate) fn statvfs(&self, live: u64) -> crate::statvfs::StatVfs {
+    pub(crate) fn statvfs(&self, live: TmpPins) -> crate::statvfs::StatVfs {
         let free = |range: core::ops::Range<usize>| {
             range.filter(|&index| {
-                self.nodes[index].links == 0 && live & TmpNode(index).pin() == 0
+                self.nodes[index].links == 0 && !live.contains(TmpNode(index))
             }).count() as u64
         };
         let blocks = self.file_slots();
@@ -274,10 +314,13 @@ impl<'a> TmpFs<'a> {
         }
     }
 
+    fn name_slots(&self, parent: TmpNode) -> core::ops::Range<usize> {
+        if parent == TmpNode::SEM_ROOT { ENTRIES..self.entries.len() } else { 0..ENTRIES }
+    }
+
     fn vacant_entry(&self, parent: TmpNode, name: &[u8]) -> Result<usize, u32> {
         Self::check_name(name)?;
-        let mut range = if parent == TmpNode::SEM_ROOT { ENTRIES..self.entries.len() } else { 0..ENTRIES };
-        range.find(|&index| self.entries[index].len == 0).ok_or(ENOSPC)
+        self.name_slots(parent).find(|&index| self.entries[index].len == 0).ok_or(ENOSPC)
     }
 
     fn insert_entry(&mut self, index: usize, parent: TmpNode, name: &[u8], node: TmpNode, now: Timespec) {
@@ -303,7 +346,7 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn create_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess,
-        directory: bool, live: impl FnOnce() -> u64,
+        directory: bool, live: impl FnOnce() -> TmpPins,
     ) -> Result<TmpNode, u32> {
         if !parent.is_directory() {
             return Err(ENOTDIR);
@@ -320,12 +363,12 @@ impl<'a> TmpFs<'a> {
         Ok(node)
     }
 
-    pub(crate) fn create_unnamed(&mut self, access: FileAccess, live: impl FnOnce() -> u64) -> Result<TmpNode, u32> {
+    pub(crate) fn create_unnamed(&mut self, access: FileAccess, live: impl FnOnce() -> TmpPins) -> Result<TmpNode, u32> {
         self.allocate_inode(TmpNode::ROOT, access, false, live).map(|(node, _)| node)
     }
 
     fn allocate_inode(
-        &mut self, parent: TmpNode, mut access: FileAccess, directory: bool, live: impl FnOnce() -> u64,
+        &mut self, parent: TmpNode, mut access: FileAccess, directory: bool, live: impl FnOnce() -> TmpPins,
     ) -> Result<(TmpNode, Timespec), u32> {
         let mut range = parent.child_slots(directory);
         if !directory {
@@ -337,13 +380,12 @@ impl<'a> TmpFs<'a> {
         }
         let slots = &self.nodes[range.clone()];
         let index = slots.iter().position(|entry| !entry.allocated).or_else(|| {
-            let unlinked = slots.iter().enumerate().filter(|(_, file)| file.links == 0)
-                .fold(0, |mask, (index, _)| mask | TmpNode(range.start + index).pin());
-            if unlinked == 0 {
+            if !slots.iter().any(|file| file.links == 0) {
                 return None;
             }
-            let reusable = unlinked & !live();
-            (reusable != 0).then(|| reusable.trailing_zeros() as usize - range.start)
+            let pinned = live();
+            slots.iter().enumerate()
+                .position(|(index, file)| file.links == 0 && !pinned.contains(TmpNode(range.start + index)))
         }).ok_or(ENOSPC)? + range.start;
         let node = TmpNode(index);
         access.mode |= if directory { S_IFDIR } else { S_IFREG };
@@ -363,7 +405,7 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn create_special_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, device: u32, live: impl FnOnce() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, device: u32, live: impl FnOnce() -> TmpPins,
     ) -> Result<TmpNode, u32> {
         let node = self.create_at(parent, name, access, false, live)?;
         let inode = self.inode_mut(node);
@@ -374,7 +416,7 @@ impl<'a> TmpFs<'a> {
 
     pub(crate) fn symlink_at(
         &mut self, parent: TmpNode, name: &[u8], target: &[u8],
-        access: FileAccess, live: impl FnOnce() -> u64,
+        access: FileAccess, live: impl FnOnce() -> TmpPins,
     ) -> Result<TmpNode, u32> {
         if target.len() > if parent == TmpNode::SEM_ROOT { SEMAPHORE_PAGE } else { FILE_BYTES } {
             return Err(ENAMETOOLONG);
@@ -772,7 +814,9 @@ impl<'a> TmpFs<'a> {
         if !node.is_directory() {
             return Err(ENOTDIR);
         }
-        let end = ENTRIES as u64 + 2;
+        let slots = self.name_slots(node);
+        let start = slots.start as u64 + 2;
+        let end = slots.end as u64 + 2;
         if cursor > end {
             return Err(ENOENT);
         }
@@ -792,6 +836,10 @@ impl<'a> TmpFs<'a> {
                 0 => (self.inode(node).number, DT_DIR, b"."),
                 1 => (parent_inode, DT_DIR, b".."),
                 index => {
+                    if index < start {
+                        cursor = start;
+                        continue;
+                    }
                     let entry = &self.entries[index as usize - 2];
                     if entry.len == 0 || entry.parent != node {
                         cursor += 1;
@@ -836,17 +884,19 @@ mod tests {
         let mut fs = TmpFs::new(&mut bytes);
         let root = TmpNode::SEM_ROOT;
         let access = FileAccess::root(0o600);
-        let original = fs.create_at(root, b"old", access, false, || 0).unwrap();
-        let old_inode = fs.stat(original).st_ino;
         for index in 1..SEMAPHORES {
-            fs.create_at(root, &[b'x', b'A' + index as u8], access, false, || 0).unwrap();
+            let name = std::format!("sem-{index}");
+            fs.create_at(root, name.as_bytes(), access, false, || TmpPins::EMPTY).unwrap();
         }
+        let original = fs.create_at(root, b"old", access, false, || TmpPins::EMPTY).unwrap();
+        let old_inode = fs.stat(original).st_ino;
+        assert_eq!(original.0, NODES - 1);
         let offset = original.storage_offset();
         // A writable page includes the padding past the four-byte value.
         fs.ram.write(offset + SEMAPHORE_PAGE - 1, &[0xa5]);
         fs.unlink_at(root, b"old", false).unwrap();
         assert_eq!(fs.create_at(root, b"new", access, false, || original.pin()), Err(ENOSPC));
-        let replacement = fs.create_at(root, b"new", access, false, || 0).unwrap();
+        let replacement = fs.create_at(root, b"new", access, false, || TmpPins::EMPTY).unwrap();
         assert_eq!(replacement, original);
         assert_ne!(fs.stat(replacement).st_ino, old_inode);
         let mut page = [0xff; SEMAPHORE_PAGE];

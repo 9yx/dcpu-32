@@ -6,7 +6,7 @@ use dcpu32_os_abi::vm::{END, PAGE_SIZE, START};
 use super::Semaphore;
 use crate::{
     pathname::named_object_name,
-    protocol::{SEM_OPEN, SEM_OPEN_BYTES, SEM_OPEN_EXTENDED, SEM_OPEN_HEADER, SEM_UNLINK},
+    protocol::{SEM_OPEN, SEM_OPEN_BYTES, SEM_OPEN_FULL, SEM_OPEN_HEADER, SEM_UNLINK},
     signal::{sigfillset, sigprocmask, SIG_BLOCK, SIG_SETMASK},
     tmpfs::SEMAPHORES, transport::call_read_buffer_words,
     AT_FDCWD, EINVAL, EIO, EMFILE,
@@ -80,7 +80,7 @@ pub(crate) fn open_named(name: &[u8], flags: u32, mode: u32, value: u32) -> Resu
             end += 8;
             count += 1;
         }
-        input[8..SEM_OPEN_HEADER].copy_from_slice(&(count | SEM_OPEN_EXTENDED).to_le_bytes());
+        input[8..SEM_OPEN_HEADER].copy_from_slice(&(count | SEM_OPEN_FULL).to_le_bytes());
         input[end..end + name.len()].copy_from_slice(name);
         let [_, address, low, high] = call_read_buffer_words(SEM_OPEN, flags, &input[..end + name.len()])?;
         let inode = u64::from(low) | (u64::from(high) << 32);

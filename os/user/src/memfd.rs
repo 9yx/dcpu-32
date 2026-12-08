@@ -60,7 +60,7 @@ mod tests {
     use crate::{
         credentials::FileAccess,
         stat::Timespec,
-        tmpfs::{TmpFs, FILE_BYTES},
+        tmpfs::{TmpFs, TmpPins, FILE_BYTES},
         EPERM,
     };
 
@@ -68,7 +68,7 @@ mod tests {
     fn growth_past_a_tmpfs_slot_keeps_holes_zero_and_obeys_seals() {
         let mut bytes = [0; FILE_BYTES];
         let mut tmp = TmpFs::new(&mut bytes);
-        let node = tmp.create_unnamed(FileAccess::root(0o600), || 0).unwrap();
+        let node = tmp.create_unnamed(FileAccess::root(0o600), || TmpPins::EMPTY).unwrap();
         tmp.file_seals(node, INIT, MFD_ALLOW_SEALING).unwrap();
         let boundary = FILE_BYTES as u64;
         assert_eq!(tmp.write(node, boundary - 2, b"abcd", false), Ok((4, boundary + 2)));
@@ -88,7 +88,7 @@ mod tests {
     fn growth_and_exec_seals_apply_at_the_storage_inode() {
         let mut bytes = [0; FILE_BYTES];
         let mut tmp = TmpFs::new(&mut bytes);
-        let node = tmp.create_unnamed(FileAccess::root(0o600), || 0).unwrap();
+        let node = tmp.create_unnamed(FileAccess::root(0o600), || TmpPins::EMPTY).unwrap();
         let now = Timespec::default();
         tmp.file_seals(node, INIT, MFD_ALLOW_SEALING).unwrap();
         tmp.resize(node, 4, now).unwrap();
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(tmp.resize(node, 0, now), Err(EPERM));
         assert_eq!(tmp.check_chmod(node, 0o600), Err(EPERM));
         assert_eq!(tmp.write(node, 0, b"a", false), Err(EPERM));
-        let next = tmp.create_unnamed(FileAccess::root(0o600), || 0).unwrap();
+        let next = tmp.create_unnamed(FileAccess::root(0o600), || TmpPins::EMPTY).unwrap();
         assert_eq!(next, node);
         assert_eq!(tmp.file_seals(next, F_GET_SEALS, 0), Err(crate::EINVAL));
         assert_eq!(tmp.write(next, 0, b"b", false), Ok((1, 1)));

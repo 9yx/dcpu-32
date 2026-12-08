@@ -1,5 +1,6 @@
 //! Per-process pathname transfer. Lookup consumes the staged path, so a
 //! retry starts with a new pathname.
+use crate::tmpfs::TmpPins;
 use crate::{
     archive::{BlockDevice, File},
     credentials::{AccessSubject, Credentials, EXECUTE},
@@ -75,9 +76,9 @@ impl WorkingDirectory {
         }
     }
 
-    pub(crate) fn tmp_pin(self) -> u64 {
+    pub(crate) fn tmp_pin(self) -> TmpPins {
         match self.backing {
-            DirectoryBase::Archive(..) | DirectoryBase::Remote(_) => 0,
+            DirectoryBase::Archive(..) | DirectoryBase::Remote(_) => TmpPins::EMPTY,
             DirectoryBase::Temporary(node) => node.pin(),
         }
     }

@@ -1,10 +1,11 @@
 //! The POSIX service owns names, permissions and first publication.
 
+use crate::tmpfs::TmpPins;
 use super::Server;
 use crate::{
     archive::BlockDevice, config::SEM_VALUE_MAX, descriptors::OpenFile,
     filesystem::Node, pathname::{named_object_name, ResolvedEntry}, stat::{S_IFMT, S_IFREG},
-    protocol::{SEM_OPEN_BYTES, SEM_OPEN_EXTENDED, SEM_OPEN_HEADER, SEM_OPEN_LEGACY_MAX},
+    protocol::{SEM_OPEN_BYTES, SEM_OPEN_EXTENDED, SEM_OPEN_EXTENDED_MAX, SEM_OPEN_FULL, SEM_OPEN_HEADER, SEM_OPEN_LEGACY_MAX},
     tmpfs::{TmpNode, SEMAPHORES},
     EEXIST, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR,
 };
@@ -12,7 +13,7 @@ use dcpu32_os_abi::vm::{SharedMapRequest, PAGE_SIZE, PROT_READ, PROT_WRITE};
 
 impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn open_named_semaphore(
-        &mut self, slot: usize, caller: u32, flags: u32, size: usize, process_pins: u64,
+        &mut self, slot: usize, caller: u32, flags: u32, size: usize, process_pins: TmpPins,
     ) -> Result<(u32, u64), u32> {
         let mut bytes = [0; SEM_OPEN_BYTES];
         let input = bytes.get_mut(..size).ok_or(ENAMETOOLONG)?;
@@ -24,8 +25,14 @@ impl<D: BlockDevice> Server<'_, D> {
         let mode = u32::from_le_bytes(header[..4].try_into().unwrap());
         let initial = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let encoded_count = u32::from_le_bytes(header[8..].try_into().unwrap());
-        let count = (encoded_count & !SEM_OPEN_EXTENDED) as usize;
-        let capacity = if encoded_count & SEM_OPEN_EXTENDED == 0 { SEM_OPEN_LEGACY_MAX } else { SEMAPHORES };
+        let version = SEM_OPEN_EXTENDED | SEM_OPEN_FULL;
+        let count = (encoded_count & !version) as usize;
+        let capacity = match encoded_count & version {
+            0 => SEM_OPEN_LEGACY_MAX,
+            SEM_OPEN_EXTENDED => SEM_OPEN_EXTENDED_MAX,
+            SEM_OPEN_FULL => SEMAPHORES,
+            _ => return Err(EINVAL),
+        };
         if count > capacity || tail.len() < count * 8 {
             return Err(EINVAL);
         }

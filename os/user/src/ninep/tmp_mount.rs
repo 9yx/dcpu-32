@@ -1,4 +1,5 @@
 //! Mount the mutable export through the POSIX inode-storage port.
+use crate::tmpfs::TmpPins;
 use super::{client::DirectoryProgress, wire::EPROTO, ArchiveMount, Fid, Opened, Qid, SetAttributes};
 use crate::{
     credentials::FileAccess,
@@ -153,12 +154,12 @@ impl ArchiveMount<'_> {
         parent.child_slots(directory).find(|&index| fids[index].is_none()).map(TmpNode)
     }
 
-    fn reserve_tmp(&mut self, parent: TmpNode, directory: bool, live: &dyn Fn() -> u64) -> Result<TmpNode, u32> {
+    fn reserve_tmp(&mut self, parent: TmpNode, directory: bool, live: &dyn Fn() -> TmpPins) -> Result<TmpNode, u32> {
         if let Some(slot) = self.free_tmp_slot(parent, directory) {
             return Ok(slot);
         }
         let pinned = live();
-        for slot in parent.child_slots(directory).map(TmpNode).filter(|slot| slot.pin() & pinned == 0) {
+        for slot in parent.child_slots(directory).map(TmpNode).filter(|slot| !pinned.contains(*slot)) {
             if self.release_unlinked_tmp(slot)? {
                 return Ok(slot);
             }
@@ -295,7 +296,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> TmpPins,
     ) -> Result<TmpNode, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(parent, directory, live)?;
@@ -316,7 +317,7 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.publish(slot, parent, name, access, io)
     }
 
-    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u64) -> Result<TmpNode, u32> {
+    fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> TmpPins) -> Result<TmpNode, u32> {
         let parent = self.tmp_root(TmpNode::ROOT)?.anchor;
         let slot = self.reserve_tmp(TmpNode::ROOT, false, live)?;
         let (anchor, _) = self.walk_from(parent, b"")?;
@@ -335,7 +336,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_socket_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> TmpPins,
     ) -> Result<u64, u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(parent, false, live)?;
@@ -346,7 +347,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_fifo_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> TmpPins,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(parent, false, live)?;
@@ -356,7 +357,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn create_device_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> TmpPins,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(parent, false, live)?;
@@ -366,7 +367,7 @@ impl TemporaryPort for ArchiveMount<'_> {
     }
 
     fn symlink_at(
-        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u64,
+        &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> TmpPins,
     ) -> Result<(), u32> {
         self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
         let slot = self.reserve_tmp(parent, false, live)?;
@@ -418,11 +419,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         Ok(stat)
     }
 
-    fn statvfs(&mut self, node: TmpNode, live: u64) -> Result<crate::statvfs::StatVfs, u32> {
+    fn statvfs(&mut self, node: TmpNode, live: TmpPins) -> Result<crate::statvfs::StatVfs, u32> {
         let anchor = self.fids(node)?.anchor;
         let live = live | node.pin();
         // Drop idle local fids for unlinked files so the server can reuse their slots.
-        for slot in (0..NODES).map(TmpNode).filter(|slot| slot.pin() & live == 0) {
+        for slot in (0..NODES).map(TmpNode).filter(|slot| !live.contains(*slot)) {
             self.release_unlinked_tmp(slot)?;
         }
         self.client.stat_fs(anchor)?.posix(0)
@@ -686,13 +687,13 @@ mod tests {
         }
         let name = b"jobs";
         assert_eq!(mount.walk_child(queues, name), Err(ENOENT));
-        let old = mount.create_at(queues, name, access, false, &|| 0).unwrap();
+        let old = mount.create_at(queues, name, access, false, &|| TmpPins::EMPTY).unwrap();
         let inode = mount.stat(old).unwrap();
         assert_eq!((inode.st_uid, inode.st_gid, inode.st_mode & 0o777), (1000, 200, 0o640));
         for root in other_roots {
             assert_eq!(mount.walk_child(root, name), Err(ENOENT));
         }
-        let ordinary = mount.create_at(TmpNode::ROOT, name, access, false, &|| 0).unwrap();
+        let ordinary = mount.create_at(TmpNode::ROOT, name, access, false, &|| TmpPins::EMPTY).unwrap();
         assert_ne!(mount.stat(ordinary).unwrap().st_ino, inode.st_ino);
         assert_eq!(mount.walk_child(queues, name), Ok(old));
         mount.unlink_at(queues, name, false).unwrap();
@@ -773,14 +774,14 @@ mod tests {
         let mut before = [0; 4 * DIRENT_BYTES];
         let initial = mount.read_dir(root, 0, &mut before, 1).unwrap();
         for _ in 0..2 * NODES {
-            assert_eq!(mount.create_unnamed(access, &|| 0), Err(EIO));
+            assert_eq!(mount.create_unnamed(access, &|| TmpPins::EMPTY), Err(EIO));
         }
         let mut after = [0; 4 * DIRENT_BYTES];
         assert_eq!(mount.read_dir(root, 0, &mut after, 1), Ok(initial));
         assert_eq!(before, after);
 
         DROP_REPLY.set(false);
-        let node = mount.create_unnamed(access, &|| 0).unwrap();
+        let node = mount.create_unnamed(access, &|| TmpPins::EMPTY).unwrap();
         let stat = mount.stat(node).unwrap();
         assert_eq!((stat.st_nlink, stat.st_uid, stat.st_gid, stat.st_mode & 0o777), (0, 123, 456, 0o600));
         assert_eq!(mount.write(node, 0, b"private data", false), Ok((12, 12)));
@@ -805,7 +806,7 @@ mod tests {
             exchange(frame, size)
         }
         let mut mount = ArchiveMount::new(&mut frame, short_exchange).with_tmpfs();
-        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
+        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| TmpPins::EMPTY).unwrap();
         assert_eq!(mount.write(node, 0, b"hello", false), Ok((2, 2)));
         assert_eq!(WRITE_EVENTS.take(), [(TWRITE, 0)]);
         let mut bytes = [0; 5];
@@ -819,7 +820,7 @@ mod tests {
         SERVER.replace(Session::with_capacity(BootExports::new(NoDisk, storage), 512, 96));
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| 0).unwrap();
+        let node = mount.create_at(TmpNode::ROOT, b"file", FileAccess::root(0o600), false, &|| TmpPins::EMPTY).unwrap();
         let data: [u8; 1003] = core::array::from_fn(|index| index as u8);
         assert_eq!(mount.write(node, 0, &data, false), Ok((data.len(), data.len() as u64)));
 
@@ -1150,7 +1151,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
         let name = b"directory";
-        mount.create_at(TmpNode::ROOT, name, FileAccess::root(0o755), true, &|| 0).unwrap();
+        mount.create_at(TmpNode::ROOT, name, FileAccess::root(0o755), true, &|| TmpPins::EMPTY).unwrap();
         let anchor = mount.fids(TmpNode::ROOT).unwrap().anchor;
         // Both dot entries fit separately, but the child's name needs a larger page.
         NEXT_IOUNIT.set(Some(26));
@@ -1173,7 +1174,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
         let root = TmpNode::ROOT;
-        let dir = mount.create_at(root, b"child", FileAccess::root(0o755), true, &|| 0).unwrap();
+        let dir = mount.create_at(root, b"child", FileAccess::root(0o755), true, &|| TmpPins::EMPTY).unwrap();
         // Keep the original fids but make their saved revisions differ from
         // the current revisions returned by walk and readdir.
         let tmp = mount.tmp.as_mut().unwrap();
@@ -1219,7 +1220,7 @@ mod tests {
         }
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, descending).with_tmpfs();
-        let dir = mount.create_at(TmpNode::ROOT, b"child", FileAccess::root(0o755), true, &|| 0).unwrap();
+        let dir = mount.create_at(TmpNode::ROOT, b"child", FileAccess::root(0o755), true, &|| TmpPins::EMPTY).unwrap();
         let mut path = [0; PATH_MAX];
         assert_eq!(mount.directory_path(dir, b"tmp", &mut path).unwrap(), b"tmp/child");
         mount.tmp.as_mut().unwrap().forget_namespace();
@@ -1242,7 +1243,7 @@ mod tests {
     fn names_follow_rename_and_require_live_attributes_on_each_request() {
         let mut frame = [0; 512];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let dir = mount.create_at(TmpNode::ROOT, b"old", FileAccess::root(0o755), true, &|| 0).unwrap();
+        let dir = mount.create_at(TmpNode::ROOT, b"old", FileAccess::root(0o755), true, &|| TmpPins::EMPTY).unwrap();
         mount.begin_request();
         assert_eq!(mount.find(b"old"), Ok(dir));
         assert_eq!(mount.stat(dir).unwrap().st_mode & 0o777, 0o755);

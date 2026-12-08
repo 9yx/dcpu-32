@@ -26,6 +26,7 @@ use crate::{
     R_OK, SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
     W_OK, X_OK,
 };
+use crate::tmpfs::TmpPins;
 use dcpu32_os_abi::{task_slot, MAX_TASKS, SERVER_SLOT};
 #[cfg(test)]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
@@ -713,7 +714,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.files.drain_closed_tmp(|i| self.fs.close_tmp_notice(i));
         let released = core::mem::take(&mut self.files.released_tmp_nodes);
         if released != 0 {
-            self.fs.release_memfds(released & !self.files.tmp_pins());
+            self.fs.release_memfds(released & !self.files.tmp_pins().ordinary_files());
         }
         self.fs.close_released(self.files.take_closed_remote());
         let mut closed = self.files.take_closed_network();
@@ -777,10 +778,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 && self.transfers[endpoint_slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().zip(&self.transfers).fold(self.fs.mounts.tmp_pins(), |pins, (process, transfer)| {
-                pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin() | process.image.map_or(0,Node::tmp_pin)
+                pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin() | process.image.map_or(TmpPins::EMPTY, Node::tmp_pin)
             })
         } else {
-            0
+            TmpPins::EMPTY
         };
         // A path may traverse an ordinary symlink into procfs. Refresh the view
         // before resolution, including nested lookups on behalf of *at calls.
@@ -2364,7 +2365,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     shared_exec_prepared: &'a mut Option<u32>,
     fifo_wait: &'a mut Option<FifoOpenWait>,
     file_wait: &'a mut Option<file_transfer::Pending>,
-    process_pins: u64,
+    process_pins: TmpPins,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     exec_staging: ExecStaging,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
@@ -4793,7 +4794,7 @@ mod tests {
             fd
         };
         let original = open(&mut server, b'a', b'A');
-        let original_pin = server.files.tmp_pins();
+        let original_pin = server.files.tmp_pins().ordinary_files();
         assert_ne!(original_pin, 0);
         let replacement = open(&mut server, b'b', b'B');
 
@@ -4804,9 +4805,9 @@ mod tests {
         assert_eq!(call(&mut server, [PUBLISH_PINNED_FILE_MAPPING, key, 0, PreparedMapping::BYTES as u32]),
                    [0, START, 0, 0]);
         assert_eq!(call(&mut server, [IO_UNPIN, key, 0, 0]), [0; 4]);
-        assert_eq!(server.files.tmp_pins() & original_pin, original_pin);
+        assert_eq!(server.files.tmp_pins().ordinary_files() & original_pin, original_pin);
         server.release_file_mappings(1);
-        assert_eq!(server.files.tmp_pins() & original_pin, 0);
+        assert_eq!(server.files.tmp_pins().ordinary_files() & original_pin, 0);
     }
 
     #[test]
@@ -4818,7 +4819,7 @@ mod tests {
         let root = WorkingDirectory::ROOT.relative();
         for path in [b"/tmp/jail".as_slice(), b"/tmp/jail/old", b"/tmp/alias"] {
             pathname::with_entry(fs, &root, credentials.effective(), path, FinalLink::Entry, |fs, entry| {
-                fs.mkdir(entry, &credentials, 0o755, || 0).map(|_| ())
+                fs.mkdir(entry, &credentials, 0o755, || TmpPins::EMPTY).map(|_| ())
             }).unwrap();
         }
         let lookup = |fs: &mut FileSystem<'_, NoDisk>, path: &[u8]| {

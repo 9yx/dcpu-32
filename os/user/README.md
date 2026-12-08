@@ -1349,7 +1349,7 @@ The first process creates `NamedSemaphore::open(b"/ready", O_CREAT | O_EXCL, 0o6
 
 Repeated opens of the same object return the same address in the process and require a corresponding number of closes. `fork` inherits open references. `sem_unlink` immediately frees the name, and open references continue to work with the old counter. A new creation under the same name gets a separate object. The owner and mode take into account the effective identifiers and `umask`. Creation with `O_CREAT | O_EXCL` is atomic between processes, and a failure of the first mapping rolls back the creation.
 
-The name starts with `/` and contains a single component up to 255 bytes. The `sem` export reserves 32 backing pages independently of the files in `shm` and `/tmp`. `sysconf(_SC_SEM_NSEMS_MAX)` reports 32, and `_SC_SEM_VALUE_MAX` reports the counter limit. The POSIX minimum of 256 still requires more shared mapping leases. [Route via 9P](../9p.md#загрузочное-пространство-имён) · [Guest test](src/bin/probes/named_semaphores.rs)
+The name starts with `/` and contains a single component up to 255 bytes. The `sem` export reserves one backing page per semaphore, with room for 256 objects independently of the files in `shm` and `/tmp`. `sysconf(_SC_SEM_NSEMS_MAX)` reports 256, and `_SC_SEM_VALUE_MAX` reports the counter limit. Binaries linked with an earlier C library retain their original per-process limit of 16 or 32. [Route via 9P](../9p.md#загрузочное-пространство-имён) · [Guest test](src/bin/probes/named_semaphores.rs)
 
 <a id="динамическая-память"></a>
 

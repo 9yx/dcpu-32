@@ -1,5 +1,6 @@
 //! Staging for execve. Only the trusted server passes pointers to the kernel.
 //! Clients send path and arguments as independent inline IPC chunks.
+use crate::tmpfs::TmpPins;
 use crate::{
     archive::BlockDevice, credentials::{Credentials, FileAccess, EXECUTE}, filesystem::{FileSystem, Node},
     pathname::ResolvedEntry,
@@ -123,8 +124,8 @@ impl ExecTransfer {
         }
     }
 
-    pub(crate) fn tmp_pin(&self) -> u64 {
-        self.file.map_or(0, Node::tmp_pin)
+    pub(crate) fn tmp_pin(&self) -> TmpPins {
+        self.file.map_or(TmpPins::EMPTY, Node::tmp_pin)
     }
 
     pub(crate) fn begin<D: BlockDevice>(&mut self, size: usize, fs: &mut FileSystem<'_, D>) -> Result<(), u32> {

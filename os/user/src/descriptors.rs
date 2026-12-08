@@ -12,6 +12,7 @@ use crate::{
     F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CLOFORK,
     O_DSYNC, O_NONBLOCK, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC, O_WRONLY,
 };
+use crate::tmpfs::TmpPins;
 use dcpu32_os_abi::MAX_TASKS;
 
 mod connect;
@@ -422,8 +423,8 @@ impl OpenFiles {
         }
     }
 
-    pub(crate) fn tmp_pins(&self) -> u64 {
-        self.file.iter().flatten().fold(0, |pins, file| pins | file.node.tmp_pin())
+    pub(crate) fn tmp_pins(&self) -> TmpPins {
+        self.file.iter().flatten().fold(TmpPins::EMPTY, |pins, file| pins | file.node.tmp_pin())
     }
 
     pub(crate) fn take_closed_network(&mut self) -> u32 {
@@ -663,7 +664,7 @@ impl OpenFiles {
                     }
                 }
                 if description.refs == 0 {
-                    self.released_tmp_nodes |= description.node.tmp_pin();
+                    self.released_tmp_nodes |= description.node.tmp_pin().ordinary_files();
                     self.release_tmp_notice(description.node);
                     self.file[index] = None;
                     if let Some(id)=description.linux {
