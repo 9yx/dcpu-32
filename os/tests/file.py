@@ -14,6 +14,9 @@ ln -s /nonexistent /tmp/dangling
 file /bin /bin/sh /tmp/fifo /tmp/script-link /tmp/dangling /missing /empty /ar /tar /cpio /source.c /hello.f /bytes
 file -h /tmp/script-link
 file -i /tmp/script-link /empty
+LC_CTYPE=ru_RU.CP1251 file /cp1251 /cp1251-script /invalid-cp1251
+LC_ALL=C.ASCII LC_CTYPE=ru_RU.CP1251 file /cp1251
+LC_ALL=C.UTF-8 file /utf8 /utf8-clipped /utf8-truncated
 file -m /rules /bytes /ar
 file -M /rules /ar /script /offset /signed /unsigned /masks /nomatch
 file -d -M /override /ar
@@ -33,6 +36,12 @@ fixtures = {
     "cpio": b"07070100000001",
     "source.c": b"#include <stdio.h>\nint main(void) { return 0; }\n",
     "hello.f": b"      PROGRAM HELLO\n      END\n",
+    "cp1251": "Привет\n".encode("cp1251"),
+    "cp1251-script": "#!/bin/sh\n# Привет\n".encode("cp1251"),
+    "invalid-cp1251": b"invalid \x98\n",
+    "utf8": "Привет\n".encode(),
+    "utf8-clipped": b"a" * 4095 + "ё\n".encode(),
+    "utf8-truncated": b"a" * 4095 + b"\xd1",
     "bytes": b"DCPU\x85\x34\x12",
     "offset": b"\0" * 8192 + b"has space",
     "signed": b"\xffS",
@@ -82,6 +91,13 @@ expected = b"""$ sh /checks
 /tmp/script-link: symbolic link to /script
 /tmp/script-link: regular file
 /empty: regular file
+/cp1251: WINDOWS-1251 text
+/cp1251-script: shell commands text
+/invalid-cp1251: data
+/cp1251: data
+/utf8: UTF-8 text
+/utf8-clipped: UTF-8 text
+/utf8-truncated: data
 /bytes: image DCPU flags=0x80 little=4660
 /ar: ar archive
 /ar: data

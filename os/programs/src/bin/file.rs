@@ -5,6 +5,9 @@ extern crate alloc;
 
 #[path = "common/c_escape.rs"]
 mod c_escape;
+#[path = "common/display.rs"]
+#[allow(dead_code)]
+mod display;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
@@ -16,6 +19,7 @@ use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::{
     EINTR, EINVAL, ENOENT, ENOTDIR, O_NONBLOCK, O_RDONLY, PATH_MAX,
     close, fstat, lstat, open, pread, readlink, stat,
+    ffi::{ctype_codeset, iswprint, select_environment_ctype},
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
 };
 
@@ -48,6 +52,7 @@ enum Input<'a> {
 
 enum Type {
     Static(&'static [u8]),
+    EncodedText(&'static [u8]),
     Custom(Vec<u8>),
     Link(Vec<u8>),
 }
@@ -82,6 +87,9 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
+    if options.context_defaults && !options.metadata_only {
+        let _ = unsafe { select_environment_ctype() };
+    }
 
     let mut output = lines::BufferedOutput::new(1);
     let mut failed = false;
@@ -98,6 +106,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let result = output.append(path).and_then(|()| output.append(b": ")).and_then(|()| {
             match &kind {
                 Type::Static(kind) => output.append(kind),
+                Type::EncodedText(encoding) => output.append(encoding).and_then(|()| output.append(b" text")),
                 Type::Custom(kind) => output.append(kind),
                 Type::Link(target) => output.append(b"symbolic link to ").and_then(|()| output.append(target)),
             }
@@ -255,7 +264,8 @@ fn classify_open(fd: i32, options: &Options) -> Result<Type, ProbeError> {
     }
     if options.context_defaults {
         let count = fill_sample(fd, &mut sample, &mut length)?;
-        return Ok(Type::Static(context_type(&sample[..count])));
+        let clipped = count == sample.len() && metadata.st_size > count as i64;
+        return Ok(context_type(&sample[..count], clipped));
     }
     Ok(Type::Static(b"data"))
 }
@@ -308,33 +318,36 @@ fn position_type(sample: &[u8]) -> Option<&'static [u8]> {
     None
 }
 
-fn context_type(sample: &[u8]) -> &'static [u8] {
-    if sample.iter().any(|&byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\t' | b'\r' | 12)) {
-        return b"data";
-    }
-    let utf8 = core::str::from_utf8(sample);
-    if utf8.as_ref().is_err_and(|error| error.error_len().is_some()) {
-        return b"data";
+fn context_type(sample: &[u8], clipped: bool) -> Type {
+    let mut remaining = sample;
+    while !remaining.is_empty() {
+        match display::wide_character(remaining) {
+            Some((value, width)) if matches!(value, 9 | 10 | 12 | 13) || iswprint(value) != 0 => {
+                remaining = &remaining[width..];
+            }
+            None if clipped => break,
+            _ => return Type::Static(b"data"),
+        }
     }
     for line in sample.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii) {
         if let Some(interpreter) = line.strip_prefix(b"#!") {
             if interpreter.split(|byte| matches!(byte, b'/' | b' ' | b'\t'))
                 .any(|word| matches!(word, b"sh" | b"bash" | b"dash" | b"ksh" | b"zsh" | b"csh" | b"tcsh"))
             {
-                return b"shell commands text";
+                return Type::Static(b"shell commands text");
             }
         }
         if line.starts_with(b"#include ") || line.starts_with(b"#include<")
             || line.starts_with(b"int main(") || line.starts_with(b"int main (")
         {
-            return b"c program text";
+            return Type::Static(b"c program text");
         }
         let mut words = line.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
         if words.next().is_some_and(|word| [b"program".as_slice(), b"subroutine", b"function"]
             .iter().any(|keyword| word.eq_ignore_ascii_case(keyword))) && words.next().is_some()
         {
-            return b"fortran program text";
+            return Type::Static(b"fortran program text");
         }
     }
-    if sample.is_ascii() { b"ASCII text" } else { b"UTF-8 text" }
+    if sample.is_ascii() { Type::Static(b"ASCII text") } else { Type::EncodedText(ctype_codeset().name()) }
 }
