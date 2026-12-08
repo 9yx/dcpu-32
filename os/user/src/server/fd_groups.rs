@@ -56,7 +56,7 @@ impl FdGroups {
         self.physical(self.logical(tid, process))
     }
 
-    pub(super) fn for_process(&self, process: u32) -> u32 {
+    pub(super) fn for_process(&self, process: u32) -> dcpu32_os_abi::process::TaskMask {
         let mut mask = 0;
         for m in self
             .members

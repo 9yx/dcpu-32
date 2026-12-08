@@ -128,7 +128,7 @@ impl<D: BlockDevice> Server<'_, D> {
         false
     }
 
-    fn process_blockers(&self, request: Record) -> u32 {
+    fn process_blockers(&self, request: Record) -> dcpu32_os_abi::process::TaskMask {
         self.files.locks.conflicts(request).fold(0, |mask, conflict| {
             // An OFD lock may be released through any alias, so it does
             // not imply that progress depends on one particular process.

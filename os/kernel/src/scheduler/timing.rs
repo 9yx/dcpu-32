@@ -46,7 +46,7 @@ pub(super) struct Intervals {
 }
 struct SessionIntervals {
     slots: [Option<Interval>; MAX_TASKS],
-    pending: u32,
+    pending: dcpu32_os_abi::process::TaskMask,
     seed: bool,
 }
 impl SessionIntervals {

@@ -16,10 +16,11 @@ pub mod terminal;
 pub mod utsname;
 pub mod vm;
 
-pub const MAX_TASKS: usize = 32;
+/// Room for a 64-thread process and every boot service.
+pub const MAX_TASKS: usize = 72;
 pub const CHILD_MAX: usize = 25;
 pub const MAX_BOOT_TASKS: usize = 8;
-const _: () = assert!(MAX_TASKS <= u32::BITS as usize);
+const _: () = assert!(MAX_TASKS <= process::TaskMask::BITS as usize);
 pub const SERVER_SLOT: usize = 1;
 pub const SERVER_PID: u32 = SERVER_SLOT as u32 + 1;
 pub const ARCHIVE_SLOT: usize = 2;
@@ -56,7 +57,7 @@ pub const NETWORK_ENDPOINT: u32 = 0x8000_0000;
 pub const NETWORK_BROKER: u32 = u32::MAX;
 /// The POSIX broker labels each private 9P connection with its slot and
 /// generation. A slot may be recycled only after its final socket and handle close.
-pub const NETWORK_NAMESPACES: usize = MAX_TASKS;
+pub const NETWORK_NAMESPACES: usize = 32;
 /// A one-byte private broker exchange retires this generation's 9P sessions.
 pub const NETWORK_RELEASE_FRAME: u8 = 0;
 const NETWORK_SLOT_BITS: u32 = NETWORK_NAMESPACES.ilog2();

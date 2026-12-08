@@ -393,7 +393,7 @@ impl Kernel {
             SNAPSHOT_LONG => LONG_RECORD_BYTES,
             _ => return self.tasks[caller].error(EINVAL),
         };
-        let mut records = [0; MAX_TASKS * LONG_RECORD_BYTES];
+        let mut records = [0; dcpu32_os_abi::process::SNAPSHOT_OUTPUT_MAX];
         let mut count = 0;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
             if self.is_service(slot) || !listed(task) {

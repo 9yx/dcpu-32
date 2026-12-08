@@ -5469,6 +5469,21 @@ mod tests {
     }
 
     #[test]
+    fn terminal_readiness_uses_the_selected_high_task_bank() {
+        let mut kernel = boot();
+        let slot = 2 * u32::BITS as usize + 1;
+        kernel.tasks[slot].state = State::DeferredReply { restart: true };
+        kernel.tasks[slot].pid = slot as u32 + 1;
+        run(&mut kernel, SERVER, TTY_READERS, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
+        run(&mut kernel, SERVER, TTY_READERS, 2, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [2, 0, 0, 0]);
+        kernel.deferred_interrupts = 1 << slot;
+        run(&mut kernel, SERVER, TTY_READERS, 2, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
+    }
+
+    #[test]
     fn terminal_stop_respects_masks_handlers_and_orphaned_groups() {
         use dcpu32_os_abi::signal::{signal_bit, SIGCONT, SIGTSTP, SIG_BLOCK, SIG_UNBLOCK};
 

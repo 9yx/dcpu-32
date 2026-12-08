@@ -305,7 +305,7 @@ pub fn snapshot_long(output: &mut [ProcessStatus]) -> Result<usize, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 fn snapshot_inner(output: &mut [ProcessStatus], version: u32, stride: usize) -> Result<usize, u32> {
-    let mut bytes = [0; MAX_TASKS * LONG_RECORD_BYTES];
+    let mut bytes = [0; dcpu32_os_abi::process::SNAPSHOT_OUTPUT_MAX];
     let capacity = output.len().min(MAX_TASKS);
     let reply = crate::transport::invoke(
         SNAPSHOT, bytes.as_mut_ptr() as u32, [capacity as u32, version, 0, 0],

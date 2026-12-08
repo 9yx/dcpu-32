@@ -279,7 +279,22 @@ impl ForkMemory {
     }
 
     pub fn write_user(&mut self, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
-        let ram = Ram { base: 0, limit: self.limit };
+        self.write_user_in(0, root, address, bytes)
+    }
+
+    fn write_user_in(&mut self, base: usize, root: u32, address: u32, bytes: &[u8]) -> Result<(), u32> {
+        let ram = Ram { base, limit: self.limit };
+        if bytes.len() > ARCHIVE_FRAME_MAX {
+            // Validate every page before copying a process status snapshot.
+            let length = u32::try_from(bytes.len()).map_err(|_| EFAULT)?;
+            ram.validate_span(root, address, length, Some(&self.frames))?;
+            for (index, chunk) in bytes.chunks(PAGE as usize).enumerate() {
+                let offset = index as u32 * PAGE;
+                let written = ram.write_user(root, address + offset, chunk, &self.frames)?;
+                self.frames.note_mapped_writes(written);
+            }
+            return Ok(());
+        }
         let written = ram.write_user(root, address, bytes, &self.frames)?;
         self.frames.note_mapped_writes(written);
         Ok(())
@@ -357,7 +372,7 @@ impl ForkMemory {
             ram.validate_exec_staging(request.server_root, request.image, request.image_len, &self.frames)?;
             self.limit
         } else {
-            boot.validate_read(request.server_root, request.image, request.image_len)?;
+            boot.validate_span(request.server_root, request.image, request.image_len, None)?;
             self.lower
         };
         let source = Ram { base, limit: source_limit };
@@ -828,7 +843,7 @@ impl Ram {
         })
     }
 
-    fn validate_read(&self, root: u32, va: u32, len: u32) -> Result<(), u32> {
+    fn validate_span(&self, root: u32, va: u32, len: u32, write: Option<&FramePool>) -> Result<(), u32> {
         let root = self.frame(root)?;
         if len == 0 {
             return Ok(());
@@ -836,7 +851,7 @@ impl Ram {
         let last = va.checked_add(len - 1).ok_or(EFAULT)? & FRAME;
         let mut page = va & FRAME;
         loop {
-            self.user_frame(root, page, None)?;
+            self.user_frame(root, page, write)?;
             if page == last {
                 return Ok(());
             }
@@ -1161,6 +1176,35 @@ mod tests {
         assert!(tail.iter().all(|&byte| byte == 0x22));
         assert_eq!(unsafe { *physical(9 * PAGE) }, 0);
         assert_eq!(unsafe { *physical(12 * PAGE + tail.len() as u32) }, 0);
+    }
+
+    #[test]
+    fn a_long_user_write_validates_the_last_page_before_copying() {
+        let mut words = vec![0u32; 10 * ENTRIES as usize];
+        let base = words.as_mut_ptr() as usize;
+        let mut memory = ForkMemory::new();
+        memory.configure(PAGE, 10 * PAGE);
+        let root = PAGE;
+        let table = 2 * PAGE;
+        let entry = |index: usize| (table / 4) as usize + index;
+        words[(root / 4) as usize] = table | 1;
+        words[entry(1)] = 3 * PAGE | 0x17;
+        words[entry(2)] = 6 * PAGE | 0x17;
+        words[entry(3)] = 8 * PAGE | 0x13;
+
+        let address = 2 * PAGE - 1;
+        let output = [0x5a; ARCHIVE_FRAME_MAX + 1];
+        assert_eq!(memory.write_user_in(base, root, address, &output), Err(EFAULT));
+        assert!(words[(3 * ENTRIES) as usize..].iter().all(|&word| word == 0));
+
+        words[entry(3)] = 8 * PAGE | 0x17;
+        assert_eq!(memory.write_user_in(base, root, address, &output), Ok(()));
+        let ram = Ram { base, limit: 10 * PAGE };
+        let mut readback = [0; ARCHIVE_FRAME_MAX + 3];
+        assert_eq!(ram.copy_user(root, address - 1, &mut readback), Ok(()));
+        assert_eq!(readback[0], 0);
+        assert_eq!(&readback[1..readback.len() - 1], &output);
+        assert_eq!(readback[readback.len() - 1], 0);
     }
 
     #[test]

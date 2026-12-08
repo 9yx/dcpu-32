@@ -520,7 +520,7 @@ dynamic-loader-check: boot-9p-binaries image-tool emulator
 	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
 	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
 
-check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfprof-fixture pthread-emutls-check
+check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfprof-fixture pthread-emutls-check pthread-capacity-check
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-33554432}" cargo test --locked --target-dir "$(OUT)" --workspace --features dcpu32-user/exfat,dcpu32-programs/graphics,dcpu32-programs/text-extras
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
@@ -650,6 +650,23 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
+
+$(OUT)/guest-c/pthread-capacity.o: user/tests/pthread-capacity.c $(GUEST_C_TOOLCHAIN) Makefile
+	$(compile-guest-c)
+
+-include $(OUT)/guest-c/pthread-capacity.o.d
+
+.PHONY: pthread-capacity-check
+pthread-capacity-check: $(OUT)/guest-c/pthread-capacity.o c-runtime boot-direct-binaries boot-9p-binaries image-tool emulator
+	"$$(sed -n '3p' "$(GUEST_C_TOOLCHAIN)")" --gc-sections -o "$(OUT)/pthread-capacity.elf" "$<" "$(BINS)/examples/libdcpu32c.a"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-capacity.elf" "$(BINS)/posix-server" "$(OUT)/pthread-capacity.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/pthread-capacity.elf" "$(BINS)/posix-server-9p" "$(OUT)/pthread-capacity-9p.bin" --archive "$(BINS)/archive-server"
+	@set -e; for image in "$(OUT)/pthread-capacity.bin" "$(OUT)/pthread-capacity-9p.bin"; do \
+	    "$(EMU)" run "$$image" 125000000 --ram-mib 32 >"$$image.out" 2>"$$image.status"; \
+	    cat "$$image.out" "$$image.status"; \
+	    grep -qx 'pthread-capacity: 64 threads ok' "$$image.out"; \
+	    grep -q '^Halted .*cause=0x1 ' "$$image.status"; \
+	done
 
 $(OUT)/guest-c/pthread-emutls.o $(OUT)/guest-c/pthread-emutls-dynamic.o: $(OUT)/guest-c/%.o: user/tests/%.c $(GUEST_C_TOOLCHAIN) Makefile
 	$(call compile-guest-c,-emulated-tls)

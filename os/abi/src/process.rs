@@ -1,5 +1,5 @@
 //! Bounded process status snapshot shared by the kernel and guest.
-use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
+use crate::{BOOT_SERVICES, MAX_TASKS};
 
 /// Bit positions identify task slots, with the low word first on IPC.
 pub type TaskMask = u128;
@@ -299,7 +299,7 @@ pub const RECORD_BYTES: usize = LEGACY_RECORD_BYTES + 8;
 pub const MEMORY_RECORD_BYTES: usize = RECORD_BYTES + 4;
 pub const START_TIME_RECORD_BYTES: usize = RECORD_BYTES + 8;
 pub const LONG_RECORD_BYTES: usize = START_TIME_RECORD_BYTES + 8;
-const _: () = assert!(MAX_TASKS * LONG_RECORD_BYTES <= IO_BUFFER_MAX);
+pub const SNAPSHOT_OUTPUT_MAX: usize = MAX_TASKS * LONG_RECORD_BYTES;
 
 pub const FLAG_EXECUTED: u8 = 0o1;
 pub const FLAG_ADOPTED: u8 = 0o2;
