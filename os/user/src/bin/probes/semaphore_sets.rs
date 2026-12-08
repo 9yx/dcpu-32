@@ -1,6 +1,6 @@
 use core::{ffi::c_void, ptr, sync::atomic::{AtomicU32, Ordering::Relaxed}};
 use dcpu32_user::{
-    close, exit, ffi, fork, getpid, pipe, read, waitpid, write, EAGAIN, EINTR, EINVAL,
+    close, exit, ffi, fork, getpid, pipe, read, waitpid, write, EAGAIN, EFBIG, EINTR, EINVAL,
     process::{sched_yield, SchedParam, SCHED_SPORADIC},
     time::Timespec,
     semaphore_set::EIDRM,
@@ -28,6 +28,8 @@ pub(super) fn check() {
     let take = [op(0, -2), op(1, -1)];
     let no_wait = [take[0], SemaphoreOperation { nowait: true, ..take[1] }];
     assert_eq!(sem::semop(id, &no_wait), Err(EAGAIN));
+    assert_eq!(sem::semop(id, &[no_wait[1], op(2, 0)]), Err(EFBIG));
+    assert_eq!(sem::waiting_for_increase(id, 1), Ok(0));
     assert_eq!(sem::value(id, 0), Ok(3));
     with_child(
         || assert_eq!(sem::semop(id, &take), Ok(())),

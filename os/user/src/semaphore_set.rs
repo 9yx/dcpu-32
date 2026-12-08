@@ -358,12 +358,16 @@ impl Set {
         if operations.len() > OPERATIONS_MAX {
             return Err(E2BIG);
         }
+        let mut rights = 0;
         for operation in operations {
-            let index = operation.index as usize;
-            if index >= self.status.count as usize {
+            if u32::from(operation.index) >= self.status.count {
                 return Err(EFBIG);
             }
-            self.status.permissions.require(caller, if operation.delta == 0 { READ } else { ALTER })?;
+            rights |= if operation.delta == 0 { READ } else { ALTER };
+        }
+        self.status.permissions.require(caller, rights)?;
+        for operation in operations {
+            let index = operation.index as usize;
             let next = i32::from(values[index]) + i32::from(operation.delta);
             let reason = match operation.delta {
                 0 if next != 0 => Some(WaitFor::Zero),
@@ -445,6 +449,17 @@ mod tests {
         assert_eq!(sets.status(id, OWNER).unwrap().operation_time, MEMBER.now);
         let status = sets.semaphore_status(id, 1, OWNER).unwrap();
         assert_eq!((status.last_operator, status.waiting_for_increase), (MEMBER.pid, 0));
+    }
+
+    #[test]
+    fn validates_all_operations_before_waiting() {
+        let mut sets = SemaphoreSets::new();
+        let id = sets.get(IPC_PRIVATE, 2, 0o640, OWNER).unwrap();
+        sets.set_value(id, 0, 1, OWNER).unwrap();
+        assert_eq!(sets.operate(id, &[op(0, 0), op(2, 0)], OWNER, || Ok(())), Err(EFBIG));
+        assert_eq!(sets.operate(id, &[op(0, 0), op(1, 1)], MEMBER, || Ok(())), Err(EACCES));
+        let status = sets.semaphore_status(id, 0, OWNER).unwrap();
+        assert_eq!((status.value, status.waiting_for_zero, status.last_operator), (1, 0, 0));
     }
 
     #[test]
