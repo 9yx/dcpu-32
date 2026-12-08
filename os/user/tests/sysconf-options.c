@@ -5,7 +5,9 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,6 +36,33 @@
 #if _POSIX_SPAWN != 202405L || _POSIX_MESSAGE_PASSING != 202405L
 #error Missing Spawn or Message Passing option in unistd.h
 #endif
+#if _POSIX_CHOWN_RESTRICTED != 1 || _POSIX_NO_TRUNC != 1
+#error Missing pathname option constants in unistd.h
+#endif
+
+static void check_path_options(void) {
+    int parent = open("/", O_RDONLY | O_DIRECTORY);
+    if (parent < 0 ||
+        pathconf("/", _PC_NO_TRUNC) != _POSIX_NO_TRUNC ||
+        fpathconf(parent, _PC_NO_TRUNC) != _POSIX_NO_TRUNC ||
+        pathconf("/", _PC_CHOWN_RESTRICTED) != _POSIX_CHOWN_RESTRICTED ||
+        fpathconf(parent, _PC_CHOWN_RESTRICTED) != _POSIX_CHOWN_RESTRICTED) _Exit(120);
+    long limit = fpathconf(parent, _PC_NAME_MAX);
+    char name[PATH_MAX];
+    if (limit <= 0 || limit > (long)sizeof name - 2) _Exit(121);
+    memset(name, 'x', (size_t)limit + 1);
+    name[limit + 1] = '\0';
+    if (openat(parent, name, O_RDONLY) != -1 || errno != ENAMETOOLONG || close(parent))
+        _Exit(122);
+
+    const char *path = "/tmp/feature-ownership";
+    int file = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (file < 0 || fpathconf(file, _PC_CHOWN_RESTRICTED) != _POSIX_CHOWN_RESTRICTED ||
+        fchown(file, 1000, 1000) || seteuid(1000)) _Exit(123);
+    if (fchown(file, 1001, (gid_t)-1) != -1 || errno != EPERM ||
+        chown(path, (uid_t)-1, 1001) != -1 || errno != EPERM) _Exit(124);
+    if (seteuid(0) || close(file) || unlink(path)) _Exit(125);
+}
 
 static void check_message_priority(void) {
     const char *name = "/feature-message-priority";
@@ -156,6 +185,7 @@ void _start(void) {
     check_advisory_info();
     check_process_shared();
     check_message_priority();
+    check_path_options();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }
