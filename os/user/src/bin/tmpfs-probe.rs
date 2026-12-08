@@ -816,7 +816,7 @@ fn check_permissions(root: i32) {
     assert_eq!((alias.st_uid, alias.st_gid), (1234, 40));
     let file = stat(b"gated/file").unwrap();
     assert_eq!((file.st_uid, file.st_gid), (0, 51));
-    fchmodat(root, b"gated", 0o700, 0).unwrap();
+    fchmodat(root, b"gated", 0o722, 0).unwrap();
     mkdir(b"public", 0o1777).unwrap();
     close(open_mode(b"public/member", O_CREAT | O_RDWR, 0o666).unwrap()).unwrap();
     mkdir(b"read-only", 0o555).unwrap();
@@ -878,6 +878,19 @@ fn check_permissions(root: i32) {
         assert_eq!(faccessat(search, b"file", R_OK, 0), Ok(()));
         assert_eq!(fstatat(search, b"alias", 0), fstatat(search, b"file", 0));
         assert!(fstatat(search, b"file", 0).is_ok());
+        let flags = O_CREAT | O_EXCL | O_RDWR;
+        assert_eq!(openat(normal, b"created", flags, 0o600), Err(EACCES));
+        let created = openat(search, b"created", flags, 0o600).unwrap();
+        renameat(search, b"created", search, b"renamed").unwrap();
+        linkat(search, b"renamed", search, b"extra-link", 0).unwrap();
+        unlinkat(search, b"renamed", 0).unwrap();
+        unlinkat(search, b"extra-link", 0).unwrap();
+        assert_eq!(fstat(created).unwrap().st_nlink, 0);
+        assert_eq!(write(created, b"x"), Ok(1));
+        close(created).unwrap();
+        mkdirat(search, b"nested", 0o600).unwrap();
+        assert_eq!(openat(search, b"nested/blocked", flags, 0o600), Err(EACCES));
+        unlinkat(search, b"nested", AT_REMOVEDIR).unwrap();
         assert_eq!(read_dir(search, &mut [DirEntry::EMPTY; 1], 0), Err(EBADF));
         assert_eq!(read(search, &mut [0; 1]), Err(EBADF));
         fchdir(search).unwrap();
