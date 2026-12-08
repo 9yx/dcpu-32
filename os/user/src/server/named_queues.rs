@@ -1,6 +1,6 @@
 //! POSIX queue names use the temporary filesystem port.
 use crate::{
-    archive::BlockDevice, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
+    archive::BlockDevice, config::MQ_OPEN_MAX, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
     named_message_queue::{Access, Attributes, DescriptionId, Event, Limits, NamedMessageQueues, Notification, QueueId, Registration, Sender, Transfer},
     pathname::named_object_name, protocol::*, tmpfs::{TmpNode, FILES, NAME_BYTES},
     EAGAIN, EBADF, EBUSY, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ESRCH, ETIMEDOUT,
@@ -8,7 +8,6 @@ use crate::{
 };
 use dcpu32_os_abi::{task_slot, IO_BUFFER_MAX, MAX_TASKS};
 
-const DESCRIPTORS: usize = 8;
 type Read = fn(u32, &mut [u8]) -> Result<(), u32>;
 type Write = fn(u32, &[u8]) -> Result<(), u32>;
 
@@ -51,7 +50,7 @@ struct ThreadNotification {
 pub struct NamedQueueService {
     queues: NamedMessageQueues,
     names: [Option<QueueId>; FILES],
-    descriptors: [[Option<DescriptionId>; DESCRIPTORS]; MAX_TASKS],
+    descriptors: [[Option<DescriptionId>; MQ_OPEN_MAX]; MAX_TASKS],
     pending: [Option<Wait>; MAX_TASKS],
     thread_notifications: [Option<ThreadNotification>; MAX_TASKS],
     arrived: [u64; MAX_TASKS],
@@ -67,7 +66,7 @@ impl NamedQueueService {
     pub const fn new(realtime: fn() -> Result<u64, u32>) -> Self {
         Self {
             queues: NamedMessageQueues::new(), names: [None; FILES],
-            descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
+            descriptors: [[None; MQ_OPEN_MAX]; MAX_TASKS], pending: [None; MAX_TASKS],
             thread_notifications: [None; MAX_TASKS],
             arrived: [0; MAX_TASKS], sequence: 0, priority: |mask| mask,
             cpu_client: |_| true,
@@ -145,7 +144,7 @@ impl NamedQueueService {
     }
 
     pub(super) fn close_all(&mut self, slot: usize, pid: u32) {
-        for fd in 0..DESCRIPTORS {
+        for fd in 0..MQ_OPEN_MAX {
             if self.descriptors[slot][fd].is_some() {
                 self.close(slot, pid, fd as u32).expect("live queue description");
             }

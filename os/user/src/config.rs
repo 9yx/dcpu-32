@@ -30,6 +30,7 @@ pub fn confstr(name: i32) -> Result<Option<&'static [u8]>, u32> {
 pub const HOST_NAME_MAX: usize = 255;
 pub const LOGIN_NAME_MAX: usize = 256;
 pub const EXPR_NEST_MAX: usize = 32;
+pub(crate) const MQ_OPEN_MAX: usize = 8;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_2_LOCALEDEF: i32 = 5;
@@ -57,6 +58,7 @@ pub const SC_MEMLOCK: i32 = 39;
 pub const SC_MEMLOCK_RANGE: i32 = 40;
 pub const SC_MEMORY_PROTECTION: i32 = 41;
 pub const SC_MESSAGE_PASSING: i32 = 42;
+pub const SC_MQ_OPEN_MAX: i32 = 44;
 pub const SC_MQ_PRIO_MAX: i32 = 45;
 pub const SC_LOGIN_NAME_MAX: i32 = 37;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
@@ -138,6 +140,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF | SC_MESSAGE_PASSING | SC_SPAWN
         | SC_SYNCHRONIZED_IO | SC_TYPED_MEMORY_OBJECTS | SC_CLOCK_SELECTION | SC_TIMEOUTS | SC_TIMERS
         | SC_MAPPED_FILES | SC_MEMORY_PROTECTION => 202405,
+        SC_MQ_OPEN_MAX => MQ_OPEN_MAX,
         SC_MQ_PRIO_MAX => crate::named_message_queue::PRIORITY_MAX as usize,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
@@ -201,6 +204,8 @@ mod tests {
         assert_eq!(sysconf(SC_AIO_MAX), Ok(Some(crate::aio::LIST_MAX as i32)));
         assert_eq!(sysconf(SC_AIO_LISTIO_MAX), sysconf(SC_AIO_MAX));
         assert_eq!(sysconf(SC_AIO_PRIO_DELTA_MAX), Ok(Some(0)));
+        assert_eq!(sysconf_selector(b"MQ_OPEN_MAX"), Some(SC_MQ_OPEN_MAX));
+        assert_eq!(sysconf(SC_MQ_OPEN_MAX), Ok(Some(MQ_OPEN_MAX as i32)));
         assert_eq!(sysconf_selector(b"MQ_PRIO_MAX"), Some(SC_MQ_PRIO_MAX));
         assert_eq!(sysconf(SC_MQ_PRIO_MAX), Ok(Some(crate::named_message_queue::PRIORITY_MAX as i32)));
         assert_eq!(pathconf_selector(b"_POSIX_ASYNC_IO"), Some(PC_ASYNC_IO));
@@ -268,6 +273,7 @@ mod tests {
             ("MEMLOCK_RANGE", SC_MEMLOCK_RANGE),
             ("MEMORY_PROTECTION", SC_MEMORY_PROTECTION),
             ("MESSAGE_PASSING", SC_MESSAGE_PASSING),
+            ("MQ_OPEN_MAX", SC_MQ_OPEN_MAX),
             ("MQ_PRIO_MAX", SC_MQ_PRIO_MAX),
             ("LOGIN_NAME_MAX", SC_LOGIN_NAME_MAX),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),
@@ -339,6 +345,7 @@ mod tests {
         });
         assert_eq!(maximum, Some(CHILD_MAX));
         assert_eq!(limit_constant(b"HOST_NAME_MAX"), Some(HOST_NAME_MAX as i32));
+        assert_eq!(limit_constant(b"MQ_OPEN_MAX"), Some(MQ_OPEN_MAX as i32));
         assert_eq!(limit_constant(b"TZNAME_MAX"), Some(crate::calendar::TZNAME_MAX as i32));
         assert_eq!(limit_constant(b"TTY_NAME_MAX"), Some(crate::TTY_NAME_MAX as i32));
 

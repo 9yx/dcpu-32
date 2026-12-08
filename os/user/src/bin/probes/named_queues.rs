@@ -1,7 +1,8 @@
 use dcpu32_user::{
+    config::SC_MQ_OPEN_MAX, ffi,
     mqueue::{self as mq, Limits},
     time::{clock_gettime, Timespec, CLOCK_REALTIME},
-    EAGAIN, EINVAL, ENOENT, EMSGSIZE, ETIMEDOUT, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
+    EAGAIN, EINVAL, EMFILE, ENOENT, EMSGSIZE, ETIMEDOUT, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR,
 };
 
 use super::message_queues::with_child;
@@ -56,6 +57,24 @@ pub(super) fn check() {
     assert_eq!(&output[..3], b"old");
     for queue in [old, separate, new] {
         mq::mq_close(queue).unwrap();
+    }
+    mq::mq_unlink(name).unwrap();
+    check_descriptor_limit();
+}
+
+fn check_descriptor_limit() {
+    let name = b"/mq-descriptor-limit";
+    let mut descriptors = [0; 8];
+    assert_eq!(ffi::sysconf(SC_MQ_OPEN_MAX) as usize, descriptors.len());
+    descriptors[0] = mq::mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0o600, None).unwrap();
+    for descriptor in &mut descriptors[1..] {
+        *descriptor = mq::mq_open(name, O_RDWR, 0, None).unwrap();
+    }
+    assert_eq!(mq::mq_open(name, O_RDWR, 0, None), Err(EMFILE));
+    mq::mq_close(descriptors[0]).unwrap();
+    descriptors[0] = mq::mq_open(name, O_RDWR, 0, None).unwrap();
+    for descriptor in descriptors {
+        mq::mq_close(descriptor).unwrap();
     }
     mq::mq_unlink(name).unwrap();
 }
