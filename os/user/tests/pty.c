@@ -23,7 +23,7 @@ static void check_terminal_limits(const char *path, int fd) {
     errno = EBUSY;
     CHECK(pathconf(path, _PC_MAX_CANON) == 256 && fpathconf(fd, _PC_MAX_CANON) == 256);
     CHECK(pathconf(path, _PC_MAX_INPUT) == 1024 && fpathconf(fd, _PC_MAX_INPUT) == 1024);
-    CHECK(pathconf(path, _PC_VDISABLE) == 0 && fpathconf(fd, _PC_VDISABLE) == 0);
+    CHECK(pathconf(path, _PC_VDISABLE) == _POSIX_VDISABLE && fpathconf(fd, _PC_VDISABLE) == _POSIX_VDISABLE);
     CHECK(errno == EBUSY);
 }
 
@@ -691,6 +691,16 @@ void _start(void) {
     CHECK(write(duplicate, "e", 1) == 1 && write(duplicate, &eof, 1) == 1);
     CHECK(read(slave, bytes, sizeof bytes) == 1 && bytes[0] == 'e');
     CHECK(read(duplicate, bytes, sizeof bytes) == 1 && bytes[0] == 'e');
+
+    struct termios disabled = cooked;
+    disabled.c_lflag = (disabled.c_lflag | ISIG) & ~(ECHO | ECHONL);
+    disabled.c_cc[VEOF] = disabled.c_cc[VEOL] = _POSIX_VDISABLE;
+    disabled.c_cc[VSTART] = disabled.c_cc[VSTOP] = _POSIX_VDISABLE;
+    disabled.c_cc[VINTR] = disabled.c_cc[VQUIT] = disabled.c_cc[VSUSP] = _POSIX_VDISABLE;
+    CHECK(tcsetattr(slave, TCSANOW, &disabled) == 0);
+    CHECK(write(duplicate, "\0x\n", 3) == 3);
+    CHECK(read(slave, bytes, sizeof bytes) == 3 && memcmp(bytes, "\0x\n", 3) == 0);
+    CHECK(tcsetattr(slave, TCSANOW, &cooked) == 0);
 
     char stop = cooked.c_cc[VSTOP], start = cooked.c_cc[VSTART];
     CHECK(write(duplicate, &stop, 1) == 1);

@@ -12,6 +12,7 @@ long syscall(long, ...);
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
+#define _POSIX_VDISABLE 0
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
