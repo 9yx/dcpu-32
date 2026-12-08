@@ -2,7 +2,7 @@
 use core::{ffi::CStr, ptr};
 use crate::startup::Startup;
 use dcpu32_user::{
-    EBADF, EINVAL, ENOMEM, O_RDONLY, allocator::Buffer, close, open, read, write,
+    EBADF, EINVAL, ENOMEM, ESPIPE, O_RDONLY, SEEK_CUR, allocator::Buffer, close, lseek, open, read, write,
     ffi::{LC_COLLATE, LC_MESSAGES, YESEXPR, collation_profile, locale_name_from_environment,
         locale_regex_case, locale_regex_class, nl_langinfo, select_environment_ctype, setlocale},
     regex::{CompileError, MatchOptions, Regex, Syntax},
@@ -14,6 +14,17 @@ pub fn read_byte(fd: i32) -> Result<Option<u8>, u32> {
     // Leave subsequent bytes on the shared descriptor for the next reader.
     let mut byte = [0];
     read(fd, &mut byte).map(|count| (count != 0).then_some(byte[0]))
+}
+
+/// Return unused read-ahead bytes to the shared file offset when it is seekable.
+pub fn rewind_unread(fd: i32, unread: usize) -> Result<(), u32> {
+    if unread == 0 {
+        return Ok(());
+    }
+    match lseek(fd, -(unread as i64), SEEK_CUR) {
+        Ok(_) | Err(ESPIPE) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The affirmative response in the C locale starts with y or Y.

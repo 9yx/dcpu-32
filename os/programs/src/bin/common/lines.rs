@@ -1,7 +1,7 @@
 //! Buffered I/O shared by guest text utilities.
 use alloc::vec::Vec;
-use dcpu32_programs::io::write_all;
-use dcpu32_user::{ENOMEM, ESPIPE, SEEK_CUR, lseek, read};
+use dcpu32_programs::io::{rewind_unread, write_all};
+use dcpu32_user::{ENOMEM, read};
 
 const BLOCK: usize = 4096;
 
@@ -60,13 +60,8 @@ impl LineReader {
 
     /// Return buffered bytes and any lookahead record to a seekable input.
     pub fn rewind_unread(&mut self, fd: i32, lookahead: usize) -> Result<(), u32> {
-        let unread = self.end - self.start + lookahead;
-        if unread != 0 {
-            match lseek(fd, -(unread as i64), SEEK_CUR) {
-                Ok(_) | Err(ESPIPE) => self.start = self.end,
-                Err(error) => return Err(error),
-            }
-        }
+        rewind_unread(fd, self.end - self.start + lookahead)?;
+        self.start = self.end;
         Ok(())
     }
 }

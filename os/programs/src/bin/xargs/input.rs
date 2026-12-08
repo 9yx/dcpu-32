@@ -1,6 +1,7 @@
 //! Buffered input and POSIX xargs quoting rules.
 use alloc::vec::Vec;
-use dcpu32_user::{encoding::case::CaseMapping, ffi::iswblank, lseek, read, ESPIPE, SEEK_CUR};
+use dcpu32_programs::io::rewind_unread;
+use dcpu32_user::{encoding::case::CaseMapping, ffi::iswblank, read};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -24,14 +25,7 @@ impl Input {
     }
 
     pub(super) fn rewind_unread(&self) -> Result<(), &'static [u8]> {
-        let unread = self.end - self.from;
-        if unread == 0 {
-            return Ok(());
-        }
-        match lseek(0, -(unread as i64), SEEK_CUR) {
-            Ok(_) | Err(ESPIPE) => Ok(()),
-            Err(_) => Err(b"cannot restore stdin position"),
-        }
+        rewind_unread(0, self.end - self.from).map_err(|_| b"cannot restore stdin position".as_slice())
     }
 
     fn fill(&mut self, minimum: usize) -> Result<(), &'static [u8]> {

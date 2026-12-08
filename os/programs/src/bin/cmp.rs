@@ -2,10 +2,10 @@
 #![no_main]
 
 use dcpu32_programs::{
-    io::{diagnostic, input_pair, number, write_all},
+    io::{diagnostic, input_pair, number, rewind_unread, write_all},
     startup::Startup,
 };
-use dcpu32_user::{EOVERFLOW, ESPIPE, SEEK_CUR, lseek, read};
+use dcpu32_user::{EOVERFLOW, read};
 
 dcpu32_programs::entry!(run; allocator);
 
@@ -74,14 +74,7 @@ impl Block {
     }
 
     fn rewind_uncompared(&self, fd: i32, consumed: usize) -> Result<(), u32> {
-        let unread = self.end - self.from - consumed;
-        if unread != 0 {
-            match lseek(fd, -(unread as i64), SEEK_CUR) {
-                Ok(_) | Err(ESPIPE) => (),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+        rewind_unread(fd, self.end - self.from - consumed)
     }
 }
 

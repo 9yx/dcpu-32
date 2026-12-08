@@ -6,7 +6,7 @@ mod bc;
 
 use bc::{Calculator, Error, Input, Output};
 use dcpu32_programs::{
-    io::{diagnostic, write_all},
+    io::{diagnostic, rewind_unread, write_all},
     startup::Startup,
 };
 use dcpu32_user::{EINTR, O_RDONLY, allocator::Allocator, close, isatty, open, read};
@@ -73,9 +73,11 @@ fn process(fd: i32, path: &[u8], calculator: &mut Calculator, interactive: bool)
                 return Err(());
             }
         };
-        for &byte in &bytes[..count] {
+        for (index, &byte) in bytes[..count].iter().enumerate() {
             if input.push(byte).map_err(|error| diagnostic(NAME, path, error.message()))? {
                 if execute(calculator, input.take(), path, interactive)? {
+                    rewind_unread(fd, count - index - 1)
+                        .map_err(|_| diagnostic(NAME, path, b"cannot restore input position"))?;
                     return Ok(true);
                 }
                 input.clear();

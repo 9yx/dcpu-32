@@ -16,6 +16,9 @@ bc </loops
 bc </functions
 bc -l -- /math </dev/null
 bc /quit-block </dev/null
+(bc; cat) </stop
+(bc; cat) </quit-remainder
+printf 'quit\n98\n' | bc
 if bc /missing </dev/null; then exit 31; fi
 if printf '1/0\n' | bc; then exit 32; fi
 if printf '1.2.3\n' | bc; then exit 33; fi
@@ -40,6 +43,7 @@ expected = (
     b".44005058574493351595\n-.841470\n1.000000\n1.471127\n-4.605170\n.135335\n"
     b".007366\n6\n6\n.000999\n.000999\n0\n.78539816339744830961566084581987\n"
     b"485165195.40979027796910683054154055868463\n-.07714535201411215803268549492723\n"
+    b"quit worked\n99\n 7\n"
     b"bc: /missing: cannot open input\n"
     b"bc: division by zero\n"
     b"bc: invalid digit for input base\n"
@@ -56,7 +60,7 @@ with TemporaryDirectory() as temporary:
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
         files = [(f"bin/{name}", (bins / name).read_bytes(), 0o755)
-                 for name in ("sh", "bc", "printf")]
+                 for name in ("sh", "bc", "cat", "printf")]
         files.extend([
             ("checks", script, 0o644),
             ("setup", b"a=18446744073709551615\nscale=3\n", 0o644),
@@ -139,6 +143,7 @@ a(1); e(20); j(1,100)
 """, 0o644),
             ("quit-block", b"if(0) { quit; 98\n99\n", 0o644),
             ("stop", b'"quit worked\n"\nquit\n99\n', 0o644),
+            ("quit-remainder", b"quit; 7\n", 0o644),
         ])
         for name, data, mode in files:
             entry = tarfile.TarInfo(name)
@@ -146,7 +151,7 @@ a(1); e(20); j(1,100)
             archive.addfile(entry, BytesIO(data))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit $?\n"))
     for image in direct, ninep:
-        result = run([emulator, "run", image, "180000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "180000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
