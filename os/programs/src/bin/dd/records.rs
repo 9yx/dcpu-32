@@ -1,13 +1,12 @@
 use super::{
-    encoding,
-    options::{Case, Encoding, Options, RecordMode},
+    case::Conversion, encoding,
+    options::{Encoding, Options, RecordMode},
 };
 
 /// Record boundaries are independent of input and output blocks.
 pub struct Records {
     mode: Option<RecordMode>,
     encoding: Option<Encoding>,
-    case: Option<Case>,
     width: usize,
     used: usize,
     trailing_spaces: usize,
@@ -19,7 +18,7 @@ impl Records {
     pub fn new(options: &Options<'_>) -> Self {
         Self {
             mode: options.record, encoding: options.encoding,
-            case: options.case, width: options.cbs,
+            width: options.cbs,
             used: 0, trailing_spaces: 0, overlong: false, truncated: 0,
         }
     }
@@ -35,20 +34,27 @@ impl Records {
     pub fn push<E>(
         &mut self,
         bytes: &mut [u8],
+        case: Option<&mut Conversion>,
         emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.encoding == Some(Encoding::Ascii) || self.case.is_some() {
+        if self.encoding == Some(Encoding::Ascii) {
             for byte in bytes.iter_mut() {
-                if self.encoding == Some(Encoding::Ascii) {
-                    *byte = encoding::ASCII[*byte as usize];
-                }
-                *byte = match self.case {
-                    Some(Case::Lower) => byte.to_ascii_lowercase(),
-                    Some(Case::Upper) => byte.to_ascii_uppercase(),
-                    None => *byte,
-                };
+                *byte = encoding::ASCII[*byte as usize];
             }
         }
+        let Some(case) = case else { return self.push_records(bytes, false, emit) };
+        if self.mode == Some(RecordMode::Unblock) {
+            // Count source bytes in fixed records before a mapping can change their width.
+            self.push_records(bytes, false, &mut |part| case.push(part, &mut |mapped| emit(mapped)))
+        } else {
+            case.push(bytes, &mut |character| self.push_records(character, true, emit))
+        }
+    }
+
+    fn push_records<E>(
+        &mut self, bytes: &mut [u8], whole_character: bool,
+        emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let Some(mode) = self.mode else { return emit(bytes) };
         let encode = match self.encoding {
             Some(Encoding::Ebcdic) => |byte| encoding::EBCDIC[byte as usize],
@@ -61,7 +67,12 @@ impl Records {
                 for line in &mut lines {
                     let newline = line.ends_with(b"\n");
                     let length = line.len() - usize::from(newline);
-                    let count = length.min(self.width - self.used);
+                    let available = self.width - self.used;
+                    let count = if self.overlong || (whole_character && length > available) {
+                        0
+                    } else {
+                        length.min(available)
+                    };
                     if count != 0 {
                         for byte in &mut line[..count] {
                             *byte = encode(*byte);
@@ -101,7 +112,20 @@ impl Records {
         Ok(())
     }
 
-    pub fn finish<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    pub fn finish<E>(
+        &mut self, case: Option<&mut Conversion>, emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(case) = case else { return self.finish_record(emit) };
+        if self.mode == Some(RecordMode::Unblock) {
+            self.finish_record(&mut |part| case.push(part, &mut |mapped| emit(mapped)))?;
+            case.finish(&mut |mapped| emit(mapped))
+        } else {
+            case.finish(&mut |byte| self.push_records(byte, true, emit))?;
+            self.finish_record(emit)
+        }
+    }
+
+    fn finish_record<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         if self.used == 0 {
             return Ok(());
         }

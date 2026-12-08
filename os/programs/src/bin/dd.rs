@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[path = "dd/case.rs"]
+mod case;
 #[path = "dd/encoding.rs"]
 mod encoding;
 #[path = "dd/options.rs"]
@@ -42,6 +44,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if statistics::install_interrupt_handler().is_err() {
         diagnostic(NAME, b"", b"cannot handle SIGINT");
         return 1;
+    }
+    if options.case.is_some() {
+        let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };
     }
     let mut stats = Statistics::default();
     let result = transfer(&options, &mut stats);
@@ -83,6 +88,7 @@ fn copy<'a>(
     let write_error = failure(destination, b"cannot write output");
     let mut input_error = None;
     let mut records = Records::new(options);
+    let mut case = options.case.map(case::Conversion::new);
     let mut remaining = options.count;
     while remaining != Some(0) {
         let (mut length, error) = read_block(fd, input, options.fullblock);
@@ -122,11 +128,13 @@ fn copy<'a>(
         if options.direct {
             output.write(bytes, stats).map_err(|_| write_error)?;
         } else {
-            records.push(bytes, &mut |part| output.append(part, stats)).map_err(|_| write_error)?;
+            records.push(bytes, case.as_mut(), &mut |part| output.append(part, stats))
+                .map_err(|_| write_error)?;
             stats.truncated(records.truncated);
         }
     }
-    records.finish(&mut |part| output.append(part, stats)).map_err(|_| write_error)?;
+    records.finish(case.as_mut(), &mut |part| output.append(part, stats)).map_err(|_| write_error)?;
+    stats.truncated(records.truncated);
     output.flush(stats).map_err(|_| write_error)?;
     input_error.map_or(Ok(()), Err)
 }

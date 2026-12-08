@@ -21,6 +21,16 @@ cases = (
     (b"dd if=/five bs=2 skip=1 count=1", b"CD" + stats("1+0", "1+0"), 0),
     (b"printf ABCDE | dd bs=2 skip=1", b"CDE" + stats("1+1", "1+1"), 0),
     (b"dd if=/five ibs=3 obs=4 conv=swab,lcase,sync", b"baced\0" + stats("1+1", "1+1"), 0),
+    (b"LC_ALL=C.UTF-8 dd if=/mixed ibs=1 obs=8 conv=ucase",
+     "AЖÉ\n".encode() + stats("6+0", "0+1"), 0),
+    (b"LC_ALL=ru_RU.CP1251 dd if=/cp1251 ibs=2 obs=8 conv=lcase",
+     b"a\xe6\xb8\n" + stats("2+0", "0+1"), 0),
+    (b"LC_ALL=C.UTF-8 dd if=/malformed ibs=1 obs=8 conv=lcase",
+     b"\xe2a\xcc" + stats("3+0", "0+1"), 0),
+    (b"LC_ALL=C.UTF-8 dd if=/wide-record ibs=1 obs=8 cbs=2 conv=block,ucase",
+     b"A " + stats("4+0", "0+1") + b"1 truncated record\n", 0),
+    (b"LC_ALL=C.UTF-8 dd if=/fixed-wide ibs=1 obs=8 cbs=3 conv=unblock,ucase",
+     "I\nЖ\n".encode() + stats("6+0", "0+1"), 0),
     (b"dd if=/lines ibs=2 obs=4 cbs=3 conv=block",
      b"ab ABCx  " + stats("5+0", "2+1") + b"1 truncated record\n", 0),
     (b"dd if=/fixed ibs=2 obs=3 cbs=3 conv=unblock", b"ab\nABC\nx\n" + stats("4+1", "3+0"), 0),
@@ -66,6 +76,9 @@ with TemporaryDirectory() as directory:
         for name, data in (
             ("five", b"ABCDE"), ("lines", b"ab\nABCDE\nx"), ("fixed", b"ab ABCx  "),
             ("alpha", b"Az\n"), ("ebcdic", b"\xc1\xa9\x40\x40"), ("ibm", b"^~\n"), ("large", large),
+            ("mixed", "aжé\n".encode()), ("cp1251", b"A\xc6\xa8\n"),
+            ("wide-record", "aж\n".encode()), ("fixed-wide", "ı ж ".encode()),
+            ("malformed", b"\xe2A\xcc"),
         ):
             add(archive, name, data)
         add(archive, "checks", b"".join(command + b"\nprintf 'status:%s\\n' \"$?\"\n"
@@ -73,7 +86,7 @@ with TemporaryDirectory() as directory:
 
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16", "--console",
+            [emulator, "run", image, "350000000", "--ram-mib", "32", "--console",
              "--disk-ro", volume],
             input=b"sh /checks\nexit\n", capture_output=True, timeout=30,
         )
