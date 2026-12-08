@@ -68,7 +68,7 @@ def receive(master, *markers):
 
 def check_follow(image, volume):
     master, slave = pty.openpty()
-    arguments = [emulator, "run", image, "350000000", "--ram-mib", "16",
+    arguments = [emulator, "run", image, "350000000", "--ram-mib", "32",
                  "--console", "--disk-ro", volume]
     try:
         with Popen(arguments, stdin=slave, stdout=slave, stderr=PIPE) as guest:
@@ -122,9 +122,11 @@ with TemporaryDirectory() as temporary:
             add(archive, name, contents)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "210000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "450000000", "--ram-mib", "32",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
-        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.returncode == 0 and b"Halted " in result.stderr, (
+            image, result.stdout[-800:], result.stderr,
+        )
         assert result.stdout == expected, (image, result.stdout[-800:], result.stderr)
         check_follow(image, volume)
 

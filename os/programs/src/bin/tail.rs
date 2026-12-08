@@ -214,7 +214,8 @@ fn line_offset(
     while position > start {
         let length = (position - start).min(buffer.len() as i64) as usize;
         position -= length as i64;
-        let length = pread(fd, &mut buffer[..length], position)?;
+        // A short pread must not leave a gap between scanned blocks.
+        read_exact_at(fd, position, &mut buffer[..length])?;
         for (index, &byte) in buffer[..length].iter().enumerate().rev() {
             let offset = position + index as i64;
             // A final newline terminates the last line without adding another.
