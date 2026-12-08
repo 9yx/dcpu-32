@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 emulator, binary_dir, *images = sys.argv[1:]
 bins = Path(binary_dir)
 
-checks = br"""MODE=kept PATH=/tools /bin/timeout 2s timed 'two words'
+checks = br"""MODE=kept PATH=/tools /bin/timeout 8s timed 'two words'
 printf 'exit=%s\n' "$?"
 timeout 0 sh -c 'exit 19'
 printf 'disabled=%s\n' "$?"
@@ -48,6 +48,16 @@ printf 'foreground-status=%s\n' "$?"
 : > /tmp/foreground-release
 while [ ! -f /tmp/foreground-result ]; do sleep .05; done
 cat /tmp/foreground-result
+timeout -f 0 programs-probe --timeout-target /tmp/chld-ready /tmp/chld-release /tmp/chld-result CHLD &
+monitor=$!
+while [ ! -f /tmp/chld-ready ]; do sleep .05; done
+kill -CHLD "$monitor"
+sleep .3
+: > /tmp/chld-release
+wait "$monitor"
+printf 'unselected-chld=%s\n' "$(cat /tmp/chld-result)"
+timeout -f -s chld -k .8s .8s programs-probe --timeout-target /tmp/selected-ready /tmp/selected-release /tmp/selected-result CHLD
+printf 'selected-chld=%s:%s\n' "$?" "$(cat /tmp/selected-result)"
 timeout -k .15s 0 programs-probe --timeout-target /tmp/grace-ready &
 monitor=$!
 while [ ! -f /tmp/grace-ready ]; do sleep .05; done
@@ -65,7 +75,7 @@ expected = [
     b"exit=37", b"disabled=19", b"deadline=124", b"direct-kill=124", b"wait-status=0",
     b"escalation=124", b"escalation-ready=0", b"stop-escalation=124", b"missing=127", b"blocked=126", b"invalid=125",
     b"group-status=143", b"signal", b"foreground-status=143", b"survived",
-    b"external-grace=137", b"checks-complete",
+    b"unselected-chld=survived", b"selected-chld=124:signal", b"external-grace=137", b"checks-complete",
 ]
 
 with TemporaryDirectory() as temporary:

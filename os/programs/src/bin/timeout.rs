@@ -254,7 +254,8 @@ fn monitor(
             };
             match received {
                 Ok(info) if info.si_signo == SIGCHLD &&
-                    (CLD_EXITED as i32..=CLD_CONTINUED as i32).contains(&info.si_code) => continue,
+                    (options.signal != SIGCHLD
+                        || (CLD_EXITED as i32..=CLD_CONTINUED as i32).contains(&info.si_code)) => continue,
                 Ok(info) => info.si_signo,
                 // Check the child again before acting on an expired timer.
                 Err(EINTR | EAGAIN) => continue,

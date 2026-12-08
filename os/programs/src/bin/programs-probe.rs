@@ -358,7 +358,7 @@ fn timeout_target<'a>(mut args: impl Iterator<Item = &'a [u8]>) {
     use core::sync::atomic::{AtomicBool, Ordering};
     use dcpu32_user::{
         close, open_mode, rename, stat, O_CREAT, O_TRUNC, O_WRONLY,
-        signal::{sigaction, SigAction, SIGTERM}, time::{nanosleep, Timespec},
+        signal::{sigaction, signal_number, SigAction, SIGTERM}, time::{nanosleep, Timespec},
     };
 
     static SIGNALED: AtomicBool = AtomicBool::new(false);
@@ -368,19 +368,21 @@ fn timeout_target<'a>(mut args: impl Iterator<Item = &'a [u8]>) {
 
     let ready = args.next().unwrap();
     let release = args.next();
+    let result = args.next();
+    let signal = args.next().map_or(SIGTERM, |name| signal_number(name).unwrap());
     let action = if release.is_some() {
         SigAction::handler(mark_signal, 0, 0)
     } else {
         SigAction::IGNORE
     };
-    sigaction(SIGTERM, Some(action)).unwrap();
+    sigaction(signal, Some(action)).unwrap();
     close(open_mode(ready, O_CREAT | O_WRONLY, 0o600).unwrap()).unwrap();
 
     let Some(release) = release else {
         nanosleep(Timespec::new(5, 0), None).unwrap();
         return;
     };
-    let result = args.next().unwrap();
+    let result = result.unwrap();
     let message: &[u8] = loop {
         if SIGNALED.load(Ordering::Relaxed) {
             break b"signal\n";
