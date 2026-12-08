@@ -1082,6 +1082,7 @@ test "$(getconf _POSIX_TIMERS)" = 202405 || exit 39
 test "$(getconf _POSIX_TIMEOUTS)" = 202405 || exit 40
 test "$(getconf _POSIX_MAPPED_FILES)" = 202405 || exit 41
 test "$(getconf _POSIX_MEMORY_PROTECTION)" = 202405 || exit 42
+test "$(getconf _POSIX_REGEXP)" -gt 0 || exit 43
 test "$(getconf _POSIX2_LOCALEDEF)" = 202405 || exit 27
 test "$(getconf POSIX2_LOCALEDEF)" = 202405 || exit 28
 test "$(getconf _POSIX_SPAWN)" = 202405 || exit 29

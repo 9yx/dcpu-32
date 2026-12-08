@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <mqueue.h>
 #include <pthread.h>
+#include <regex.h>
 #include <semaphore.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -27,6 +28,9 @@
 #endif
 #if _POSIX_MAPPED_FILES != 202405L || _POSIX_MEMORY_PROTECTION != 202405L
 #error Missing Memory Mapped Files or Memory Protection option in unistd.h
+#endif
+#if _POSIX_REGEXP <= 0
+#error Missing Regular Expression Handling option in unistd.h
 #endif
 #if _POSIX2_LOCALEDEF != 202405L
 #error Missing Locale Creation Utilities option in unistd.h
@@ -98,6 +102,32 @@ static void check_timeouts(void) {
         (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec)) _Exit(132);
     if (sem_post(&sem) || sem_timedwait(&sem, &expired) ||
         sem_trywait(&sem) != -1 || errno != EAGAIN || sem_destroy(&sem)) _Exit(133);
+}
+
+static void check_regexp(void) {
+    const struct { const char *pattern; regoff_t end; } cases[] = {
+        {"(.*)(c)", 3},
+        {"(.*?)(c)", 7},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        regex_t regex;
+        regmatch_t matches[4];
+        if (regcomp(&regex, cases[i].pattern, REG_EXTENDED | REG_MINIMAL) ||
+            regex.re_nsub != 2 ||
+            regexec(&regex, "abc abc", 4, matches, 0) ||
+            matches[0].rm_so != 0 || matches[0].rm_eo != cases[i].end ||
+            matches[1].rm_so != 0 || matches[1].rm_eo != cases[i].end - 1 ||
+            matches[2].rm_so != cases[i].end - 1 || matches[2].rm_eo != cases[i].end ||
+            matches[3].rm_so != -1 || matches[3].rm_eo != -1) _Exit(134);
+        regfree(&regex);
+    }
+
+    regex_t regex;
+    regmatch_t match;
+    if (regcomp(&regex, "[^x]", REG_NEWLINE) ||
+        regexec(&regex, "\nxz", 1, &match, 0) ||
+        match.rm_so != 2 || match.rm_eo != 3) _Exit(135);
+    regfree(&regex);
 }
 
 static void check_path_options(void) {
@@ -223,6 +253,7 @@ void _start(void) {
         sysconf(_SC_TIMERS) != _POSIX_TIMERS ||
         sysconf(_SC_MAPPED_FILES) != _POSIX_MAPPED_FILES ||
         sysconf(_SC_MEMORY_PROTECTION) != _POSIX_MEMORY_PROTECTION ||
+        sysconf(_SC_REGEXP) != _POSIX_REGEXP ||
         sysconf(_SC_SHARED_MEMORY_OBJECTS) != _POSIX_SHARED_MEMORY_OBJECTS ||
         sysconf(_SC_FSYNC) != _POSIX_FSYNC ||
         sysconf(_SC_SYNCHRONIZED_IO) != _POSIX_SYNCHRONIZED_IO ||
@@ -253,6 +284,7 @@ void _start(void) {
     check_path_options();
     check_clock_selection();
     check_timeouts();
+    check_regexp();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }

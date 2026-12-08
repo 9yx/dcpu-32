@@ -70,6 +70,7 @@ pub const SC_PAGE_SIZE: i32 = SC_PAGESIZE;
 pub const SC_PRIORITY_SCHEDULING: i32 = 53;
 pub const SC_RE_DUP_MAX: i32 = 55;
 pub const SC_READER_WRITER_LOCKS: i32 = 56;
+pub const SC_REGEXP: i32 = 58;
 pub const SC_RTSIG_MAX: i32 = 59;
 pub const SC_SAVED_IDS: i32 = 60;
 pub const SC_SEM_NSEMS_MAX: i32 = 61;
@@ -125,7 +126,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
-        SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN | SC_XOPEN_CRYPT => 1,
+        SC_JOB_CONTROL | SC_SAVED_IDS | SC_REGEXP | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN | SC_XOPEN_CRYPT => 1,
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK | SC_MEMLOCK | SC_MEMLOCK_RANGE
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
         | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
@@ -227,6 +228,8 @@ mod tests {
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
         assert_eq!(limit_constant(b"RE_DUP_MAX"), Some(i32::from(crate::regex::RE_DUP_MAX)));
         assert_eq!(sysconf(SC_RE_DUP_MAX), Ok(limit_constant(b"RE_DUP_MAX")));
+        assert_eq!(sysconf_selector(b"_POSIX_REGEXP"), Some(SC_REGEXP));
+        assert_eq!(sysconf(SC_REGEXP), Ok(Some(1)));
         assert_eq!(limit_constant(b"EXPR_NEST_MAX"), Some(EXPR_NEST_MAX as i32));
         assert_eq!(sysconf_selector(b"EXPR_NEST_MAX"), Some(SC_EXPR_NEST_MAX));
         assert_eq!(sysconf(SC_EXPR_NEST_MAX), Ok(Some(EXPR_NEST_MAX as i32)));
@@ -272,6 +275,7 @@ mod tests {
             ("PAGESIZE", SC_PAGESIZE),
             ("PRIORITY_SCHEDULING", SC_PRIORITY_SCHEDULING),
             ("RE_DUP_MAX", SC_RE_DUP_MAX),
+            ("REGEXP", SC_REGEXP),
             ("RTSIG_MAX", SC_RTSIG_MAX),
             ("SAVED_IDS", SC_SAVED_IDS),
             ("SHARED_MEMORY_OBJECTS", SC_SHARED_MEMORY_OBJECTS),
