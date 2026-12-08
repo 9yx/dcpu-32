@@ -386,6 +386,7 @@ pub(super) fn file_events<D: BlockDevice>(
             };
             // A broken stream write immediately reports its error in select().
             events
+                | if select && socket.has_error() { POLLPRI } else { 0 }
                 | if select && events & POLLERR != 0 {
                     POLLOUT
                 } else {

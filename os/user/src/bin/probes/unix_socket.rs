@@ -8,6 +8,7 @@ use dcpu32_user::{
     ffi,
     poll::{poll, PollFd, POLLERR, POLLIN, POLLOUT},
     process::{set_scheduling, SchedParam, SCHED_OTHER, SCHED_SPORADIC},
+    select::{select, FdSet, Timeval},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     socket::{
         accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send,
@@ -285,6 +286,11 @@ fn listener_close_wakes_connect() {
     let mut writer = [PollFd::new(next, POLLOUT)];
     assert_eq!(poll(&mut writer, 1000), Ok(1));
     assert_eq!(writer[0].revents, POLLOUT | POLLERR);
+    let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+    let mut exceptions = FdSet::new();
+    exceptions.insert(alias);
+    assert_eq!(select(alias + 1, None, None, Some(&mut exceptions), zero), Ok(1));
+    assert!(exceptions.contains(alias));
     assert_eq!(getsockopt(next, SOL_SOCKET, -1), Err(ENOPROTOOPT));
     assert_eq!(getsockopt(alias, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
 
@@ -298,6 +304,8 @@ fn listener_close_wakes_connect() {
     assert_eq!(error, ECONNREFUSED as u8);
     assert_eq!(getsockopt(next, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(poll(&mut writer, 0), Ok(0));
+    assert_eq!(select(alias + 1, None, None, Some(&mut exceptions), zero), Ok(0));
+    assert!(!exceptions.contains(alias));
     close(first).unwrap();
     close(next).unwrap();
     close(alias).unwrap();
