@@ -1249,7 +1249,9 @@ On deferred cancellation during `pclose`, the library terminates the child shell
 
 `<stdio.h>` provides `stdin`, `stdout`, `stderr` and opening via `fopen`, `fdopen` and `freopen`. The normal mode uses a buffer of up to 1024 bytes, terminal `stdin` and `stdout` use line-buffered mode, `stderr` writes immediately. `setvbuf` allows choosing the mode or passing a custom buffer before working with the stream. With `fdopen(fd, "a")`, the `O_APPEND` flag applies to the shared open description. `freopen` accepts a file path.
 
-The POSIX.1-2024 mode modifier `e` sets `FD_CLOEXEC`. With `fopen` and `freopen`, the flag is set atomically when the file is opened. `fdopen` sets it on the existing descriptor and preserves the other descriptor flags. The modifier `x` requests exclusive creation in `w` and `a` modes. In `r` mode and with `fdopen`, `x` has no effect.
+The POSIX.1-2024 mode modifier `e` sets `FD_CLOEXEC` atomically when `fopen` or `freopen` opens a path. `fdopen` and `freopen(NULL, mode, stream)` set it on the existing descriptor and preserve the other descriptor flags. The modifier `x` requests exclusive creation in `w` and `a` modes. In `r` mode and with `fdopen`, `x` has no effect.
+
+`freopen(NULL, mode, stream)` changes the stream's mode on its existing file descriptor, within the access granted by that descriptor. The call resets the stream state and begins at offset zero on seekable descriptors. Mode `w` truncates a regular file, and mode `a` sets `O_APPEND` on the shared open description. Memory streams and `popen` streams require a pathname for `freopen`. A failed reopen closes the original stream. [Guest check](src/bin/stdio-probe.rs)
 
 When opening a stream, libc atomically reserves a slot in the `FILE` table before accessing the POSIX service or allocating memory. An open failure returns the slot to the table. Two pthreads can call `tmpfile()` simultaneously and obtain independent streams.
 

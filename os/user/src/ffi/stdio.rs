@@ -363,6 +363,46 @@ impl OpenMode {
         let flags = if self.flags & O_CREAT == 0 { self.flags & !O_EXCL } else { self.flags };
         crate::client::open_mode_internal(path, flags, 0o666)
     }
+
+    fn descriptor_flags(self, fd: c_int, mismatch: u32) -> Result<u32, u32> {
+        let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
+        let access = match flags & O_ACCMODE {
+            O_RDONLY => READ,
+            O_WRONLY => WRITE,
+            O_RDWR => READ | WRITE,
+            _ => 0,
+        };
+        if self.access & !access != 0 { Err(mismatch) } else { Ok(flags) }
+    }
+
+    fn set_close_on_exec(self, fd: c_int) -> Result<(), u32> {
+        if self.flags & O_CLOEXEC != 0 {
+            let descriptor_flags = crate::fcntl(fd, F_GETFD, 0)? as u32;
+            crate::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC)?;
+        }
+        Ok(())
+    }
+
+    fn reopen_descriptor(self, fd: c_int) -> Result<(), u32> {
+        let flags = self.descriptor_flags(fd, EBADF)?;
+        if self.flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
+            return Err(crate::EEXIST);
+        }
+        if self.flags & O_TRUNC != 0
+            && crate::fstat(fd)?.st_mode & crate::stat::S_IFMT == crate::stat::S_IFREG
+        {
+            crate::ftruncate(fd, 0)?;
+        }
+        match crate::lseek(fd, 0, SEEK_SET) {
+            Ok(_) | Err(crate::ESPIPE) => (),
+            Err(error) => return Err(error),
+        }
+        let new_flags = (flags & !O_APPEND) | (self.flags & O_APPEND);
+        if new_flags != flags {
+            crate::fcntl(fd, F_SETFL, new_flags)?;
+        }
+        self.set_close_on_exec(fd)
+    }
 }
 
 unsafe fn c_string<'a>(text: *const c_char) -> Result<&'a [u8], u32> {
@@ -431,29 +471,21 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     report((|| {
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let reservation = free_slot()?;
-        let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
-        let access = match flags & O_ACCMODE {
-            O_RDONLY => READ,
-            O_WRONLY => WRITE,
-            O_RDWR => READ | WRITE,
-            _ => 0,
-        };
-        if mode.access & !access != 0 {
-            return Err(EINVAL);
-        }
+        let flags = mode.descriptor_flags(fd, EINVAL)?;
         if mode.flags & O_APPEND != 0 && flags & O_APPEND == 0 {
             crate::fcntl(fd, F_SETFL, flags | O_APPEND)?;
         }
-        if mode.flags & O_CLOEXEC != 0 {
-            let descriptor_flags = crate::fcntl(fd, F_GETFD, 0)? as u32;
-            crate::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC)?;
-        }
+        mode.set_close_on_exec(fd)?;
         Ok(reservation.install(File::new(fd, mode.access, Buffering::Terminal)))
     })(), ptr::null_mut())
 }
 
 fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
     let flushed = file.flush(index);
+    finish_after_flush(file, index, flushed)
+}
+
+fn finish_after_flush(file: &mut File, index: usize, flushed: Result<(), u32>) -> Result<c_int, u32> {
     let closed = match core::mem::replace(&mut file.backing, Backing::Closed) {
         Backing::Descriptor(fd) if file.child != 0 => process::close_pipe(index, fd),
         Backing::Descriptor(fd) => crate::close(fd),
@@ -497,14 +529,34 @@ fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize)
 #[no_mangle]
 pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut File) -> *mut File {
     let result = with_closing_file(stream, |file, index| {
-        if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish(file, index) {
-            return Err(canceled);
-        }
-        let path = unsafe { c_string(path) }?;
-        let mode = open_mode(unsafe { c_string(mode) }?)?;
-        let fd = mode.open_file(path)?;
         let buffering = if index == 2 { Buffering::None } else { Buffering::Terminal };
-        *file = File::new(fd, mode.access, buffering);
+        if path.is_null() {
+            let flushed = file.flush(index);
+            let reopened = (|| {
+                let Backing::Descriptor(fd) = file.backing else { return Err(EBADF); };
+                if file.child != 0 {
+                    return Err(EINVAL);
+                }
+                let mode = open_mode(unsafe { c_string(mode) }?)?;
+                mode.reopen_descriptor(fd)?;
+                *file = File::new(fd, mode.access, buffering);
+                Ok(())
+            })();
+            if let Err(error) = reopened {
+                if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish_after_flush(file, index, flushed) {
+                    return Err(canceled);
+                }
+                return Err(error);
+            }
+        } else {
+            if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish(file, index) {
+                return Err(canceled);
+            }
+            let path = unsafe { c_string(path) }?;
+            let mode = open_mode(unsafe { c_string(mode) }?)?;
+            let fd = mode.open_file(path)?;
+            *file = File::new(fd, mode.access, buffering);
+        }
         Ok(stream)
     });
     report(result, ptr::null_mut())

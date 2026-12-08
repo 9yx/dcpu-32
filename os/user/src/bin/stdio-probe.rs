@@ -47,6 +47,7 @@ fn run() -> i32 {
         growing_memory_stream();
         growing_wide_memory_stream();
         append_and_reopen();
+        reopen_existing_descriptor();
         file_mode_modifiers();
         pipe_streams();
         process_streams();
@@ -1419,6 +1420,50 @@ unsafe fn append_and_reopen() {
     assert!(fdopen(fd, c"r".as_ptr()).is_null());
     assert!(fstat(fd).is_ok());
     close(fd).unwrap();
+}
+
+unsafe fn reopen_existing_descriptor() {
+    use dcpu32_user::{fcntl, F_GETFD, F_GETFL};
+
+    let path = c"/tmp/reopen-description";
+    let stream = fopen(path.as_ptr(), c"w+".as_ptr());
+    assert!(!stream.is_null());
+    let fd = fileno(stream);
+    let alias = dup(fd).unwrap();
+    assert_eq!(fputwc(b'a' as i32, stream), b'a' as u32);
+    assert_eq!(freopen(ptr::null(), c"r".as_ptr(), stream), stream);
+    assert_eq!(fileno(stream), fd);
+    assert_eq!(fwide(stream, 0), 0);
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(0));
+    assert_eq!(fgetc(stream), b'a' as i32);
+    assert_eq!(fgetc(stream), -1);
+    assert_ne!(feof(stream), 0);
+    assert_eq!(fputc(0, stream), -1);
+    assert_ne!(ferror(stream), 0);
+
+    assert_eq!(freopen(ptr::null(), c"a+e".as_ptr(), stream), stream);
+    assert_eq!((feof(stream), ferror(stream), fwide(stream, 0)), (0, 0, 0));
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok(dcpu32_user::FD_CLOEXEC as i32));
+    assert_eq!(fcntl(alias, F_GETFL, 0), Ok((O_RDWR | dcpu32_user::O_APPEND) as i32));
+    assert_eq!(fputc(b'b' as i32, stream), b'b' as i32);
+    assert_eq!(freopen(ptr::null(), c"r+".as_ptr(), stream), stream);
+    assert_eq!(fcntl(alias, F_GETFL, 0), Ok(O_RDWR as i32));
+    assert_eq!(fgetc(stream), b'a' as i32);
+    assert_eq!(fgetc(stream), b'b' as i32);
+
+    unlink(path.to_bytes()).unwrap();
+    assert_eq!(freopen(ptr::null(), c"w+".as_ptr(), stream), stream);
+    assert_eq!(fstat(alias).unwrap().st_size, 0);
+    assert_eq!(ftello(stream), 0);
+    assert_eq!(fclose(stream), 0);
+    close(alias).unwrap();
+
+    let stream = fopen(c"/dev/null".as_ptr(), c"r".as_ptr());
+    assert!(!stream.is_null());
+    let fd = fileno(stream);
+    assert!(freopen(ptr::null(), c"w".as_ptr(), stream).is_null());
+    assert_eq!(__dcpu_errno_location().read(), EBADF as i32);
+    assert_eq!(fcntl(fd, F_GETFD, 0), Err(EBADF));
 }
 
 unsafe fn file_mode_modifiers() {
