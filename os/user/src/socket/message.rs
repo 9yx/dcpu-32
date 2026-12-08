@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     client::restart_deferred,
+    pthread::cancellation::pthread_testcancel,
     protocol::{
         CANCELLABLE_IO,
         SOCKET_RECORD, SOCKET_RECV, SOCKET_RECV_UNTIMED, SOCKET_RECV_UNTIL, SOCKET_RIGHTS_CLOEXEC, SOCKET_RIGHTS_CLOFORK,
@@ -30,6 +31,7 @@ pub fn sendmsg(fd: i32, buffers: &[&[u8]], flags: i32) -> Result<usize, u32> {
 
 /// Send bytes and open file descriptions to the connected peer.
 pub fn sendmsg_with_rights(fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i32) -> Result<usize, u32> {
+    pthread_testcancel();
     with_write_vectors(buffers, |vectors| unsafe {
         sendmsg_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights)
     }).ok_or(EMSGSIZE)?
@@ -39,6 +41,7 @@ pub fn sendmsg_with_rights(fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i3
 pub fn sendmsg_to(
     fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i32, address: &UnixAddress,
 ) -> Result<usize, u32> {
+    pthread_testcancel();
     with_write_vectors(buffers, |vectors| unsafe {
         sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights, address.bytes())
     }).ok_or(EMSGSIZE)?
@@ -58,12 +61,14 @@ pub fn sendmsg_to_ipv6(
 }
 
 pub fn sendmsg_netlink(fd:i32, buffers:&[&[u8]],flags:i32,address:crate::netlink::Address)->Result<usize,u32>{
+    pthread_testcancel();
     with_write_vectors(buffers, |vectors| unsafe { sendmsg_to_raw(fd,vectors.as_ptr(),vectors.len() as i32,flags,&[],&address.bytes()) }).ok_or(EMSGSIZE)?
 }
 
-pub(crate) fn sendmsg_to_internet(
+fn sendmsg_to_internet(
     fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddr,
 ) -> Result<usize, u32> {
+    pthread_testcancel();
     with_write_vectors(buffers, |vectors| unsafe {
         with_internet_bytes(address, |bytes| sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &[], bytes))
     }).ok_or(EMSGSIZE)?
@@ -85,6 +90,7 @@ pub struct ReceivedMessage {
 pub fn recvmsg_with_rights(
     fd: i32, buffers: &mut [&mut [u8]], rights: &mut [i32], flags: i32,
 ) -> Result<ReceivedMessage, u32> {
+    pthread_testcancel();
     with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights)
     }).ok_or(EMSGSIZE)?
@@ -94,6 +100,7 @@ pub fn recvmsg_with_rights(
 pub fn recvmsg_from(
     fd: i32, buffers: &mut [&mut [u8]], rights: &mut [i32], flags: i32,
 ) -> Result<(ReceivedMessage, Option<UnixAddress>), u32> {
+    pthread_testcancel();
     let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights)
     }).ok_or(EMSGSIZE)??;
@@ -118,6 +125,7 @@ pub fn recvmsg_from_ipv6(
 fn recvmsg_from_internet(
     fd: i32, buffers: &mut [&mut [u8]], flags: i32,
 ) -> Result<(ReceivedMessage, DatagramAddress), u32> {
+    pthread_testcancel();
     let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &mut [])
     }).ok_or(EMSGSIZE)??;
@@ -157,7 +165,6 @@ unsafe fn submit(
 pub(crate) unsafe fn sendmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32],
 ) -> Result<usize, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     let operation = send_operation(SOCKET_SEND, flags, rights.len())?;
     let prefix = IoVec { iov_base: rights.as_ptr().cast_mut().cast(), iov_len: core::mem::size_of_val(rights) };
@@ -170,7 +177,6 @@ pub(crate) unsafe fn sendmsg_raw(
 pub(crate) unsafe fn sendmsg_to_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32], address: &[u8],
 ) -> Result<usize, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     let operation = send_operation(SOCKET_SENDTO, flags, rights.len())?;
     let mut metadata = [0; DATAGRAM_METADATA_MAX];
@@ -226,7 +232,6 @@ fn received_message(words: Message, capacity: usize, prefix: usize) -> Result<(R
 pub(crate) unsafe fn recvmsg_from_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
 ) -> Result<(ReceivedMessage, Option<DatagramAddress>), u32> {
-    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     if flags & !RECEIVE_FLAGS != 0 {
         return Err(EOPNOTSUPP);
@@ -253,7 +258,6 @@ pub(crate) unsafe fn recvmsg_from_raw(
 pub(crate) unsafe fn recvmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
 ) -> Result<ReceivedMessage, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     if flags & !RECEIVE_FLAGS != 0 {
         return Err(EOPNOTSUPP);

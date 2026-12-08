@@ -909,20 +909,20 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
 /// The address contains a readable family and NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == crate::socket::AF_UNSPEC as u16 {
-        crate::pthread::cancellation::pthread_testcancel();
         return status_result(crate::socket::disconnect_datagram(fd));
     }
     if let Some(size) = unsafe { fixed_sockaddr_size(address, length) } {
         if length as usize != size {
             return failure(crate::EINVAL as c_int) as c_int;
         }
-        return status_result(crate::socket::connect_raw(fd, unsafe {
+        return status_result(crate::socket::connect_request(fd, unsafe {
             core::slice::from_raw_parts(address.cast::<u8>(), size)
         }));
     }
     status_result(unsafe { unix_address(address, length) }
-        .and_then(|address| crate::socket::connect(fd, &address)))
+        .and_then(|address| crate::socket::connect_request(fd, address.bytes())))
 }
 
 #[no_mangle]
@@ -979,6 +979,7 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
 pub unsafe extern "C" fn accept4(
     fd: c_int, address: *mut c_void, length: *mut c_uint, flags: c_int,
 ) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     if !address.is_null() && length.is_null() {
         return failure(EFAULT) as c_int;
     }
@@ -1155,6 +1156,11 @@ pub unsafe extern "C" fn socketpair(
 pub unsafe extern "C" fn send(
     fd: c_int, buffer: *const c_void, len: usize, flags: c_int,
 ) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
+    unsafe { send_bytes(fd, buffer, len, flags) }
+}
+
+unsafe fn send_bytes(fd: c_int, buffer: *const c_void, len: usize, flags: c_int) -> isize {
     let bytes = if len == 0 {
         &[]
     } else if buffer.is_null() {
@@ -1163,7 +1169,7 @@ pub unsafe extern "C" fn send(
         let count = len.min(dcpu32_os_abi::IO_BUFFER_MAX);
         unsafe { slice::from_raw_parts(buffer.cast::<u8>(), count) }
     };
-    match crate::socket::send(fd, bytes, flags) {
+    match crate::socket::send_request(fd, bytes, flags) {
         Ok(count) => count as isize,
         Err(errno) => failure(errno as c_int),
     }
@@ -1175,6 +1181,11 @@ pub unsafe extern "C" fn send(
 pub unsafe extern "C" fn recv(
     fd: c_int, buffer: *mut c_void, len: usize, flags: c_int,
 ) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
+    unsafe { receive_bytes(fd, buffer, len, flags) }
+}
+
+unsafe fn receive_bytes(fd: c_int, buffer: *mut c_void, len: usize, flags: c_int) -> isize {
     if len != 0 && buffer.is_null() {
         return failure(EFAULT);
     }
@@ -1191,11 +1202,12 @@ pub unsafe extern "C" fn sendto(
     fd: c_int, buffer: *const c_void, len: usize, flags: c_int, address: *const c_void, length: c_uint,
 ) -> isize {
     use crate::socket::{getsockopt, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_TYPE};
+    crate::pthread::cancellation::pthread_testcancel();
     if address.is_null() {
-        return unsafe { send(fd, buffer, len, flags) };
+        return unsafe { send_bytes(fd, buffer, len, flags) };
     }
     match getsockopt(fd, SOL_SOCKET, SO_TYPE) {
-        Ok(SOCK_STREAM | SOCK_SEQPACKET) => return unsafe { send(fd, buffer, len, flags) },
+        Ok(SOCK_STREAM | SOCK_SEQPACKET) => return unsafe { send_bytes(fd, buffer, len, flags) },
         Ok(_) => (),
         Err(errno) => return failure(errno as c_int),
     }
@@ -1206,11 +1218,8 @@ pub unsafe extern "C" fn sendto(
     } else {
         unsafe { core::slice::from_raw_parts(buffer.cast(), len) }
     };
-    let result = unsafe { datagram_address(address, length) }.and_then(|address| match address {
-        crate::socket::DatagramAddress::Netlink(address) => crate::socket::sendmsg_netlink(fd, &[bytes], flags, address),
-        crate::socket::DatagramAddress::Unix(address) => crate::socket::sendto(fd, bytes, flags, &address),
-        crate::socket::DatagramAddress::Internet(address) => crate::socket::sendmsg_to_internet(fd, &[bytes], flags, address),
-    });
+    let result = unsafe { datagram_address(address, length) }
+        .and_then(|address| crate::socket::sendto_request(fd, bytes, flags, address));
     match result {
         Ok(count) => count as isize,
         Err(errno) => failure(errno as c_int),
@@ -1225,15 +1234,16 @@ pub unsafe extern "C" fn recvfrom(
     fd: c_int, buffer: *mut c_void, len: usize, flags: c_int, address: *mut c_void, length: *mut c_uint,
 ) -> isize {
     use crate::socket::{getsockopt, SOCK_STREAM, SOL_SOCKET, SO_TYPE};
+    crate::pthread::cancellation::pthread_testcancel();
     if address.is_null() {
-        return unsafe { recv(fd, buffer, len, flags) };
+        return unsafe { receive_bytes(fd, buffer, len, flags) };
     }
     if (buffer.is_null() && len != 0) || length.is_null() {
         return failure(EFAULT);
     }
     match getsockopt(fd, SOL_SOCKET, SO_TYPE) {
         Ok(SOCK_STREAM) => {
-            let count = unsafe { recv(fd, buffer, len, flags) };
+            let count = unsafe { receive_bytes(fd, buffer, len, flags) };
             if count >= 0 {
                 unsafe { length.write(0) };
             }

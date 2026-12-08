@@ -36,6 +36,60 @@ static void cleanup(void *arg) {
     ++cleaned;
 }
 
+enum invalid_operation {
+    BAD_ACCEPT4, BAD_CONNECT, BAD_RECV, BAD_SENDTO, BAD_RECVFROM, BAD_SENDMSG,
+    BAD_SEND, BAD_RECVMSG, BAD_ACCEPT
+};
+
+static ssize_t invalid_socket_call(enum invalid_operation operation) {
+    char byte = 0;
+    struct sockaddr_un source;
+    socklen_t length = sizeof source;
+    struct iovec vec = { .iov_base = &byte, .iov_len = 1 };
+    struct msghdr message = { .msg_iov = &vec, .msg_iovlen = 1 };
+    switch (operation) {
+    case BAD_ACCEPT4:
+        return accept4(listener, NULL, NULL, SOCK_STREAM);
+    case BAD_CONNECT:
+        return connect(listener, (const struct sockaddr *)&address, 1);
+    case BAD_RECV:
+        return recv(listener, &byte, 1, MSG_OOB);
+    case BAD_SENDTO:
+        return sendto(-1, &byte, 1, 0, (const struct sockaddr *)&packet_address, sizeof packet_address);
+    case BAD_RECVFROM:
+        return recvfrom(-1, &byte, 1, 0, (struct sockaddr *)&source, &length);
+    case BAD_SENDMSG:
+        message.msg_control = &byte;
+        message.msg_controllen = 1;
+        return sendmsg(listener, &message, 0);
+    case BAD_SEND:
+        return send(listener, &byte, 1, MSG_OOB);
+    case BAD_RECVMSG:
+        message.msg_iovlen = -1;
+        return recvmsg(listener, &message, 0);
+    case BAD_ACCEPT:
+        return accept(-1, NULL, NULL);
+    }
+    return 0;
+}
+
+static void *pending_invalid_socket_call(void *arg) {
+    enum invalid_operation operation = *(const enum invalid_operation *)arg;
+    static const int errors[] = {
+        EINVAL, EINVAL, EOPNOTSUPP, EBADF, EBADF, EINVAL, EOPNOTSUPP, EMSGSIZE, EBADF
+    };
+    pthread_cleanup_push(cleanup, NULL);
+    check(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) == 0);
+    check(pthread_cancel(pthread_self()) == 0);
+    check(invalid_socket_call(operation) == -1 && errno == errors[operation]);
+    check(pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL) == 0);
+    invalid_socket_call(operation);
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    check(0);
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
 static void *blocked_socket(void *arg) {
     char byte = 'Y';
     char buffer[32] = { 'Y' };
@@ -299,6 +353,12 @@ void _start(void) {
     check(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     check(close(receiver) == 0 && close(io_socket) == 0 && unlink(packet_address.sun_path) == 0);
     check(cleaned == 15);
+    for (enum invalid_operation operation = BAD_ACCEPT4; operation <= BAD_ACCEPT; ++operation) {
+        pthread_t blocked;
+        check(pthread_create(&blocked, NULL, pending_invalid_socket_call, &operation) == 0);
+        check(pthread_join(blocked, &result) == 0 && result == PTHREAD_CANCELED);
+        check(cleaned == 16 + operation);
+    }
     check(close(accepted) == 0 && close(connector) == 0 && close(listener) == 0);
     check(unlink(address.sun_path) == 0 && pthread_attr_destroy(&attr) == 0);
     static const char ok[] = "pthread-cancel-socket ok\n";

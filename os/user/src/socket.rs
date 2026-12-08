@@ -20,10 +20,11 @@ pub use message::{
 #[cfg(target_arch = "dcpu32")]
 pub use message::sendmsg_netlink;
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_internet, sendmsg_to_raw};
+pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_raw};
 #[cfg(target_arch = "dcpu32")]
 use crate::{
     client::restart_deferred,
+    pthread::cancellation::pthread_testcancel,
     protocol::{
         CANCELLABLE_IO, READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
         SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME, SOCKET_SETOPT,
@@ -426,7 +427,12 @@ pub fn connect_ipv6(fd: i32, address: SocketAddrV6) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn connect_raw(fd: i32, address: &[u8]) -> Result<(), u32> {
-    crate::pthread::cancellation::pthread_testcancel();
+    pthread_testcancel();
+    connect_request(fd, address)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn connect_request(fd: i32, address: &[u8]) -> Result<(), u32> {
     match call_read_buffer(SOCKET_CONNECT | CANCELLABLE_IO, fd as u32, address) {
         Err(RESTART_DEFERRED) => restart_deferred(|| call([SOCKET_CONNECT_WAIT | CANCELLABLE_IO, fd as u32, 0, 0]))
             .map(|_| ()),
@@ -562,16 +568,25 @@ fn full_length_flag(flags: i32) -> i32 {
 /// Send one packet. The destination selects a datagram peer and is ignored for a sequenced socket.
 #[cfg(target_arch = "dcpu32")]
 pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Result<usize, u32> {
-    if bytes.len() > DATAGRAM_MAX {
-        crate::pthread::cancellation::pthread_testcancel();
+    pthread_testcancel();
+    sendto_request(fd, bytes, flags, DatagramAddress::Unix(*address))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn sendto_request(
+    fd: i32, bytes: &[u8], flags: i32, address: DatagramAddress,
+) -> Result<usize, u32> {
+    if matches!(address, DatagramAddress::Unix(_)) && bytes.len() > DATAGRAM_MAX {
         return Err(EMSGSIZE);
     }
-    sendmsg_to(fd, &[bytes], &[], flags, address)
+    let payload = IoVec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    address.with_bytes(|destination| unsafe { sendmsg_to_raw(fd, &payload, 1, flags, &[], destination) })
 }
 
 /// Receive one packet and its source pathname if the sender was bound.
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, Option<UnixAddress>), u32> {
+    pthread_testcancel();
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
     Ok((count, source.map(DatagramAddress::unix).transpose()?))
 }
@@ -585,6 +600,7 @@ pub fn sendto_ipv4(fd: i32, bytes: &[u8], flags: i32, address: core::net::Socket
 /// Receive one IPv4 UDP datagram and its source.
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom_ipv4(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, core::net::SocketAddrV4), u32> {
+    pthread_testcancel();
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
     Ok((count, source.ok_or(ENOTCONN)?.ipv4()?))
 }
@@ -596,6 +612,7 @@ pub fn sendto_ipv6(fd: i32, bytes: &[u8], flags: i32, address: SocketAddrV6) -> 
 
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom_ipv6(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, SocketAddrV6), u32> {
+    pthread_testcancel();
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
     Ok((count, source.ok_or(ENOTCONN)?.ipv6()?))
 }
@@ -631,6 +648,7 @@ pub fn accept4_ipv6(fd: i32, flags: i32) -> Result<(i32, SocketAddrV6), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 fn accept_address<A>(fd: i32, flags: i32, decode: fn(&[u8]) -> Result<A, u32>) -> Result<(i32, A), u32> {
+    pthread_testcancel();
     let mut bytes = [0; ADDRESS_BYTES];
     let (accepted, count) = unsafe { accept_raw(fd, flags, bytes.as_mut_ptr(), bytes.len()) }?;
     match decode(&bytes[..count]) {
@@ -650,7 +668,6 @@ pub(crate) unsafe fn accept_raw(
     if flags & !SOCKET_FLAGS != 0 {
         return Err(EINVAL);
     }
-    crate::pthread::cancellation::pthread_testcancel();
     let operation = SOCKET_ACCEPT | CANCELLABLE_IO | (flags << SOCKET_ACCEPT_FLAGS_SHIFT);
     let [_, accepted, count, _] = restart_deferred(|| unsafe {
         call_buffer_words(operation, fd, address, capacity.min(ADDRESS_BYTES))
@@ -676,7 +693,12 @@ pub fn shutdown(fd: i32, how: i32) -> Result<(), u32> {
 /// Send bytes on a connected socket. Packet sockets send one complete record.
 #[cfg(target_arch = "dcpu32")]
 pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
+    pthread_testcancel();
+    send_request(fd, bytes, flags)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn send_request(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
     if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR) != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -694,6 +716,7 @@ pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
 /// Receive available bytes, optionally peeking or waiting for the requested length.
 #[cfg(target_arch = "dcpu32")]
 pub fn recv(fd: i32, bytes: &mut [u8], flags: i32) -> Result<usize, u32> {
+    pthread_testcancel();
     unsafe { recv_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }
 }
 
@@ -713,7 +736,6 @@ pub(crate) unsafe fn recv_into(
         let vector = IoVec { iov_base: buffer.cast(), iov_len: len };
         return unsafe { recvmsg_raw(fd, &vector, 1, flags, &mut []) }.map(|result| result.bytes);
     }
-    crate::pthread::cancellation::pthread_testcancel();
     let operation = SOCKET_RECV | CANCELLABLE_IO | (((peek | nonblocking_flag(flags) | full_length_flag(flags)) as u32) << 16);
     if len == 0 {
         return call([operation, fd as u32, 0, 0]).map(|count| (count & !READ_PIPE) as usize);

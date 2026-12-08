@@ -51,6 +51,7 @@ fn control_rights(mut control: &[u8], rights: &mut [i32; SCM_MAX_FD]) -> Result<
 /// An address supplied to a datagram socket must also be readable.
 #[no_mangle]
 pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
     if message.is_null() {
         return failure(EFAULT);
     }
@@ -106,6 +107,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
 /// nonempty destinations, supplied control buffer, and datagram name buffer are writable.
 #[no_mangle]
 pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) -> isize {
+    crate::pthread::cancellation::pthread_testcancel();
     if message.is_null() {
         return failure(EFAULT);
     }
