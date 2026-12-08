@@ -107,7 +107,7 @@ fn check_metadata(fd: i32, path: &[u8]) {
 fn check_seek_regions(fd: i32) {
     use dcpu32_user::{
         ffi, fstat, ftruncate, open_mode, pipe, unlink, EINVAL, ENXIO, ESPIPE, O_CREAT, O_EXCL,
-        O_RDWR, SEEK_DATA, SEEK_HOLE,
+        O_RDONLY, O_RDWR, SEEK_DATA, SEEK_HOLE,
     };
 
     let size = fstat(fd).unwrap().st_size;
@@ -131,8 +131,20 @@ fn check_seek_regions(fd: i32) {
     assert_eq!(lseek(temporary, 1023, SEEK_DATA), Ok(1023));
     assert_eq!(lseek(temporary, 0, SEEK_HOLE), Ok(1024));
     assert_eq!(fstat(temporary).unwrap().st_size, 1024);
-    close(temporary).unwrap();
+    let duplicate = dup(temporary).unwrap();
+    let independent = open_mode(path, O_RDONLY, 0).unwrap();
     unlink(path).unwrap();
+    assert_eq!(fstat(independent).unwrap().st_nlink, 0);
+    ftruncate(temporary, 16).unwrap();
+    assert_eq!(lseek(duplicate, 0, SEEK_CUR), Ok(1024));
+    assert_eq!(lseek(duplicate, 16, SEEK_DATA), Err(ENXIO));
+    assert_eq!(lseek(duplicate, 0, SEEK_CUR), Ok(1024));
+    assert_eq!(lseek(independent, 15, SEEK_DATA), Ok(15));
+    assert_eq!(lseek(independent, 0, SEEK_HOLE), Ok(16));
+    assert_eq!(lseek(temporary, 0, SEEK_CUR), Ok(1024));
+    for descriptor in [temporary, duplicate, independent] {
+        close(descriptor).unwrap();
+    }
 
     let (reader, writer) = pipe().unwrap();
     assert_eq!(lseek(reader, 0, SEEK_HOLE), Err(ESPIPE));
