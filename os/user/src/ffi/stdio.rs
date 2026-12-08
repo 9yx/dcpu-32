@@ -25,11 +25,11 @@ use core::{
     slice,
     sync::atomic::{AtomicU32, Ordering},
 };
-use dcpu32_os_abi::process::CANCEL_PENDING;
+use crate::protocol::IO_CANCELED;
 
 use crate::{
     config::STREAM_MAX,
-    pthread::cancellation::{checkpoint, pthread_testcancel},
+    pthread::cancellation::{checkpoint_io, io_cancellation, pthread_testcancel, test_pending},
     stdio::{Descriptor, Stream},
     EBADF, EINVAL, EMFILE, EOVERFLOW, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT,
@@ -104,8 +104,8 @@ impl File {
         }
     }
 
-    fn flush(&mut self, index: usize) -> Result<(), u32> {
-        self.with_io(index, |state, io, buffer, _| state.flush(io, buffer))?;
+    fn flush(&mut self, index: usize, cancel_output: bool) -> Result<(), u32> {
+        self.with_io(index, cancel_output, |state, io, buffer, _| state.flush(io, buffer))?;
         match &self.backing {
             Backing::Memstream(memory) => memory.publish(),
             Backing::WideMemstream(memory) => memory.publish(),
@@ -115,7 +115,8 @@ impl File {
     }
 
     fn with_io<T>(
-        &mut self, index: usize, action: impl FnOnce(&mut Stream, &mut Io<'_>, &mut [u8], bool) -> T,
+        &mut self, index: usize, cancel_output: bool,
+        action: impl FnOnce(&mut Stream, &mut Io<'_>, &mut [u8], bool) -> T,
     ) -> T {
         self.used = true;
         if self.mode == Buffering::Terminal {
@@ -133,7 +134,7 @@ impl File {
             // setvbuf initializes the supplied range and the caller keeps it live.
             unsafe { slice::from_raw_parts_mut(self.supplied, self.capacity) }
         };
-        let mut io = Io { backing: &mut self.backing, index, flush_lines: self.mode != Buffering::Full };
+        let mut io = Io { backing: &mut self.backing, index, cancel_output, flush_lines: self.mode != Buffering::Full };
         action(&mut self.state, &mut io, buffer, self.mode == Buffering::Line)
     }
 }
@@ -215,10 +216,20 @@ fn free_slot() -> Result<Reservation, u32> {
 }
 
 fn with_file<T>(file: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
+    with_locked_file(file, false, action)
+}
+
+fn with_locked_file<T>(
+    file: *mut File, cancellable: bool, action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
+) -> Result<T, u32> {
     let index = stream_index(file)?;
-    LOCKS[index].lock()?;
+    lock_file(index, cancellable)?;
     let _guard = StreamGuard(index);
     unsafe { with_unlocked(index, action) }
+}
+
+fn lock_file(index: usize, cancellable: bool) -> Result<(), u32> {
+    if cancellable { LOCKS[index].lock_stream().map_err(io_cancellation) } else { LOCKS[index].lock() }
 }
 
 fn stream_index(file: *mut File) -> Result<usize, u32> {
@@ -246,23 +257,18 @@ fn with_oriented_file<T>(
     })
 }
 
-fn with_reading_file<T>(
+fn with_cancellable_file<T>(
     stream: *mut File,
     orientation: Orientation,
     action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
 ) -> Result<T, u32> {
     pthread_testcancel();
-    let result = (|| {
-        let index = stream_index(stream)?;
-        LOCKS[index].lock_stream()?;
-        let _guard = StreamGuard(index);
-        unsafe { with_unlocked(index, |file, index| {
-            orient(file, orientation)?;
-            action(file, index)
-        }) }
-    })();
+    let result = with_locked_file(stream, true, |file, index| {
+        orient(file, orientation)?;
+        action(file, index)
+    });
     // Drop the internal acquisition and all borrows before application cleanup.
-    checkpoint(result)
+    checkpoint_io(result)
 }
 
 fn orient(file: &mut File, orientation: Orientation) -> Result<(), u32> {
@@ -281,6 +287,7 @@ fn orient(file: &mut File, orientation: Orientation) -> Result<(), u32> {
 struct Io<'a> {
     backing: &'a mut Backing,
     index: usize,
+    cancel_output: bool,
     flush_lines: bool,
 }
 
@@ -289,7 +296,9 @@ impl Descriptor for Io<'_> {
         match self.backing {
             Backing::Descriptor(fd) => {
                 if self.flush_lines {
-                    let _ = flush_streams(true, Some(self.index));
+                    if flush_streams(true, Some(self.index), self.cancel_output) == Err(IO_CANCELED) {
+                        return Err(IO_CANCELED);
+                    }
                 }
                 unsafe { crate::client::read_into(
                     *fd, bytes.as_mut_ptr().cast(), bytes.len(), crate::protocol::CANCELLABLE_IO,
@@ -302,7 +311,17 @@ impl Descriptor for Io<'_> {
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, u32> {
         match self.backing {
-            Backing::Descriptor(fd) => crate::client::write_with_cancellation(*fd, bytes, 0),
+            Backing::Descriptor(fd) => {
+                let flag = if self.cancel_output {
+                    // A blocked write that already sent a prefix returns that prefix
+                    // and leaves cancellation pending for the next drain attempt.
+                    test_pending()?;
+                    crate::protocol::CANCELLABLE_IO
+                } else {
+                    0
+                };
+                crate::client::write_with_cancellation(*fd, bytes, flag)
+            }
             Backing::Memory(buffer) => buffer.write(bytes),
             Backing::Memstream(buffer) => buffer.write(bytes),
             Backing::WideMemstream(_) | Backing::Closed => Err(EBADF),
@@ -330,7 +349,7 @@ impl Descriptor for Io<'_> {
     }
 }
 
-fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
+fn flush_streams(lines_only: bool, except: Option<usize>, cancellable: bool) -> Result<(), u32> {
     let mut status = Ok(());
     for index in 0..STREAM_MAX {
         if except == Some(index) || !published(index) {
@@ -345,7 +364,7 @@ fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
                 Err(error) => return Err(error),
             }
         } else {
-            LOCKS[index].lock()?;
+            lock_file(index, cancellable)?;
         }
         let _guard = StreamGuard(index);
         if !published(index) { continue; }
@@ -353,19 +372,24 @@ fn flush_streams(lines_only: bool, except: Option<usize>) -> Result<(), u32> {
         if matches!(file.backing, Backing::Closed) {
             continue;
         }
-        if lines_only {
-            if file.used && file.mode == Buffering::Line {
-                status = status.and(file.with_io(index, |state, io, buffer, _| state.flush_output(io, buffer)));
-            }
+        let flushed = if lines_only {
+            if !file.used || file.mode != Buffering::Line { continue; }
+            file.with_io(index, cancellable, |state, io, buffer, _| state.flush_output(io, buffer))
         } else if file.used || matches!(file.backing, Backing::Memstream(_) | Backing::WideMemstream(_)) {
-            status = status.and(file.flush(index));
+            file.flush(index, cancellable)
+        } else {
+            continue;
+        };
+        if flushed == Err(IO_CANCELED) {
+            return flushed;
         }
+        status = status.and(flushed);
     }
     status
 }
 
 pub(super) fn flush_at_exit() {
-    let _ = flush_streams(false, None);
+    let _ = flush_streams(false, None, false);
 }
 
 fn report<T>(result: Result<T, u32>, failure: T) -> T {
@@ -503,8 +527,8 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     })(), ptr::null_mut())
 }
 
-fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
-    let flushed = file.flush(index);
+fn finish(file: &mut File, index: usize, cancellable: bool) -> Result<c_int, u32> {
+    let flushed = file.flush(index, cancellable);
     finish_after_flush(file, index, flushed)
 }
 
@@ -531,14 +555,23 @@ fn finish_after_flush(file: &mut File, index: usize, flushed: Result<(), u32>) -
         Backing::Closed => Err(EBADF),
     };
     let child = core::mem::take(&mut file.child);
-    let status = if child == 0 { 0 } else { super::command::wait_for_owned_shell(child)? };
+    if flushed == Err(IO_CANCELED) {
+        if child != 0 {
+            super::command::terminate_owned_shell(child);
+        }
+        return Err(IO_CANCELED);
+    }
+    let status = if child == 0 { 0 } else { super::command::wait_for_owned_shell(child).map_err(io_cancellation)? };
     flushed.and(closed).map(|()| status)
 }
 
 // Release only after the operation has stopped borrowing the old File,
 // including when freopen closes the original stream and fails to reopen.
-fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
-    let result = with_file(stream, |file, index| {
+fn with_closing_file<T>(
+    stream: *mut File, cancellable: bool, action: impl FnOnce(&mut File, usize) -> Result<T, u32>,
+) -> Result<T, u32> {
+    if cancellable { pthread_testcancel(); }
+    let result = with_locked_file(stream, cancellable, |file, index| {
         let result = action(file, index);
         if matches!(file.backing, Backing::Closed) {
             LOCKS[index].keep_one_acquisition();
@@ -546,15 +579,18 @@ fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize)
         }
         result
     });
-    crate::pthread::cancellation::checkpoint(result)
+    checkpoint_io(result)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut File) -> *mut File {
-    let result = with_closing_file(stream, |file, index| {
+    let result = with_closing_file(stream, true, |file, index| {
         let buffering = if index == 2 { Buffering::None } else { Buffering::Terminal };
         if path.is_null() {
-            let flushed = file.flush(index);
+            let flushed = file.flush(index, true);
+            if flushed == Err(IO_CANCELED) {
+                return finish_after_flush(file, index, flushed).map(|_| stream);
+            }
             let reopened = (|| {
                 let Backing::Descriptor(fd) = file.backing else { return Err(EBADF); };
                 if file.child != 0 {
@@ -566,13 +602,13 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
                 Ok(())
             })();
             if let Err(error) = reopened {
-                if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish_after_flush(file, index, flushed) {
+                if let Err(canceled @ IO_CANCELED) = finish_after_flush(file, index, flushed) {
                     return Err(canceled);
                 }
                 return Err(error);
             }
         } else {
-            if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish(file, index) {
+            if let Err(canceled @ IO_CANCELED) = finish(file, index, true) {
                 return Err(canceled);
             }
             let path = unsafe { c_string(path) }?;
@@ -587,7 +623,7 @@ pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, strea
 
 #[no_mangle]
 pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
-    report(with_closing_file(stream, finish).map(|_| 0), EOF)
+    report(with_closing_file(stream, true, |file, index| finish(file, index, true)).map(|_| 0), EOF)
 }
 
 /// # Safety
@@ -613,12 +649,13 @@ pub unsafe extern "C" fn funlockfile(stream: *mut File) {
 
 #[no_mangle]
 pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
+    pthread_testcancel();
     let result = if stream.is_null() {
-        flush_streams(false, None)
+        flush_streams(false, None, true)
     } else {
-        with_file(stream, File::flush)
+        with_locked_file(stream, true, |file, index| file.flush(index, true))
     };
-    report(result.map(|()| 0), EOF)
+    report(checkpoint_io(result).map(|()| 0), EOF)
 }
 
 #[no_mangle]
@@ -663,15 +700,15 @@ fn read_bytes(file: &mut File, index: usize, output: &mut [MaybeUninit<u8>]) -> 
         file.state.error = true;
         return Err((0, EBADF));
     }
-    file.with_io(index, |state, io, buffer, _| state.read(io, buffer, output))
+    file.with_io(index, true, |state, io, buffer, _| state.read(io, buffer, output))
 }
 
-fn write_bytes(file: &mut File, index: usize, input: &[u8]) -> Result<usize, (usize, u32)> {
+fn write_bytes(file: &mut File, index: usize, input: &[u8], cancellable: bool) -> Result<usize, (usize, u32)> {
     if file.access & WRITE == 0 {
         file.state.error = true;
         return Err((0, EBADF));
     }
-    file.with_io(index, |state, io, buffer, line| state.write(io, buffer, input, line))
+    file.with_io(index, cancellable, |state, io, buffer, line| state.write(io, buffer, input, line))
 }
 
 /// Diagnostic output uses the stream's backing without choosing its orientation.
@@ -684,22 +721,26 @@ pub(super) fn write_diagnostic(parts: &[&[u8]]) -> Result<(), u32> {
                 for (dest, &byte) in wide.iter_mut().zip(chunk) {
                     *dest = i32::from(byte);
                 }
-                wide::write_wide(file, index, &wide[..chunk.len()])?;
+                wide::write_wide(file, index, &wide[..chunk.len()], false)?;
             }
         } else {
             for part in parts.iter().copied().filter(|part| !part.is_empty()) {
-                write_bytes(file, index, part).map_err(|(_, error)| error)?;
+                write_bytes(file, index, part, false).map_err(|(_, error)| error)?;
             }
         }
         Ok(())
     })
 }
 
-fn count(result: Result<usize, (usize, u32)>) -> usize {
-    result.unwrap_or_else(|(done, error)| {
-        super::failure(error as c_int);
-        done
-    })
+fn count(result: Result<usize, (usize, u32)>) -> Result<usize, u32> {
+    match result {
+        Ok(done) => Ok(done),
+        Err((_, IO_CANCELED)) => Err(IO_CANCELED),
+        Err((done, error)) => {
+            super::failure(error as c_int);
+            Ok(done)
+        }
+    }
 }
 
 #[no_mangle]
@@ -711,12 +752,8 @@ pub unsafe extern "C" fn fread(output: *mut c_void, size: usize, elements: usize
             return Ok(0);
         }
         let output = unsafe { slice::from_raw_parts_mut(output.cast(), length) };
-        with_reading_file(stream, Orientation::Byte, |file, index| {
-            let result = read_bytes(file, index, output);
-            if matches!(result, Err((_, CANCEL_PENDING))) {
-                return Err(CANCEL_PENDING);
-            }
-            Ok(count(result) / size)
+        with_cancellable_file(stream, Orientation::Byte, |file, index| {
+            Ok(count(read_bytes(file, index, output))? / size)
         })
     })(), 0)
 }
@@ -726,10 +763,13 @@ pub unsafe extern "C" fn fwrite(input: *const c_void, size: usize, elements: usi
     report((|| {
         let length = transfer_size(input, size, elements)?;
         if length == 0 {
+            pthread_testcancel();
             return Ok(0);
         }
         let input = unsafe { slice::from_raw_parts(input.cast(), length) };
-        with_oriented_file(stream, Orientation::Byte, |file, index| Ok(count(write_bytes(file, index, input)) / size))
+        with_cancellable_file(stream, Orientation::Byte, |file, index| {
+            Ok(count(write_bytes(file, index, input, true))? / size)
+        })
     })(), 0)
 }
 
@@ -744,7 +784,7 @@ fn get_byte(file: &mut File, index: usize) -> Result<Option<u8>, u32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
-    report(with_reading_file(stream, Orientation::Byte, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
+    report(with_cancellable_file(stream, Orientation::Byte, get_byte).map(|byte| byte.map_or(EOF, c_int::from)), EOF)
 }
 
 #[no_mangle]
@@ -764,7 +804,7 @@ pub unsafe extern "C" fn getc_unlocked(stream: *mut File) -> c_int {
         orient(file, Orientation::Byte)?;
         Ok(get_byte(file, index)?.map_or(EOF, c_int::from))
     }) });
-    report(checkpoint(result), EOF)
+    report(checkpoint_io(result), EOF)
 }
 
 #[no_mangle]
@@ -789,7 +829,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut File) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut File) -> *mut c_char {
-    report(with_reading_file(stream, Orientation::Byte, |file, index| {
+    report(with_cancellable_file(stream, Orientation::Byte, |file, index| {
         if size <= 0 || output.is_null() {
             return Err(EINVAL);
         }
@@ -802,7 +842,7 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
                 return Err(EBADF);
             }
             let bytes = unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), capacity) };
-            let count = file.with_io(index, |state, io, buffer, _| {
+            let count = file.with_io(index, true, |state, io, buffer, _| {
                 state.read_until(io, buffer, bytes, Some(b'\n'))
             }).map_err(|(_, error)| error)?;
             if count == 0 { return Ok(ptr::null_mut()); }
@@ -815,8 +855,8 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
 
 #[no_mangle]
 pub unsafe extern "C" fn fputc(c: c_int, stream: *mut File) -> c_int {
-    report(with_oriented_file(stream, Orientation::Byte, |file, index| {
-        write_bytes(file, index, &[c as u8]).map_err(|(_, error)| error)?;
+    report(with_cancellable_file(stream, Orientation::Byte, |file, index| {
+        write_bytes(file, index, &[c as u8], true).map_err(|(_, error)| error)?;
         Ok(c_int::from(c as u8))
     }), EOF)
 }
@@ -833,11 +873,13 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
 
 #[no_mangle]
 pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut File) -> c_int {
-    report(stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
+    pthread_testcancel();
+    let result = stream_index(stream).and_then(|index| unsafe { with_unlocked(index, |file, index| {
         orient(file, Orientation::Byte)?;
-        write_bytes(file, index, &[c as u8]).map_err(|(_, error)| error)?;
+        write_bytes(file, index, &[c as u8], true).map_err(|(_, error)| error)?;
         Ok(c_int::from(c as u8))
-    }) }), EOF)
+    }) });
+    report(checkpoint_io(result), EOF)
 }
 
 #[no_mangle]
@@ -849,24 +891,26 @@ pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
 pub unsafe extern "C" fn fputs(input: *const c_char, stream: *mut File) -> c_int {
     report((|| {
         let bytes = unsafe { c_string(input) }?;
-        with_oriented_file(stream, Orientation::Byte, |file, index| write_bytes(file, index, bytes).map_err(|(_, error)| error))?;
+        with_cancellable_file(stream, Orientation::Byte, |file, index| {
+            write_bytes(file, index, bytes, true).map_err(|(_, error)| error)
+        })?;
         Ok(0)
     })(), EOF)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn puts(input: *const c_char) -> c_int {
-    report(with_oriented_file(unsafe { stdout }, Orientation::Byte, |file, index| {
+    report(with_cancellable_file(unsafe { stdout }, Orientation::Byte, |file, index| {
         let bytes = unsafe { c_string(input) }?;
-        write_bytes(file, index, bytes).map_err(|(_, error)| error)?;
-        write_bytes(file, index, b"\n").map_err(|(_, error)| error)?;
+        write_bytes(file, index, bytes, true).map_err(|(_, error)| error)?;
+        write_bytes(file, index, b"\n", true).map_err(|(_, error)| error)?;
         Ok(c_int::from(b'\n'))
     }), EOF)
 }
 
 fn seek(stream: *mut File, offset: i64, whence: c_int) -> Result<(), u32> {
     with_file(stream, |file, index| {
-        file.with_io(index, |state, io, buffer, _| state.seek(io, buffer, offset, whence as u32))
+        file.with_io(index, false, |state, io, buffer, _| state.seek(io, buffer, offset, whence as u32))
     })
 }
 
@@ -878,7 +922,7 @@ fn tell(stream: *mut File) -> Result<i64, u32> {
             Backing::Memstream(_) | Backing::WideMemstream(_) => false,
             Backing::Closed => return Err(EBADF),
         };
-        let mut io = Io { backing: &mut file.backing, index, flush_lines: false };
+        let mut io = Io { backing: &mut file.backing, index, cancel_output: false, flush_lines: false };
         file.state.position(&mut io, append)
     })
 }
@@ -925,7 +969,7 @@ pub unsafe extern "C" fn fsetpos(stream: *mut File, position: *const i64) -> c_i
 #[no_mangle]
 pub unsafe extern "C" fn rewind(stream: *mut File) {
     report(with_file(stream, |file, index| {
-        let result = file.with_io(index, |state, io, buffer, _| state.seek(io, buffer, 0, SEEK_SET));
+        let result = file.with_io(index, false, |state, io, buffer, _| state.seek(io, buffer, 0, SEEK_SET));
         file.state.eof = false;
         file.state.error = false;
         result

@@ -3,14 +3,14 @@ use core::{ffi::{c_char, c_int}, mem::MaybeUninit, slice};
 
 use crate::{EBADF, EINVAL, EOVERFLOW};
 
-use super::{report, with_reading_file, Orientation, CANCEL_PENDING, READ};
+use super::{report, with_cancellable_file, Orientation, IO_CANCELED, READ};
 use crate::ffi::allocation::grow_buffer;
 
 #[no_mangle]
 pub unsafe extern "C" fn getdelim(
     line: *mut *mut c_char, capacity: *mut usize, delimiter: c_int, stream: *mut super::File,
 ) -> isize {
-    let result = with_reading_file(stream, Orientation::Byte, |file, index| {
+    let result = with_cancellable_file(stream, Orientation::Byte, |file, index| {
         let result = (|| {
             if line.is_null() || capacity.is_null() {
                 return Err(EINVAL);
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn getdelim(
                 let output: &mut [MaybeUninit<u8>] = unsafe {
                     slice::from_raw_parts_mut(address.add(length).cast(), available - length - 1)
                 };
-                let received = file.with_io(index, |state, io, buffer, _| {
+                let received = file.with_io(index, true, |state, io, buffer, _| {
                     state.read_until(io, buffer, output, Some(delimiter))
                 });
                 let count = match received {
@@ -59,7 +59,7 @@ pub unsafe extern "C" fn getdelim(
                 }
             }
         })();
-        file.state.error |= matches!(result, Err(error) if error != CANCEL_PENDING);
+        file.state.error |= matches!(result, Err(error) if error != IO_CANCELED);
         result
     });
     report(result, -1)

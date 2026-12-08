@@ -2,7 +2,7 @@
 
 use core::ffi::c_int;
 use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_ASYNCHRONOUS, CANCEL_DEFERRED, CANCEL_DISABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_SET_TYPE, CANCEL_TEST, THREAD_CANCEL};
-use crate::EINVAL;
+use crate::{protocol::IO_CANCELED, EINVAL};
 
 extern "C" fn cancel_exit() -> ! {
     match super::exit_worker(CANCELED_VALUE).expect("POSIX service rejected canceled thread exit") {}
@@ -13,6 +13,17 @@ pub(crate) fn checkpoint<T>(result: Result<T, u32>) -> Result<T, u32> {
         cancel_exit();
     }
     result
+}
+
+pub(crate) fn checkpoint_io<T>(result: Result<T, u32>) -> Result<T, u32> {
+    if matches!(result, Err(IO_CANCELED)) {
+        cancel_exit();
+    }
+    result
+}
+
+pub(crate) fn io_cancellation(error: u32) -> u32 {
+    if error == CANCEL_PENDING { IO_CANCELED } else { error }
 }
 
 fn control(operation: u32, argument: u32) -> Result<u32, u32> {
@@ -69,4 +80,8 @@ pub unsafe extern "C" fn pthread_setcanceltype(kind: c_int, previous: *mut c_int
 #[no_mangle]
 pub extern "C" fn pthread_testcancel() {
     let _ = checkpoint(control(CANCEL_TEST, 0));
+}
+
+pub(crate) fn test_pending() -> Result<(), u32> {
+    if control(CANCEL_TEST, 0) == Err(CANCEL_PENDING) { Err(IO_CANCELED) } else { Ok(()) }
 }

@@ -7,7 +7,8 @@ use crate::{
     EBADF, EILSEQ, EINVAL, F_GETFL, O_ACCMODE, O_RDWR, O_WRONLY,
 };
 
-use super::{c_string, report, with_oriented_file, write_bytes, Buffering, File, Orientation, EOF, WRITE};
+use super::{c_string, checkpoint_io, pthread_testcancel, report, with_cancellable_file, write_bytes,
+    Buffering, File, Orientation, IO_CANCELED, EOF, WRITE};
 use crate::ffi::{allocation::grow_buffer, multibyte::Wchar, wide_strings::wcslen};
 use super::wide::write_wide;
 use super::super::locale::{numeric_locale, charmap};
@@ -52,7 +53,7 @@ unsafe fn to_file(
         file.state.error = true;
         return Err(EBADF);
     }
-    let mut out = |bytes: &[u8]| write_bytes(file, index, bytes).map(|_| ()).map_err(|(_, error)| error);
+    let mut out = |bytes: &[u8]| write_bytes(file, index, bytes, true).map(|_| ()).map_err(|(_, error)| error);
     unsafe { render(format, args, &mut out) }.inspect_err(|&error| {
         if error == EILSEQ {
             file.state.error = true;
@@ -63,23 +64,27 @@ unsafe fn to_file(
 unsafe fn stream(
     file: *mut File, format: *const c_char, args: &mut VaList<'_>,
 ) -> c_int {
-    let result = with_oriented_file(file, Orientation::Byte, |file, index| unsafe {
+    let result = with_cancellable_file(file, Orientation::Byte, |file, index| unsafe {
         to_file(file, index, format, args)
     });
     report(result, EOF)
 }
 
 unsafe fn descriptor(fd: c_int, format: *const c_char, args: &mut VaList<'_>) -> c_int {
-    report((|| {
+    pthread_testcancel();
+    let result = (|| {
         let flags = crate::fcntl(fd, F_GETFL, 0)? as u32;
         if !matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR) {
             return Err(EBADF);
         }
         let mut file = File::new(fd, WRITE, Buffering::Full);
         let result = unsafe { to_file(&mut file, usize::MAX, format, args) };
-        let flush = file.with_io(usize::MAX, |state, io, buffer, _| state.flush_output(io, buffer));
+        if result == Err(IO_CANCELED) { return result; }
+        let flush = file.with_io(usize::MAX, true, |state, io, buffer, _| state.flush_output(io, buffer));
+        if flush == Err(IO_CANCELED) { return Err(IO_CANCELED); }
         result.and_then(|count| flush.map(|()| count))
-    })(), EOF)
+    })();
+    report(checkpoint_io(result), EOF)
 }
 
 struct Array {
@@ -257,13 +262,13 @@ unsafe fn render_wide(
 }
 
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {
-    let result = with_oriented_file(file, Orientation::Wide, |file, index| {
+    let result = with_cancellable_file(file, Orientation::Wide, |file, index| {
         if file.access & WRITE == 0 {
             file.state.error = true;
             return Err(EBADF);
         }
-        unsafe { render_wide(format, args, |data| write_wide(file, index, data)) }
-            .inspect_err(|_| file.state.error = true)
+        unsafe { render_wide(format, args, |data| write_wide(file, index, data, true)) }
+            .inspect_err(|&error| file.state.error |= error != IO_CANCELED)
     });
     report(result, EOF)
 }

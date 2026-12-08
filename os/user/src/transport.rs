@@ -34,24 +34,13 @@ pub(crate) fn masked_call_words(words: Message, mask: u32) -> Result<Message, u3
 }
 
 pub(crate) fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
-    if matches!((reply.status, reply.words[0]), (-1, dcpu32_os_abi::process::CANCEL_PENDING)) {
-        return crate::pthread::cancellation::checkpoint(Err(reply.words[0]));
-    }
-    posix_result(reply)
+    crate::pthread::cancellation::checkpoint_io(crate::protocol::decode_posix_reply(reply.status, reply.words))
 }
 
-// Callers that own user-space resources can finish restoring their state
-// before acting on a cancellation reply.
-fn posix_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
-    match (reply.status, reply.words[0]) {
-        (_, errno) if errno != 0 => Err(errno),
-        (0, _) => Ok(reply.words),
-        _ => Err(EIO),
-    }
-}
-
+// Callers can restore user-space state before acting on a cancellation reply.
 pub(crate) fn call_posix_deferred(grant: u32, words: Message) -> Result<Message, u32> {
-    posix_result(invoke(grant, SERVER_PID, words))
+    let reply = invoke(grant, SERVER_PID, words);
+    crate::protocol::decode_posix_reply(reply.status, reply.words)
 }
 
 pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {

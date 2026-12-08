@@ -134,7 +134,7 @@ pub fn caller_vector_offset(caller: u32, to_client: bool) -> Result<i64, u32> {
 pub(crate) unsafe fn read_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
     let result = unsafe { read_raw_with_cancellation(fd, vectors, count, CANCELLABLE_IO) };
-    match crate::pthread::cancellation::checkpoint(result) {
+    match crate::pthread::cancellation::checkpoint_io(result) {
         // Older servers send canonical reads inline. Read once so later
         // vectors cannot turn a short terminal read into a new wait.
         Err(ENOTSUP) => unsafe { read_inline(fd, vectors, count as usize) },
@@ -177,7 +177,9 @@ unsafe fn read_inline(fd: i32, vectors: *const IoVec, count: usize) -> Result<us
 /// The vector table and its nonempty sources must be valid for the call.
 pub(crate) unsafe fn write_raw(fd: i32, vectors: *const IoVec, count: i32) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    unsafe { write_raw_with_cancellation(fd, vectors, count, CANCELLABLE_IO) }
+    crate::pthread::cancellation::checkpoint_io(unsafe {
+        write_raw_with_cancellation(fd, vectors, count, CANCELLABLE_IO)
+    })
 }
 
 /// The vector table and its nonempty sources must be valid for the call.
@@ -187,7 +189,9 @@ pub(crate) unsafe fn write_raw_with_cancellation(
     let count = vector_count(count)?;
     let submit = |address: *const IoVec, count: u32, written: usize| {
         let operation = WRITE_VECTOR | write_cancel_flag(cancel_flag, written);
-        restart_deferred(|| call_vector(CALL_READ_VECTOR, operation, fd, address as u32, count))
+        restart_deferred(|| crate::transport::call_posix_deferred(
+            CALL_READ_VECTOR, [operation, fd as u32, address as u32, count],
+        ))
     };
     let [_, first, more, _] = submit(vectors, count, 0)?;
     if more != WRITE_VECTOR_MORE {

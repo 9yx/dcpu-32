@@ -2,7 +2,7 @@
 use core::mem::MaybeUninit;
 
 use crate::{EIO, EOVERFLOW, ESPIPE, SEEK_CUR, SEEK_END, SEEK_SET};
-use dcpu32_os_abi::process::CANCEL_PENDING;
+use crate::protocol::IO_CANCELED;
 
 pub(crate) trait Descriptor {
     fn read(&mut self, bytes: &mut [MaybeUninit<u8>]) -> Result<usize, u32>;
@@ -80,8 +80,9 @@ impl Stream {
                     // A later fflush can retry the suffix after a short write.
                     buffer.copy_within(sent..self.end, 0);
                     self.end -= sent;
-                    self.error = true;
-                    return Err(result.err().unwrap_or(EIO));
+                    let error = result.err().unwrap_or(EIO);
+                    self.error |= error != IO_CANCELED;
+                    return Err(error);
                 }
             }
         }
@@ -204,7 +205,7 @@ impl Stream {
                 }
                 Ok(count) => self.end = count,
                 Err(error) => {
-                    self.error |= error != CANCEL_PENDING;
+                    self.error |= error != IO_CANCELED;
                     return Err((done, error));
                 }
             }
@@ -235,8 +236,9 @@ impl Stream {
                 match io.write(&input[done..]) {
                     Ok(count) if count != 0 => done += count,
                     result => {
-                        self.error = true;
-                        return Err((done, result.err().unwrap_or(EIO)));
+                        let error = result.err().unwrap_or(EIO);
+                        self.error |= error != IO_CANCELED;
+                        return Err((done, error));
                     }
                 }
                 continue;

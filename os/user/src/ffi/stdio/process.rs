@@ -86,10 +86,10 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
 /// The stream must be open and must have been created by popen.
 #[no_mangle]
 pub unsafe extern "C" fn pclose(stream: *mut File) -> c_int {
-    report(with_closing_file(stream, |file, index| {
+    report(with_closing_file(stream, false, |file, index| {
         if file.child == 0 {
             return Err(EINVAL);
         }
-        finish(file, index)
+        finish(file, index, false)
     }), EOF)
 }

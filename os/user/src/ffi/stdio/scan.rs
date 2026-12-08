@@ -11,7 +11,7 @@ use crate::{
 };
 
 use super::{c_string, get_byte, report, stdin, wide::{get_character, push_character},
-    with_reading_file, File, Orientation, CANCEL_PENDING, EOF};
+    with_cancellable_file, File, Orientation, IO_CANCELED, EOF};
 use super::super::{ctype::byte_whitespace, locale::{charmap, numeric_locale}, wctype::wide_whitespace};
 
 struct TokenBuffer<T> {
@@ -259,7 +259,7 @@ unsafe fn stream_units<T: Copy + Default + Into<i32> + PartialEq>(
     radix: &[T],
     decimal: impl FnMut(Format, &[T], Option<core::ops::Range<usize>>) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
-    with_reading_file(stream, orientation, |file, index| {
+    with_cancellable_file(stream, orientation, |file, index| {
         let (result, pending) = {
             let mut input = Input::new(|| read(file, index));
             let result = unsafe { scan(&mut input, format, args, scan_locale(orientation == Orientation::Wide), radix, decimal) };
@@ -271,8 +271,8 @@ unsafe fn stream_units<T: Copy + Default + Into<i32> + PartialEq>(
         let (bytes, length) = pending;
         let restored = if length == 0 { Ok(true) } else { push_back(file, &bytes[..length]) };
         let failure = result.as_ref().map_or_else(|&error| Some(error), |scan| scan.failure);
-        if failure == Some(CANCEL_PENDING) {
-            return Err(CANCEL_PENDING);
+        if failure == Some(IO_CANCELED) {
+            return Err(IO_CANCELED);
         }
         if !restored? { return Err(crate::EIO); }
         let result = result?;

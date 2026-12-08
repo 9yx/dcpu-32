@@ -38,6 +38,10 @@ const FULL: i32 = 0;
 const LINE: i32 = 1;
 const NONE: i32 = 2;
 
+extern "C" {
+    fn pthread_cancel(thread: u32) -> i32;
+}
+
 fn run() -> i32 {
     unsafe {
         buffered_file();
@@ -51,6 +55,7 @@ fn run() -> i32 {
         file_mode_modifiers();
         pipe_streams();
         canceled_stream_input();
+        canceled_stream_output();
         process_streams();
         system_commands();
         abnormal_termination();
@@ -79,10 +84,6 @@ unsafe fn canceled_stream_input() {
         ffi::{flockfile, ftrylockfile, funlockfile, pthread_create, pthread_join, pthread_self},
         process::sched_yield,
     };
-
-    extern "C" {
-        fn pthread_cancel(thread: u32) -> i32;
-    }
 
     static STARTED: AtomicBool = AtomicBool::new(false);
     extern "C" fn read_stream(argument: *mut c_void) -> *mut c_void {
@@ -146,6 +147,97 @@ unsafe fn canceled_stream_input() {
         assert_eq!(unsafe { fgetc(stream) }, i32::from(b'z'));
         assert_eq!(unsafe { fclose(stream) }, 0);
         close(writer).unwrap();
+    }
+}
+
+unsafe fn canceled_stream_output() {
+    use core::ffi::c_void;
+    use dcpu32_user::{
+        ffi::{ftrylockfile, funlockfile, pthread_create, pthread_join},
+        poll::{poll, PollFd, POLLOUT},
+        process::sched_yield,
+        readv, writev, PIPE_BUF,
+    };
+
+    extern "C" fn flush_one(stream: *mut c_void) -> *mut c_void {
+        unsafe { fflush(stream.cast()) };
+        stream
+    }
+
+    extern "C" fn flush_all(_: *mut c_void) -> *mut c_void {
+        unsafe { fflush(ptr::null_mut()) };
+        ptr::null_mut()
+    }
+
+    extern "C" fn read_and_flush(stream: *mut c_void) -> *mut c_void {
+        unsafe { fgetc(stream.cast()) };
+        stream
+    }
+
+    extern "C" fn close_and_flush(stream: *mut c_void) -> *mut c_void {
+        unsafe { fclose(stream.cast()) };
+        stream
+    }
+
+    let flushes: [extern "C" fn(*mut c_void) -> *mut c_void; 4] = [
+        flush_one, flush_all, read_and_flush, close_and_flush,
+    ];
+    for (case, flush) in flushes.into_iter().enumerate() {
+        let (reader, writer) = pipe().unwrap();
+        let output = unsafe { fdopen(writer, c"w".as_ptr()) };
+        assert!(!output.is_null());
+        let mut buffer = [0u8; 3 * PIPE_BUF];
+        assert_eq!(unsafe { setvbuf(output, buffer.as_mut_ptr().cast(), LINE, buffer.len()) }, 0);
+
+        // Leave room for one atomic block of a flush larger than PIPE_BUF.
+        let preload = [b'p'; 4096 - PIPE_BUF];
+        assert_eq!(writev(writer, &[&preload]), Ok(preload.len()));
+        let mut pending = [b'a'; PIPE_BUF + 1];
+        pending[PIPE_BUF] = b'b';
+        assert_eq!(unsafe { fwrite(pending.as_ptr().cast(), 1, pending.len(), output) }, pending.len());
+
+        let (input_fd, input_writer) = pipe().unwrap();
+        let input = unsafe { fdopen(input_fd, c"r".as_ptr()) };
+        assert!(!input.is_null());
+        assert_eq!(unsafe { setvbuf(input, ptr::null_mut(), NONE, 0) }, 0);
+        assert_eq!(write(input_writer, b"z"), Ok(1));
+
+        let mut thread = 0;
+        let argument = if case == 2 { input } else { output };
+        assert_eq!(unsafe { pthread_create(&mut thread, ptr::null(), flush, argument.cast()) }, 0);
+        let mut watched = [PollFd { fd: writer, events: POLLOUT, revents: 0 }];
+        while poll(&mut watched, 0).unwrap() != 0 { sched_yield().unwrap(); }
+        // The first block reached the pipe. Keep it full through join.
+        assert_eq!(unsafe { pthread_cancel(thread) }, 0);
+        let mut returned = ptr::null_mut();
+        assert_eq!(unsafe { pthread_join(thread, &mut returned) }, 0);
+        assert_eq!(returned as usize, usize::MAX);
+        let closed = case == 3;
+        if closed {
+            assert_eq!(close(writer), Err(EBADF));
+        }
+        for stream in [input, output].into_iter().take(if closed { 1 } else { 2 }) {
+            assert_eq!(unsafe { ftrylockfile(stream) }, 0);
+            unsafe { funlockfile(stream) };
+            assert_eq!(unsafe { ferror(stream) }, 0);
+        }
+
+        let mut queued = [0; 4096];
+        assert_eq!(readv(reader, &mut [&mut queued]), Ok(queued.len()));
+        assert_eq!(queued[..preload.len()], preload);
+        assert_eq!(queued[preload.len()..], [b'a'; PIPE_BUF]);
+        let mut suffix = [0; 1];
+        if !closed {
+            assert_eq!(unsafe { fflush(output) }, 0);
+            assert_eq!(unsafe { fclose(output) }, 0);
+            assert_eq!(read(reader, &mut suffix), Ok(1));
+            assert_eq!(suffix, *b"b");
+        }
+        assert_eq!(read(reader, &mut suffix), Ok(0));
+        assert_eq!(unsafe { fgetc(input) }, i32::from(b'z'));
+        assert_eq!(unsafe { fclose(input) }, 0);
+        close(input_writer).unwrap();
+        close(reader).unwrap();
     }
 }
 

@@ -5,8 +5,8 @@ use core::{ffi::c_int, ptr, slice};
 use crate::{encoding::multibyte::{decode, encode}, ffi::{wcslen, Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
 
 use super::{
-    get_byte, orient, report, stdin, stdout, with_file, with_oriented_file, with_reading_file, write_bytes,
-    Backing, File, Orientation, CANCEL_PENDING, EOF, READ,
+    get_byte, orient, report, stdin, stdout, with_file, with_oriented_file, with_cancellable_file, write_bytes,
+    Backing, File, Orientation, IO_CANCELED, EOF, READ,
 };
 
 #[no_mangle]
@@ -48,7 +48,7 @@ pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wcha
                 let restored = file.state.push_back_bytes(&prefix[..length]);
                 debug_assert!(restored, "a partial character cannot leave unread pushback");
             }
-            file.state.error |= error != CANCEL_PENDING;
+            file.state.error |= error != IO_CANCELED;
             Err(error)
         }
     }
@@ -56,7 +56,7 @@ pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wcha
 
 #[no_mangle]
 pub unsafe extern "C" fn fgetwc(stream: *mut File) -> Wint {
-    let result = with_reading_file(stream, Orientation::Wide, get_character);
+    let result = with_cancellable_file(stream, Orientation::Wide, get_character);
     report(result.map(|value| value.map_or(WEOF, |character| character as Wint)), WEOF)
 }
 
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn fgetws(output: *mut Wchar, size: c_int, stream: *mut Fi
     if size <= 0 || output.is_null() {
         return report(Err(EINVAL), ptr::null_mut());
     }
-    report(with_reading_file(stream, Orientation::Wide, |file, index| {
+    report(with_cancellable_file(stream, Orientation::Wide, |file, index| {
         if file.state.eof {
             return Ok(ptr::null_mut());
         }
@@ -98,13 +98,13 @@ pub unsafe extern "C" fn fgetws(output: *mut Wchar, size: c_int, stream: *mut Fi
     }), ptr::null_mut())
 }
 
-pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar]) -> Result<(), u32> {
+pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar], cancellable: bool) -> Result<(), u32> {
     if let Backing::WideMemstream(buffer) = &mut file.backing {
         let result = if data.contains(&(WEOF as Wchar)) { Err(EILSEQ) } else { buffer.write(data) };
         return result.map(|_| ()).inspect_err(|_| file.state.error = true);
     }
     if data.is_empty() {
-        return write_bytes(file, index, &[]).map(|_| ()).map_err(|(_, error)| error);
+        return write_bytes(file, index, &[], cancellable).map(|_| ()).map_err(|(_, error)| error);
     }
     let mut bytes = [0; 128];
     let mut length = 0;
@@ -115,19 +115,19 @@ pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar]) -> Resul
             EILSEQ
         })?;
         if encoded.len() > bytes.len() - length {
-            write_bytes(file, index, &bytes[..length]).map_err(|(_, error)| error)?;
+            write_bytes(file, index, &bytes[..length], cancellable).map_err(|(_, error)| error)?;
             length = 0;
         }
         bytes[length..length + encoded.len()].copy_from_slice(encoded);
         length += encoded.len();
     }
-    write_bytes(file, index, &bytes[..length]).map(|_| ()).map_err(|(_, error)| error)
+    write_bytes(file, index, &bytes[..length], cancellable).map(|_| ()).map_err(|(_, error)| error)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fputwc(wc: Wchar, stream: *mut File) -> Wint {
-    report(with_oriented_file(stream, Orientation::Wide, |file, index| {
-        write_wide(file, index, &[wc])?;
+    report(with_cancellable_file(stream, Orientation::Wide, |file, index| {
+        write_wide(file, index, &[wc], true)?;
         Ok(wc as Wint)
     }), WEOF)
 }
@@ -147,9 +147,9 @@ pub unsafe extern "C" fn fputws(input: *const Wchar, stream: *mut File) -> c_int
     if input.is_null() {
         return report(Err(EINVAL), EOF);
     }
-    report(with_oriented_file(stream, Orientation::Wide, |file, index| {
+    report(with_cancellable_file(stream, Orientation::Wide, |file, index| {
         let data = unsafe { slice::from_raw_parts(input, wcslen(input)) };
-        write_wide(file, index, data).map(|()| 0)
+        write_wide(file, index, data, true).map(|()| 0)
     }), EOF)
 }
 

@@ -50,7 +50,7 @@ pub(crate) fn write_cancel_flag(initial: u32, written: usize) -> u32 {
 #[cfg(target_arch = "dcpu32")]
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    write_with_cancellation(fd, bytes, CANCELLABLE_IO)
+    crate::pthread::cancellation::checkpoint_io(write_with_cancellation(fd, bytes, CANCELLABLE_IO))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -63,7 +63,7 @@ pub(crate) fn write_with_cancellation(fd: i32, bytes: &[u8], cancel_flag: u32) -
 #[cfg(target_arch = "dcpu32")]
 fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     if bytes.len() <= INLINE {
-        return write_with(fd, bytes, cancel_flag, call);
+        return write_with(fd, bytes, cancel_flag, call_deferred);
     }
     if bytes.len() > dcpu32_os_abi::IO_BUFFER_MAX {
         let vector = crate::uio::IoVec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
@@ -75,7 +75,10 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
     let capped = if bytes.len() > input.len() { (SOCKET_SEND_CAPPED as u32) << 16 } else { 0 };
-    match crate::transport::call_read_buffer(WRITE_FILE_BUFFER | capped | cancel_flag, fd as u32, input) {
+    let result = crate::transport::call_posix_deferred(dcpu32_os_abi::CALL_READ_BUFFER, [
+        WRITE_FILE_BUFFER | capped | cancel_flag, fd as u32, input.as_ptr() as u32, input.len() as u32,
+    ]).map(|words| words[1] as usize);
+    match result {
         Ok(count) if count <= input.len() => return Ok(count),
         Ok(_) => return Err(EIO),
         Err(crate::ENOTSUP) => (),
@@ -85,7 +88,7 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     let large = u32::from(bytes.len() > block);
     let begin = |n: usize| call([PIPE_WRITE_BEGIN | ((n as u32) << 16), fd as u32, large, 0]);
     match begin(block.min(bytes.len()))? {
-        0 => return write_with(fd, bytes, cancel_flag, call),
+        0 => return write_with(fd, bytes, cancel_flag, call_deferred),
         1 => (),
         _ => return Err(EIO),
     }
@@ -93,13 +96,13 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     for part in bytes.chunks(block) {
         let operation = PIPE_WRITE_CHUNK | write_cancel_flag(cancel_flag, written);
         let result = if written == 0 {
-            chunks(operation, part)
+            chunks_with(operation, part, call_deferred)
         } else {
             begin(part.len()).and_then(|kind| {
                 if kind != 1 {
                     return Err(EIO);
                 }
-                chunks(operation, part)
+                chunks_with(operation, part, call_deferred)
             })
         };
         match result {
@@ -120,7 +123,7 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
-    crate::pthread::cancellation::checkpoint(unsafe {
+    crate::pthread::cancellation::checkpoint_io(unsafe {
         read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_IO)
     })
 }
@@ -1294,11 +1297,21 @@ fn stat_result(operation: u32, fd: i32) -> Result<crate::stat::Stat, u32> {
 
 #[cfg(target_arch = "dcpu32")]
 fn chunks(op: u32, bytes: &[u8]) -> Result<u32, u32> {
+    chunks_with(op, bytes, call)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn call_deferred(words: Message) -> Result<u32, u32> {
+    crate::transport::call_posix_deferred(1, words).map(|reply| reply[1])
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn chunks_with(op: u32, bytes: &[u8], send: impl Fn(Message) -> Result<u32, u32>) -> Result<u32, u32> {
     let mut result = 0;
     for (index, chunk) in bytes.chunks(INLINE).enumerate() {
         let mut data = [0; INLINE];
         data[..chunk.len()].copy_from_slice(chunk);
-        result = call([
+        result = send([
             op | ((chunk.len() as u32) << 16),
             (index * INLINE) as u32,
             u32::from_le_bytes([data[0], data[1], data[2], data[3]]),

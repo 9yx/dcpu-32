@@ -8,6 +8,20 @@ pub type Message = [u32; 4];
 pub(crate) const CANCELLABLE_IO: u32 = 1 << 14;
 /// End a write with its current byte count if cancellation interrupts a retry.
 pub(crate) const IO_WITH_PROGRESS: u32 = 1 << 13;
+// User-space only. A server may return the ordinary errno ECANCELED.
+pub(crate) const IO_CANCELED: u32 = u32::MAX;
+
+#[cfg(any(target_arch = "dcpu32", test))]
+pub(crate) fn decode_posix_reply(status: i32, words: Message) -> Result<Message, u32> {
+    use dcpu32_os_abi::process::CANCEL_PENDING;
+    match (status, words[0]) {
+        (-1, CANCEL_PENDING) => Err(IO_CANCELED),
+        (_, IO_CANCELED) => Err(crate::EIO),
+        (_, errno) if errno != 0 => Err(errno),
+        (0, _) => Ok(words),
+        _ => Err(crate::EIO),
+    }
+}
 /// Recover the semantic operation from the raw trap registers of a profile record.
 pub fn profile_operation(sample: &dcpu32_os_abi::profile::Sample) -> u32 {
     use dcpu32_os_abi::profile::{EVENT_POSIX, PARTIAL};
@@ -440,4 +454,17 @@ pub fn request_name(op: u32) -> Option<&'static str> {
         PIPE_READ_MORE, READ_BUFFER, FCNTL, DUP3, STAT_BEGIN, STAT_PATH, STAT_FETCH, FSTAT,
         WRITE_FILE_BUFFER, OPENAT, MKDIRAT, UNLINKAT, FSTATAT_FETCH, POLL, READ_VECTOR,
         WRITE_VECTOR, GETDENTS, SOCKET_SEND, SOCKET_RECVFROM, SOCKET_CONNECT, LINUX_BPF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_kernel_cancellation_reply_reaches_the_cleanup_path() {
+        let canceled = [crate::ECANCELED, 0, 0, 0];
+        assert_eq!(decode_posix_reply(-1, canceled), Err(IO_CANCELED));
+        assert_eq!(decode_posix_reply(0, canceled), Err(crate::ECANCELED));
+        assert_eq!(decode_posix_reply(0, [IO_CANCELED, 0, 0, 0]), Err(crate::EIO));
+    }
 }
