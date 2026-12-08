@@ -3579,12 +3579,18 @@ mod tests {
             kernel.current = SERVER;
             let mut frame = kernel.tasks[SERVER].frame;
             frame.complete(op, owner, [0x70000, len, 0, 0]);
+            let mut attempted = false;
             kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
                 let BufferOperation::Copy(copy) = operation else { panic!("expected buffer copy") };
                 assert_eq!((copy.source, copy.destination, copy.len), (source, destination, len));
+                attempted = true;
                 result
             });
-            assert_eq!(!kernel.tasks[CLIENT].signals.blocked_child_signal(), op == COPY_TO_CALLER && result.is_ok());
+            assert!(attempted);
+            let [pending, blocked, ..] = kernel.tasks[CLIENT].signals.process_masks();
+            let committed = op == COPY_TO_CALLER && result.is_ok();
+            assert_eq!(blocked & mask, if committed { 0 } else { mask });
+            assert_eq!(pending & mask, mask);
         }
     }
 
