@@ -36,6 +36,12 @@ xargs -s 9 -I '{}' echo '{}' </insert-boundary
 printf 'insert-limit=%s\n' "$?"
 xargs -r echo skipped </empty
 xargs echo empty </empty
+xargs -I '{}' echo insert-empty '{}' </empty
+xargs -rI '{}' echo skipped '{}' </empty
+xargs -I '{}' -E END echo insert-eof '{}' </first-eof
+printf "''\n" | xargs -rI '{}' /bin/printf 'insert-quoted=<%s>\n' '{}'
+xargs -s 7 -I '{}' echo '{}' </empty
+printf 'empty-insert-limit=%s\n' "$?"
 xargs -n1 /result </codes
 printf 'continued=%s\n' "$?"
 xargs -n1 /result </fatal
@@ -89,6 +95,11 @@ exact-limit=1
 xargs: echo: replacement is too large
 insert-limit=1
 empty
+insert-empty {}
+insert-eof {}
+insert-quoted=<>
+xargs: echo: initial command line is too large
+empty-insert-limit=1
 seen=127
 seen=0
 continued=1
@@ -181,7 +192,8 @@ with TemporaryDirectory() as temporary:
             ("yes-locale", 'LC_MESSAGES\nyesexpr "^да!$"\nnoexpr "^нет$"\nEND LC_MESSAGES\n'.encode()),
             ("words", b"one 'two words' escaped\\ space ''\n"),
             ("nul", b"space name\0quo'te\0\0"), ("names/a b", b""), ("names/quo'te", b""),
-            ("stop", b"first 'END' ignored\n"), ("lines", b"one two \t\n\nthree\nfour\n"),
+            ("stop", b"first 'END' ignored\n"), ("first-eof", b"'END'\nignored\n"),
+            ("lines", b"one two \t\n\nthree\nfour\n"),
             ("localized-words", "a\u2003b 'c\u2003d' e\\\u2003f\n".encode()),
             ("localized-lines", "a\u2003\n\nb\nc\\\u2003\nd'\u2003'\n".encode()),
             ("localized-insert", "\u2003x\u2003y\u2003\n".encode()),
@@ -200,7 +212,7 @@ exit "$1"
 """, 0o755)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "300000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "800000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout.startswith(expected_prefix), (image, result.stdout, result.stderr)

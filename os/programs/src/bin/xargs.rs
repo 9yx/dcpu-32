@@ -155,6 +155,7 @@ impl Context<'_> {
         let mut failed = false;
         let mut consumed = false;
         let fixed: usize = prefix.iter().map(|arg| arg.len() + 1).sum();
+        let prefix_fits = self.limits.fits(fixed, prefix.len());
         let mut bytes = fixed;
         let insert = matches!(self.options.group, Group::Insert(_));
         let mode = if self.options.nul {
@@ -166,7 +167,7 @@ impl Context<'_> {
                 _ => Mode::Words,
             }
         };
-        if !insert && !self.limits.fits(fixed, prefix.len()) {
+        if !insert && !prefix_fits {
             return Err(failure(prefix[0], b"initial command line is too large"));
         }
         let token_limit = if insert { self.limits.combined } else { self.limits.combined.min(self.limits.command) };
@@ -195,7 +196,10 @@ impl Context<'_> {
             }
         }
         failed |= self.flush(prefix, &mut batch)?;
-        if !consumed && !self.options.skip_empty && !insert {
+        if !consumed && !self.options.skip_empty {
+            if !prefix_fits {
+                return Err(failure(prefix[0], b"initial command line is too large"));
+            }
             failed |= self.invoke(prefix)?;
         }
         Ok(failed)
