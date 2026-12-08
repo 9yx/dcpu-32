@@ -376,13 +376,14 @@ pub(super) fn file_events<D: BlockDevice>(
             } else if files.connecting(index) {
                 0
             } else if let Some(packet) = files.packet_id(index) {
-                files.packet_events(packet)
-            } else if socket.has_error() {
-                POLLOUT | POLLERR
+                let events = files.packet_events(packet);
+                events | if select && files.packet_receive_ready(packet, false) { READ_EVENTS } else { 0 }
             } else if let Some((input, output)) = socket.queues {
                 files.pipes.socket_events(input, output)
             } else {
-                0
+                let error = if socket.has_error() { POLLOUT | POLLERR } else { 0 };
+                // A disconnected stream returns ENOTCONN without waiting in either direction.
+                error | if select { READ_EVENTS | POLLOUT } else { 0 }
             };
             // A broken stream write immediately reports its error in select().
             events

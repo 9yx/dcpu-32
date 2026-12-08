@@ -286,10 +286,15 @@ fn listener_close_wakes_connect() {
     let mut writer = [PollFd::new(next, POLLOUT)];
     assert_eq!(poll(&mut writer, 1000), Ok(1));
     assert_eq!(writer[0].revents, POLLOUT | POLLERR);
+    assert_eq!(recv(alias, &mut [0; 1], 0), Err(ENOTCONN));
     let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
     let mut exceptions = FdSet::new();
     exceptions.insert(alias);
-    assert_eq!(select(alias + 1, None, None, Some(&mut exceptions), zero), Ok(1));
+    let mut readers = exceptions;
+    let mut writers = exceptions;
+    assert_eq!(select(alias + 1, Some(&mut readers), Some(&mut writers), Some(&mut exceptions), zero), Ok(3));
+    assert!(readers.contains(alias));
+    assert!(writers.contains(alias));
     assert!(exceptions.contains(alias));
     assert_eq!(getsockopt(next, SOL_SOCKET, -1), Err(ENOPROTOOPT));
     assert_eq!(getsockopt(alias, SOL_SOCKET, SO_TYPE), Ok(SOCK_STREAM));
@@ -304,7 +309,9 @@ fn listener_close_wakes_connect() {
     assert_eq!(error, ECONNREFUSED as u8);
     assert_eq!(getsockopt(next, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(poll(&mut writer, 0), Ok(0));
-    assert_eq!(select(alias + 1, None, None, Some(&mut exceptions), zero), Ok(0));
+    assert_eq!(select(alias + 1, Some(&mut readers), Some(&mut writers), Some(&mut exceptions), zero), Ok(2));
+    assert!(readers.contains(alias));
+    assert!(writers.contains(alias));
     assert!(!exceptions.contains(alias));
     close(first).unwrap();
     close(next).unwrap();

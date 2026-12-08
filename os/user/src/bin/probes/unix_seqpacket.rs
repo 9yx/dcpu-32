@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use dcpu32_user::{
     close, fcntl, pipe, read, unlink, write,
     poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
+    select::{select, FdSet, Timeval},
     socket::{
         accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, recvfrom,
         recvmsg_with_rights, send, sendmsg, sendmsg_to, shutdown, socket, socketpair, UnixAddress,
@@ -74,7 +75,12 @@ fn names_and_backlog() {
 
     let first = socket(AF_UNIX, SOCK_SEQPACKET, 0).unwrap();
     assert_eq!(send(first, b"", 0), Err(ENOTCONN));
-    assert_eq!(recv(first, &mut [0; 1], MSG_DONTWAIT), Err(ENOTCONN));
+    assert_eq!(recv(first, &mut [0; 1], 0), Err(ENOTCONN));
+    let mut readers = FdSet::new();
+    readers.insert(first);
+    let zero = Some(Timeval { tv_sec: 0, tv_usec: 0 });
+    assert_eq!(select(first + 1, Some(&mut readers), None, None, zero), Ok(1));
+    assert!(readers.contains(first));
     assert_eq!(connect(first, &addr), Err(ECONNREFUSED));
     bind(first, &source).unwrap();
     listen(listener, 1).unwrap();
