@@ -22,7 +22,7 @@ fn string(bytes: &[u8], at: usize) -> Option<&[u8]> {
 }
 
 pub struct Dynamic<'a> {
-    pub needed: Option<&'a [u8]>,
+    entries: &'a [u8],
     symbols: &'a [u8],
     strings: &'a [u8],
     rela: &'a [u8],
@@ -35,7 +35,7 @@ pub struct Dynamic<'a> {
 impl<'a> Dynamic<'a> {
     pub fn parse(
         text: &'a [u8],
-        data: &[u8],
+        data: &'a [u8],
         mem: usize,
         base: usize,
         bias: usize,
@@ -57,7 +57,8 @@ impl<'a> Dynamic<'a> {
         }
         let mut tags = [None; 24];
         let mut terminated = false;
-        for pair in span(data, at, size)?.chunks_exact(16) {
+        let entries = span(data, at, size)?;
+        for pair in entries.chunks_exact(16) {
             let tag = word(pair, 0)?;
             let value = word(pair, 8)?;
             match tag {
@@ -65,7 +66,8 @@ impl<'a> Dynamic<'a> {
                     terminated = true;
                     break;
                 }
-                1..=11 | 14 | 20 | 21 | 23 => {
+                1 => (),
+                2..=11 | 14 | 20 | 21 | 23 => {
                     if tags[tag].replace(value).is_some() {
                         return None;
                     }
@@ -87,12 +89,11 @@ impl<'a> Dynamic<'a> {
             return None;
         }
         let symbols = table(tags[6]?, count * 24)?;
-        let needed = match (base, tags[1], tags[14]) {
-            (0, None, Some(id)) if string(strings, id)? == name => None,
-            (0, _, _) => return None,
-            (_, Some(id), None) => Some(string(strings, id)?),
-            _ => return None,
-        };
+        match (base, tags[14]) {
+            (0, Some(id)) if string(strings, id)? == name => (),
+            (0, _) | (_, Some(_)) => return None,
+            _ => (),
+        }
         let relocations = |addr, len, kind, expected| match (addr, len, kind) {
             (None, None, None) => Some(&[][..]),
             (Some(addr), Some(len), Some(k))
@@ -103,7 +104,7 @@ impl<'a> Dynamic<'a> {
             _ => None,
         };
         let image = Self {
-            needed,
+            entries,
             symbols,
             strings,
             rela: relocations(tags[7], tags[8], tags[9], 24)?,
@@ -112,9 +113,33 @@ impl<'a> Dynamic<'a> {
             rw: rw..rw.checked_add(mem)?,
             bias,
         };
+        // Validate every string before exposing the dependency iterator.
+        for pair in entries.chunks_exact(16).take_while(|p| p[0] != 0) {
+            if word(pair, 0)? == 1 {
+                string(strings, word(pair, 8)?)?;
+            }
+        }
         // Check even at installation, when the dependency may not be present yet.
         image.visit(|_, _, _| Some(()))?;
         Some(image)
+    }
+
+    pub fn needed(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let strings = self.strings;
+        self.entries
+            .chunks_exact(16)
+            .take_while(|p| p[0] != 0)
+            .filter_map(move |p| {
+                if word(p, 0)? == 1 {
+                    string(strings, word(p, 8)?)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn rebase(&mut self, offset: usize) {
+        self.bias += offset;
     }
 
     fn symbol(&self, i: usize) -> Option<(&'a [u8], Option<usize>)> {
@@ -128,7 +153,7 @@ impl<'a> Dynamic<'a> {
             return None;
         }
         if section == 0 {
-            return (value == 0 && self.needed.is_some()).then_some((name, None));
+            return (value == 0 && self.needed().next().is_some()).then_some((name, None));
         }
         let region = if self.rx.contains(&value) {
             &self.rx
@@ -147,7 +172,7 @@ impl<'a> Dynamic<'a> {
     pub fn lookup(&self, name: &[u8]) -> Option<usize> {
         for i in 1..self.symbols.len() / 24 {
             let (key, address) = self.symbol(i)?;
-            if key == name {
+            if key == name && address.is_some() {
                 return address;
             }
         }
@@ -192,10 +217,14 @@ impl<'a> Dynamic<'a> {
         }
         Some(())
     }
-    pub fn relocate(&self, data: &mut [u8], provider: Option<&Self>) -> Option<()> {
+    pub fn relocate(
+        &self,
+        data: &mut [u8],
+        resolve: impl Fn(&[u8]) -> Option<usize>,
+    ) -> Option<()> {
         self.visit(|offset, key, addend| {
             let value = match key {
-                Some(name) => provider?.lookup(name)?.wrapping_add(addend),
+                Some(name) => resolve(name)?.wrapping_add(addend),
                 None => addend,
             };
             data.get_mut(offset..offset + 8)?

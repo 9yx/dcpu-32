@@ -10,8 +10,13 @@ fn main() {
         assert_eq!(image.size, bytes.len());
         if name == "cksum" {
             let library = std::path::Path::new(&dir).join("libcrc.so");
-            if library.exists() {
-                check_link(&bytes, &std::fs::read(library).unwrap())
+            let leaf = library.with_file_name("libtable.so");
+            if library.exists() && leaf.exists() {
+                check_link(
+                    &bytes,
+                    &std::fs::read(library).unwrap(),
+                    &std::fs::read(leaf).unwrap(),
+                )
             }
         }
         assert!(image.generation > 0 && image.text_len > 4096 && !image.data.is_empty());
@@ -29,15 +34,17 @@ fn main() {
 
 // Exercise the actual lld tables. Recast the single PLT entry as .rela.dyn
 // to check the other supported AArch64 encodings with the same import.
-fn check_link(app: &[u8], library: &[u8]) {
+fn check_link(app: &[u8], library: &[u8], leaf: &[u8]) {
     let provider = executable::parse(library).unwrap().dynamic.unwrap();
     let expected = provider.lookup(b"dcpu_crc_step").unwrap();
     assert_eq!(expected, 0x42181000);
     let linked = executable::parse(app).unwrap().dynamic.unwrap();
-    assert_eq!(linked.needed, Some(b"libcrc.so".as_slice()));
+    assert_eq!(linked.needed().next(), Some(b"libcrc.so".as_slice()));
     let mut ram = vec![0u8; executable::SPLIT];
-    assert!(linked.relocate(&mut ram, None).is_none());
-    linked.relocate(&mut ram, Some(&provider)).unwrap();
+    assert!(linked.relocate(&mut ram, |_| None).is_none());
+    linked
+        .relocate(&mut ram, |name| provider.lookup(name))
+        .unwrap();
     let get = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let put = |b: &mut [u8], at: usize, x: u64| b[at..at + 8].copy_from_slice(&x.to_le_bytes());
     let dyn_at = get(app, 184) as usize;
@@ -49,7 +56,9 @@ fn check_link(app: &[u8], library: &[u8]) {
     };
     // Put a RELATIVE entry in a copy of the actual ET_DYN. The library
     // has a nonzero load bias, unlike the executable below.
-    let mut biased = library.to_vec();
+    let crc = library;
+    let library = leaf;
+    let mut biased = leaf.to_vec();
     let data = get(library, 128) as usize;
     let end = get(library, 184) as usize + get(library, 208) as usize;
     let text = get(library, 96);
@@ -70,12 +79,79 @@ fn check_link(app: &[u8], library: &[u8]) {
         .unwrap()
         .dynamic
         .unwrap()
-        .relocate(&mut ram, None)
+        .relocate(&mut ram, |_| None)
         .unwrap();
     assert_eq!(get(&ram, 0), 0x42181000);
     let rel = (get(app, tag(23) + 8) - 0x42000000) as usize;
     let slot = (get(app, rel) - 0x42200000) as usize;
     assert_eq!(get(&ram, slot), expected as u64);
+    // Use the real loader with an in-memory file port. Fabricate a second
+    // dependency sharing the same leaf to distinguish BFS from DFS.
+    let mut alt = crc.to_vec();
+    for at in crc
+        .windows(9)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"libcrc.so").then_some(i))
+    {
+        alt[at..at + 9].copy_from_slice(b"libalt.so");
+    }
+    let mut both = app.to_vec();
+    let start = get(app, 96) as usize;
+    let strings = (get(app, tag(5) + 8) - 0x42000000) as usize;
+    let len = get(app, tag(10) + 8) as usize;
+    both.copy_within(strings..strings + len, start);
+    both[start + len..start + len + 10].copy_from_slice(b"libalt.so\0");
+    for at in [96, 104] {
+        put(&mut both, at, (start + len + 10) as u64);
+    }
+    put(&mut both, tag(5) + 8, (start + 0x42000000) as u64);
+    put(&mut both, tag(10) + 8, (len + 10) as u64);
+    put(&mut both, tag(21), 1);
+    put(&mut both, tag(21) + 8, len as u64);
+    let mut cycle = leaf.to_vec();
+    for at in [152, 160, 208, 216] {
+        put(&mut cycle, at, get(leaf, at) + 16);
+    }
+    put(&mut cycle, end - 16, 1);
+    put(&mut cycle, end - 8, get(leaf, get(leaf, 184) as usize + 8));
+    cycle[end..end + 16].fill(0);
+    let exercise = |exe: &[u8], table: &[u8], capacity: usize| {
+        let mut order = Vec::new();
+        let mut staging = vec![0xff; capacity];
+        let mut data = vec![0; executable::LIMIT];
+        let root = executable::parse(exe).unwrap();
+        let result = executable::link(&root, &mut staging, &mut data, |name, out| {
+            let file = match name {
+                b"libcrc.so" => crc,
+                b"libtable.so" => table,
+                b"libalt.so" => &alt,
+                _ => return None,
+            };
+            order.push(name.to_vec());
+            let m = executable::parse(file)?;
+            out.get_mut(..file.len())?.copy_from_slice(file);
+            Some((file.len(), m.memory))
+        });
+        result.map(|()| {
+            assert_eq!(get(&data, slot), expected as u64);
+            assert_eq!(staging.last(), Some(&0));
+            order
+        })
+    };
+    let capacity = executable::LIMIT - executable::SPLIT;
+    assert!(exercise(app, &[], capacity).is_none());
+    assert!(exercise(app, leaf, crc.len()).is_none());
+    assert_eq!(
+        exercise(app, leaf, capacity).unwrap(),
+        [b"libcrc.so".as_slice(), b"libtable.so"]
+    );
+    assert_eq!(
+        exercise(&both, &cycle, capacity).unwrap(),
+        [b"libcrc.so".as_slice(), b"libalt.so", b"libtable.so"]
+    );
+    println!(
+        "Verified breadth-first resolution, shared leaf, cycle, missing dependency and capacity"
+    );
     for (at, value) in [
         (rel, 0x42001000),
         (rel, u64::MAX - 7),
@@ -99,14 +175,16 @@ fn check_link(app: &[u8], library: &[u8]) {
             "accepted invalid field {at:x}"
         );
     }
-    let mut wrong = library.to_vec();
+    let mut wrong = crc.to_vec();
     let name = wrong
         .windows(13)
         .position(|s| s == b"dcpu_crc_step")
         .unwrap();
     wrong[name] = b'x';
     let wrong = executable::parse(&wrong).unwrap().dynamic.unwrap();
-    assert!(linked.relocate(&mut ram, Some(&wrong)).is_none());
+    assert!(linked
+        .relocate(&mut ram, |name| wrong.lookup(name))
+        .is_none());
     let mut body = app.to_vec();
     for (from, to) in [(23, 7), (2, 8), (20, 9)] {
         put(&mut body, tag(from), to)
@@ -128,7 +206,7 @@ fn check_link(app: &[u8], library: &[u8]) {
         image
             .dynamic
             .unwrap()
-            .relocate(&mut ram, Some(&provider))
+            .relocate(&mut ram, |name| provider.lookup(name))
             .unwrap();
         assert_eq!(
             get(&ram, slot),

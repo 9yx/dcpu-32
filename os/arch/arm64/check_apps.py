@@ -75,6 +75,7 @@ def check(fd):
         finally:
             run("rm calc", "OK")
         assert int(run("app-id libcrc.so")) > 0
+        assert int(run("app-id libtable.so")) > 0
         run("put /tmp/in abcdefgh", "OK")
         try:
             run("cksum /tmp/in", "1095960684 8 /tmp/in")
@@ -102,10 +103,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
+    parser.add_argument("--replace-table", action="store_true", help="Replace libtable.so without rebuilding its consumers")
     args = parser.parse_args()
     with connect() as device:
         if args.replace_grep:
             replace(device, "grep", "wc")
         if args.replace_lib:
             replace(device, "libcrc.so", "cksum")
+        if args.replace_table:
+            app = run_line(device, "app-id cksum")
+            replace(device, "libtable.so", "libcrc.so")
+            assert run_line(device, "app-id cksum") == app
         check(device)

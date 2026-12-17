@@ -10,6 +10,7 @@ pub const TRAILER: usize = 56;
 pub struct Image<'a> {
     pub dynamic: Option<elf64::Dynamic<'a>>,
     pub size: usize,
+    pub memory: usize,
     pub name: &'a [u8],
     pub generation: u64,
     pub data: &'a [u8],
@@ -87,7 +88,7 @@ pub fn parse(bytes: &[u8]) -> Option<Image<'_>> {
             if library { BASE + SPLIT } else { 0 },
             name,
         )?;
-        if d.needed.is_some_and(|s| !library_name(s)) {
+        if (!library && d.needed().next().is_none()) || d.needed().any(|s| !library_name(s)) {
             return None;
         }
         Some(d)
@@ -97,9 +98,84 @@ pub fn parse(bytes: &[u8]) -> Option<Image<'_>> {
     Some(Image {
         dynamic,
         size: bytes.len(),
+        memory: u64_at(160) as usize,
         name,
         generation: u64_at(end + 16),
         data,
         text_len,
     })
+}
+
+// Both windows advance by the same page-aligned distance so a shared
+// object's PC-relative references retain the link-time RX/RW separation.
+const MAX_LIBRARIES: usize = 8;
+pub fn link(
+    app: &Image<'_>,
+    staging: &mut [u8],
+    data: &mut [u8],
+    mut fetch: impl FnMut(&[u8], &mut [u8]) -> Option<(usize, usize)>,
+) -> Option<()> {
+    let root = app.dynamic.as_ref()?;
+    let (app_data, lib_data) = data.split_at_mut_checked(SPLIT)?;
+    let mut modules: [Option<(Image<'_>, usize)>; MAX_LIBRARIES] = [const { None }; MAX_LIBRARIES];
+    let mut len = 0;
+    let mut code = [(0, 0); MAX_LIBRARIES];
+    let mut free = &mut *staging;
+    let mut used = 0usize;
+    let mut parent = 0;
+    // The loaded list doubles as the breadth-first work queue. A cycle
+    // terminates at the first already authenticated SONAME.
+    while parent <= len {
+        let edges = if parent == 0 {
+            root.needed()
+        } else {
+            modules[parent - 1].as_ref()?.0.dynamic.as_ref()?.needed()
+        };
+        for name in edges {
+            if modules[..len].iter().flatten().any(|(m, _)| m.name == name) {
+                continue;
+            }
+            let slot = modules.get_mut(len)?;
+            let (n, memory) = fetch(name, free)?;
+            if n.max(memory) > free.len() {
+                return None;
+            }
+            let reserved = n.max(memory).next_multiple_of(4096);
+            let (file, rest) = free.split_at_mut_checked(reserved)?;
+            free = rest;
+            let mut image = parse(&file[..n])?;
+            if image.name != name || image.memory != memory {
+                return None;
+            }
+            image.dynamic.as_mut()?.rebase(used);
+            lib_data
+                .get_mut(used..used + image.data.len())?
+                .copy_from_slice(image.data);
+            code[len] = (used + image.text_len, used + reserved);
+            *slot = Some((image, used));
+            used += reserved;
+            len += 1;
+        }
+        parent += 1;
+    }
+    let resolve = |key: &[u8]| {
+        root.lookup(key).or_else(|| {
+            modules[..len]
+                .iter()
+                .flatten()
+                .find_map(|(m, _)| m.dynamic.as_ref()?.lookup(key))
+        })
+    };
+    root.relocate(app_data, resolve)?;
+    for (m, offset) in modules[..len].iter().flatten() {
+        m.dynamic
+            .as_ref()?
+            .relocate(lib_data.get_mut(*offset..*offset + m.memory)?, resolve)?;
+    }
+    // Publish only the validated text segments. Remove data, trailers and stale bytes.
+    for &(start, end) in &code[..len] {
+        staging[start..end].fill(0)
+    }
+    staging[used..].fill(0);
+    Some(())
 }

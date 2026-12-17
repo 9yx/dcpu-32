@@ -12,9 +12,9 @@ from usb_debug import Control, OUT, connect, transfer, run_line
 BLOCK = 2048
 HERE = Path(__file__).resolve().parent
 COMMANDS = (HERE / "commands.txt").read_text().split()
-LIBRARIES = ["libcrc.so"]
+LIBRARIES = ["libtable.so", "libcrc.so"]
 ARTIFACTS = LIBRARIES + COMMANDS
-FIXTURES = "libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
+FIXTURES = "libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
 def package(image, key, generation, name):
@@ -32,28 +32,31 @@ def build(root, names):
     (root / "bin").mkdir(exist_ok=True)
 
     scripts = HERE / "../../user/arm64"
-    crc = root / "bin/libcrc.so"
-    if "cksum" in names or "libcrc.so" in names:
-        # Keep an unsigned linker input separate from the installed package.
-        obj = root / "libcrc.o"
-        shared = root / "libcrc.so"
-        subprocess.run(["rustc", "--edition", "2021", "--target", target, "--crate-type=lib",
-                        "--emit=obj", "-Crelocation-model=pic", "-Copt-level=s", "-Cpanic=abort",
-                        HERE / "../../programs/src/bin/cksum/libcrc.rs", "-o", obj], check=True)
+    if set(names).intersection([*LIBRARIES, "cksum"]):
         host = Path(subprocess.check_output(["rustc", "--print", "target-libdir"], text=True).strip())
-        subprocess.run([host.parent / "bin/rust-lld", "-flavor", "gnu", "-shared",
-                        "--hash-style=sysv", "--soname=libcrc.so", "-z", "max-page-size=4096",
-                        "-T", scripts / "dynamic.ld", obj, "-o", shared], check=True)
-        if "libcrc.so" in names:
-            crc.write_bytes(package(shared.read_bytes(), key, time.time_ns(), crc.name))
+        for name in LIBRARIES:
+            stem = Path(name).stem
+            obj = root / (stem + ".o")
+            shared = root / name
+            inputs = [root / "libtable.so"] if name == "libcrc.so" else []
+            subprocess.run(["rustc", "--edition", "2021", "--target", target, "--crate-type=lib",
+                            "--emit=obj", "-Crelocation-model=pic", "-Copt-level=s", "-Cpanic=abort",
+                            HERE / f"../../programs/src/bin/cksum/{stem}.rs", "-o", obj], check=True)
+            subprocess.run([host.parent / "bin/rust-lld", "-flavor", "gnu", "-shared", "-z", "defs",
+                            "--hash-style=sysv", f"--soname={name}", "-z", "max-page-size=4096",
+                            "-T", scripts / "dynamic.ld", obj, *inputs, "-o", shared], check=True)
+            if name in names:
+                (root / "bin" / name).write_bytes(package(shared.read_bytes(), key, time.time_ns(), name))
+            if name == "libtable.so" and "libcrc.so" not in names and "cksum" not in names:
+                break
 
     def compile_one(name):
-        if name == crc.name:
-            return crc
+        if name in LIBRARIES:
+            return root / "bin" / name
         link = [f"-Clink-arg=-T{scripts}/apps.ld"]
         if name == "cksum":
             link = [f"-Clink-arg=-T{scripts}/dynamic.ld", "-Clink-arg=-eapp_main",
-                    "-Clink-arg=--hash-style=sysv", f"-Clink-arg={shared}"]
+                    "-Clink-arg=--hash-style=sysv", f"-Clink-arg={root}/libcrc.so"]
         output = root / "bin" / name
         subprocess.run(["rustc", "--edition", "2021", "--target", target, "-Copt-level=s",
                         "-Cpanic=abort", "-Cstrip=symbols", "-Clink-arg=-zmax-page-size=4096",

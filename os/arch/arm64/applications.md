@@ -38,36 +38,42 @@ The console needs usable RAM through 0x42800000 for this feature.
 Each executable starts with fresh data, BSS and heap. These trusted programs
 run sequentially within PID 1 and share its file descriptors and privileges.
 There is no process isolation or Linux binary compatibility.
+
 ## Shared libraries
 
-`cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`. The other 90 commands
-still link statically. Install the monitor supporting dynamic ELF first.
-For the first installation, put the library on disk before the executable.
-Later, replace the library independently. The next launch reads the new file.
+`cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
+`dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
+The other 90 commands still link statically. Install the monitor supporting
+transitive dependencies first. Install libraries before their consumers.
+The next launch picks up changes to either library.
 
 ```sh
-make install-apps COMMANDS="libcrc.so cksum"
+make install-apps COMMANDS="libtable.so libcrc.so cksum"
 python3 -B usb_debug.py run 'app-id cksum'
 make install-apps COMMANDS=libcrc.so
 python3 -B usb_debug.py run 'app-id libcrc.so'
 python3 -B usb_debug.py run 'app-id cksum'
 ```
 
-With all programs installed and an empty `/tmp`, run `make apps COMMANDS=libcrc.so`
-then `python3 -B check_apps.py --replace-lib` to test rejection of a damaged
-upload, replacement, unchanged application version and a known checksum.
+With all programs installed and an empty `/tmp`, run `make apps COMMANDS=libtable.so`
+then `python3 -B check_apps.py --replace-table` to test rejection of a damaged
+upload, replacement, unchanged consumer versions and a known checksum.
 The library uses the same HMAC, version check and backup directory as commands.
 Only commands appear in `apps`. A missing dependency or unresolved symbol
 stops execution with status 126 before the kernel publishes code.
 
 Follow the [Rust export](../../programs/src/bin/cksum/libcrc.rs),
 [linker script](../../user/arm64/dynamic.ld), [ELF64 reader](../../user/src/dynamic/elf64.rs)
-and [loader](../../user/arm64/loader.rs). The tablet profile supports one
-direct `DT_NEEDED` in an AArch64 ET_EXEC and a matching ET_DYN with `DT_SONAME`
-and no further dependencies. Names are `lib` plus lowercase ASCII letters
-and `.so`, up to 16 bytes total. The executable gets 1536 KiB and the
-library gets 512 KiB of each RX, RW and staging window. Library code starts
-at 0x42180000 and writable data at 0x42380000. Both objects use two PT_LOAD
+and [loader](../../user/arm64/loader.rs). An ET_EXEC or ET_DYN may specify
+multiple DT_NEEDED entries. The loader resolves imports in breadth-first order,
+starting at the executable. It checks each library's DT_SONAME against the
+requested filename and loads each distinct library once, including cycles.
+The limit is eight distinct libraries per invocation. Names are `lib` plus lowercase ASCII letters
+and `.so`, up to 16 bytes total. The executable gets 1536 KiB and all
+libraries share 512 KiB of each RX, RW and staging window. Each library
+reserves the larger of its packaged file and RW memory size, rounded up to
+4 KiB, at matching offsets in all three windows. Library code starts
+at 0x42180000 and writable data at 0x42380000. All dynamic objects use two PT_LOAD
 segments and PT_DYNAMIC. The loader uses DT_HASH for the symbol count,
 binds global symbols eagerly and limits RELA writes to aligned RW slots.
 It handles R_AARCH64_RELATIVE, ABS64, GLOB_DAT and JUMP_SLOT.

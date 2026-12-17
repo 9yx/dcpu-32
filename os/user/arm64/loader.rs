@@ -210,22 +210,15 @@ impl Loader {
         if image.dynamic.is_some() {
             let size = image.size;
             let (app, lib) = buf.split_at_mut(SPLIT);
-            let (app_data, lib_data) = data.split_at_mut(SPLIT);
-            let linked = (|| {
-                // Reborrow the authenticated prefix, leaving the library slot disjoint.
-                let dynamic = executable::parse(&app[..size])?.dynamic?;
-                let dependency = Self::load(lib, dynamic.needed?).ok()?;
-                lib_data[..dependency.data.len()].copy_from_slice(dependency.data);
-                let provider = dependency.dynamic?;
-                provider.relocate(lib_data, None)?;
-                dynamic.relocate(app_data, Some(&provider))?;
-                Some(dependency.text_len)
-            })();
-            let Some(length) = linked else {
+            let linked = executable::parse(&app[..size]).and_then(|image| {
+                executable::link(&image, lib, data, |name, buf| {
+                    Self::load(buf, name).ok().map(|m| (m.size, m.memory))
+                })
+            });
+            if linked.is_none() {
                 super::write(b"Cannot link shared library");
                 return Some(126);
-            };
-            lib[length..].fill(0);
+            }
             app[text_len..].fill(0);
         } else {
             buf[text_len..].fill(0);
