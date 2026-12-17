@@ -41,7 +41,8 @@ global_asm!(
     "user_entry:",
     "b console_main",
     "b posix_main",
-    "b monitor_main"
+    "b monitor_main",
+    "b exec_main"
 );
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -115,6 +116,7 @@ extern "C" fn console_main() -> ! {
         russian.set(b"LANG=ru_RU.UTF-8").unwrap();
         assert!(russian.set(b"LANG=invalid").is_err());
         assert_eq!(apps.run(b"grep -q abc /tmp/test", &russian), Some(0));
+        apps.install_probe();
         let mut run = |line: &[u8]| apps.run(line, &env);
         assert_eq!(dcpu32_user::stat(b"/tmp/test").unwrap().st_size, 11);
         assert_eq!(
@@ -124,6 +126,10 @@ extern "C" fn console_main() -> ! {
         assert_eq!(run(b"grep -q abc < /tmp/test"), Some(0));
         assert_eq!(run(b"grep -q abc < /tmp/missing"), Some(126));
         assert_eq!(run(b"dltest"), Some(0));
+        assert_eq!(run(b"proctest"), Some(0));
+        assert_eq!(run(b"env -i K=v /tmp/execprobe ok"), Some(35));
+        assert_eq!(run(b"xargs /tmp/execprobe < /tmp/test"), Some(0));
+        dcpu32_user::unlink(b"/tmp/execprobe").unwrap();
         assert_eq!(run(b"cksum /tmp/test"), Some(0));
         assert_eq!(run(b"libcrc.so"), None);
         assert_eq!(run(b"mkdir /tmp/sub"), Some(0));
@@ -531,7 +537,11 @@ extern "C" fn posix_main(board: u32) -> ! {
         SCREEN = Some(screen);
     }
     let hz = frequency();
+    #[cfg(not(scripted_keys))]
     let start = ticks();
+    // Scripted input starts once the boot-time application tests have finished.
+    #[cfg(scripted_keys)]
+    let mut script_start = None;
 
     let mut keys = Keys::default();
     let mut pmic = None;
@@ -543,8 +553,14 @@ extern "C" fn posix_main(board: u32) -> ! {
     }
     let mut last = u64::MAX;
     loop {
-        let (caller, req) = ipc(2, 0, [0; 4]);
-        assert_eq!(caller, 1);
+        while let Some((pid, reply)) = server.next_pipe_reply() {
+            ipc(3, pid, reply);
+        }
+        let (caller, req) = request::receive();
+        if caller == 0 {
+            server.process_exited(req[0]);
+            continue;
+        }
         // The application is blocked until our reply. Its trap handler
         // uses the same port only after this borrow ends.
         let screen = unsafe { (&mut *(&raw mut SCREEN)).as_mut().unwrap() };
@@ -553,7 +569,7 @@ extern "C" fn posix_main(board: u32) -> ! {
         screen.debug.trace[11] = (u64::from(req[0]) << 32) | u64::from(req[1]);
         let mut input = [0u8; debug::LINE_BYTES];
         let mut len = 0;
-        if req == request::READ_KEY {
+        if caller == 1 && req == request::READ_KEY {
             let frame: *const [u64; 34];
             unsafe {
                 asm!("svc #3",out("x0")frame);
@@ -587,6 +603,8 @@ extern "C" fn posix_main(board: u32) -> ! {
             }
             while len == 0 {
                 let now = ticks();
+                #[cfg(scripted_keys)]
+                let start = *script_start.get_or_insert(now);
                 let sec = (now - start) / hz;
                 if sec != last {
                     last = sec;
@@ -682,8 +700,13 @@ extern "C" fn posix_main(board: u32) -> ! {
             }
         }
         let mut bytes = input[..len].iter().copied();
-        let reply = server
-            .request(caller, req, |b| screen.put(b), |_| Ok(bytes.next()))
+        let Some(reply) = server.request(caller, req, |b| screen.put(b), |_| Ok(bytes.next()))
+        else {
+            assert!(request::defer(caller));
+            continue;
+        };
+        server
+            .complete_shared_memory_reply(caller, caller, req, reply)
             .unwrap();
         ipc(3, caller, reply);
     }

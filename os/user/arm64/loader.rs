@@ -68,11 +68,14 @@ fn read<'a>(file: &[u8], name: &[u8], buf: &'a mut [u8]) -> Result<Image<'a>, u3
 use executable::{Registry, Windows, CAP, TLS_BYTES};
 #[repr(align(4096))]
 struct Thread([u8; TLS_BYTES]);
+#[link_section = ".process"]
 static mut TLS: Thread = Thread([0; TLS_BYTES]);
+#[link_section = ".process"]
 static mut CACHE: [u8; CAP] = [0; CAP];
+#[link_section = ".process"]
 static mut REGISTRY: Option<Registry> = None;
 
-// PID 1 invokes one command synchronously. During a callback only the
+// Each process has its own registry and TLS. During a callback only the
 // unoccupied tail of RW and TLS may be borrowed, never live application data.
 unsafe fn windows(registry: &Registry) -> Windows<'static> {
     let tail = |base: usize| unsafe {
@@ -247,6 +250,21 @@ impl Loader {
             read(path(dir, name, &mut file), name, buf)
         }
     }
+    #[cfg(scripted_keys)]
+    pub fn install_probe(&mut self) {
+        let buf = self.buffer().unwrap();
+        let size = Self::load(buf, b"execprobe").unwrap().size;
+        let fd = os::open_mode(
+            b"/tmp/execprobe",
+            os::O_WRONLY | os::O_CREAT | os::O_EXCL,
+            0o755,
+        )
+        .unwrap();
+        for part in buf[..size].chunks(4096) {
+            assert_eq!(request::write_block(fd, part), Ok(part.len()));
+        }
+        os::close(fd).unwrap();
+    }
     pub fn version(&mut self, name: &[u8]) -> u64 {
         self.buffer()
             .and_then(|buf| Self::load(buf, name))
@@ -268,6 +286,23 @@ impl Loader {
                 return Some(126);
             }
         };
+        let size = image.size;
+        let child = match os::fork() {
+            Ok(pid) => pid,
+            Err(_) => return Some(126),
+        };
+        if child != 0 {
+            return match os::waitpid(child, 0) {
+                Ok((_, s)) if s & 127 != 0 => Some(128 + (s & 127)),
+                Ok((_, s)) if s >> 8 == 255 => None,
+                Ok((_, s)) => Some(s >> 8),
+                Err(_) => Some(126),
+            };
+        }
+        os::exit(Self::enter(buf, size, line, env))
+    }
+    fn enter(buf: &mut [u8], size: usize, line: &[u8], env: &Environment) -> i32 {
+        let image = executable::parse(&buf[..size]).unwrap();
         let data = unsafe { core::slice::from_raw_parts_mut(0x42200000 as *mut u8, LIMIT) };
         data.fill(0);
         data[..image.data.len()].copy_from_slice(image.data);
@@ -295,7 +330,7 @@ impl Loader {
             });
             if linked.is_none() {
                 super::write(b"Cannot link shared library");
-                return Some(126);
+                return 126;
             }
             app[text_len..].fill(0);
         } else {
@@ -315,6 +350,49 @@ impl Loader {
             core::arch::asm!("msr tpidr_el0, {}",in(reg)old_tp);
             REGISTRY = None;
         }
-        (code != -1).then_some(code)
+        code
     }
+}
+
+const EXEC: usize = 0x44c00000;
+const ARGS: usize = EXEC + LIMIT;
+pub fn stage_exec(
+    size: usize,
+    load: &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    if size > LIMIT || os::console_requests::current_caller() == 1 {
+        return Err(os::ENOEXEC);
+    }
+    load(unsafe { core::slice::from_raw_parts_mut(EXEC as *mut u8, size) })
+}
+
+pub fn prepare_exec(pid: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
+    let parsed = check(image).map_err(|e| if e == os::EINVAL { os::ENOEXEC } else { e })?;
+    if !executable::valid_name(parsed.name) || image.as_ptr() as usize != EXEC {
+        return Err(os::ENOEXEC);
+    }
+    let block =
+        unsafe { core::slice::from_raw_parts_mut(ARGS as *mut u8, request::EXEC_BYTES + 8) };
+    block[..args.len()].copy_from_slice(args);
+    block[request::EXEC_BYTES..].copy_from_slice(&args.len().to_le_bytes());
+    request::exec_caller(pid, image, &block[..args.len()])
+}
+
+#[no_mangle]
+unsafe extern "C" fn exec_main(size: usize) -> ! {
+    let n = unsafe { core::ptr::read_unaligned((ARGS + request::EXEC_BYTES) as *const usize) };
+    let args = unsafe { core::slice::from_raw_parts(ARGS as *const u8, n) };
+    let buf = unsafe { core::slice::from_raw_parts_mut(STAGING as *mut u8, LIMIT) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(EXEC as *const u8, buf.as_mut_ptr(), size);
+    }
+    // A leading NUL distinguishes counted exec vectors from a console line.
+    let mut encoded = [0u8; request::EXEC_BYTES + 1];
+    encoded[1..=n].copy_from_slice(args);
+    os::exit(Loader::enter(
+        buf,
+        size,
+        &encoded[..=n],
+        &Environment::default(),
+    ))
 }

@@ -1,4 +1,8 @@
-//! Register IPC and bounded staging for the tablet's two trusted EL0 tasks.
+//! Register IPC and bounded per-process staging for the tablet.
+pub(crate) use crate::posix_ipc::invoke;
+pub fn defer(caller: u32) -> bool {
+    invoke(dcpu32_os_abi::DEFER_REPLY, caller, [0; 4]).status == 0
+}
 use crate::{
     posix_ipc::call_words,
     protocol::{Message, READ},
@@ -30,16 +34,20 @@ pub fn proof(key: &[u8; 32], challenge: &[u8; 16]) -> [u8; 16] {
 use crate::{sysmem, EINVAL, EIO, O_RDWR};
 use dcpu32_os_abi::vm::{SharedMapRequest, SharedMapping, PROT_READ, PROT_WRITE};
 
-// Only PID 1 calls PID 2, synchronously. The server sees a bounded copy,
+// The kernel selects the synchronous caller’s pages. The server sees a bounded copy,
 // never the caller's address. Discard old lengths before every request.
 use dcpu32_os_abi::IO_BUFFER_MAX;
+#[link_section = ".process"]
 static mut INPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+#[link_section = ".process"]
 static mut OUTPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+#[link_section = ".process"]
 static mut INPUT_LEN: usize = 0;
+#[link_section = ".process"]
 static mut OUTPUT_LEN: usize = 0;
 
 pub fn copy_input(pid: u32, dst: &mut [u8]) -> Result<(), u32> {
-    if pid != 1 || dst.len() > unsafe { INPUT_LEN } {
+    if pid != unsafe { CALLER } || dst.len() > unsafe { INPUT_LEN } {
         return Err(EINVAL);
     }
     unsafe { dst.copy_from_slice(&(&*(&raw const INPUT))[..dst.len()]) };
@@ -47,7 +55,7 @@ pub fn copy_input(pid: u32, dst: &mut [u8]) -> Result<(), u32> {
 }
 
 pub fn copy_output(pid: u32, src: &[u8]) -> Result<(), u32> {
-    if pid != 1 || src.len() > IO_BUFFER_MAX {
+    if pid != unsafe { CALLER } || src.len() > IO_BUFFER_MAX {
         return Err(EINVAL);
     }
     unsafe {
@@ -57,7 +65,68 @@ pub fn copy_output(pid: u32, src: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-// A separately linked application must use PID 1's staging buffers.
+static mut CALLER: u32 = 0;
+pub fn current_caller() -> u32 {
+    unsafe { CALLER }
+}
+pub fn receive() -> (u32, Message) {
+    let (caller, words) = ipc(dcpu32_os_abi::RECEIVE_EVENT, 0, [0; 4]);
+    unsafe {
+        CALLER = caller;
+    }
+    (caller, words)
+}
+pub fn fork_caller(caller: u32, launch: Message) -> Result<u32, u32> {
+    if launch != [0; 4] {
+        return Err(EINVAL);
+    }
+    let r = crate::posix_ipc::invoke(dcpu32_os_abi::FORK_CALLER, caller, launch);
+    if r.status == 0 {
+        Ok(r.words[0])
+    } else {
+        Err(r.words[0])
+    }
+}
+pub const EXEC_BYTES: usize = dcpu32_os_abi::EXEC_ARG_MAX;
+pub fn exec_caller(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
+    if caller == 1 {
+        return Err(crate::EPERM);
+    }
+    let r = crate::posix_ipc::invoke(
+        dcpu32_os_abi::EXEC_CALLER,
+        caller,
+        [
+            image.as_ptr() as u32,
+            image.len() as u32,
+            args.as_ptr() as u32,
+            args.len() as u32,
+        ],
+    );
+    if r.status == 0 {
+        Ok(())
+    } else {
+        Err(r.words[0])
+    }
+}
+pub fn fork() -> Result<i32, u32> {
+    crate::posix_ipc::call([crate::protocol::FORK, 0, 0, 0]).map(|pid| pid as i32)
+}
+pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
+    let r = crate::posix_ipc::invoke(dcpu32_os_abi::WAITPID, pid as u32, [options, 0, 0, 0]);
+    if r.status == 0 {
+        Ok((r.words[0] as i32, r.words[1] as i32))
+    } else {
+        Err(r.words[0])
+    }
+}
+pub fn exit(status: i32) -> ! {
+    crate::posix_ipc::invoke(0, status as u32, [0; 4]);
+    loop {
+        core::hint::spin_loop()
+    }
+}
+
+// Separately linked applications use the loader's staging buffers.
 // The port is installed only in the application's copy of this module.
 pub type BufferPort = unsafe extern "C" fn(u32, u32, *const u8, usize, *mut u8, usize) -> i32;
 static mut PORT: Option<BufferPort> = None;
@@ -237,6 +306,6 @@ pub fn panel_buffer(constraints: sysmem::Constraints) -> Result<(u32, sysmem::La
 }
 
 // Private calls on the console's userspace port. Never sent to the POSIX server.
-pub const DL_OPEN:u32=0xffff_ff01;
-pub const DL_SYM:u32=0xffff_ff02;
-pub const DL_CLOSE:u32=0xffff_ff03;
+pub const DL_OPEN: u32 = 0xffff_ff01;
+pub const DL_SYM: u32 = 0xffff_ff02;
+pub const DL_CLOSE: u32 = 0xffff_ff03;

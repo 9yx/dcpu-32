@@ -14,6 +14,9 @@ mod locale;
 mod multibyte;
 #[path = "../src/ffi/wctype.rs"]
 mod wctype;
+#[path="../src/ffi/pattern.rs"]
+mod pattern;
+pub use pattern::FnmatchLocale;
 pub use {ctype::*, langinfo::*, locale::*, multibyte::*, wctype::*};
 
 #[path="../src/ffi/gettext.rs"]
@@ -144,11 +147,17 @@ impl Environment {
         for (dst, entry) in pointers.iter_mut().zip(self.0.iter().filter(|v| v[0] != 0)) {
             *dst = entry.as_ptr().cast();
         }
-        unsafe { ENV = pointers.as_ptr() };
+        unsafe { Self::with_vectors(pointers.as_ptr(),action) }
+    }
+    /// # Safety
+    /// The null-terminated vector and its strings must live through action.
+    pub unsafe fn with_vectors<T>(pointers:*const *const c_char,action:impl FnOnce(*const *const c_char)->T)->Result<T,u32>{
+        if running_command(){return Err(crate::EBUSY);}
+        unsafe { ENV = pointers };
         let result = if unsafe { setlocale(LC_ALL, c"".as_ptr()) }.is_null() {
             Err(crate::EINVAL)
         } else {
-            Ok(action(pointers.as_ptr()))
+            Ok(action(pointers))
         };
         unsafe { ENV = ptr::null() };
         result

@@ -5,6 +5,7 @@ SECTIONS {
     .dma 0x40800000 : { KEEP(*(.dma)) }
     .ufs_dma 0x40801000 : { KEEP(*(.ufs_dma)) . = 0x40804000; }
     ASSERT(SIZEOF(.dma) == 4096, "DWC3 needs one uncached page")
+    .process 0x40804000 : { *(.process) . = 0x40904000; }
     .rodata : { KEEP(*(.build_id)) *(.rodata .rodata.*) }
     .data : { *(.data .data.*) }
     .bss : { *(.bss .bss.*) }

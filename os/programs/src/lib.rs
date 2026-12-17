@@ -71,7 +71,7 @@ pub mod user_files;
 pub mod gdi_spool;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod io;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod kill_command;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod ownership;

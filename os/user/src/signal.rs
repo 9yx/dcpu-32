@@ -104,12 +104,14 @@ impl SignalStack {
     pub const DISABLED: Self = Self { ss_sp: core::ptr::null_mut(), ss_size: 0, ss_flags: SS_DISABLE };
 }
 
+#[cfg(target_arch="dcpu32")]
 #[repr(C)]
 pub struct MachineContext {
     pub regs: [u32; 16],
     pub pc: u32,
 }
 
+#[cfg(target_arch="dcpu32")]
 #[repr(C)]
 pub struct UContext {
     pub uc_link: *mut UContext,
@@ -118,7 +120,9 @@ pub struct UContext {
     pub uc_mcontext: MachineContext,
 }
 
+#[cfg(target_arch="dcpu32")]
 const _: () = assert!(core::mem::size_of::<SigInfo>() == dcpu32_os_abi::signal::SIGINFO_BYTES as usize);
+#[cfg(target_arch="dcpu32")]
 const _: () = assert!(core::mem::size_of::<UContext>() == dcpu32_os_abi::signal::UCONTEXT_BYTES as usize);
 
 #[derive(Clone, Copy)]
@@ -137,6 +141,7 @@ impl SigAction {
         Self { handler: handler as usize, mask, flags: flags & !SA_SIGINFO }
     }
 
+#[cfg(target_arch="dcpu32")]
     pub fn with_info(
         handler: unsafe extern "C" fn(i32, *mut SigInfo, *mut UContext),
         mask: SigSet,
@@ -165,6 +170,8 @@ fn trap(operation: u32, selector: u32, words: [u32; 4]) -> Result<[u32; 4], u32>
 }
 
 pub fn sigaction(signal: i32, action: Option<SigAction>) -> Result<SigAction, u32> {
+    #[cfg(target_arch="aarch64")]
+    if action.is_some_and(|a| !a.is_default() && !a.is_ignored()) { return Err(crate::ENOSYS); }
     let words = match action {
         None => [SIG_QUERY, 0, 0, 0],
         Some(action) if action.handler == SIG_QUERY as usize => return Err(EINVAL),
@@ -185,6 +192,7 @@ pub fn sigprocmask(how: u32, set: Option<SigSet>) -> Result<SigSet, u32> {
 /// # Safety
 /// An enabled stack must be reserved for signal handling, writable and kept
 /// alive until disabled or replaced. The runtime may write to it at any time.
+#[cfg(target_arch = "dcpu32")]
 pub unsafe fn sigaltstack(stack: Option<SignalStack>) -> Result<SignalStack, u32> {
     let (mode, words) = match stack {
         None => (0, [0; 4]),
@@ -199,16 +207,19 @@ pub fn sigpending() -> Result<SigSet, u32> {
 }
 
 /// Replace the mask while waiting. A caught signal returns EINTR after its handler.
+#[cfg(target_arch = "dcpu32")]
 pub fn sigsuspend(set: SigSet) -> Result<(), u32> {
     crate::pthread::cancellation::checkpoint(trap(SIGSUSPEND, 1, [set, 0, 0, 0])).map(|_| ())
 }
 
 /// Wait for a signal using the current mask.
+#[cfg(target_arch = "dcpu32")]
 pub fn pause() -> Result<(), u32> {
     crate::pthread::cancellation::checkpoint(trap(SIGSUSPEND, 0, [0; 4])).map(|_| ())
 }
 
 /// Wait for and accept a blocked signal from the set without running its handler.
+#[cfg(target_arch = "dcpu32")]
 pub fn sigwait(set: SigSet) -> Result<i32, u32> {
     loop {
         match trap(SIGWAIT, set, [0; 4]) {
@@ -219,11 +230,13 @@ pub fn sigwait(set: SigSet) -> Result<i32, u32> {
 }
 
 /// Accept a blocked signal and return its cause and sender information.
+#[cfg(target_arch = "dcpu32")]
 pub fn sigwaitinfo(set: SigSet) -> Result<SigInfo, u32> {
     wait_info(set, 0, 0)
 }
 
 /// Accept a blocked signal with a relative monotonic timeout.
+#[cfg(target_arch = "dcpu32")]
 pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigInfo, u32> {
     match crate::time::to_micros(timeout, true) {
         Ok(duration) => wait_info(set, duration, 1),
@@ -233,6 +246,7 @@ pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigIn
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
     let reply = invoke(dcpu32_os_abi::signal::SIGWAIT_INFO, set,
         [duration as u32, (duration >> 32) as u32, mode, 0]);
@@ -256,6 +270,7 @@ fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
 
 /// Queue a signal to one process with the raw 32-bit value.
 /// Signal zero checks permissions without adding an event.
+#[cfg(target_arch = "dcpu32")]
 pub fn sigqueue(pid: i32, signal: i32, value: u32) -> Result<(), u32> {
     trap(dcpu32_os_abi::signal::SIGQUEUE, pid as u32, [signal as u32, value, 0, 0]).map(|_| ())
 }
@@ -266,11 +281,13 @@ pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
 }
 
 /// Signal the other processes in the caller's process group.
+#[cfg(target_arch = "dcpu32")]
 pub fn kill_group_others(signal: i32) -> Result<(), u32> {
     trap(dcpu32_os_abi::signal::KILL_GROUP_OTHERS, 0, [signal as u32, 0, 0, 0]).map(|_| ())
 }
 
 /// Signal one live thread in this process. Signal zero only checks the ID.
+#[cfg(target_arch = "dcpu32")]
 pub fn pthread_kill(thread: u32, signal: i32) -> Result<(), u32> {
     match trap(dcpu32_os_abi::signal::THREAD_KILL, thread, [signal as u32, 0, 0, 0]) {
         Err(0) => Err(crate::ENOSYS),

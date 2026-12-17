@@ -18,7 +18,7 @@ SECTIONS {
     .rela.dyn : { *(.rela.dyn) } :code
     .rela.plt : { *(.rela.plt) } :code
     ASSERT(. <= base + capacity, "text exceeds RX window")
-    .data (base + 0x200000) : { *(.data .data.*) BYTE(0) } :data
+    .data (base + 0x200000) : { *(.data .data.* .process) BYTE(0) } :data
     .got : { *(.got .got.plt) } :data
     .dynamic : { *(.dynamic) } :data :dynamic
     .tdata : { *(.tdata .tdata.*) } :data :tls

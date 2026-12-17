@@ -13,16 +13,13 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     EINTR, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY,
-    allocator::Allocator, close, config::{SC_ARG_MAX, sysconf}, dup2, execvp_iter,
+    close, config::{SC_ARG_MAX, sysconf}, dup2, execvp_iter,
     exit, ffi::{__dcpu_mb_cur_max, locale_regex_case, select_environment_ctype},
     fork, open, pipe2, signal::{SIGCHLD, SigAction, sigaction}, waitpid,
 };
 use input::{Input, Mode};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"xargs";
 const HEADROOM: usize = 2048;

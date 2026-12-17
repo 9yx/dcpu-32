@@ -5,12 +5,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::{E2BIG, ENOENT, ENOTDIR, allocator::Allocator, execvp_iter};
+use dcpu32_user::{E2BIG, ENOENT, ENOTDIR, execvp_iter};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 type Binding<'a> = (&'a [u8], &'a [u8]);
 

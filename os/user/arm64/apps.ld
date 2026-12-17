@@ -8,7 +8,7 @@ SECTIONS {
     .text : { KEEP(*(.entry)) *(.text .text.*) } :code
     .rodata : { *(.rodata .rodata.*) } :code
     ASSERT(. <= 0x42200000, "application text exceeds RX window")
-    .data 0x42200000 : { *(.data .data.*) BYTE(0) } :data
+    .data 0x42200000 : { *(.data .data.* .process) BYTE(0) } :data
     .bss (NOLOAD) : { *(.bss .bss.*) } :data
     ASSERT(. <= 0x42400000, "application data exceeds RW window")
     /DISCARD/ : { *(.eh_frame*) }

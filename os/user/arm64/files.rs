@@ -5,7 +5,7 @@ use dcpu32_user::{
     dirent::DirEntry,
     ninep::{ArchiveMount, BootExports, Session},
     server::Server,
-    EINVAL, EIO, ENOENT, ENOSPC, ENOSYS, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY,
+    EINVAL, EIO, ENOENT, ENOSPC, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY,
     TMPFS_BYTES,
 };
 
@@ -88,9 +88,10 @@ fn exchange(frame: &mut [u8], n: usize) -> Result<usize, u32> {
 }
 
 pub static mut SERVER: Server =
-    Server::with_process_ops(NoDisk, |_, _| Err(ENOSYS), |_, _, _| Err(ENOSYS), unsafe {
+    Server::with_process_ops(NoDisk, request::fork_caller, super::loader::prepare_exec, unsafe {
         &mut *(&raw mut SCRATCH)
     })
+    .with_exec_staging(super::loader::stage_exec)
     .with_clock(super::realtime)
     .with_archive(unsafe { &mut *(&raw mut ROOT) })
     .with_buffer_copy(request::copy_output)
@@ -100,8 +101,7 @@ pub static mut SERVER: Server =
     .with_active_write_times(|_| Ok(0))
     .with_borrow_shared(request::borrow);
 
-// Only PID 1 can call this service. The kernel supplies the peer, checked
-// in posix_main before dispatch. Never take the process id from a 9P packet.
+// The kernel supplies the peer to posix_main. Never take the process id from a 9P packet.
 pub fn devices(frame: &mut [u8], n: usize) -> Result<usize, u32> {
     use dcpu32_user::{ninep::StandardDevices, SharedRam};
     static mut DEV: Session<StandardDevices> =

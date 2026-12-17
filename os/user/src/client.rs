@@ -59,7 +59,11 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     if fd == 0 && crate::ffi::running_command() {
         // Inline reads of eight bytes on fd 0 are reserved for the console event loop.
-        if fstat(fd)?.st_mode & crate::stat::S_IFMT != crate::stat::S_IFREG {
+        let kind = fstat(fd)?.st_mode & crate::stat::S_IFMT;
+        if kind == crate::stat::S_IFIFO {
+            return read_inline(fd,bytes.len(),0,|at,part|bytes[at..at+part.len()].copy_from_slice(part));
+        }
+        if kind != crate::stat::S_IFREG {
             return Err(crate::EBADF);
         }
         let count = bytes.len().min(4096);
@@ -839,12 +843,12 @@ pub fn posix_close(fd: i32, flags: i32) -> Result<(), u32> {
     if flags == POSIX_CLOSE_RESTART { Ok(()) } else { Err(crate::EINVAL) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn pipe() -> Result<(i32, i32), u32> {
     pipe2(0)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn pipe2(flags: u32) -> Result<(i32, i32), u32> {
     let [_, read, write, _] = call_words([PIPE, flags, 0, 0])?;
     Ok((read as i32, write as i32))
@@ -1383,7 +1387,7 @@ fn chunks_with(op: u32, bytes: &[u8], send: impl Fn(Message) -> Result<u32, u32>
     Ok(result)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn execve(
     path: &[u8],
     argv: &[&[u8]],
@@ -1401,7 +1405,7 @@ pub fn fexecve(
     exec_with_args(argv, envp, |args| fexec_encoded(fd, args))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn exec_with_args(
     argv: &[&[u8]],
     envp: &[&[u8]],
@@ -1412,7 +1416,7 @@ fn exec_with_args(
     execute(args.encoded())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn encode_arguments<'a>(
     args: &mut crate::exec::Arguments,
     argv: impl IntoIterator<Item = &'a [u8]>,
@@ -1427,8 +1431,18 @@ pub(crate) fn encode_arguments<'a>(
     Ok(())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn exec_encoded(path: &[u8], args: &[u8]) -> Result<core::convert::Infallible, u32> {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    let mut installed = [0; PATH_MAX];
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    let path = if let Some(name) = path.strip_prefix(b"/bin/").or_else(||path.strip_prefix(b"/usr/bin/")).filter(|n|!n.contains(&b'/')) {
+        let n = name.len()+10;
+        if n>installed.len(){return Err(crate::ENAMETOOLONG);}
+        installed[..10].copy_from_slice(b"/data/bin/");
+        installed[10..n].copy_from_slice(name);
+        &installed[..n]
+    } else {path};
     begin_path(EXEC_BEGIN, path, args.len() as u32, 0)?;
     chunks(EXEC_PATH, path)?;
     chunks(EXEC_ARGS, args)?;

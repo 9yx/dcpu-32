@@ -44,19 +44,54 @@ const _: () = assert!(size_of::<Frame>() == 272);
 
 static mut CURRENT: Option<Context> = None;
 static mut KERNEL: Kernel = Kernel::new();
-static mut FRAMES: [Frame; 2] = [Frame {
+#[cfg(feature = "tb128fu")]
+const SLOTS: usize = tablet::memory::SLOTS;
+#[cfg(not(feature = "tb128fu"))]
+const SLOTS: usize = 2;
+static mut TP: [u64; SLOTS] = [0; SLOTS];
+static mut OWNER: usize = 0;
+static mut FRAMES: [Frame; SLOTS] = [Frame {
     x: [0; 31],
     sp: 0,
     pc: 0,
     pstate: 0x3c0,
-}; 2];
+}; SLOTS];
 
-// The two trusted tasks share a flat mapping. Context.root is a task tag here.
+unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
+    #[cfg(feature = "tb128fu")]
+    tablet::memory::duplicate(parent as usize, slot)?;
+    if slot >= SLOTS {
+        return Err(11);
+    }
+    FRAMES[slot] = FRAMES[parent as usize];
+    TP[slot] = TP[parent as usize];
+    Ok(slot as u32)
+}
+
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
 unsafe fn select(kernel: &mut Kernel) -> *const Frame {
-    let context = kernel.selected(|_, _, _| fault()).as_ref().unwrap();
+    let selected = kernel.selected(|_, _, _| Err(14));
+    kernel.release_retired(|_| {});
+    let context = selected.as_ref().unwrap();
     CURRENT = Some(*context);
     let frame = &mut FRAMES[context.root as usize];
+    let slot = context.root as usize;
+    if slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
+        OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
+    }
+    #[cfg(feature = "tb128fu")]
+    tablet::memory::activate(if slot == 1 { OWNER } else { slot });
+    // Only the scheduler's committed exec reply replaces the saved PC.
+    if slot >= 2 && context.pc == 0x4050000c && frame.pc != u64::from(context.pc) {
+        *frame = Frame {
+            x: [0; 31],
+            pc: context.pc as u64,
+            sp: &raw const client_sp as u64,
+            pstate: 0x3c0,
+        };
+        TP[slot] = 0;
+    }
+    core::arch::asm!("msr tpidr_el0, {}",in(reg) TP[slot]);
     for i in 0..5 {
         frame.x[i] = context.regs[i] as u64;
     }
@@ -90,11 +125,37 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     if let Some(frame) = monitor::handle(CURRENT.unwrap().root as u32, saved, esr) {
         return frame;
     }
+    let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
+    let mut context = CURRENT.unwrap();
+    if context.root >= 2 && (esr >> 26 != 0x15 || esr & 0xffff != 0) {
+        use scheduler::{FaultKind, UserFault};
+        let kind = match esr >> 26 {
+            0x20 | 0x24 if esr & 0x3c == 0xc => FaultKind::Protection,
+            0x20 | 0x24 => FaultKind::Unmapped,
+            0x21 | 0x26 => FaultKind::Misaligned,
+            _ => FaultKind::Illegal,
+        };
+        let far: u64;
+        core::arch::asm!("mrs {}, far_el1",out(reg)far);
+        let address = if matches!(esr >> 26, 0x20 | 0x24) {
+            far
+        } else {
+            saved.pc
+        };
+        context.pc = saved.pc as u32;
+        kernel.fault_trap(
+            context,
+            UserFault {
+                kind,
+                address: address as u32,
+            },
+            |_, _, _| Err(14),
+        );
+        return select(kernel);
+    }
     if esr >> 26 != 0x15 {
         fault();
     }
-    let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
-    let mut context = CURRENT.unwrap();
     match (context.root, esr & 0xffff, saved.x[8]) {
         (0, 1, 0) if saved.x[1] == 42 => {
             #[cfg(not(feature = "tb128fu"))]
@@ -106,9 +167,22 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
                 return &raw const FRAMES[0];
             }
         }
-        (0, 0, 1) | (1, 0, 2 | 3) => (),
+        (1, 0, 2 | 3 | 5 | 7 | 8 | 9) | (0, 0, 1 | 6) | (2.., 0, 0 | 1 | 6 | 19..=22 | 64..=67) => {
+            ()
+        }
+        (2.., 0, 26) if saved.x[1] == 0 || (saved.x[0] as i32) > 2 => (),
+        (2.., 0, _) => {
+            // Unsupported system calls and signals aimed at the console
+            // must not halt either trusted boot task.
+            let f = &mut FRAMES[context.root as usize];
+            *f = *saved;
+            f.x[8] = u32::MAX as u64;
+            f.x[1] = if saved.x[8] == 26 { 1 } else { 38 };
+            return f;
+        }
         _ => fault(),
     }
+    core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
     context.pc = saved.pc as u32;
     for i in 0..5 {
@@ -117,8 +191,31 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     context.regs[11] = saved.x[8] as u32;
     kernel.syscall_trap(
         context,
-        |_, _| fault(),
-        |_| fault(),
+        |parent, slot| duplicate(parent, slot),
+        |req| {
+            if OWNER < 2
+                || req.image != 0x44c00000
+                || req.image_len > 0x200000
+                || req.args != 0x44e00000
+                || !(4..=dcpu32_os_abi::EXEC_ARG_MAX as u32).contains(&req.args_len)
+            {
+                return Err(22);
+            }
+            let bytes =
+                core::slice::from_raw_parts((req.args + 4) as *const u8, req.args_len as usize - 4);
+            let name = bytes.split(|&b| b == 0).next().unwrap_or_default();
+            let mut command = [0; dcpu32_os_abi::process::NAME_BYTES];
+            let n = name.len().min(command.len() - 1);
+            command[..n].copy_from_slice(&name[..n]);
+            Ok(scheduler::ExecImage {
+                root: OWNER as u32,
+                pc: 0x4050000c,
+                sp: &raw const client_sp as u32,
+                start_block: req.image_len,
+                command,
+                arguments: scheduler::LaunchArguments::capture(bytes),
+            })
+        },
         |_| fault(),
         |_| fault(),
     );

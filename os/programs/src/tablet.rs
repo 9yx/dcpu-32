@@ -9,6 +9,9 @@ pub const COMMAND_BYTES: usize = 96;
 type Command = fn(&Startup<'_>) -> i32;
 
 pub fn run(line: &[u8], env: &Environment, command: Command) -> Option<i32> {
+    if let Some(args) = line.strip_prefix(&[0]) {
+        return Some(run_exec(args, command).unwrap_or(126));
+    }
     if matches!(line, b"ls" | b"ls /tmp" | b"ls /data" | b"uname") {
         return None;
     }
@@ -34,6 +37,7 @@ pub fn run(line: &[u8], env: &Environment, command: Command) -> Option<i32> {
             | b"tail"
             | b"head"
             | b"cut"
+            | b"xargs"
             | b"uniq"
     ) {
         return env
@@ -102,4 +106,31 @@ fn invoke(line: &[u8], envp: *const *const core::ffi::c_char, command: Command) 
         return status;
     }
     Some(command(&start))
+}
+
+fn run_exec(args: &[u8], command: Command) -> Option<i32> {
+    let argc = u16::from_le_bytes(args.get(..2)?.try_into().ok()?) as usize;
+    let envc = u16::from_le_bytes(args.get(2..4)?.try_into().ok()?) as usize;
+    let mut pointers = [ptr::null(); dcpu32_user::console_requests::EXEC_BYTES + 2];
+    let mut strings = &args[4..];
+    for i in 0..argc + envc {
+        let n = strings.iter().position(|&b| b == 0)?;
+        *pointers.get_mut(i + usize::from(i >= argc))? = strings.as_ptr().cast();
+        strings = &strings[n + 1..];
+    }
+    if !strings.is_empty() {
+        return None;
+    }
+    let block = StartBlock {
+        version: 1,
+        argc: argc as u32,
+        argv: pointers.as_ptr(),
+        envp: pointers.get(argc + 1..)?.as_ptr(),
+    };
+    unsafe {
+        Environment::with_vectors(block.envp, |_| {
+            Startup::new(&block).map(|start| command(&start))
+        })
+        .ok()?
+    }
 }

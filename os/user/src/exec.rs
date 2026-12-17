@@ -9,23 +9,23 @@ use crate::{
 };
 use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod search;
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use search::{exec_path, execvp_with_args};
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use crate::config::DEFAULT_PATH;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use search::{execvp, execvp_iter};
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", test, all(target_arch="aarch64",target_os="none")))]
 pub(crate) struct Arguments {
     bytes: [u8; EXEC_ARG_MAX],
     used: usize,
     counts: [u16; 2],
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", test, all(target_arch="aarch64",target_os="none")))]
 impl Arguments {
     pub(crate) fn new() -> Self {
         Self { bytes: [0; EXEC_ARG_MAX], used: EXEC_ARG_HEADER_BYTES, counts: [0; 2] }
@@ -50,7 +50,7 @@ impl Arguments {
         Ok(())
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     fn set_shell_arguments(&mut self, path: &[u8]) -> Result<(), u32> {
         let separator = path.starts_with(b"-") || path.starts_with(b"+");
         let prefix = [Some(b"sh".as_slice()), separator.then_some(b"--".as_slice()), Some(path)];
@@ -202,7 +202,8 @@ impl ExecTransfer {
         identity.mode = fs.exec_mode(file, identity.mode)?;
         let file_size = u64::try_from(stat.st_size).map_err(|_| ENOMEM)?;
         let file_length = u32::try_from(file_size).unwrap_or(u32::MAX);
-        let layout = if file_size <= image.len() as u64 {
+        // ARM64 authenticates the complete ELF, including its signed trailer.
+        let layout = if cfg!(all(target_arch="aarch64",target_os="none")) || file_size <= image.len() as u64 {
             dcpu32_os_abi::elf::Staging::prefix(file_length)
         } else {
             dcpu32_os_abi::elf::Staging::plan(file_length, |offset, bytes| {

@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 91 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 97 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -34,16 +34,39 @@ accepts a fixed two-segment AArch64 layout. The [linker script](../../user/arm64
 places the entry at 0x42001000 and writable data at 0x42200000. The
 [kernel](memory.rs) publishes code from a non-executable staging area at
 0x42400000, synchronizes caches and enables read-only EL0 execution.
-The console needs usable RAM through 0x42800000 for this feature.
-Each executable starts with fresh data, BSS and heap. These trusted programs
-run sequentially within PID 1 and share its file descriptors and privileges.
-There is no process isolation or Linux binary compatibility.
+## Processes
+
+The console forks a command and waits for it. PID 2 serves POSIX calls and
+9P file access. The [ARM64 adapter](../../kernel/src/arm64.rs) uses the common
+scheduler for fork, exit, child status, signals and exec. Child writes to the
+stack, ELF data, staging area and TLS are private. Duplicated descriptors
+share the open file offset. The server handles exit notifications, deferred
+pipe reads and close-on-exec.
+
+The board needs unreserved RAM from 0x42000000 through 0x44ffffff.
+There are three application slots in addition to the two boot tasks.
+Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
+Execution is cooperative. Signed programs still share trusted service memory
+and device mappings. Only run trusted builds. Linux binaries are unsupported.
+
+Install the new monitor and rebuild all commands before using exec.
+The console still passes a text line to the program. execve and execvp
+pass counted arguments and environment strings with a leading zero byte.
+The POSIX server checks permissions and the signed file before committing
+a new context. Library resolution runs at startup in that new context.
+Both /bin and /usr/bin command paths resolve to /data/bin.
+
+Run `python3 -B usb_debug.py run proctest` with execprobe installed.
+The test exercises fork, shared offsets, pipe EOF, waitpid, child faults,
+failed exec and a successful exec with an empty argument and FD_CLOEXEC.
+Use `python3 -B usb_debug.py run 'env -i K=value env'` to try replacement
+with a different environment.
 
 ## Shared libraries
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 90 commands still link statically. Install the monitor supporting
+The other 96 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -106,7 +129,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 91 ported commands.
+The diagnostic is included in `apps` in addition to the 97 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -126,26 +149,26 @@ while the 9P mount reports the Unix epoch for new files in `/tmp`. Do not rely
 on wall time or file timestamps for build ordering.
 While commands share the synchronous console, `sleep`
 accepts at most one second, `stty` only reports settings, and `tail -f` is
-unavailable. The ARM64 runtime does not deliver process signals.
+unavailable. Signal support covers default and ignored dispositions. Custom handlers are unavailable.
 The console, GPI panel, storage and USB recovery remain in the boot image.
 Run `python3 -B check_apps.py` with an empty /tmp to check the installed list
 and exercise locale handling. It restores LANG to C.UTF-8.
 
-## Separate executables (91)
+## Separate executables (97)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo expand expr false file fold gencat getconf gettext grep head iconv id join link ln locale localedef ls mesg mkdir mkfifo msgfmt mv ngettext nl nm od paste patch pathchk pax pr printf pwd readlink realpath rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold gencat getconf gettext grep head iconv id join kill link ln locale localedef ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm od paste patch pathchk pax pr printf pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
 gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
-## Shell, processes, IPC and scheduling (14)
+## Shell, processes, IPC and scheduling (9)
 
-bpfprof env ipcrm ipcs kill make nice nohup ps renice sh time timeout xargs
+bpfprof ipcrm ipcs make nohup ps sh time timeout
 
-## Paths, permissions, file metadata and traversal (2)
+## Paths, permissions, file metadata and traversal (1)
 
-find fuser
+fuser
 
 ## Terminal, accounts and system information (7)
 

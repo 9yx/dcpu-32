@@ -11,7 +11,7 @@ use dcpu32_programs::{
     accounts, io::{LocalizedConfirmation, diagnostic, read_byte, select_pattern_locale, write_all}, startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator, config::{sysconf, SC_ARG_MAX},
+    config::{sysconf, SC_ARG_MAX},
     close, current_umask, execvp_iter, exit, fork, pipe2, waitpid,
     E2BIG, EINTR, EINVAL, EMFILE, ENFILE, ENOENT, O_CLOEXEC,
     ffi::FnmatchLocale,
@@ -23,10 +23,7 @@ use dcpu32_user::{
 };
 use expression::{Batch, Execution, Instruction, TimeField};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"find";
 

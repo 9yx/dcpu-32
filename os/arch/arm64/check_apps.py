@@ -40,6 +40,15 @@ def check(fd):
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
     for _ in range(2):
+        run("proctest", "fork exec waitpid OK")
+        run("status", "0")
+        run("env -i K=value env", "K=value")
+        run("env false", "")
+        run("status", "1")
+        run("nice true", "")
+        run("status", "0")
+        run("kill -0 1", "")
+        run("status", "0")
         run("dltest", "dlopen TLS 41->43 OK")
         run("status", "0")
     assert {"C", "POSIX", "C.UTF-8", "ru_RU.UTF-8", "ru_RU.CP1251", "ru_RU.CP866",
@@ -81,6 +90,8 @@ def check(fd):
         assert int(run("app-id libtable.so")) > 0
         run("put /tmp/in abcdefgh", "OK")
         try:
+            run("find /tmp/in -exec echo {} ;", "/tmp/in")
+            run("xargs echo < /tmp/in", "abcdefgh")
             run("cksum /tmp/in", "1095960684 8 /tmp/in")
             run("tr a-z A-Z < /tmp/in", "ABCDEFGH")
             run("status", "0")

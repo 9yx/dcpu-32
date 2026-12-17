@@ -109,29 +109,29 @@ fn kernel_limit(op: u32, soft: u32, hard: u32) -> Result<Rlimit, u32> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getpriority(which: i32, who: u32) -> Result<i32, u32> {
     priority(dcpu32_os_abi::PRIO_GET, which, who, 0)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setpriority(which: i32, who: u32, nice: i32) -> Result<(), u32> {
     priority(dcpu32_os_abi::PRIO_SET, which, who, nice).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn nice(increment: i32) -> Result<i32, u32> {
     priority(dcpu32_os_abi::NICE_ADJUST, 0, increment as u32, 0)
 }
 
 /// Apply an increment to each process matching an explicit ID.
 /// With PRIO_USER, match the saved set-user-ID.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn adjust_priority(which: i32, who: u32, increment: i32) -> Result<(), u32> {
     priority(dcpu32_os_abi::PRIO_ADJUST, which, who, increment).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn priority(op: u32, which: i32, who: u32, nice: i32) -> Result<i32, u32> {
     let reply = crate::transport::invoke(op, which as u32, [who, nice as u32, 0, 0]);
     match (reply.status, reply.words[0]) {

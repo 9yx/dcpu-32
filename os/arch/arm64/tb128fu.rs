@@ -6,7 +6,7 @@ mod adreno;
 #[path = "display.rs"]
 mod display;
 #[path = "memory.rs"]
-mod memory;
+pub(crate) mod memory;
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
 pub use memory::publish;
 fn word(data: &[u8], offset: usize) -> Option<usize> {
@@ -33,6 +33,8 @@ pub fn matches(data: &[u8]) -> Option<u32> {
     let mut khaje_id = false;
     let mut panel = false;
     let mut ram = false;
+    let mut process_ram = false;
+    let mut process_conflict = false;
     let mut app_ram = false;
     let mut conflict = false;
     let mut splash = false;
@@ -309,6 +311,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     for entry in value.chunks_exact(16) {
                         let start = u64::from_be_bytes(entry[..8].try_into().ok()?);
                         let size = u64::from_be_bytes(entry[8..].try_into().ok()?);
+                        process_ram |= start <= 0x42000000 && start.checked_add(size)? >= 0x45000000;
                         app_ram |= start <= 0x42000000 && start.checked_add(size)? >= 0x42800000;
                         ram |= start <= BASE as u64
                             && start.checked_add(size)? >= (BASE + SIZE) as u64;
@@ -319,6 +322,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     for pair in value.chunks_exact(16) {
                         let start = u64::from_be_bytes(pair[..8].try_into().ok()?);
                         let size = u64::from_be_bytes(pair[8..].try_into().ok()?);
+                        process_conflict |= start < 0x45000000 && start.saturating_add(size) > 0x42800000;
                         conflict |= start < 0x42800000 && start.saturating_add(size) > 0x42000000;
                     }
                 }
@@ -349,7 +353,8 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     u32::from(devices)
                         | (u32::from(gpu.bits()) << 8)
                         | (u32::from(ufs == 15) << 24)
-                        | (u32::from(app_ram && !conflict) << 25),
+                        | (u32::from(app_ram && !conflict) << 25)
+                        | (u32::from(process_ram && !process_conflict && !conflict) << 26),
                 );
             }
             _ => return None,
@@ -378,6 +383,7 @@ pub unsafe fn init(dtb: usize) -> u32 {
     if dtb < 0x42800000 && dtb + size > 0x42000000 {
         devices &= !(1 << 25);
     }
+    if dtb < 0x45000000 && dtb + size > 0x42000000 { devices &= !(1 << 26); }
     CAN_RESET = devices & 4 != 0;
     memory::enable(devices);
     READY = true;

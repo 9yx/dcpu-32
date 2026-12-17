@@ -101,6 +101,16 @@ pub unsafe fn enable(devices: u32) {
         map(0xc125000, 0xc126000, DEVICE);
     }
 
+    if devices & (1 << 26) != 0 {
+        map(SCRATCH, SCRATCH + 4 * MB, RAM | USER | XN);
+        let l2 = (tables.0[0][1] as usize - tables.0.as_ptr() as usize) / PAGE;
+        for addr in (POOL..SCRATCH).step_by(2 * MB) {
+            let block = &mut tables.0[l2][(addr >> 21) & 511];
+            assert_eq!(*block, 0);
+            *block = addr as u64 | RAM | XN | AF | 1;
+        }
+        PROCESSES = true;
+    }
     // 4 KiB granule, 39-bit TTBR0, 32-bit physical addresses. Disable TTBR1.
     // MAIR: normal WBWA, normal non-cacheable, Device-nGnRnE.
     let tcr: u64 = (1 << 23) | (3 << 12) | (1 << 10) | (1 << 8) | 25;
@@ -132,7 +142,10 @@ pub unsafe fn publish(commit: bool) -> bool {
     let entries = &mut tables.0[index];
     let mut protect = |attr: u64| {
         for (i, entry) in entries.iter_mut().enumerate() {
-            core::ptr::write_volatile(entry, (BASE + i * PAGE) as u64 | attr | AF | 3);
+            core::ptr::write_volatile(
+                entry,
+                (physical(ACTIVE, BASE, 0) + i * PAGE) as u64 | attr | AF | 3,
+            );
         }
         // Only permissions change, on the one online core.
         asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
@@ -145,6 +158,89 @@ pub unsafe fn publish(commit: bool) -> bool {
         asm!("dc cvau, {}",in(reg)address);
     }
     asm!("dsb ish", "ic iallu", "dsb ish", "isb");
+    PUBLISHED[ACTIVE] = true;
     protect(RAM | RO | USER | PXN);
     true
+}
+
+const MB: usize = 1 << 20;
+const POOL: usize = 0x42800000;
+const SCRATCH: usize = 0x44c00000;
+pub const SLOTS: usize = 5; // console, server and three 12 MiB process banks
+static mut ACTIVE: usize = 0;
+static mut PUBLISHED: [bool; SLOTS] = [false; SLOTS];
+static mut PROCESSES: bool = false;
+
+fn physical(slot: usize, va: usize, offset: usize) -> usize {
+    if slot == 0 {
+        va
+    } else {
+        POOL + (slot - 2) * 12 * MB + offset
+    }
+}
+
+// Only private ranges change. The server sees the current IPC owner's
+// staging buffers. Sysmem grants, devices and the server heap stay shared.
+fn regions() -> [(usize, usize, usize); 4] {
+    [
+        (0x42000000, 6 * MB, 0),
+        (&raw const crate::client_sp as usize - MB, MB, 6 * MB),
+        (0x40804000, MB, 7 * MB),
+        (SCRATCH, 4 * MB, 8 * MB),
+    ]
+}
+
+pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
+    if !PROCESSES || parent != ACTIVE || !(2..SLOTS).contains(&child) {
+        return Err(11);
+    }
+    for (va, len, offset) in regions() {
+        let target = physical(child, va, offset) as *mut u8;
+        if va == SCRATCH {
+            core::ptr::write_bytes(target, 0, len);
+        } else {
+            core::ptr::copy_nonoverlapping(va as *const u8, target, len);
+        }
+    }
+    PUBLISHED[child] = PUBLISHED[parent];
+    Ok(())
+}
+
+pub unsafe fn activate(slot: usize) {
+    if ACTIVE == slot {
+        return;
+    }
+    let tables = &mut *(&raw mut TABLES);
+    let base = tables.0.as_ptr() as usize;
+    let l2 = (tables.0[0][1] as usize - base) / PAGE;
+    // Break before make for a changed physical address under the same ASID.
+    for install in [false, true] {
+        for (start, len, offset) in regions() {
+            for va in (start..start + len).step_by(PAGE) {
+                let table = (tables.0[l2][(va >> 21) & 511] as usize - base) / PAGE;
+                let entry = &mut tables.0[table][(va >> 12) & 511];
+                let attr = if (0x42000000..0x42200000).contains(&va) {
+                    if PUBLISHED[slot] {
+                        USER | RO | PXN
+                    } else {
+                        XN
+                    }
+                } else {
+                    USER | XN
+                };
+                let pa = physical(slot, va, offset + va - start);
+                core::ptr::write_volatile(
+                    entry,
+                    if install {
+                        pa as u64 | RAM | attr | AF | 3
+                    } else {
+                        0
+                    },
+                );
+            }
+        }
+        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    }
+    asm!("ic iallu", "dsb ish", "isb");
+    ACTIVE = slot;
 }

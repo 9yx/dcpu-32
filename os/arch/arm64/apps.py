@@ -13,9 +13,9 @@ BLOCK = 2048
 HERE = Path(__file__).resolve().parent
 COMMANDS = (HERE / "commands.txt").read_text().split()
 LIBRARIES = ["libtable.so", "libcrc.so", "libtls.so"]
-COMMANDS.append("dltest")
+COMMANDS.extend(["dltest", "proctest", "execprobe"])
 ARTIFACTS = LIBRARIES + COMMANDS
-FIXTURES = "dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
+FIXTURES = "env xargs execprobe proctest dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
 def package(image, key, generation, name):
@@ -75,7 +75,7 @@ def build(root, names):
                         "--extern", f"dcpu32_user={release}/libdcpu32_user.rlib",
                         "-L", f"dependency={root}/user/release/deps",
                         "-L", f"dependency={release}/deps", "--crate-name", "app_" + name,
-                        scripts / "dltest.rs" if name == "dltest" else
+                        scripts / (name + ".rs") if name in ("dltest", "proctest", "execprobe") else
                         HERE / f"../../programs/src/bin/{name}.rs", "-o", output], check=True)
         output.write_bytes(package(output.read_bytes(), key, time.time_ns(), name))
         return output

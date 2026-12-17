@@ -37,8 +37,10 @@ mod exec;
 pub mod exfat;
 #[path = "exfat/limits.rs"]
 mod exfat_limits;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use exec::{execvp, execvp_iter};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use client::{execve,pipe,pipe2};
 mod filesystem;
 pub mod format;
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -126,6 +128,8 @@ mod protocol;
 pub mod console_requests;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use console_requests as transport;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use console_requests::{fork,waitpid,exit};
 pub mod select;
 pub mod wordexp;
 pub mod socket;
@@ -143,7 +147,7 @@ pub use client::{bind_mount, fstatvfs, mount_points, pivot_root, statvfs};
 #[cfg(any(test, target_arch = "dcpu32"))]
 mod dns;
 pub mod server;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod signal;
 #[cfg(target_arch = "dcpu32")]
 pub mod spawn;
