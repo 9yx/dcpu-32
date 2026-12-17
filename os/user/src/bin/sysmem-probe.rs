@@ -7,6 +7,9 @@ use dcpu32_user::{
     sysmem::{Collection, Constraints, HGC_SCANOUT, MONO1, NV12, XRGB8888}, write,
 };
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     dcpu32_user::exit(run())

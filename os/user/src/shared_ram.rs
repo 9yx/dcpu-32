@@ -55,7 +55,28 @@ impl SharedRam {
         Ok(())
     }
 
-    #[cfg(all(not(test), not(target_arch = "dcpu32")))]
+    #[cfg(all(not(test), target_arch = "aarch64", target_os = "none"))]
+    pub fn allocate(bytes: usize) -> Result<Self, u32> {
+        extern crate alloc;
+        let layout = core::alloc::Layout::from_size_align(bytes, 4096).map_err(|_| crate::EINVAL)?;
+        if bytes == 0 || bytes % 4096 != 0 { return Err(crate::EINVAL); }
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if base.is_null() { return Err(crate::ENOMEM); }
+        Ok(Self { base: base as usize, bytes })
+    }
+
+    #[cfg(all(not(test), target_arch = "aarch64", target_os = "none"))]
+    pub(crate) fn release(&mut self) -> Result<(), u32> {
+        extern crate alloc;
+        let bytes = core::mem::take(&mut self.bytes);
+        if bytes != 0 {
+            let layout = core::alloc::Layout::from_size_align(bytes, 4096).unwrap();
+            unsafe { alloc::alloc::dealloc(self.base as *mut u8, layout) };
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(test), not(target_arch = "dcpu32"), not(all(target_arch = "aarch64", target_os = "none"))))]
     pub(crate) fn release(&mut self) -> Result<(), u32> { Ok(()) }
 
     #[cfg(all(test, not(target_arch = "dcpu32")))]

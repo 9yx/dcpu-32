@@ -124,8 +124,31 @@ pub use gre_segments::{
 };
 #[cfg(feature = "graphics")]
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES, GPI_FONT_CATALOG_PATH, GPI_FONT_CONTROL_PATH, GPI_FONT_REFERENCE_PATH};
+/// Publish regions of a Sysmem allocation using the board display adapter.
+pub trait ColorScanout {
+    fn present(&mut self, layout: crate::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32>;
+    fn supports_overlay_move(&self) -> bool { false }
+    /// Upload an XRGB8888 overlay source and show it, or hide the plane when
+    /// `source` is `None`.
+    fn overlay(
+        &mut self,
+        _plane: u32,
+        _source: Option<(&crate::SharedRam, crate::sysmem::Layout, u32)>,
+        _src: [u32; 4],
+        _dst: [i32; 2],
+        _size: [u32; 2],
+        _opacity: u8,
+    ) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn move_overlay(&mut self, _plane: u32, _origin: [i32; 2]) -> Result<(), u32> {
+        Err(crate::ENOTSUP)
+    }
+    fn release(&mut self);
+}
+
 #[cfg(feature = "graphics")]
-pub use graphics::{ColorScanout,
+pub use graphics::{
     USER_LAYOUT_COUNTS_PATH,
     USER_SYSTEM_MENU_FLAGS_PATH,
     USER_SYSTEM_MENU_ITEMS_PATH,

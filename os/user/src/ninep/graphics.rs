@@ -429,28 +429,7 @@ struct PmColorFrame {
     planes_disabled: bool,
 }
 
-/// A color scanout consumes a sysmem allocation directly through the board DMA aperture.
-pub trait ColorScanout {
-    fn present(&mut self, layout: crate::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32>;
-    fn supports_overlay_move(&self) -> bool { false }
-    /// Upload an XRGB8888 overlay source and show it, or hide the plane when
-    /// `source` is `None`.
-    fn overlay(
-        &mut self,
-        _plane: u32,
-        _source: Option<(&crate::SharedRam, crate::sysmem::Layout, u32)>,
-        _src: [u32; 4],
-        _dst: [i32; 2],
-        _size: [u32; 2],
-        _opacity: u8,
-    ) -> Result<(), u32> {
-        Err(crate::ENOTSUP)
-    }
-    fn move_overlay(&mut self, _plane: u32, _origin: [i32; 2]) -> Result<(), u32> {
-        Err(crate::ENOTSUP)
-    }
-    fn release(&mut self);
-}
+use super::ColorScanout;
 
 pub struct GraphicsExport<'a, D> {
     standard: StandardDevices,

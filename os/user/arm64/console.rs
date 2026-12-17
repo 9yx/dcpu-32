@@ -4,7 +4,7 @@ use core::arch::{asm, global_asm};
 use dcpu32_user::{
     console_requests as request,
     ninep::{ArchiveMount, TerminalConnection},
-    Message, ENOSYS,
+    Message,
 };
 
 mod browser;
@@ -78,6 +78,13 @@ extern "C" fn console_main() -> ! {
             request::proof(&[0x55; 32], &[0x33; 16]),
             [125, 238, 243, 105, 166, 6, 180, 74, 243, 82, 67, 180, 118, 114, 224, 233]
         );
+        // A 2 MiB request exceeds the boot pool. Recover without losing the
+        // POSIX session before exercising the real panel mapping.
+        use dcpu32_user::sysmem::{Constraints, XRGB8888};
+        assert_eq!(
+            request::panel_buffer(Constraints::exact(XRGB8888, 1024, 512, 1), files::call),
+            Err(dcpu32_user::ENOMEM)
+        );
         files::execute(b"put test abcdefghijk", |_| {}).unwrap();
         files::execute(b"ls", |name| assert_eq!(name, b"test")).unwrap();
         let mut data = [0; 11];
@@ -121,8 +128,9 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G'), status @ ..] => {
                 write(match *prefix {
+                    b'G' => b"\r> gpu   \n",
                     b'T' => b"\r> touch \n",
                     b'S' => b"\r> tstat \n",
                     b'I' => b"\r> tinfo \n",
@@ -188,6 +196,7 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"sysmem" => write(panel::status()),
             b"uname" => write(b"DCPU-32 aarch64"),
             b"uptime" => write(&clock((ticks() - start) / frequency())),
             b"help" => {
@@ -379,14 +388,16 @@ static mut TERMINAL: TerminalConnection = TerminalConnection::new();
 static mut CAPTURE: [u32; 128 * 1024] = [0; 128 * 1024];
 static mut FRAME: [u8; 512] = [0; 512];
 static mut MOUNT: ArchiveMount =
-    ArchiveMount::devices(unsafe { &mut *(&raw mut FRAME) }, |_, _| Err(ENOSYS))
+    ArchiveMount::devices(unsafe { &mut *(&raw mut FRAME) }, files::devices)
         .with_terminal(unsafe { &mut *(&raw mut TERMINAL) });
 
 #[no_mangle]
-extern "C" fn posix_main(devices: u8) -> ! {
+extern "C" fn posix_main(board: u32) -> ! {
+    let devices = board as u8;
+    let gpu = (board >> 8) as u16;
     let server = unsafe { &mut *(&raw mut files::SERVER) };
     server
-        .mount_devices(unsafe { &mut *(&raw mut MOUNT) })
+        .mount_devices_from(unsafe { &mut *(&raw mut MOUNT) }, 2)
         .unwrap();
     let mut screen = Screen {
         row: 2,
@@ -417,6 +428,7 @@ extern "C" fn posix_main(devices: u8) -> ! {
     let mut last = u64::MAX;
     loop {
         let (caller, req) = ipc(2, 0, [0; 4]);
+        assert_eq!(caller, 1);
         // The application is blocked until our reply. Its trap handler
         // uses the same port only after this borrow ends.
         let screen = unsafe { (&mut *(&raw mut SCREEN)).as_mut().unwrap() };
@@ -517,7 +529,14 @@ extern "C" fn posix_main(devices: u8) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if query != 0 {
+                        if &line[..n] == b":gpu\n" {
+                            input = *b"GGPU FDT 0000 CPU GPI\n";
+                            for (i, digit) in input[9..13].iter_mut().enumerate() {
+                                *digit =
+                                    b"0123456789ABCDEF"[usize::from((gpu >> (12 - 4 * i)) & 15)];
+                            }
+                            len = 22;
+                        } else if query != 0 {
                             input[0] = query;
                             input[1..21].copy_from_slice(
                                 &sensor

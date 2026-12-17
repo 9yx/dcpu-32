@@ -1,6 +1,8 @@
 //! Early TB128FU console. Use only a matching, loader-reserved splash surface.
 use core::{arch::asm, ptr};
 
+#[path = "adreno.rs"]
+mod adreno;
 #[path = "display.rs"]
 mod display;
 #[path = "memory.rs"]
@@ -15,9 +17,9 @@ fn block(data: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
     data.get(start..start + word(data, length)?)
 }
 
-// Walk only the root, memory and reserved-memory paths. Never use an address
+// Check fixed board resources. Never use an address
 // from an arbitrary property as a pointer. All FDT cells are big endian.
-pub fn matches(data: &[u8]) -> Option<u8> {
+pub fn matches(data: &[u8]) -> Option<u32> {
     if word(data, 0)? != 0xd00dfeed || word(data, 4)? != data.len() || word(data, 20)? != 17 {
         return None;
     }
@@ -36,6 +38,7 @@ pub fn matches(data: &[u8]) -> Option<u8> {
     let mut spmi = 0;
     let mut usb = 0;
     let mut touch = 0u16;
+    let mut gpu = adreno::Resources::default();
     let mut variant = 0u8;
     loop {
         let token = word(tokens, 0)?;
@@ -69,6 +72,9 @@ pub fn matches(data: &[u8]) -> Option<u8> {
                             variant |= bit;
                         }
                     }
+                }
+                if depth == 3 {
+                    gpu.property(path[1], path[2], name, value);
                 }
                 let reserved = depth >= 2 && path[1] == b"reserved-memory";
                 if depth == 1 && name == b"compatible" {
@@ -306,13 +312,12 @@ pub fn matches(data: &[u8]) -> Option<u8> {
             }
             4 => (),
             9 if depth == 0 && soc && khaje_id && panel && ram && splash && cells == 15 => {
-                return Some(
-                    (((restart == 1023 && spmi == 7) as u8) << 2)
-                        | (variant << 4)
-                        | (((touch == 255) as u8) << 3)
-                        | (spmi == 7) as u8
-                        | (((usb == (63 | 128 | 256)) as u8) << 1),
-                )
+                let devices = (((restart == 1023 && spmi == 7) as u8) << 2)
+                    | (variant << 4)
+                    | (((touch == 255) as u8) << 3)
+                    | (spmi == 7) as u8
+                    | (((usb == (63 | 128 | 256)) as u8) << 1);
+                return Some(u32::from(devices) | (u32::from(gpu.bits()) << 8));
             }
             _ => return None,
         }
@@ -322,7 +327,7 @@ pub fn matches(data: &[u8]) -> Option<u8> {
 static mut CAN_RESET: bool = false;
 static mut READY: bool = false;
 
-pub unsafe fn init(dtb: usize) -> u8 {
+pub unsafe fn init(dtb: usize) -> u32 {
     // Limit this experiment to a low, aligned FDT outside the image and splash.
     if !(0x4100_0000..=0x7fff_ffd8).contains(&dtb) || dtb % 8 != 0 {
         halt();
@@ -338,7 +343,7 @@ pub unsafe fn init(dtb: usize) -> u8 {
         halt()
     };
     CAN_RESET = devices & 4 != 0;
-    memory::enable(devices);
+    memory::enable(devices as u8);
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);

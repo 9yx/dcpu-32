@@ -154,6 +154,43 @@ pub(crate) fn encode(bytes: &mut [u8], words: &[u32]) {
     }
 }
 
+fn constraints_words(c: Constraints) -> [u32; 8] {
+    [c.width.0, c.width.1, c.height.0, c.height.1, c.count.0, c.count.1, c.formats, c.row_alignment]
+}
+
+pub(crate) fn buffer_path(mut id: u32, path: &mut [u8; BUFFERS.len() + 11]) -> usize {
+    let mut start = path.len();
+    while id != 0 {
+        start -= 1;
+        path[start] = b'0' + (id % 10) as u8;
+        id /= 10;
+    }
+    start -= 1;
+    path[start] = b'/';
+    start -= BUFFERS.len();
+    path[start..start + BUFFERS.len()].copy_from_slice(BUFFERS);
+    start
+}
+
+pub(crate) fn create_request(constraints: Constraints, usage: u32) -> [u8; CREATE_BYTES] {
+    let mut request = [0; CREATE_BYTES];
+    request[0] = CREATE;
+    encode(&mut request[1..5], &[usage]);
+    encode(&mut request[5..], &constraints_words(constraints));
+    request
+}
+
+pub(crate) fn decode_info(response: &[u8; INFO_BYTES], usage: u32) -> Result<(u32, Layout), u32> {
+    let [id, format, width, height, count, stride, frame_bytes, buffer_pitch, bytes] = words(response)?;
+    let layout = Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes };
+    let limit = if usage == GPU_SCANOUT { GPU_MAX_BYTES } else { MAX_COLLECTION_BYTES };
+    if id == 0 || count == 0 || frame_bytes > buffer_pitch || buffer_pitch % 4096 != 0
+        || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=limit).contains(&bytes) {
+        return Err(crate::EIO);
+    }
+    Ok((id, layout))
+}
+
 #[cfg(target_arch = "dcpu32")]
 mod client {
     use super::*;
@@ -181,23 +218,10 @@ mod client {
         Ok(bytes)
     }
 
-    fn constraints_words(c: Constraints) -> [u32; 8] {
-        [c.width.0, c.width.1, c.height.0, c.height.1, c.count.0, c.count.1, c.formats, c.row_alignment]
-    }
-
-    fn buffer_fd(mut id: u32, access: Access) -> Result<i32, u32> {
+    fn buffer_fd(id: u32, access: Access) -> Result<i32, u32> {
         if id == 0 { return Err(EINVAL); }
         let mut path = [0; BUFFERS.len() + 11];
-        let mut start = path.len();
-        while id != 0 {
-            start -= 1;
-            path[start] = b'0' + (id % 10) as u8;
-            id /= 10;
-        }
-        start -= 1;
-        path[start] = b'/';
-        start -= BUFFERS.len();
-        path[start..start + BUFFERS.len()].copy_from_slice(BUFFERS);
+        let start = buffer_path(id, &mut path);
         let flags = match access { Access::Read => O_RDONLY, Access::ReadWrite => O_RDWR };
         open(&path[start..], flags | O_CLOEXEC)
     }
@@ -256,13 +280,8 @@ mod client {
 
     fn map_response(control: &Fd, usage: u32, access: Access) -> Result<(u32, Layout, *mut u8), u32> {
         let response = receive::<INFO_BYTES>(control)?;
-        let [id, format, width, height, count, stride, frame_bytes, buffer_pitch, bytes] = words(&response)?;
-        let layout = Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes };
-        let limit = if usage == GPU_SCANOUT { GPU_MAX_BYTES } else { MAX_COLLECTION_BYTES };
-        if id == 0 || count == 0 || frame_bytes > buffer_pitch || buffer_pitch % 4096 != 0
-            || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=limit).contains(&bytes) {
-            return Err(EIO);
-        }
+        let (id, layout) = decode_info(&response, usage)?;
+        let bytes = layout.bytes;
         let pixels = Fd(buffer_fd(id, access)?);
         let protection = if access == Access::ReadWrite { vm::PROT_READ | vm::PROT_WRITE } else { vm::PROT_READ };
         let mapping = unsafe {
@@ -288,10 +307,7 @@ mod client {
         pub fn create_with_access(constraints: Constraints, usage: u32, access: Access) -> Result<Self, u32> {
             let path = match usage { HGC_SCANOUT => SCANOUT_CONTROL, GPU_SCANOUT => GPU_CONTROL, 0 => CONTROL, _ => return Err(EINVAL) };
             let control = Fd(open(path, O_RDWR | O_CLOEXEC)?);
-            let mut request = [0; CREATE_BYTES];
-            request[0] = CREATE;
-            encode(&mut request[1..5], &[usage]);
-            encode(&mut request[5..], &constraints_words(constraints));
+            let request = create_request(constraints, usage);
             send(&control, &request)?;
             let (id, layout, mapping) = map_response(&control, usage, access)?;
             Ok(Self { control, id, mapping, layout, access })

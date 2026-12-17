@@ -86,3 +86,93 @@ pub fn proof(key: &[u8; 32], challenge: &[u8; 16]) -> [u8; 16] {
     mac.update(challenge);
     mac.finalize().into_bytes()[..16].try_into().unwrap()
 }
+
+use crate::{sysmem, EINVAL, EIO, O_RDWR};
+use dcpu32_os_abi::vm::{SharedMapRequest, SharedMapping, PROT_READ, PROT_WRITE};
+
+// A single blocked sender, with no arbitrary client pointers in the service.
+static mut INPUT: [u8; sysmem::CREATE_BYTES] = [0; sysmem::CREATE_BYTES];
+
+pub fn copy_input(pid: u32, dst: &mut [u8]) -> Result<(), u32> {
+    if pid != 1 || dst.len() > sysmem::CREATE_BYTES {
+        return Err(EINVAL);
+    }
+    unsafe { dst.copy_from_slice(&(&*(&raw const INPUT))[..dst.len()]) };
+    Ok(())
+}
+
+pub fn borrow(pid: u32, owner: u32, m: SharedMapping, writable: bool) -> Result<u32, u32> {
+    // The tablet currently has a shared identity map. Only return the entire
+    // writable grant from our own /dev server, never a requested address.
+    if pid != 1
+        || owner != 2
+        || !writable
+        || m.staging == 0
+        || m.staging % 4096 != 0
+        || m.bytes == 0
+        || m.bytes % 4096 != 0
+        || m.staging.checked_add(m.bytes).is_none()
+        || m.request != mapping(m.bytes)
+    {
+        return Err(EINVAL);
+    }
+    Ok(m.staging)
+}
+
+fn mapping(length: u32) -> SharedMapRequest {
+    SharedMapRequest {
+        address: 0,
+        length,
+        protection: PROT_READ | PROT_WRITE,
+        flags: 0,
+        offset: 0,
+    }
+}
+
+/// One boot-lifetime mapping. The POSIX mapping lease pins the pages after close.
+pub fn panel_buffer(
+    constraints: sysmem::Constraints,
+    call: fn(Message) -> Result<Message, u32>,
+) -> Result<(u32, sysmem::Layout), u32> {
+    let control = path(sysmem::CONTROL, Some(O_RDWR), call)?;
+    let result = (|| {
+        let create = sysmem::create_request(constraints, 0);
+        unsafe { (&raw mut INPUT).write(create) };
+        if call([
+            crate::protocol::WRITE_FILE_BUFFER,
+            control,
+            0,
+            create.len() as u32,
+        ])?[1]
+            != create.len() as u32
+        {
+            return Err(EIO);
+        }
+        let mut info = [0; sysmem::INFO_BYTES];
+        let mut at = 0;
+        while at < info.len() {
+            let [_, n, a, b] = call(read_fd(control))?;
+            let n = read_count(n)?;
+            if n == 0 || n > info.len() - at {
+                return Err(EIO);
+            }
+            info[at..at + n]
+                .copy_from_slice(&(u64::from(a) | u64::from(b) << 32).to_le_bytes()[..n]);
+            at += n;
+        }
+        let (id, layout) = sysmem::decode_info(&info, 0)?;
+        if layout != constraints.negotiate(constraints)? {
+            return Err(EIO);
+        }
+        let mut name = [0; sysmem::BUFFERS.len() + 11];
+        let start = sysmem::buffer_path(id, &mut name);
+        let fd = path(&name[start..], Some(O_RDWR), call)?;
+        let bytes = mapping(layout.bytes).to_bytes();
+        unsafe { (&mut *(&raw mut INPUT))[..bytes.len()].copy_from_slice(&bytes) };
+        let mapped = call([crate::protocol::MAP_SHARED_FILE, fd, 0, bytes.len() as u32]);
+        let _ = call(close(fd));
+        Ok((mapped?[1], layout))
+    })();
+    let _ = call(close(control));
+    result
+}

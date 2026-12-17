@@ -155,9 +155,61 @@ pub fn tap(view: &mut Browser, x: usize, y: usize) -> bool {
     true
 }
 
+use dcpu32_user::{
+    ninep::ColorScanout,
+    sysmem::{Constraints, Layout, XRGB8888},
+    EINVAL, EIO,
+};
+
+const FORMAT: Constraints = Constraints::exact(XRGB8888, W as u32, H as u32, 1);
+const _: () = assert!(X % 2 == 0 && display::WIDTH % 2 == 0 && display::BASE % 8 == 0);
+
+// PID 1 publishes only a validated boot-lifetime mapping and damage ranges.
+// PID 2 reads them synchronously while PID 1 is blocked in the terminal write.
+static mut BUFFER: Option<(u32, Layout)> = None;
+static mut DAMAGE: [(usize, usize); H] = [(0, 0); H];
+
+pub fn status() -> &'static [u8] {
+    if unsafe { BUFFER }.is_some() {
+        b"XRGB8888 540x300"
+    } else {
+        b"unmapped"
+    }
+}
+
 pub fn refresh(browser: Option<&mut Browser>) -> bool {
-    if paint(unsafe { &mut *(&raw mut PIXELS) }, browser).is_err() {
+    let (address, _) = match unsafe { BUFFER } {
+        Some(buffer) => buffer,
+        None => match super::request::panel_buffer(FORMAT, files::call) {
+            Ok(buffer) => {
+                unsafe { BUFFER = Some(buffer) };
+                buffer
+            }
+            Err(_) => return false,
+        },
+    };
+    let pixels = unsafe { &mut *(&raw mut PIXELS) };
+    if paint(pixels, browser).is_err() {
         return false;
+    }
+    let colors = COLORS.map(|c| 0xff000000 | c.to_u32());
+    let frame = unsafe { core::slice::from_raw_parts_mut(address as *mut u32, W * H) };
+    let damage = unsafe { &mut *(&raw mut DAMAGE) };
+    let full = unsafe { !(&raw const PRESENTED).read_volatile() };
+    for ((line, old), range) in pixels
+        .chunks_exact(W)
+        .zip(frame.chunks_exact_mut(W))
+        .zip(damage)
+    {
+        *range = (W, 0);
+        for (x, (&index, dst)) in line.iter().zip(old).enumerate() {
+            let color = colors[index as usize];
+            if full || *dst != color {
+                *dst = color;
+                range.0 = range.0.min(x);
+                range.1 = x + 1;
+            }
+        }
     }
     unsafe {
         (&raw mut PRESENTED).write_volatile(false);
@@ -166,57 +218,77 @@ pub fn refresh(browser: Option<&mut Browser>) -> bool {
     unsafe { (&raw const PRESENTED).read_volatile() }
 }
 
-// Owned by PID 2. A hidden panel shares its area with USB diagnostics,
-// so its next presentation must replace every pixel.
-const INVALID: u8 = u8::MAX;
-static mut PREVIOUS: [u8; W * H] = [INVALID; W * H];
-const _: () = assert!(X % 2 == 0 && display::WIDTH % 2 == 0 && display::BASE % 8 == 0);
-
-pub fn present(show: bool) {
-    let frame = unsafe { &*(&raw const PIXELS) };
-    let previous = unsafe { &mut *(&raw mut PREVIOUS) };
-    let colors = COLORS.map(|c| u64::from(0xff000000 | c.to_u32()) * 0x100000001);
-    let mut matches = true;
-    for (row, line) in frame.chunks_exact(W).enumerate() {
-        let old = &mut previous[row * W..(row + 1) * W];
-        if show && old == line {
-            continue;
+struct Tablet<'a>(&'a [u32]);
+impl ColorScanout for Tablet<'_> {
+    fn present(&mut self, layout: Layout, [x, y, w, h]: [u32; 4]) -> Result<(), u32> {
+        if layout != FORMAT.negotiate(FORMAT)?
+            || w == 0
+            || h == 0
+            || x.checked_add(w).is_none_or(|v| v > layout.width)
+            || y.checked_add(h).is_none_or(|v| v > layout.height)
+        {
+            return Err(EINVAL);
         }
-        let offset = (Y + row * 2) * display::WIDTH + X;
-        let dst = (display::BASE + offset * 4) as *mut u64;
-        for (col, &index) in line.iter().enumerate() {
-            if show && index == old[col] {
-                continue;
-            }
-            let pair = if show {
-                colors[index as usize]
-            } else {
-                0xff181818ff181818
-            };
-            unsafe {
-                dst.add(col).write_volatile(pair);
-                dst.add(col + display::WIDTH / 2).write_volatile(pair);
-            }
-        }
-        if show {
-            for (col, &index) in line.iter().enumerate() {
-                if index != old[col]
-                    && unsafe { dst.add(col).read_volatile() } != colors[index as usize]
-                {
-                    matches = false;
-                    break;
+        for row in y as usize..(y + h) as usize {
+            let start = row * W + x as usize;
+            let line = &self.0[start..start + w as usize];
+            let dst = destination(row, x as usize);
+            for (col, &color) in line.iter().enumerate() {
+                let pair = u64::from(color) * 0x100000001;
+                unsafe {
+                    dst.add(col).write_volatile(pair);
+                    dst.add(col + display::WIDTH / 2).write_volatile(pair);
                 }
             }
-            old.copy_from_slice(line);
+            for (col, &color) in line.iter().enumerate() {
+                if unsafe { dst.add(col).read_volatile() } != u64::from(color) * 0x100000001 {
+                    return Err(EIO);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        for row in 0..H {
+            let dst = destination(row, 0);
+            for col in 0..W {
+                unsafe {
+                    dst.add(col).write_volatile(0xff181818ff181818);
+                    dst.add(col + display::WIDTH / 2)
+                        .write_volatile(0xff181818ff181818);
+                }
+            }
         }
     }
+}
+
+fn destination(row: usize, col: usize) -> *mut u64 {
+    let offset = (Y + row * 2) * display::WIDTH + X + col * 2;
+    (display::BASE + offset * 4) as *mut u64
+}
+
+pub fn present(show: bool) {
+    let Some((address, layout)) = (unsafe { BUFFER }) else {
+        return;
+    };
+    let mut tablet = Tablet(unsafe { core::slice::from_raw_parts(address as *const u32, W * H) });
+    let ok = if show {
+        unsafe { &*(&raw const DAMAGE) }
+            .iter()
+            .enumerate()
+            .all(|(y, &(a, b))| {
+                a >= b
+                    || tablet
+                        .present(layout, [a as u32, y as u32, (b - a) as u32, 1])
+                        .is_ok()
+            })
+    } else {
+        tablet.release();
+        false
+    };
     unsafe {
         core::arch::asm!("dsb sy");
-    }
-    if !show || !matches {
-        previous.fill(INVALID);
-    }
-    unsafe {
-        (&raw mut PRESENTED).write_volatile(show && matches);
+        (&raw mut PRESENTED).write_volatile(ok);
     }
 }

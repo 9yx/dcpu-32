@@ -7,7 +7,7 @@ use dcpu32_application::runtime::Machine;
 fn headless_processes_share_negotiated_pages() {
     let image = std::env::var_os("DCPU32_SHARED_IMAGE").unwrap();
     let archive = std::env::var_os("DCPU32_SHARED_ARCHIVE").unwrap();
-    let mut board = Board::new(16 << 20, &std::fs::read(image).unwrap()).unwrap();
+    let mut board = Board::new(40 << 20, &std::fs::read(image).unwrap()).unwrap();
     board
         .attach_disk(Box::new(FileDisk::open(archive, true).unwrap()))
         .unwrap();

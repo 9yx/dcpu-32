@@ -136,14 +136,22 @@ to the start of the list. The preview uses the same POSIX reads as `cat`.
 [The panel](../../user/arm64/panel.rs) lists /tmp with the same POSIX
 directory reader as `ls`. PID 1 uses the existing GPI presentation space,
 device rectangle fills and Hercules image font on a 540×300 indexed surface.
-A synchronous terminal write of DC4 asks PID 2 to expand the palette
-at 2× scale. GPI uses [Vello CPU](../../gpi/src/coverage.rs) for coverage.
-The Adreno GPU is unused. PID 2 compares each row with its previous
-indexed frame, writes changed 2×2 blocks and checks the upper pixel pair
-of each changed block before acknowledging the draw. Hiding the panel
-or failing verification forces a full repaint next time. This verifies
-memory contents only. Actual
-panel scanout and channel order require visual inspection.
+GPI uses [Vello CPU](../../gpi/src/coverage.rs) for coverage. On first
+use PID 1 [opens and maps](../../user/arm64/requests.rs) a single XRGB8888
+collection through POSIX, `/dev/sysmem` and `/dev/sysmem-buffers/ID`.
+PID 2 [hosts StandardDevices](../../user/arm64/files.rs) over local 9P.
+The mapping pins 651264 bytes from the 1 MiB heap for the rest of the boot.
+The two trusted tasks share the identity map. Only a whole, page-aligned,
+writable grant from PID 2 is accepted. This is a RAM collection, independent
+of the emulator's fixed-size `/dev/sysmem-gpu` DMA aperture.
+
+PID 1 expands the palette into the mapping and records one changed span
+per row. A synchronous DC4 terminal write blocks PID 1 while PID 2 presents
+those spans through ColorScanout at 2× scale, checking the upper pixel
+pair in each 2×2 block. Hiding the panel or failing verification forces
+a full repaint. Scanout still uses the loader's framebuffer. Run
+`python3 -B usb_debug.py run sysmem` before and after `run files` to see
+`unmapped` change to `XRGB8888 540x300`.
 
 With an empty tablet directory, run `python3 -B usb_debug.py run 'put tap.txt HELLO'`
 then `python3 -B bench_panel.py`. The [benchmark](bench_panel.py) expects
@@ -154,6 +162,32 @@ not measure physical touch or display refresh.
 [The page source](../../user/arm64/pages.rs) backs the guest allocator
 with a fixed 1 MiB pool. This allocator assumes single-core execution
 without preemption. The panel is a console view without a window manager.
+
+## Adreno 610 diagnostics
+
+Run `python3 -B usb_debug.py run gpu`. The [board probe](adreno.rs) reports
+properties from the loader FDT. In `GPU FDT 1FFF CPU GPI`, bits 0–3 match
+the chip ID, register range, compatible string and status, bits 4–5 GPUCC,
+6–8 the SMMU, 9–10 the ZAP name and PAS ID, and 11–12 the no-map reservation
+at 0x55615000. Bit 15 flags a repeated match. This gives no MMIO access.
+
+For the optional offline test, place the six files named in
+[adreno.sha256](adreno.sha256) from the
+[ZUI 15 reference](https://github.com/lenovo-sm6225-devs/lenovo_tb128fu_dump/tree/901ef08a03c8399b7ba909eb2a31e68fd66eb512/vendor/firmware)
+in `local-hardware/ZUI-15-reference/adreno/` and run
+`make -C os/arch/arm64 check-adreno`. The [Rust check](../../user/arm64/adreno_firmware.rs)
+compares split ZAP segments with the ELF and checks the SQE payload after
+the four-byte header. These files stay outside the boot image.
+The reference differs from ROW. Secure firmware must authenticate ZAP.
+GPU power and clock control, SMMU mappings, command submission and a
+Vello GPU backend are still outstanding.
+
+An isolated Cargo check for `aarch64-unknown-none-softfloat` with
+`vello_gpu` 0.4.0 or 0.5.0, default features disabled and only `wgpu`
+enabled, fails with E0463. The target dependency through `wgpu-core` and
+`naga` pulls in `naga-types` 30.0.2 with `std`. Both versions also enable
+`vello_common/std`. A native port must address those dependencies in
+addition to supplying a hardware backend.
 
 ## Himax input
 

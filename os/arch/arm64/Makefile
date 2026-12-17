@@ -45,3 +45,11 @@ monitor: check-tablet boot-test
 
 update: monitor
 	python3 -B usb_debug.py update
+
+.PHONY: check-adreno
+ADRENO_DIR ?= $(abspath ../../../local-hardware/ZUI-15-reference/adreno)
+check-adreno:
+	cd "$(ADRENO_DIR)" && sha256sum -c "$(CURDIR)/adreno.sha256"
+	mkdir -p "$(OUT)"
+	rustc --test --edition 2021 ../../user/arm64/adreno_firmware.rs -o "$(OUT)/test-adreno"
+	ADRENO_DIR="$(ADRENO_DIR)" "$(OUT)/test-adreno"

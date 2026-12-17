@@ -1,3 +1,5 @@
+#[path = "../../arch/arm64/adreno.rs"]
+mod adreno;
 mod touch;
 mod browser;
 #[path = "../../arch/arm64/controls.rs"]

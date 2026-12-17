@@ -48,9 +48,25 @@ pub static mut SERVER: Server =
         &mut *(&raw mut SCRATCH)
     })
     .with_archive(unsafe { &mut *(&raw mut ROOT) })
-    .with_buffer_copy(copy_entry);
+    .with_buffer_copy(copy_entry)
+    .with_input_copy(request::copy_input)
+    .with_borrow_shared(request::borrow);
 
-fn call(msg: Message) -> Result<Message, u32> {
+// Only PID 1 can call this service. The kernel supplies the peer, checked
+// in posix_main before dispatch. Never take the process id from a 9P packet.
+pub fn devices(frame: &mut [u8], n: usize) -> Result<usize, u32> {
+    use dcpu32_user::{ninep::StandardDevices, SharedRam};
+    static mut DEV: Session<StandardDevices> =
+        Session::new(StandardDevices::EMPTY.with_sysmem(SharedRam::allocate), 512)
+            .with_local_page_grants();
+    let mut reply = [0; 512];
+    let len = unsafe { (&mut *(&raw mut DEV)).handle_for_process(&frame[..n], &mut reply, 1) }
+        .map_err(|_| EIO)?;
+    frame[..len].copy_from_slice(&reply[..len]);
+    Ok(len)
+}
+
+pub fn call(msg: Message) -> Result<Message, u32> {
     let (_, reply) = ipc(1, 2, msg);
     if reply[0] == 0 {
         Ok(reply)
