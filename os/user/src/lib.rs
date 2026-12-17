@@ -121,6 +121,9 @@ mod ndbm;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod utmpx;
 mod protocol;
+#[cfg(target_arch = "aarch64")]
+#[path = "../arm64/requests.rs"]
+pub mod console_requests;
 pub mod select;
 pub mod wordexp;
 pub mod socket;

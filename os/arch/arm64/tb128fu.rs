@@ -1,0 +1,328 @@
+//! Early TB128FU console. Use only a matching, loader-reserved splash surface.
+use core::{arch::asm, ptr};
+
+#[path = "display.rs"]
+mod display;
+use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
+fn word(data: &[u8], offset: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
+}
+
+fn block(data: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
+    let start = word(data, offset)?;
+    data.get(start..start + word(data, length)?)
+}
+
+// Walk only the root, memory and reserved-memory paths. Never use an address
+// from an arbitrary property as a pointer. All FDT cells are big endian.
+pub fn matches(data: &[u8]) -> Option<u8> {
+    if word(data, 0)? != 0xd00dfeed || word(data, 4)? != data.len() || word(data, 20)? != 17 {
+        return None;
+    }
+    let mut tokens = block(data, 8, 36)?;
+    let strings = block(data, 12, 32)?;
+    let mut path = [b"".as_slice(); 32];
+    let mut depth = 0;
+    let mut root = false;
+    let mut soc = false;
+    let mut khaje_id = false;
+    let mut panel = false;
+    let mut ram = false;
+    let mut splash = false;
+    let mut cells = 0;
+    let mut restart = 0;
+    let mut spmi = 0;
+    let mut usb = 0;
+    loop {
+        let token = word(tokens, 0)?;
+        tokens = tokens.get(4..)?;
+        match token {
+            1 => {
+                let end = tokens.iter().position(|&b| b == 0)?;
+                if depth == 0 {
+                    if root || end != 0 {
+                        return None;
+                    }
+                    root = true;
+                }
+                *path.get_mut(depth)? = &tokens[..end];
+                depth += 1;
+                tokens = tokens.get((end + 4) & !3..)?;
+            }
+            2 => depth = depth.checked_sub(1)?,
+            3 if depth > 0 => {
+                let len = word(tokens, 0)?;
+                let names = strings.get(word(tokens, 4)?..)?;
+                let name = &names[..names.iter().position(|&b| b == 0)?];
+                let value = tokens.get(8..8 + len)?;
+                tokens = tokens.get((11 + len) & !3..)?;
+                let reserved = depth >= 2 && path[1] == b"reserved-memory";
+                if depth == 1 && name == b"compatible" {
+                    soc = value.split(|&b| b == 0).any(|s| s == b"qcom,khaje");
+                }
+                if depth == 1 && name == b"qcom,msm-id" {
+                    khaje_id = len == 8 && word(value, 0)? == 518 && word(value, 4)? == 0x10000;
+                }
+                if depth == 2 && path[1] == b"psci" && name == b"method" && value == b"smc\0" {
+                    restart |= 1;
+                }
+                if depth >= 3 && path[1] == b"soc" && path[2] == b"qcom,msm-imem@c125000" {
+                    match (depth, name) {
+                        (3, b"reg")
+                            if word(value, 0) == Some(0xc125000)
+                                && word(value, 4) == Some(0x1000) =>
+                        {
+                            restart |= 2
+                        }
+                        (3, b"ranges")
+                            if word(value, 0) == Some(0)
+                                && word(value, 4) == Some(0xc125000)
+                                && word(value, 8) == Some(0x1000) =>
+                        {
+                            restart |= 4
+                        }
+                        (4, b"reg")
+                            if path[3] == b"restart_reason@65c"
+                                && word(value, 0) == Some(0x65c)
+                                && word(value, 4) == Some(4) =>
+                        {
+                            restart |= 8
+                        }
+                        (4, b"compatible")
+                            if path[3] == b"restart_reason@65c"
+                                && value == b"qcom,msm-imem-restart_reason\0" =>
+                        {
+                            restart |= 16
+                        }
+                        _ => (),
+                    }
+                }
+                if depth >= 3 && path[1] == b"soc" {
+                    match (depth, path[2], name) {
+                        (3, b"clock-controller@1400000", b"reg")
+                            if word(value, 0) == Some(0x1400000)
+                                && word(value, 4) == Some(0x1f0000) =>
+                        {
+                            usb |= 1
+                        }
+                        (3, b"qcom,gdsc@141a004", b"reg")
+                            if word(value, 0) == Some(0x141a004) && word(value, 4) == Some(4) =>
+                        {
+                            usb |= 2
+                        }
+                        (3, b"ssusb@4e00000", b"reg")
+                            if word(value, 0) == Some(0x4e00000)
+                                && word(value, 4) == Some(0x100000) =>
+                        {
+                            usb |= 4
+                        }
+                        (3, b"ssusb@4e00000", b"compatible") if value == b"qcom,dwc-usb3-msm\0" => {
+                            usb |= 8
+                        }
+                        (4, b"ssusb@4e00000", b"compatible")
+                            if path[3] == b"dwc3@4e00000" && value == b"snps,dwc3\0" =>
+                        {
+                            usb |= 16
+                        }
+                        (4, b"ssusb@4e00000", b"reg")
+                            if path[3] == b"dwc3@4e00000"
+                                && word(value, 0) == Some(0x4e00000)
+                                && word(value, 4) == Some(0xe000) =>
+                        {
+                            usb |= 32
+                        }
+                        (4, b"ssusb@4e00000", b"maximum-speed")
+                            if path[3] == b"dwc3@4e00000" && value == b"high-speed\0" =>
+                        {
+                            usb |= 128
+                        }
+                        (4, b"ssusb@4e00000", b"snps,disable-clk-gating")
+                            if path[3] == b"dwc3@4e00000" && value.is_empty() =>
+                        {
+                            usb |= 256
+                        }
+                        (3 | 4, b"ssusb@4e00000", b"status")
+                            if value != b"okay\0" && value != b"ok\0" =>
+                        {
+                            usb |= 64
+                        }
+                        _ => (),
+                    }
+                }
+                if depth == 3 && path[1] == b"soc" && path[2] == b"qcom,spmi@1c40000" {
+                    if name == b"reg"
+                        && word(value, 8) == Some(0x1e00000)
+                        && word(value, 12) == Some(0x2000000)
+                        && word(value, 32) == Some(0x1c0a000)
+                        && word(value, 36) == Some(0x26000)
+                    {
+                        restart |= 32;
+                    }
+                    match name {
+                        b"compatible" if value == b"qcom,spmi-pmic-arb\0" => spmi |= 1,
+                        b"qcom,ee" if value == [0; 4] => spmi |= 2,
+                        b"reg"
+                            if word(value, 0) == Some(0x1c40000)
+                                && word(value, 4) == Some(0x1100)
+                                && word(value, 16) == Some(0x3e00000)
+                                && word(value, 20) == Some(0x100000) =>
+                        {
+                            spmi |= 4
+                        }
+                        b"status" if value != b"okay\0" && value != b"ok\0" => spmi |= 8,
+                        _ => (),
+                    }
+                }
+                if depth >= 4
+                    && path[1] == b"soc"
+                    && path[2] == b"qcom,spmi@1c40000"
+                    && path[3] == b"qcom,pm6125@0"
+                {
+                    if depth == 4 && name == b"reg" && value == [0; 8] {
+                        restart |= 64;
+                    }
+                    if depth == 5 && path[4] == b"qcom,power-on@800" {
+                        match name {
+                            b"reg"
+                                if word(value, 0) == Some(0x800)
+                                    && word(value, 4) == Some(0x100) =>
+                            {
+                                restart |= 128
+                            }
+                            b"qcom,store-hard-reset-reason" if len == 0 => restart |= 256,
+                            b"qcom,system-reset" if len == 0 => restart |= 512,
+                            _ => (),
+                        }
+                    }
+                }
+                if depth == 4
+                    && path[1] == b"soc"
+                    && path[2] == b"spi@4a80000"
+                    && path[3] == b"himax_ts@0"
+                    && name == b"himax,display-coords"
+                {
+                    panel = len == 16
+                        && word(value, 0)? == 0
+                        && word(value, 4)? == WIDTH
+                        && word(value, 8)? == 0
+                        && word(value, 12)? == HEIGHT;
+                }
+                if depth == 1 || (depth == 2 && reserved) {
+                    let bit = match name {
+                        b"#address-cells" => 1,
+                        b"#size-cells" => 2,
+                        b"ranges" if reserved && !value.is_empty() => return None,
+                        _ => 0,
+                    };
+                    if bit != 0 {
+                        if value != 2u32.to_be_bytes() {
+                            return None;
+                        }
+                        cells |= bit << ((depth - 1) * 2);
+                    }
+                }
+                if depth == 2
+                    && path[1].split(|&b| b == b'@').next()? == b"memory"
+                    && name == b"reg"
+                {
+                    if len % 16 != 0 {
+                        return None;
+                    }
+                    for entry in value.chunks_exact(16) {
+                        let start = u64::from_be_bytes(entry[..8].try_into().ok()?);
+                        let size = u64::from_be_bytes(entry[8..].try_into().ok()?);
+                        ram |= start <= BASE as u64
+                            && start.checked_add(size)? >= (BASE + SIZE) as u64;
+                    }
+                }
+                if depth == 3 && reserved && path[2] == b"cont_splash_region@5c000000" {
+                    if name == b"status" && value != b"okay\0" && value != b"ok\0" {
+                        return None;
+                    }
+                    if name == b"reg" {
+                        if splash
+                            || len != 16
+                            || value[..8] != BASE.to_be_bytes()
+                            || value[8..] != SIZE.to_be_bytes()
+                        {
+                            return None;
+                        }
+                        splash = true;
+                    }
+                }
+            }
+            4 => (),
+            9 if depth == 0 && soc && khaje_id && panel && ram && splash && cells == 15 => {
+                return Some(
+                    (((restart == 1023 && spmi == 7) as u8) << 2)
+                        | (spmi == 7) as u8
+                        | (((usb == (63 | 128 | 256)) as u8) << 1),
+                )
+            }
+            _ => return None,
+        }
+    }
+}
+
+static mut CAN_RESET: bool = false;
+static mut READY: bool = false;
+
+pub unsafe fn init(dtb: usize) -> u8 {
+    // Limit this experiment to a low, aligned FDT outside the image and splash.
+    if !(0x4100_0000..=0x7fff_ffd8).contains(&dtb) || dtb % 8 != 0 {
+        halt();
+    }
+    let size = u32::from_be((dtb as *const u32).add(1).read()) as usize;
+    if !(40..=0x20_0000).contains(&size)
+        || dtb + size > 0x8000_0000
+        || (dtb < BASE + SIZE && dtb + size > BASE)
+    {
+        halt();
+    }
+    let Some(devices) = matches(core::slice::from_raw_parts(dtb as *const u8, size)) else {
+        halt()
+    };
+    CAN_RESET = devices & 4 != 0;
+    READY = true;
+    for i in 0..WIDTH * HEIGHT {
+        ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);
+    }
+    draw(0, 0, b"DCPU-32   ARM64");
+    devices
+}
+
+fn halt() -> ! {
+    loop {
+        unsafe { asm!("wfe") }
+    }
+}
+
+pub fn fault() -> ! {
+    if unsafe { READY } {
+        draw(1, 0, b"KERNEL FAULT       ");
+    }
+    halt()
+}
+pub fn ipc_ok() {
+    draw(1, 0, b"EL0 IPC 41 -> 42 OK");
+}
+
+// Only the loader-owned restart reason. Never modify download-mode flags.
+pub unsafe fn bootloader() {
+    if !CAN_RESET {
+        return;
+    }
+    let reason = 0x0c12565c as *mut u32;
+    let old = reason.read_volatile();
+    reason.write_volatile(0x77665500);
+    asm!("dsb sy");
+    if reason.read_volatile() == 0x77665500 {
+        // PSCI SYSTEM_RESET2 architectural warm reset, then SYSTEM_RESET
+        // only if firmware returns (e.g. PSCI 1.0).
+        for call in [0xc4000012u64, 0x84000009] {
+            asm!("smc #0", inout("x0") call=>_,inout("x1") 0u64=>_,inout("x2") 0u64=>_,inout("x3") 0u64=>_,clobber_abi("C"));
+        }
+    }
+    reason.write_volatile(old);
+    asm!("dsb sy");
+}

@@ -1,0 +1,356 @@
+#![no_std]
+#![no_main]
+use core::arch::{asm, global_asm};
+use dcpu32_user::{
+    console_requests as request,
+    ninep::{ArchiveMount, TerminalConnection},
+    server::Server,
+    Message, ENOSYS,
+};
+
+#[path = "../../arch/arm64/controls.rs"]
+mod controls;
+mod debug;
+#[path = "../../arch/arm64/display.rs"]
+mod display;
+#[path = "../../arch/arm64/dwc3.rs"]
+mod dwc3;
+#[path = "../../arch/arm64/pm6125.rs"]
+mod pm6125;
+use controls::{clock, Key, Keys};
+use debug::Action;
+#[cfg(not(scripted_keys))]
+use pm6125::Pmic;
+use pm6125::{frequency, ticks};
+#[cfg(scripted_keys)]
+mod scripted;
+#[cfg(scripted_keys)]
+use scripted::Pmic;
+
+global_asm!(
+    ".section .entry,\"ax\"",
+    ".global user_entry",
+    "user_entry:",
+    "b console_main",
+    "b posix_main",
+    "b monitor_main"
+);
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { asm!("svc #2", options(noreturn)) }
+}
+
+fn ipc(mut op: u32, mut peer: u32, [mut a, mut b, mut c, mut d]: Message) -> (u32, Message) {
+    unsafe {
+        asm!("svc #0", inout("x8") op, inout("x0") peer, inout("x1") a, inout("x2") b, inout("x3") c, inout("x4") d)
+    }
+    assert_eq!(op, 0);
+    (peer, [a, b, c, d])
+}
+
+fn write(text: &[u8]) {
+    for chunk in text.chunks(8) {
+        let n = chunk.len() as u32;
+        let (_, reply) = ipc(1, 2, request::write(chunk));
+        assert_eq!(reply, [0, n, 0, 0]);
+    }
+}
+
+#[no_mangle]
+extern "C" fn console_main() -> ! {
+    let commands: [&[u8]; 4] = [b"uname ", b"uptime", b"help  ", b"usb   "];
+    let mut selected = 0;
+    let start = ticks();
+    assert_eq!(ipc(1, 2, request::no_echo()).1[0], 0);
+    write(b"POSIX / 9P2000.L\n\n\n\nVOL +/-  select\nPOWER    run\n\n");
+    #[cfg(scripted_keys)]
+    unsafe {
+        assert_eq!(
+            request::proof(&[0x55; 32], &[0x33; 16]),
+            [125, 238, 243, 105, 166, 6, 180, 74, 243, 82, 67, 180, 118, 114, 224, 233]
+        );
+        asm!("brk #0", "nop");
+    }
+    loop {
+        write(b"\r> ");
+        write(commands[selected]);
+        let (_, r) = ipc(1, 2, request::READ_KEY);
+        assert!(r[0] == 0 && r[1] == 2);
+        match r[2] as u8 {
+            b'b' => unsafe {
+                asm!("brk #0", "nop");
+            },
+            b'u' => selected = (selected + commands.len() - 1) % commands.len(),
+            b'd' => selected = (selected + 1) % commands.len(),
+            b'p' => {
+                write(b"\n");
+                match selected {
+                    0 => write(b"DCPU-32 aarch64"),
+                    1 => write(&clock((ticks() - start) / frequency())),
+                    2 => write(b"uname uptime help usb"),
+                    _ => write(b"\x12USB status above"),
+                }
+                write(b"\n");
+            }
+            _ => panic!(),
+        }
+    }
+}
+
+struct Screen {
+    row: usize,
+    col: usize,
+    has_usb: bool,
+    debug: debug::Console,
+    port: Option<dwc3::Port>,
+    attempted: bool,
+}
+impl Screen {
+    fn poll_usb(&mut self) -> Option<Action> {
+        let port = self.port.as_mut()?;
+        let configured = self.debug.configured;
+        match port.poll(&mut self.debug) {
+            Ok(key) => {
+                if self.debug.configured != configured {
+                    display::draw(
+                        8,
+                        0,
+                        if self.debug.configured {
+                            b"USB online "
+                        } else {
+                            b"USB waiting"
+                        },
+                    );
+                }
+                key
+            }
+            Err(reason) => {
+                self.port = None;
+                display::draw(8, 0, &reason);
+                None
+            }
+        }
+    }
+    fn put(&mut self, byte: u8) {
+        // DC2 requests the local terminal's USB copy mode.
+        if byte == 0x12 {
+            if !self.attempted {
+                self.attempted = true;
+                display::draw(8, 0, b"USB probe");
+                if self.has_usb {
+                    match dwc3::Port::start(|i, line| display::draw(14 + i, 0, line)) {
+                        Ok(port) => {
+                            self.port = Some(port);
+                            display::draw(8, 0, b"USB waiting");
+                        }
+                        Err(reason) => display::draw(8, 0, &reason),
+                    }
+                } else {
+                    display::draw(8, 0, b"USB no device tree");
+                }
+            }
+            return;
+        }
+        self.debug.put(byte);
+        match byte {
+            b'\r' => self.col = 0,
+            b'\n' => {
+                self.row += 1;
+                self.col = 0;
+                let limit = if self.attempted && self.has_usb {
+                    14
+                } else {
+                    21
+                };
+                if self.row >= limit {
+                    self.row = 9;
+                }
+                display::draw(self.row, 0, &[b' '; 23]);
+            }
+            _ if self.col < 23 => {
+                display::draw(self.row, self.col, &[byte]);
+                self.col += 1;
+            }
+            _ => (),
+        }
+    }
+}
+
+static mut SERVER: Server = Server::new();
+static mut TERMINAL: TerminalConnection = TerminalConnection::new();
+static mut FRAME: [u8; 512] = [0; 512];
+static mut MOUNT: ArchiveMount =
+    ArchiveMount::devices(unsafe { &mut *(&raw mut FRAME) }, |_, _| Err(ENOSYS))
+        .with_terminal(unsafe { &mut *(&raw mut TERMINAL) });
+
+#[no_mangle]
+extern "C" fn posix_main(devices: u8) -> ! {
+    let server = unsafe { &mut *(&raw mut SERVER) };
+    server
+        .mount_devices(unsafe { &mut *(&raw mut MOUNT) })
+        .unwrap();
+    let mut screen = Screen {
+        row: 2,
+        col: 0,
+        has_usb: devices & 2 != 0,
+        port: None,
+        debug: debug::Console::new(),
+        attempted: false,
+    };
+    screen.debug.reset_supported = devices & 4 != 0;
+    unsafe {
+        SCREEN = Some(screen);
+    }
+    let hz = frequency();
+    let start = ticks();
+
+    let mut keys = Keys::default();
+    let mut pmic = None;
+    let mut last = u64::MAX;
+    loop {
+        let (caller, req) = ipc(2, 0, [0; 4]);
+        // The application is blocked until our reply. Its trap handler
+        // uses the same port only after this borrow ends.
+        let screen = unsafe { (&mut *(&raw mut SCREEN)).as_mut().unwrap() };
+        screen.debug.calls = screen.debug.calls.wrapping_add(1);
+        screen.debug.trace.rotate_left(1);
+        screen.debug.trace[11] = (u64::from(req[0]) << 32) | u64::from(req[1]);
+        let mut input = None;
+        if req == request::READ_KEY {
+            let frame: *const [u64; 34];
+            unsafe {
+                asm!("svc #3",out("x0")frame);
+                screen.debug.registers[..34].copy_from_slice(&*frame);
+            }
+            screen.debug.stopped = 0;
+            screen.debug.registers[34..].fill(0);
+            if last == u64::MAX {
+                if screen.has_usb {
+                    screen.put(0x12);
+                }
+                display::draw(4, 0, b"UP     00:00:00");
+                if devices & 1 != 0 {
+                    pmic = Pmic::probe(hz);
+                }
+                display::draw(
+                    5,
+                    0,
+                    if pmic.is_some() {
+                        b"PM6125 detected"
+                    } else {
+                        b"Keys unavailable"
+                    },
+                );
+            }
+            loop {
+                let now = ticks();
+                let sec = (now - start) / hz;
+                if sec != last {
+                    last = sec;
+                    if let Some(port) = &screen.port {
+                        for (row, line) in port.status().iter().enumerate() {
+                            display::draw([14, 15, 16, 20][row], 0, line);
+                        }
+                    }
+                    display::draw(4, 7, &clock(sec));
+                    if let Some(t) = pmic.as_ref().and_then(Pmic::rtc) {
+                        display::draw(5, 0, b"RTC    ");
+                        display::draw(5, 7, &clock(u64::from(t) % 86400));
+                    }
+                }
+                let local = pmic
+                    .as_ref()
+                    .and_then(Pmic::keys)
+                    .and_then(|b| keys.sample(b));
+                let mut pressed = local.map(Action::Key);
+                while pressed.is_none() && ticks() - now < hz / 100 {
+                    pressed = screen.poll_usb();
+                    core::hint::spin_loop();
+                }
+                if let Some(key) = pressed {
+                    if key == Action::Bootloader {
+                        bootloader();
+                        continue;
+                    }
+                    input = Some(match key {
+                        Action::Break => b'b',
+                        Action::Key(Key::Up) => b'u',
+                        Action::Key(Key::Down) => b'd',
+                        Action::Key(Key::Power) => b'p',
+                        _ => continue,
+                    });
+                    break;
+                }
+            }
+        }
+        let mut bytes = input.into_iter().flat_map(|key| [key, b'\n']);
+        let reply = server
+            .request(caller, req, |b| screen.put(b), |_| Ok(bytes.next()))
+            .unwrap();
+        ipc(3, caller, reply);
+    }
+}
+
+// This bootstrap service has only static storage. No heap is mapped yet.
+struct NoHeap;
+#[global_allocator]
+static HEAP: NoHeap = NoHeap;
+unsafe impl core::alloc::GlobalAlloc for NoHeap {
+    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
+        core::ptr::null_mut()
+    }
+    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {
+        unreachable!()
+    }
+}
+
+// Only one EL0 context owns the monitor at a time, on a single core.
+static mut SCREEN: Option<Screen> = None;
+fn bootloader() {
+    display::draw(8, 0, b"USB bootloader         ");
+    if let Some(pmic) = pm6125::Pmic::probe(frequency()) {
+        pmic.request_bootloader(|| unsafe { asm!("svc #7") });
+    }
+    display::draw(8, 0, b"Reset failed           ");
+}
+#[no_mangle]
+unsafe extern "C" fn monitor_main(frame: *const [u64; 34], esr: u64, far: u64) -> ! {
+    let screen = (&mut *(&raw mut SCREEN)).as_mut().unwrap();
+    screen.debug.registers[..34].copy_from_slice(&*frame);
+    screen.debug.registers[34] = esr;
+    screen.debug.registers[35] = far;
+    let can_resume = matches!(esr >> 26, 0x32 | 0x3c);
+    screen.debug.stopped = if can_resume { 1 } else { 2 };
+    #[cfg(scripted_keys)]
+    {
+        if esr >> 26 == 0x3c {
+            asm!("svc #5", options(noreturn));
+        }
+        assert_eq!(esr >> 26, 0x32);
+        display::draw(3, 0, b"BREAK STEP OK");
+        asm!("svc #4", options(noreturn));
+    }
+    #[cfg(not(scripted_keys))]
+    {
+        display::draw(
+            8,
+            0,
+            if can_resume {
+                b"USB stopped            "
+            } else {
+                b"USB client fault       "
+            },
+        );
+        loop {
+            match screen.poll_usb() {
+                Some(Action::Bootloader) => bootloader(),
+                Some(Action::Step) if can_resume => asm!("svc #5", options(noreturn)),
+                Some(Action::Continue) if can_resume => {
+                    display::draw(8, 0, b"USB online             ");
+                    asm!("svc #4", options(noreturn))
+                }
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+}

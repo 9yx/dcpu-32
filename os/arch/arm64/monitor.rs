@@ -1,0 +1,90 @@
+//! Exception adapter for the trusted, flat-mapped tablet build.
+//! The USB service only observes the application frame. No register writes.
+use super::{fault, tablet, Frame, FRAMES};
+use core::arch::asm;
+extern "C" {
+    static monitor_sp: u8;
+}
+static mut STOP: Option<u64> = None;
+static mut HANDLER: Frame = Frame {
+    x: [0; 31],
+    sp: 0,
+    pc: 0,
+    pstate: 0x3c0,
+};
+const SS: u64 = 1 << 21;
+const MASK_DEBUG: u64 = 1 << 9;
+
+unsafe fn stepping(enable: bool) {
+    // BRK works even with the core's OS lock set. Software step needs it clear.
+    if enable {
+        asm!("msr oslar_el1, xzr", "isb");
+    }
+    let mut m: u64;
+    asm!("mrs {}, mdscr_el1",out(reg)m);
+    m = (m & !1) | enable as u64;
+    asm!("msr mdscr_el1, {}", "isb",in(reg)m);
+}
+
+pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame> {
+    let class = esr >> 26;
+    let svc = class == 0x15;
+    let op = esr & 0xffff;
+    if svc && op == 7 && (root == 1 || matches!(STOP, Some(_))) {
+        tablet::bootloader();
+        HANDLER = *saved;
+        return Some(&raw const HANDLER);
+    }
+    if root == 1 && svc && op == 3 {
+        HANDLER = *saved;
+        HANDLER.x[0] = (&raw const FRAMES[0]) as u64;
+        return Some(&raw const HANDLER);
+    }
+    if root != 0 {
+        return None;
+    }
+    if let Some(reason) = STOP {
+        if !svc || !matches!(op, 4 | 5) || !matches!(reason, 0x32 | 0x3c) {
+            fault();
+        }
+        STOP = None;
+        let f = &mut FRAMES[0];
+        if reason == 0x3c {
+            f.pc += 4;
+        }
+        if op == 5 {
+            stepping(true);
+            f.pstate = (f.pstate | SS) & !MASK_DEBUG;
+        } else {
+            f.pstate = (f.pstate & !SS) | MASK_DEBUG;
+        }
+        return Some(&raw const FRAMES[0]);
+    }
+    if svc && op != 2 {
+        // A step ending at an IPC boundary must not step the server.
+        if saved.pstate & MASK_DEBUG == 0 {
+            stepping(false);
+        }
+        return None;
+    }
+    if saved.pc < 0x40500000 {
+        return None;
+    }
+    if class == 0x32 || saved.pstate & MASK_DEBUG == 0 {
+        stepping(false);
+    }
+    STOP = Some(class);
+    FRAMES[0] = *saved;
+    let far: u64;
+    asm!("mrs {}, far_el1",out(reg)far);
+    HANDLER = Frame {
+        x: [0; 31],
+        sp: (&raw const monitor_sp) as u64,
+        pc: 0x40500008,
+        pstate: 0x3c0,
+    };
+    HANDLER.x[0] = (&raw const FRAMES[0]) as u64;
+    HANDLER.x[1] = esr;
+    HANDLER.x[2] = if matches!(class, 0x20 | 0x24) { far } else { 0 };
+    Some(&raw const HANDLER)
+}

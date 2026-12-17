@@ -1,0 +1,309 @@
+//! USB control requests for the local debug console. No arbitrary memory access.
+use super::controls::Key;
+
+// Lab-only VID/PID. A vendor interface with no non-control endpoints.
+const DEVICE: &[u8] = &[
+    18, 1, 0, 2, 0, 0, 0, 64, 0x09, 0x12, 0x01, 0, 2, 1, 0, 0, 0, 1,
+];
+const CONFIG: &[u8] = &[9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 0xff, 0, 0, 0];
+const QUALIFIER: &[u8] = &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0];
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Action {
+    Key(Key),
+    Bootloader,
+    Break,
+    Step,
+    Continue,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    Send(usize),
+    Address(u8),
+    Ack,
+    Control(Action),
+    Stall,
+}
+
+#[cfg(not(test))]
+#[used]
+#[link_section = ".build_id"]
+static BUILD: [u8; 8] = *include_bytes!(concat!(env!("ARM64_PAIR"), "/build.id"));
+#[cfg(test)]
+const BUILD: [u8; 8] = *b"TESTONLY";
+
+pub struct Console {
+    proof: Option<[u8; 16]>,
+    next: u16,
+    difference: u16,
+    pub authorized: bool,
+    pub reset_supported: bool,
+    pub stopped: u8,
+    pub registers: [u64; 36],
+    pub trace: [u64; 12],
+    pub calls: u64,
+    log: [u8; 1024],
+    end: u32,
+    used: u32,
+    pub configured: bool,
+}
+impl Console {
+    pub fn new() -> Self {
+        Self {
+            proof: None,
+            next: 0,
+            difference: 0,
+            authorized: false,
+            reset_supported: false,
+            stopped: 0,
+            registers: [0; 36],
+            trace: [0; 12],
+            calls: 0,
+            log: [0; 1024],
+            end: 0,
+            used: 0,
+            configured: false,
+        }
+    }
+    pub fn disconnect(&mut self) {
+        self.configured = false;
+        self.authorized = false;
+        self.proof = None;
+    }
+    fn challenge(&mut self, out: &mut [u8; 64]) {
+        self.authorized = false;
+        self.next = 0;
+        self.difference = 0;
+        let mut nonce = [0u8; 16];
+        nonce[..8].copy_from_slice(&BUILD);
+        #[cfg(not(test))]
+        {
+            nonce[8..].copy_from_slice(&super::pm6125::ticks().to_le_bytes());
+            self.proof = Some(super::request::proof(
+                include_bytes!(concat!(env!("ARM64_PAIR"), "/monitor.key")),
+                &nonce,
+            ));
+        }
+        #[cfg(test)]
+        {
+            self.proof = Some([0xab; 16]);
+        }
+        out[..4].copy_from_slice(b"DCM2");
+        out[4..20].copy_from_slice(&nonce);
+    }
+    pub fn put(&mut self, byte: u8) {
+        self.log[self.end as usize % self.log.len()] = byte;
+        self.end = self.end.wrapping_add(1);
+        self.used = (self.used + 1).min(self.log.len() as u32);
+    }
+    pub fn setup(&mut self, s: [u8; 8], out: &mut [u8; 64]) -> Reply {
+        let value = u16::from_le_bytes([s[2], s[3]]);
+        let index = u16::from_le_bytes([s[4], s[5]]);
+        let length = u16::from_le_bytes([s[6], s[7]]) as usize;
+        let config = [self.configured as u8];
+        let data: &[u8] = match (s[0], s[1], value, index, length) {
+            (0, 5, a @ 0..=127, 0, 0) if !self.configured => return Reply::Address(a as u8),
+            (0, 9, n @ 0..=1, 0, 0) => {
+                self.disconnect();
+                self.configured = n == 1;
+                return Reply::Ack;
+            }
+            (0x80, 6, 0x100, 0, _) => DEVICE,
+            (0x80, 6, 0x200, 0, _) => CONFIG,
+            (0x80, 6, 0x600, 0, _) => QUALIFIER,
+            (0x80, 6, 0x700, 0, 1..) => {
+                let n = length.min(CONFIG.len());
+                out[..n].copy_from_slice(&CONFIG[..n]);
+                out[1] = 7;
+                return Reply::Send(n);
+            }
+            (0x80, 8, 0, 0, 1) => &config,
+            (0x80..=0x82, 0, 0, 0, 2) => &[0, 0],
+            (0x81, 10, 0, 0, 1) if self.configured => &[0],
+            (0xc0, 0x53, 0, 0, 20) if self.configured => {
+                self.challenge(out);
+                return Reply::Send(20);
+            }
+            (0x40, 0x54, word, part @ 0..=7, 0)
+                if self.configured && self.proof.is_some() && self.next == part =>
+            {
+                let offset = part as usize * 2;
+                let proof = self.proof.as_ref().unwrap();
+                self.difference |= u16::from_le_bytes([proof[offset], proof[offset + 1]]) ^ word;
+                self.next += 1;
+                if self.next == 8 {
+                    self.proof = None;
+                    self.authorized = self.difference == 0;
+                }
+                return Reply::Ack;
+            }
+            (0xc0, 0x55, 0, 0, 24) if self.configured => {
+                out[..4].copy_from_slice(b"DCM2");
+                out[4] = self.authorized as u8;
+                out[5] = self.stopped;
+                out[6] = self.reset_supported as u8;
+                out[7] = 0;
+                out[8..16].copy_from_slice(&BUILD);
+                out[16..24].copy_from_slice(&self.calls.to_le_bytes());
+                return Reply::Send(24);
+            }
+            (0x40 | 0xc0, _, _, _, _) if !self.configured || !self.authorized => {
+                return Reply::Stall
+            }
+            (0xc0, 0x56, page @ 0..=7, 0, 48) => {
+                let (data, index): (&[u64], usize) = if page < 6 {
+                    (&self.registers, page as usize)
+                } else {
+                    (&self.trace, page as usize - 6)
+                };
+                for (bytes, word) in out[..48].chunks_exact_mut(8).zip(&data[index * 6..]) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                return Reply::Send(48);
+            }
+            (0x40, 0x57, 1, 0, 0) if self.reset_supported => {
+                return Reply::Control(Action::Bootloader)
+            }
+            (0x40, 0x57, 2, 0, 0) if self.stopped == 0 => return Reply::Control(Action::Break),
+            (0x40, 0x57, 3, 0, 0) if self.stopped == 1 => return Reply::Control(Action::Step),
+            (0x40, 0x57, 4, 0, 0) if self.stopped == 1 => return Reply::Control(Action::Continue),
+            (0x40, 0x52, 1..=3, 0, 0) if self.stopped == 0 => {
+                return Reply::Control(Action::Key(match value {
+                    1 => Key::Up,
+                    2 => Key::Down,
+                    _ => Key::Power,
+                }))
+            }
+            (0xc0, 0x51, _, _, 64) if self.configured => {
+                let cursor = u32::from(value) | (u32::from(index) << 16);
+                let pending = self.end.wrapping_sub(cursor).min(self.used);
+                let start = self.end.wrapping_sub(pending);
+                out[..4].copy_from_slice(b"DC32");
+                out[4..8].copy_from_slice(&start.to_le_bytes());
+                let n = pending.min(52) as usize;
+                for i in 0..n {
+                    out[8 + i] = self.log[(start as usize + i) % self.log.len()];
+                }
+                return Reply::Send(8 + n);
+            }
+            _ => return Reply::Stall,
+        };
+        let n = length.min(data.len());
+        if n == 0 {
+            return Reply::Stall;
+        }
+        out[..n].copy_from_slice(&data[..n]);
+        Reply::Send(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn enumeration_and_controls() {
+        let mut dev = Console::new();
+        let mut buf = [0; 64];
+        let key = [0x40, 0x52, 3, 0, 0, 0, 0, 0];
+        assert_eq!(dev.setup(key, &mut buf), Reply::Stall);
+        assert_eq!(
+            dev.setup([128, 6, 0, 1, 0, 0, 8, 0], &mut buf),
+            Reply::Send(8)
+        );
+        assert_eq!(&buf[..8], &DEVICE[..8]);
+        assert_eq!(
+            dev.setup([0, 5, 128, 0, 0, 0, 0, 0], &mut buf),
+            Reply::Stall
+        );
+        assert_eq!(
+            dev.setup([0, 5, 12, 0, 0, 0, 0, 0], &mut buf),
+            Reply::Address(12)
+        );
+        assert_eq!(
+            dev.setup([128, 6, 0, 2, 0, 0, 255, 255], &mut buf),
+            Reply::Send(18)
+        );
+        assert_eq!(&buf[..18], CONFIG);
+        assert_eq!(dev.setup([0, 9, 1, 0, 0, 0, 0, 0], &mut buf), Reply::Ack);
+        assert_eq!(dev.setup(key, &mut buf), Reply::Stall);
+        dev.authorized = true;
+        assert_eq!(
+            dev.setup(key, &mut buf),
+            Reply::Control(Action::Key(Key::Power))
+        );
+        assert_eq!(
+            dev.setup([64, 0x52, 4, 0, 0, 0, 0, 0], &mut buf),
+            Reply::Stall
+        );
+        assert_eq!(dev.setup([0, 9, 0, 0, 0, 0, 0, 0], &mut buf), Reply::Ack);
+        assert_eq!(dev.setup(key, &mut buf), Reply::Stall);
+    }
+    #[test]
+    fn log_overrun_and_replay() {
+        let mut dev = Console::new();
+        dev.configured = true;
+        dev.authorized = true;
+        for i in 0..1050 {
+            dev.put(i as u8);
+        }
+        let mut buf = [0; 64];
+        for cursor in [0, 26, 26] {
+            assert_eq!(
+                dev.setup([192, 81, cursor, 0, 0, 0, 64, 0], &mut buf),
+                Reply::Send(60)
+            );
+            assert_eq!(&buf[..8], b"DC32\x1a\0\0\0");
+            assert_eq!(&buf[8..60], &(26..78).collect::<Vec<_>>());
+        }
+        assert_eq!(
+            dev.setup([192, 81, 26, 4, 0, 0, 64, 0], &mut buf),
+            Reply::Send(8)
+        );
+    }
+}
+
+#[test]
+fn pairing_and_permissions() {
+    let mut dev = Console::new();
+    dev.configured = true;
+    dev.reset_supported = true;
+    let mut buf = [0; 64];
+    let reset = [64, 0x57, 1, 0, 0, 0, 0, 0];
+    for wrong in [1, 0] {
+        assert_eq!(
+            dev.setup([192, 0x53, 0, 0, 0, 0, 20, 0], &mut buf),
+            Reply::Send(20)
+        );
+        assert_eq!(dev.setup(reset, &mut buf), Reply::Stall);
+        for part in 0..8 {
+            assert_eq!(
+                dev.setup(
+                    [
+                        64,
+                        0x54,
+                        0xab ^ if part == 3 { wrong } else { 0 },
+                        0xab,
+                        part,
+                        0,
+                        0,
+                        0
+                    ],
+                    &mut buf
+                ),
+                Reply::Ack
+            );
+        }
+        assert_eq!(dev.authorized, wrong == 0);
+    }
+    assert_eq!(
+        dev.setup(reset, &mut buf),
+        Reply::Control(Action::Bootloader)
+    );
+    assert_eq!(
+        dev.setup([64, 0x57, 3, 0, 0, 0, 0, 0], &mut buf),
+        Reply::Stall
+    );
+    dev.disconnect();
+    assert_eq!(dev.setup(reset, &mut buf), Reply::Stall);
+}
