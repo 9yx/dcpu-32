@@ -48,9 +48,8 @@ def transfer(fd, request):
 def drain(fd, cursor, capture=None):
     buf = ctypes.create_string_buffer(64)
     for _ in range(32):
-        # A command can repaint the screen before EP0 resumes polling.
-        timeout = 10000 if capture is not None else 1000
-        req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, timeout, ctypes.addressof(buf))
+        # A command or a physical button can repaint the screen before EP0 resumes polling.
+        req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, 10000, ctypes.addressof(buf))
         n = transfer(fd, req)
         if not 8 <= n <= 60 or buf.raw[:4] != b"DC32":
             raise SystemExit("Invalid DCPU-32 reply")

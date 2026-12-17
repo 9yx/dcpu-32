@@ -69,7 +69,7 @@ connects the same POSIX service to an ArchiveMount with tmpfs. A local
 RAM buffer. There is no persistent storage, general shell,
 preemption or address-space isolation. Both tasks are trusted.
 
-Volume buttons cycle through five built-ins. A short power press runs the
+Volume buttons cycle through six built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
 RTC, if available, shows the raw hardware clock modulo one day. The
 [PM6125 adapter](pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
@@ -120,7 +120,12 @@ Select `gpi` and press power, or run `python3 -B usb_debug.py run gpi`.
 The panel occupies the diagnostic area below the console. Try
 `put notes.txt hello` and `rm notes.txt` in the USB shell. The panel
 refreshes after each change. Select `usb` to restore controller diagnostics.
-Both commands leave the USB monitor connected.
+For interactive browsing, select `files` or run `python3 -B usb_debug.py run files`.
+Volume buttons move through the entries and `Close`. Power opens the selected
+file read-only and another press returns to the same entry. Select `Close`
+and press power to return to the console. An empty directory starts on
+`Close`. USB commands stay available. A `put` or `rm` command returns focus
+to the start of the list. The preview uses the same POSIX reads as `cat`.
 
 [The panel](../../user/arm64/panel.rs) lists /tmp with the same POSIX
 directory reader as `ls`. PID 1 uses the existing GPI presentation space,
@@ -162,7 +167,7 @@ python3 -B test_usb_debug.py
 
 Use `run` for one command or `shell` for a prompt. Type `exit` or press
 Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
-`help`, `usb`, `gpi`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
+`help`, `usb`, `gpi`, `files`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
 Files live in /tmp and disappear on restart. Use a single filename without
 spaces or its absolute /tmp path. The put command replaces the file.
 Each line fits one display row, up to 20

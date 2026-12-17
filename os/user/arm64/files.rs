@@ -99,6 +99,17 @@ pub fn visit(mut item: impl FnMut(&[u8])) -> Result<(), u32> {
     })
 }
 
+pub fn read(name: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
+    opened(name, O_RDONLY, |fd| loop {
+        let [_, n, a, b] = call(request::read_fd(fd))?;
+        let n = request::read_count(n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        emit(&(u64::from(a) | u64::from(b) << 32).to_le_bytes()[..n]);
+    })
+}
+
 pub fn execute(command: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
     if command == b"ls" || command == b"ls /tmp" {
         let mut first = true;
@@ -125,14 +136,7 @@ pub fn execute(command: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
             Ok(())
         })?;
     } else if let Some(name) = command.strip_prefix(b"cat ") {
-        return opened(name, O_RDONLY, |fd| loop {
-            let [_, n, a, b] = call(request::read_fd(fd))?;
-            let n = request::read_count(n)?;
-            if n == 0 {
-                return Ok(());
-            }
-            emit(&(u64::from(a) | u64::from(b) << 32).to_le_bytes()[..n]);
-        });
+        return read(name, emit);
     } else if let Some(name) = command.strip_prefix(b"rm ") {
         path(name, None)?;
     } else {

@@ -53,7 +53,7 @@ def expected(scripted, second, board=False, history=None):
         lines[8] = b"USB no device tree"
         lines[9:] = [b"> echo 123456789012345", b"123456789012345", b"> uname"]
         lines.extend([b"DCPU-32 aarch64", b"> usb", b"USB status above", b"> help",
-                      b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT   gpi", b"> help"])
+                      b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT gpi files", b"> help"])
     if history is not None:
         lines[9:] = history
     for row, text in enumerate(lines):
@@ -78,12 +78,17 @@ def check_panel(ram):
         b"OK", b"> gpi", b"GPI /tmp", b"> usb", b"USB status above", b"> help",
     ])
     closed_pixels = b"".join(closed[y*4800+240:y*4800+4560] for y in range(1290, 1890))
+    second_file = "aee5d6dc09de204050824cbb55a1f81e6867ebb9d50aa8e27cc7abd923069927"
     states = [
         ("empty", empty),
         ("notes.txt", "d3a4e2d7fb2bb7a64ca45b27e4002a99d440608e742411c3c29c70c6566c9fed"),
         ("removed", empty),
         ("16 files", "17532e677399948eb09a806f1af35d3e1dc8066e54d7ef3790c4b60bb57519c8"),
         ("closed", hashlib.sha256(closed_pixels).hexdigest()),
+        ("first file", "78116fa28230d7d3e48eb108cdd037e199c7f7a685adad46cbd49a3fbcf4c1ed"),
+        ("second file", second_file),
+        ("report-01.txt preview", "bd4a266ca38a63f3f5fa2963d2145dd36497ce4d084e3715f1e0843a2d334422"),
+        ("back to second file", second_file),
     ]
     margin = b"\x18\x18\x18\xff" * 60
     start_text = (96 + 9 * 86) * 4800
@@ -112,7 +117,7 @@ def check_panel(ram):
                     break
             else:
                 raise RuntimeError(f"GPI mismatch for {state}, got {digest.hexdigest()}")
-    print("GPI /tmp panel verified through create, delete, full directory and close")
+    print("GPI /tmp panel verified through create, delete, full directory, close, selection, preview and back")
 
 
 def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):

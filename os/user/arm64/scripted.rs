@@ -7,6 +7,9 @@ pub fn command(second: u64) -> Option<&'static [u8]> {
         4 => Some(b":rm notes.txt\n"),
         5 => Some(b":gpi\n"),
         6 => Some(b":usb\n"),
+        7 => Some(b":files\n"),
+        8 => Some(b"d\n"),
+        9 | 10 => Some(b"p\n"),
         _ => None,
     }
 }

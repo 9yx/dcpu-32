@@ -1,6 +1,6 @@
 //! PID 1 paints an indexed GPI surface. PID 2 presents it during a
 //! synchronous terminal write, while the producer is blocked.
-use super::{display, files, write};
+use super::{browser::Browser, display, files, write};
 use dcpu32_gpi::{font::ImageFont, Gpi, GpiResult, Point, Rect, Rgb};
 
 const W: usize = 540;
@@ -36,7 +36,34 @@ fn label(ps: &mut Gpi, x: i32, y: i32, color: usize, text: &[u8]) -> GpiResult<(
     ps.char_string_at(Point::new(x, y), &ImageFont::hercules(display::FONT), text)
 }
 
-fn paint(pixels: &mut [u8]) -> GpiResult<()> {
+fn preview(ps: &mut Gpi, name: &[u8]) -> GpiResult<()> {
+    // Files created by put contain one short line of printable ASCII.
+    let mut text = [0; 40];
+    let mut length = 0;
+    let read = files::read(name, |bytes| {
+        let n = bytes.len().min(text.len() - length);
+        text[length..length + n].copy_from_slice(&bytes[..n]);
+        length += n;
+    });
+    rect(ps, 65, 69, 420, 160, SHADOW)?;
+    rect(ps, 59, 75, 420, 160, INK)?;
+    rect(ps, 61, 77, 416, 156, PAPER)?;
+    rect(ps, 64, 198, 410, 32, TITLE)?;
+    label(ps, 77, 209, WHITE, name)?;
+    rect(ps, 70, 120, 397, 70, WHITE)?;
+    if read.is_err() {
+        label(ps, 81, 150, INK, b"Cannot read file")?;
+    } else if length == 0 {
+        label(ps, 81, 150, SHADOW, b"(empty file)")?;
+    } else {
+        label(ps, 81, 150, INK, &text[..length])?;
+    }
+    label(ps, 76, 92, TITLE, b"Read only")?;
+    rect(ps, 324, 84, 143, 28, TITLE)?;
+    label(ps, 341, 93, WHITE, b"POWER   Back")
+}
+
+fn paint(pixels: &mut [u8], browser: Option<&mut Browser>) -> GpiResult<()> {
     pixels.fill(SHADOW as u8);
     let mut ps = Gpi::new(pixels, W as u32, H as u32, &COLORS)?;
     for (i, c) in COLORS.iter().enumerate() {
@@ -51,6 +78,8 @@ fn paint(pixels: &mut [u8]) -> GpiResult<()> {
     label(&mut ps, 493, 273, WHITE, b"GPI")?;
     rect(&mut ps, 6, 36, 528, 220, LIGHT)?;
     let mut count = 0;
+    let mut selected = [0; 20];
+    let mut len = 0;
     let mut result = Ok(());
     files::visit(|name| {
         if result.is_err() {
@@ -59,10 +88,19 @@ fn paint(pixels: &mut [u8]) -> GpiResult<()> {
         let x = 18 + 264 * (count / 8) as i32;
         let y = 236 - 27 * (count % 8) as i32;
         result = (|| {
+            let active = browser.as_ref().is_some_and(|b| b.selected == count);
+            if active {
+                if name.len() > selected.len() {
+                    return Err(dcpu32_gpi::GpiError::CAPACITY);
+                }
+                len = name.len();
+                selected[..len].copy_from_slice(name);
+                rect(&mut ps, x - 8, y - 6, 254, 24, TITLE)?;
+            }
             rect(&mut ps, x, y - 2, 12, 16, ACCENT)?;
             rect(&mut ps, x + 2, y + 7, 8, 2, WHITE)?;
             rect(&mut ps, x + 2, y + 3, 6, 2, WHITE)?;
-            label(&mut ps, x + 23, y, INK, name)
+            label(&mut ps, x + 23, y, if active { WHITE } else { INK }, name)
         })();
         count += 1;
     })
@@ -87,12 +125,31 @@ fn paint(pixels: &mut [u8]) -> GpiResult<()> {
             _ => &total,
         },
     )?;
-    label(&mut ps, 354, 14, TITLE, b"9P2000.L  /  POSIX")?;
+    if let Some(b) = browser {
+        b.count = count;
+        if b.preview && len != 0 {
+            preview(&mut ps, &selected[..len])?;
+        } else {
+            label(&mut ps, 116, 14, TITLE, b"VOL +/-  Select    POWER  Open")?;
+            if b.selected == count {
+                rect(&mut ps, 434, 6, 96, 26, TITLE)?;
+            }
+            label(
+                &mut ps,
+                460,
+                14,
+                if b.selected == count { WHITE } else { TITLE },
+                b"Close",
+            )?;
+        }
+    } else {
+        label(&mut ps, 354, 14, TITLE, b"9P2000.L  /  POSIX")?;
+    }
     Ok(())
 }
 
-pub fn refresh() -> bool {
-    if paint(unsafe { &mut *(&raw mut PIXELS) }).is_err() {
+pub fn refresh(browser: Option<&mut Browser>) -> bool {
+    if paint(unsafe { &mut *(&raw mut PIXELS) }, browser).is_err() {
         return false;
     }
     unsafe {

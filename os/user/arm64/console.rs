@@ -7,6 +7,7 @@ use dcpu32_user::{
     Message, ENOSYS,
 };
 
+mod browser;
 #[path = "../../arch/arm64/controls.rs"]
 mod controls;
 mod debug;
@@ -59,9 +60,12 @@ fn write(text: &[u8]) {
 
 #[no_mangle]
 extern "C" fn console_main() -> ! {
-    let commands: [&[u8]; 5] = [b"uname ", b"uptime", b"gpi   ", b"help  ", b"usb   "];
+    let commands: [&[u8]; 6] = [
+        b"uname ", b"uptime", b"gpi   ", b"files ", b"help  ", b"usb   ",
+    ];
     let mut selected = 0;
     let mut graphical = false;
+    let mut browser: Option<browser::Browser> = None;
     let start = ticks();
     assert_eq!(ipc(1, 2, request::no_echo()).1[0], 0);
     write(b"POSIX / 9P2000.L\n\n\n\nVOL +/-  select\nPOWER    run\n\n");
@@ -90,7 +94,11 @@ extern "C" fn console_main() -> ! {
     }
     loop {
         write(b"\r> ");
-        write(commands[selected]);
+        write(if browser.is_some() {
+            b"files "
+        } else {
+            commands[selected]
+        });
         let mut line = [0; 22];
         let mut used = 0;
         loop {
@@ -115,6 +123,17 @@ extern "C" fn console_main() -> ! {
                     asm!("brk #0", "nop");
                 }
                 continue;
+            }
+            [key @ (b'u' | b'd' | b'p')] if browser.is_some() => {
+                let b = browser.as_mut().unwrap();
+                if b.press(*key) {
+                    if !panel::refresh(Some(b)) {
+                        write(b"\nGPI error\n");
+                        browser = None;
+                    }
+                    continue;
+                }
+                b"usb".as_slice()
             }
             b"u" => {
                 selected = (selected + commands.len() - 1) % commands.len();
@@ -141,15 +160,16 @@ extern "C" fn console_main() -> ! {
             b"uptime" => write(&clock((ticks() - start) / frequency())),
             b"help" => {
                 write(b"uname uptime help usb");
-                write(b"\necho TEXT ls cat rm\nput NAME TEXT   gpi");
+                write(b"\necho TEXT ls cat rm\nput NAME TEXT gpi files");
             }
             b"usb" => {
+                browser = None;
                 graphical = false;
                 write(b"\x12USB status above");
             }
-            b"gpi" => {
+            b"gpi" | b"files" => {
                 #[cfg(scripted_keys)]
-                if graphical {
+                if graphical && command == b"gpi" {
                     for i in 0..16 {
                         let mut cmd = *b"put report-00.txt ok";
                         cmd[11] += i / 10;
@@ -157,20 +177,33 @@ extern "C" fn console_main() -> ! {
                         files::execute(&cmd, |_| {}).unwrap();
                     }
                 }
-                graphical = panel::refresh();
+                browser = (command == b"files").then(browser::Browser::default);
+                graphical = panel::refresh(browser.as_mut());
                 #[cfg(scripted_keys)]
                 assert!(graphical);
-                write(if graphical { b"GPI /tmp" } else { b"GPI error" });
+                if graphical {
+                    write(if browser.is_some() {
+                        b"Files /tmp"
+                    } else {
+                        b"GPI /tmp"
+                    });
+                } else {
+                    browser = None;
+                    write(b"GPI error");
+                }
             }
             b"echo" => (),
             _ if command.starts_with(b"echo ") => write(&command[5..]),
             _ => {
                 files::run(command);
-                if graphical
-                    && (command.starts_with(b"put ") || command.starts_with(b"rm "))
-                    && !panel::refresh()
-                {
-                    write(b"\nGPI error");
+                if graphical && (command.starts_with(b"put ") || command.starts_with(b"rm ")) {
+                    if let Some(b) = browser.as_mut() {
+                        *b = Default::default();
+                    }
+                    if !panel::refresh(browser.as_mut()) {
+                        browser = None;
+                        write(b"\nGPI error");
+                    }
                 }
             }
         }
