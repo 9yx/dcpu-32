@@ -33,8 +33,8 @@ console:
 	mkdir -p $(OUT) && chmod 700 $(OUT)
 	python3 pairing.py $(OUT)
 	python3 himax_firmware.py $(OUT)
-	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi --lib
-	ARM64_PAIR=$(OUT) rustc $(CONSOLE_FLAGS) -C debuginfo=1 -C force-frame-pointers=yes --edition 2021 --target $(TARGET) -C opt-level=3 -C panic=abort --extern dcpu32_gpi=$(USER)/libdcpu32_gpi.rlib -L dependency=$(OUT)/user/release/deps --extern dcpu32_user=$(USER)/libdcpu32_user.rlib -L dependency=$(USER)/deps -C link-arg=-T$(CURDIR)/../../user/arm64/console.ld ../../user/arm64/console.rs -o $(USER)/console
+	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi -p dcpu32-programs --lib
+	ARM64_PAIR=$(OUT) rustc $(CONSOLE_FLAGS) -C debuginfo=1 -C force-frame-pointers=yes --edition 2021 --target $(TARGET) -C opt-level=3 -C panic=abort --extern dcpu32_programs=$(USER)/libdcpu32_programs.rlib --extern dcpu32_gpi=$(USER)/libdcpu32_gpi.rlib -L dependency=$(OUT)/user/release/deps --extern dcpu32_user=$(USER)/libdcpu32_user.rlib -L dependency=$(USER)/deps -C link-arg=-T$(CURDIR)/../../user/arm64/console.ld ../../user/arm64/console.rs -o $(USER)/console
 	$(OBJCOPY) -I elf64-little -O binary $(USER)/console $(USER)/console.bin
 
 .PHONY: monitor update
@@ -53,3 +53,11 @@ check-adreno:
 	mkdir -p "$(OUT)"
 	rustc --test --edition 2021 ../../user/arm64/adreno_firmware.rs -o "$(OUT)/test-adreno"
 	ADRENO_DIR="$(ADRENO_DIR)" "$(OUT)/test-adreno"
+
+# Keep the single-threaded std experiment separate from the USB payload.
+.PHONY: check-std
+STD_OUT := $(abspath ../../../target/guest-std)
+check-std:
+	$(OBJCOPY) -I elf64-little -O binary $(STD_OUT)/$(TARGET)-probe $(STD_OUT)/probe.bin
+	ARM64_USER=$(STD_OUT)/probe.bin $(MAKE) build FEATURE=tb128fu OUT=$(STD_OUT)/tablet
+	python3 -B check_std.py $(STD_OUT)/tablet/Image

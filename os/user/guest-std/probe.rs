@@ -1,0 +1,38 @@
+#![feature(restricted_std)]
+#![no_main]
+
+mod runtime;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, Write};
+
+fn main() {
+    let path = "/tmp/rust-std";
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let data = String::from("hello from std");
+    file.write_all(data.as_bytes()).unwrap();
+    let mut alias = file.try_clone().unwrap();
+    alias.rewind().unwrap();
+    let mut result = String::new();
+    file.read_to_string(&mut result).unwrap();
+    assert_eq!(data, result);
+    drop(alias);
+    drop(file);
+    fs::remove_file(path).unwrap();
+    assert_eq!(File::open(path).unwrap_err().kind(), ErrorKind::NotFound);
+    println!("guest std ok");
+}
+
+#[cfg(target_arch = "dcpu32")]
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    main();
+    dcpu32_user::exit(0)
+}
+
+#[cfg(target_arch = "aarch64")]
+mod tablet;

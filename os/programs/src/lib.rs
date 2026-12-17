@@ -69,7 +69,7 @@ pub mod gpi_printer;
 pub mod user_files;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gdi_spool;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod io;
 #[cfg(target_arch = "dcpu32")]
 pub mod kill_command;
@@ -79,5 +79,10 @@ pub mod ownership;
 pub mod file_copy;
 #[cfg(target_arch = "dcpu32")]
 pub mod file_remove;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub mod startup;
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+extern crate self as dcpu32_programs;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod tablet;

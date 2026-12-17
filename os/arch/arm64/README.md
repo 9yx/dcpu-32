@@ -277,7 +277,22 @@ newline. Disconnecting or pairing again discards unfinished input.
 [PID 1](../../user/arm64/console.rs) reads the line via POSIX and 9P
 and dispatches the same built-ins as the buttons. The prefix on typed
 lines keeps a literal `p` or `b` distinct from power and break events.
-There is no executable loader, pipe or redirection support in this prompt.
+Type `apps` to list the [guest programs linked into the console](../../programs/src/tablet.rs).
+Use `status` for the last program exit code. See [application coverage](applications.md).
+For example, try `put a HELLO`, `cksum /tmp/a`, `head /tmp/a` and `unlink /tmp/a`.
+The original Rust entry functions receive a StartBlock with space-separated
+arguments and an empty environment. They return to PID 1 and share its
+allocator and descriptors. File inputs for streaming tools use a single
+component under /tmp. The console retains stdin for events. The prompt
+has no executable loader, shell quoting, pipes or redirection.
+
+Follow [the common client](../../user/src/client.rs) through
+[POSIX IPC](../../user/src/posix_ipc.rs) to the [guest trap](../../../guest/sdk/src/lib.rs).
+Both CPUs use the same request encoding, server endpoint and reply decoder.
+ARM64 stages bounded transfers between the two trusted tasks in
+[requests.rs](../../user/arm64/requests.rs). Native DCPU-32 still uses
+kernel grants, pthread cancellation and vector I/O. See also the separate
+[std test image](../../user/guest-std/README.md).
 
 The [host tool](usb_debug.py) checks the complete device and configuration
 descriptors. The test ID 1209:0001 is shared and only intended for the lab.

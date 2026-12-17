@@ -70,6 +70,7 @@ mod tests {
 
 /// Install the guest process entry point and panic handler.
 /// Use `entry!(run; allocator)` to register the standard guest allocator.
+#[cfg(not(target_arch = "aarch64"))]
 #[macro_export]
 macro_rules! entry {
     ($run:path; allocator $(, $report_panic:path)?) => {
@@ -95,6 +96,17 @@ macro_rules! entry {
         fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
             $($report_panic(_info);)?
             dcpu32_user::exit(125)
+        }
+    };
+}
+
+/// In-process tablet commands return to the console and share its allocator.
+#[cfg(target_arch = "aarch64")]
+#[macro_export]
+macro_rules! entry {
+    ($run:path; allocator) => {
+        pub(super) fn invoke(start: &$crate::startup::Startup<'_>) -> i32 {
+            $run(start)
         }
     };
 }

@@ -180,7 +180,7 @@ pub fn status() -> &'static [u8] {
 pub fn refresh(browser: Option<&mut Browser>) -> bool {
     let (address, _) = match unsafe { BUFFER } {
         Some(buffer) => buffer,
-        None => match super::request::panel_buffer(FORMAT, files::call) {
+        None => match super::request::panel_buffer(FORMAT) {
             Ok(buffer) => {
                 unsafe { BUFFER = Some(buffer) };
                 buffer

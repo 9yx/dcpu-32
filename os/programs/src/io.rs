@@ -1,8 +1,14 @@
 //! File descriptor I/O for guest entry points.
+#[cfg(target_arch = "dcpu32")]
 use core::{ffi::CStr, ptr};
+#[cfg(target_arch = "dcpu32")]
 use crate::startup::Startup;
 use dcpu32_user::{
-    EBADF, EINVAL, ENOMEM, ESPIPE, O_RDONLY, SEEK_CUR, allocator::Buffer, close, lseek, open, read, write,
+    EBADF, ESPIPE, O_RDONLY, SEEK_CUR, close, lseek, open, read, write,
+};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::{
+    EINVAL, ENOMEM, allocator::Buffer,
     ffi::{LC_COLLATE, LC_MESSAGES, YESEXPR, collation_profile, locale_name_from_environment,
         locale_regex_case, locale_regex_class, nl_langinfo, select_environment_ctype, setlocale},
     regex::{CompileError, MatchOptions, Regex, Syntax},
@@ -40,6 +46,7 @@ pub fn read_confirmation_from(fd: i32) -> Result<bool, u32> {
     Ok(matches!(first, Some(b'y' | b'Y')))
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn select_pattern_locale(start: &Startup<'_>) {
     let _ = unsafe { select_environment_ctype() };
     if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
@@ -48,11 +55,13 @@ pub fn select_pattern_locale(start: &Startup<'_>) {
 }
 
 /// Read affirmative responses in the selected POSIX locale.
+#[cfg(target_arch = "dcpu32")]
 pub struct LocalizedConfirmation {
     affirmative: Regex,
     response: Buffer<u8>,
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl LocalizedConfirmation {
     pub fn from_environment(start: &Startup<'_>) -> Result<Self, u32> {
         select_pattern_locale(start);
@@ -104,7 +113,17 @@ pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
 
 pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Result<T, u32> {
     if file == b"-" {
+        // The tablet currently owns stdin for its command and touch event loop.
+        #[cfg(target_arch = "aarch64")]
+        return Err(EBADF);
+        #[cfg(target_arch = "dcpu32")]
         return read(0);
+    }
+    // A console command must reach EOF without consuming the event stream
+    // or opening an endless device. Only regular files under /tmp are inputs.
+    #[cfg(target_arch = "aarch64")]
+    if !file.starts_with(b"/tmp/") || file[5..].contains(&b'/') {
+        return Err(dcpu32_user::EACCES);
     }
     let fd = open(file, O_RDONLY)?;
     let result = read(fd);

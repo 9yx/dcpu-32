@@ -12,9 +12,7 @@ use dcpu32_os_abi::{
 };
 
 // User pointers used by memory operations stay with the kernel.
-pub(crate) fn invoke(op: u32, endpoint: u32, words: Message) -> dcpu32_guest::Reply {
-    unsafe { dcpu32_guest::syscall(op, endpoint, words) }
-}
+pub(crate) use crate::posix_ipc::{call, call_words, call_posix_deferred, invoke};
 
 pub(crate) fn word_call(word: &core::sync::atomic::AtomicU32, operation: u32, words: Message) -> Result<(), u32> {
     let reply = invoke(operation, word.as_ptr() as u32, words);
@@ -25,22 +23,12 @@ pub(crate) fn word_call(word: &core::sync::atomic::AtomicU32, operation: u32, wo
     }
 }
 
-pub(crate) fn call_words(words: Message) -> Result<Message, u32> {
-    call_result(invoke(1, SERVER_PID, words))
-}
-
 pub(crate) fn masked_call_words(words: Message, mask: u32) -> Result<Message, u32> {
     call_result(invoke(MASKED_POSIX_CALL, mask, words))
 }
 
 pub(crate) fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
     crate::pthread::cancellation::checkpoint_io(crate::protocol::decode_posix_reply(reply.status, reply.words))
-}
-
-// Callers can restore user-space state before acting on a cancellation reply.
-pub(crate) fn call_posix_deferred(grant: u32, words: Message) -> Result<Message, u32> {
-    let reply = invoke(grant, SERVER_PID, words);
-    crate::protocol::decode_posix_reply(reply.status, reply.words)
 }
 
 pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buffer: *mut u8, len: usize) -> Result<usize, u32> {
@@ -185,10 +173,6 @@ pub fn copy_from_caller(caller: u32, bytes: &mut [u8]) -> Result<(), u32> {
     } else {
         Err(reply.words[0])
     }
-}
-
-pub(crate) fn call(words: Message) -> Result<u32, u32> {
-    call_words(words).map(|reply| reply[1])
 }
 
 pub fn wait_for_uart() -> Result<(), u32> {

@@ -11,7 +11,7 @@ pub(crate) const IO_WITH_PROGRESS: u32 = 1 << 13;
 // User-space only. A server may return the ordinary errno ECANCELED.
 pub(crate) const IO_CANCELED: u32 = u32::MAX;
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(crate) fn decode_posix_reply(status: i32, words: Message) -> Result<Message, u32> {
     use dcpu32_os_abi::process::CANCEL_PENDING;
     match (status, words[0]) {

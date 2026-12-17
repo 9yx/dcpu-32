@@ -1,0 +1,423 @@
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -39,6 +39,7 @@
+         target_os = "uefi",
+         target_os = "zkvm",
+         target_os = "trusty",
++        target_os = "none",
+         target_os = "vexos",
+     ) => {
+         mod no_threads;
+@@ -110,6 +111,7 @@
+             target_os = "uefi",
+             target_os = "zkvm",
+             target_os = "trusty",
++            target_os = "none",
+             target_os = "vexos",
+         ) => {
+             pub(crate) fn enable() {
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -100,6 +100,7 @@
+     any(
+         all(target_family = "wasm", target_os = "unknown"),
+         target_os = "xous",
++        target_os = "none",
+         target_os = "vexos",
+         target_os = "l4re",
+     ) => {
+@@ -117,6 +118,7 @@
+     all(target_family = "wasm", target_os = "unknown"),
+     all(target_os = "wasi", not(target_env = "p1")),
+     target_os = "xous",
++    target_os = "none",
+     target_os = "vexos",
+     target_os = "l4re",
+ )))]
+--- a/std/src/sys/thread_local/no_threads.rs
++++ b/std/src/sys/thread_local/no_threads.rs
+@@ -5,7 +5,7 @@
+ use crate::mem::MaybeUninit;
+ use crate::ptr;
+
+-#[cfg(target_has_threads)]
++#[cfg(all(target_has_threads, not(target_os = "none")))]
+ compile_error!("Using no_threads implementation on a target with threads");
+
+ #[doc(hidden)]
+--- a/std/src/sys/sync/mutex/no_threads.rs
++++ b/std/src/sys/sync/mutex/no_threads.rs
+@@ -1,6 +1,6 @@
+ use crate::cell::Cell;
+
+-#[cfg(target_has_threads)]
++#[cfg(all(target_has_threads, not(target_os = "none")))]
+ compile_error!("Using no_threads implementation on a target with threads");
+
+ pub struct Mutex {
+--- a/std/src/sys/sync/rwlock/no_threads.rs
++++ b/std/src/sys/sync/rwlock/no_threads.rs
+@@ -1,6 +1,6 @@
+ use crate::cell::Cell;
+
+-#[cfg(target_has_threads)]
++#[cfg(all(target_has_threads, not(target_os = "none")))]
+ compile_error!("Using no_threads implementation on a target with threads");
+
+ pub struct RwLock {
+--- a/std/src/sys/sync/once/no_threads.rs
++++ b/std/src/sys/sync/once/no_threads.rs
+@@ -2,7 +2,7 @@
+ use crate::sync as public;
+ use crate::sync::once::OnceExclusiveState;
+
+-#[cfg(target_has_threads)]
++#[cfg(all(target_has_threads, not(target_os = "none")))]
+ compile_error!("Using no_threads implementation on a target with threads");
+
+ pub struct Once {
+--- a/std/src/sys/sync/condvar/no_threads.rs
++++ b/std/src/sys/sync/condvar/no_threads.rs
+@@ -2,7 +2,7 @@
+ use crate::thread::sleep;
+ use crate::time::Duration;
+
+-#[cfg(target_has_threads)]
++#[cfg(all(target_has_threads, not(target_os = "none")))]
+ compile_error!("Using no_threads implementation on a target with threads");
+
+ pub struct Condvar {}
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -13,6 +13,7 @@
+     // The allocator on the esp-idf and zkvm platforms guarantees 4 byte alignment.
+     4
+ } else if cfg!(any(
++    target_arch = "dcpu32",
+     target_arch = "x86",
+     target_arch = "arm",
+     target_arch = "m68k",
+@@ -64,6 +65,20 @@
+ }
+
+ cfg_select! {
++    target_os = "none" => {
++        mod imp {
++            use super::Layout;
++            unsafe extern "Rust" {
++                #[link_name = "guest_alloc"]
++                pub fn alloc(layout: Layout) -> *mut u8;
++                #[link_name = "guest_dealloc"]
++                pub fn dealloc(ptr: *mut u8, layout: Layout);
++            }
++            pub unsafe fn realloc(ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++                unsafe { super::realloc_fallback(ptr, layout, size) }
++            }
++        }
++    }
+     any(target_family = "unix", target_os = "wasi", target_os = "teeos", target_os = "trusty") => {
+         mod unix;
+         use unix as imp;
+@@ -113,7 +128,7 @@
+ pub use imp::{alloc, dealloc, realloc};
+
+ cfg_select! {
+-    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
++    any(target_os = "none", target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
+         #[inline]
+         pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+             let ptr = unsafe { alloc(layout) };
+--- a/std/src/sys/stdio/mod.rs
++++ b/std/src/sys/stdio/mod.rs
+@@ -1,6 +1,10 @@
+ #![forbid(unsafe_op_in_unsafe_fn)]
+
+ cfg_select! {
++    target_os = "none" => {
++        mod guest;
++        pub use guest::*;
++    }
+     any(target_family = "unix", target_os = "hermit", target_os = "wasi") => {
+         mod unix;
+         pub use unix::*;
+--- a/std/src/sys/io/error/mod.rs
++++ b/std/src/sys/io/error/mod.rs
+@@ -1,4 +1,8 @@
+ cfg_select! {
++    target_os = "none" => {
++        mod guest;
++        pub use guest::*;
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::*;
+--- /dev/null
++++ b/std/src/sys/io/error/guest.rs
+@@ -0,0 +1,24 @@
++use crate::{fmt, io::ErrorKind};
++
++pub fn errno() -> i32 { 0 }
++pub fn is_interrupted(code: i32) -> bool { code == 4 }
++pub fn decode_error_kind(code: i32) -> ErrorKind {
++    match code {
++        2 => ErrorKind::NotFound,
++        4 => ErrorKind::Interrupted,
++        11 => ErrorKind::WouldBlock,
++        12 => ErrorKind::OutOfMemory,
++        1 | 13 => ErrorKind::PermissionDenied,
++        17 => ErrorKind::AlreadyExists,
++        20 => ErrorKind::NotADirectory,
++        21 => ErrorKind::IsADirectory,
++        22 => ErrorKind::InvalidInput,
++        28 => ErrorKind::StorageFull,
++        32 => ErrorKind::BrokenPipe,
++        38 | 95 => ErrorKind::Unsupported,
++        _ => ErrorKind::Uncategorized,
++    }
++}
++pub fn format_error(code: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++    write!(f, "{}", decode_error_kind(code))
++}
+--- a/std/src/sys/mod.rs
++++ b/std/src/sys/mod.rs
+@@ -54,3 +54,5 @@
+ pub(crate) trait FromInner<Inner> {
+     fn from_inner(inner: Inner) -> Self;
+ }
++
++mod guest;
+--- /dev/null
++++ b/std/src/sys/guest.rs
+@@ -0,0 +1,15 @@
++use crate::io;
++
++// Rust ABI, linked against the same compiler and sysroot as the caller.
++unsafe extern "Rust" {
++    pub safe fn guest_open(path: &[u8], flags: [bool; 6]) -> Result<i32, u32>;
++    pub safe fn guest_read(fd: i32, buf: &mut [u8]) -> Result<usize, u32>;
++    pub safe fn guest_write(fd: i32, buf: &[u8]) -> Result<usize, u32>;
++    pub safe fn guest_seek(fd: i32, pos: io::SeekFrom) -> Result<u64, u32>;
++    pub safe fn guest_dup(fd: i32) -> Result<i32, u32>;
++    pub safe fn guest_close(fd: i32);
++    pub safe fn guest_unlink(path: &[u8]) -> Result<(), u32>;
++}
++pub fn cvt<T>(r: Result<T, u32>) -> io::Result<T> {
++    r.map_err(|e| io::Error::from_raw_os_error(e as i32))
++}
+--- /dev/null
++++ b/std/src/sys/stdio/guest.rs
+@@ -0,0 +1,23 @@
++use crate::{io, sys::guest::*};
++
++pub struct Stdin;
++pub struct Output<const FD: i32>;
++pub type Stdout = Output<1>;
++pub type Stderr = Output<2>;
++pub const STDIN_BUF_SIZE: usize = 512;
++
++impl Stdin {
++    pub const fn new() -> Self { Self }
++}
++impl io::Read for Stdin {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { cvt(guest_read(0, buf)) }
++}
++impl<const FD: i32> Output<FD> {
++    pub const fn new() -> Self { Self }
++}
++impl<const FD: i32> io::Write for Output<FD> {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { cvt(guest_write(FD, buf)) }
++    fn flush(&mut self) -> io::Result<()> { Ok(()) }
++}
++pub fn is_ebadf(e: &io::Error) -> bool { e.raw_os_error() == Some(9) }
++pub fn panic_output() -> Option<Stderr> { Some(Stderr::new()) }
+--- a/std/src/sys/fs/unsupported.rs
++++ b/std/src/sys/fs/unsupported.rs
+@@ -8,7 +8,10 @@
+ use crate::sys::time::SystemTime;
+ use crate::sys::unsupported;
+
+-pub struct File(!);
++use crate::sys::guest::*;
++
++#[derive(Debug)]
++pub struct File(i32);
+
+ pub struct FileAttr(!);
+
+@@ -17,7 +20,7 @@
+ pub struct DirEntry(!);
+
+ #[derive(Clone, Debug)]
+-pub struct OpenOptions {}
++pub struct OpenOptions([bool; 6]);
+
+ #[derive(Copy, Clone, Debug, Default)]
+ pub struct FileTimes {}
+@@ -172,112 +175,112 @@
+
+ impl OpenOptions {
+     pub fn new() -> OpenOptions {
+-        OpenOptions {}
+-    }
+-
+-    pub fn read(&mut self, _read: bool) {}
+-    pub fn write(&mut self, _write: bool) {}
+-    pub fn append(&mut self, _append: bool) {}
+-    pub fn truncate(&mut self, _truncate: bool) {}
+-    pub fn create(&mut self, _create: bool) {}
+-    pub fn create_new(&mut self, _create_new: bool) {}
++        OpenOptions([false; 6])
++    }
++
++    pub fn read(&mut self, value: bool) { self.0[0] = value; }
++    pub fn write(&mut self, value: bool) { self.0[1] = value; }
++    pub fn append(&mut self, value: bool) { self.0[2] = value; }
++    pub fn truncate(&mut self, value: bool) { self.0[3] = value; }
++    pub fn create(&mut self, value: bool) { self.0[4] = value; }
++    pub fn create_new(&mut self, value: bool) { self.0[5] = value; }
+ }
+
+ impl File {
+     pub fn open(_path: &Path, _opts: &OpenOptions) -> io::Result<File> {
+-        unsupported()
++        cvt(guest_open(_path.as_os_str().as_encoded_bytes(), _opts.0)).map(File)
+     }
+
+     pub fn file_attr(&self) -> io::Result<FileAttr> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn fsync(&self) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn datasync(&self) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn lock(&self) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn lock_shared(&self) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn try_lock(&self) -> Result<(), TryLockError> {
+-        self.0
++        unsupported().map_err(TryLockError::Error)
+     }
+
+     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
+-        self.0
++        unsupported().map_err(TryLockError::Error)
+     }
+
+     pub fn unlock(&self) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn truncate(&self, _size: u64) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+-        self.0
++        cvt(guest_read(self.0, _buf))
+     }
+
+     pub fn read_vectored(&self, _bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+-        self.0
++        io::default_read_vectored(|b| self.read(b), _bufs)
+     }
+
+     pub fn is_read_vectored(&self) -> bool {
+-        self.0
++        false
+     }
+
+     pub fn read_buf(&self, _cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
+-        self.0
++        io::default_read_buf(|b| self.read(b), _cursor)
+     }
+
+     pub fn write(&self, _buf: &[u8]) -> io::Result<usize> {
+-        self.0
++        cvt(guest_write(self.0, _buf))
+     }
+
+     pub fn write_vectored(&self, _bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+-        self.0
++        io::default_write_vectored(|b| self.write(b), _bufs)
+     }
+
+     pub fn is_write_vectored(&self) -> bool {
+-        self.0
++        false
+     }
+
+     pub fn flush(&self) -> io::Result<()> {
+-        self.0
++        Ok(())
+     }
+
+     pub fn seek(&self, _pos: SeekFrom) -> io::Result<u64> {
+-        self.0
++        cvt(guest_seek(self.0, _pos))
+     }
+
+     pub fn size(&self) -> Option<io::Result<u64>> {
+-        self.0
++        None
+     }
+
+     pub fn tell(&self) -> io::Result<u64> {
+-        self.0
++        self.seek(SeekFrom::Current(0))
+     }
+
+     pub fn duplicate(&self) -> io::Result<File> {
+-        self.0
++        cvt(guest_dup(self.0)).map(File)
+     }
+
+     pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+
+     pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
+-        self.0
++        unsupported()
+     }
+ }
+
+@@ -291,10 +294,8 @@
+     }
+ }
+
+-impl fmt::Debug for File {
+-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
+-    }
++impl Drop for File {
++    fn drop(&mut self) { guest_close(self.0); }
+ }
+
+ pub fn readdir(_p: &Path) -> io::Result<ReadDir> {
+@@ -302,7 +303,7 @@
+ }
+
+ pub fn unlink(_p: &Path) -> io::Result<()> {
+-    unsupported()
++    cvt(guest_unlink(_p.as_os_str().as_encoded_bytes()))
+ }
+
+ pub fn rename(_old: &Path, _new: &Path) -> io::Result<()> {

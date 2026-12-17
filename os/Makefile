@@ -841,3 +841,11 @@ linux-proc-check: boot-9p-binaries image-tool emulator
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/linux-proc-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-proc.bin" --archive "$(BINS)/archive-server"
 	"$(EMU)" run "$(OUT)/linux-proc.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-proc.ustar" < /dev/null > "$(OUT)/linux-proc.log"
 	grep -Fx 'Linux proc fd and exe ok' "$(OUT)/linux-proc.log"
+
+.PHONY: check-std
+STD_OUT := $(ROOT)/target/guest-std
+check-std: boot-9p-binaries image-tool emulator
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(STD_OUT)/std.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(STD_OUT)/$(TARGET)-probe" "$(BINS)/posix-server-9p" "$(STD_OUT)/std.bin" --archive "$(BINS)/archive-server"
+	"$(EMU)" run "$(STD_OUT)/std.bin" 40000000 --ram-mib 40 --console --disk-ro "$(STD_OUT)/std.ustar" </dev/null >"$(STD_OUT)/uart" 2>&1
+	grep -Fx 'guest std ok' "$(STD_OUT)/uart"

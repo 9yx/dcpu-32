@@ -4,7 +4,6 @@ use core::arch::{asm, global_asm};
 use dcpu32_user::{
     console_requests as request,
     ninep::{ArchiveMount, TerminalConnection},
-    Message,
 };
 
 mod browser;
@@ -45,20 +44,10 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { asm!("svc #2", options(noreturn)) }
 }
 
-fn ipc(mut op: u32, mut peer: u32, [mut a, mut b, mut c, mut d]: Message) -> (u32, Message) {
-    unsafe {
-        asm!("svc #0", inout("x8") op, inout("x0") peer, inout("x1") a, inout("x2") b, inout("x3") c, inout("x4") d)
-    }
-    assert_eq!(op, 0);
-    (peer, [a, b, c, d])
-}
+use request::ipc;
 
 fn write(text: &[u8]) {
-    for chunk in text.chunks(8) {
-        let n = chunk.len() as u32;
-        let (_, reply) = ipc(1, 2, request::write(chunk));
-        assert_eq!(reply, [0, n, 0, 0]);
-    }
+    assert_eq!(dcpu32_user::write(1, text), Ok(text.len()));
 }
 
 #[no_mangle]
@@ -66,11 +55,12 @@ extern "C" fn console_main() -> ! {
     let commands: [&[u8]; 6] = [
         b"uname ", b"uptime", b"gpi   ", b"files ", b"help  ", b"usb   ",
     ];
+    let mut last_status = 0;
     let mut selected = 0;
     let mut graphical = false;
     let mut browser: Option<browser::Browser> = None;
     let start = ticks();
-    assert_eq!(ipc(1, 2, request::no_echo()).1[0], 0);
+    request::no_echo().unwrap();
     write(b"POSIX / 9P2000.L\n\n\n\nVOL +/-  select\nPOWER    run\n\n");
     #[cfg(scripted_keys)]
     unsafe {
@@ -82,7 +72,7 @@ extern "C" fn console_main() -> ! {
         // POSIX session before exercising the real panel mapping.
         use dcpu32_user::sysmem::{Constraints, XRGB8888};
         assert_eq!(
-            request::panel_buffer(Constraints::exact(XRGB8888, 1024, 512, 1), files::call),
+            request::panel_buffer(Constraints::exact(XRGB8888, 1024, 512, 1)),
             Err(dcpu32_user::ENOMEM)
         );
         files::execute(b"put test abcdefghijk", |_| {}).unwrap();
@@ -95,6 +85,21 @@ extern "C" fn console_main() -> ! {
         })
         .unwrap();
         assert_eq!(&data, b"abcdefghijk");
+        use dcpu32_programs::tablet::run;
+        assert_eq!(dcpu32_user::stat(b"/tmp/test").unwrap().st_size, 11);
+        assert_eq!(
+            dcpu32_user::realpath(b"/tmp/test", &mut [0; 20]).unwrap(),
+            b"/tmp/test"
+        );
+        assert_eq!(run(b"mkdir /tmp/sub"), Some(0));
+        assert_eq!(run(b"rmdir /tmp/sub"), Some(0));
+        assert_eq!(run(b"sync"), Some(0));
+        assert_eq!(run(b"true"), Some(0));
+        assert_eq!(run(b"false"), Some(1));
+        assert_eq!(run(b"cmp /tmp/test /tmp/test"), None); // beyond USB limit
+        files::execute(b"put t abcdefghijk", |_| {}).unwrap();
+        assert_eq!(run(b"cmp /tmp/test /tmp/t"), Some(0));
+        assert_eq!(run(b"unlink /tmp/t"), Some(0));
         files::execute(b"rm test", |_| {}).unwrap();
         assert_eq!(
             files::execute(b"cat test", |_| {}),
@@ -112,16 +117,10 @@ extern "C" fn console_main() -> ! {
         let mut line = [0; 22];
         let mut used = 0;
         loop {
-            let req = if used == 0 {
-                request::READ_KEY
-            } else {
-                request::READ_MORE
-            };
-            let (_, r) = ipc(1, 2, req);
-            let n = request::read_count(r[1]).unwrap();
-            assert!(r[0] == 0 && (1..=8).contains(&n) && used + n <= line.len());
-            let bytes = (u64::from(r[2]) | (u64::from(r[3]) << 32)).to_le_bytes();
-            line[used..used + n].copy_from_slice(&bytes[..n]);
+            let limit = if used == 0 { 8 } else { 7 };
+            let end = line.len().min(used + limit);
+            let n = dcpu32_user::read(0, &mut line[used..end]).unwrap();
+            assert!(n != 0);
             used += n;
             if line[used - 1] == b'\n' {
                 break;
@@ -233,11 +232,26 @@ extern "C" fn console_main() -> ! {
                     write(b"GPI error");
                 }
             }
-            b"echo" => (),
-            _ if command.starts_with(b"echo ") => write(&command[5..]),
+            b"apps" => write(dcpu32_programs::tablet::NAMES),
+            b"status" => {
+                let mut digits = [0; 20];
+                write(dcpu32_programs::io::number(last_status, &mut digits));
+            }
             _ => {
-                files::run(command);
-                if graphical && (command.starts_with(b"put ") || command.starts_with(b"rm ")) {
+                if let Some(status) = dcpu32_programs::tablet::run(command) {
+                    last_status = u64::from(status as u8);
+                    if command.starts_with(b"echo") && !command.windows(2).any(|w| w == b"\\c") {
+                        continue;
+                    }
+                } else {
+                    files::run(command);
+                }
+                if graphical
+                    && matches!(
+                        command.split(|b| *b == b' ').next(),
+                        Some(b"put" | b"rm" | b"mkdir" | b"rmdir" | b"link" | b"unlink")
+                    )
+                {
                     if let Some(b) = browser.as_mut() {
                         *b = Default::default();
                     }

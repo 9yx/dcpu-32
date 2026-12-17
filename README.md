@@ -16,6 +16,7 @@ For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is av
 | Understand instructions, the MMU, and devices | [ISA specification](docs/isa.md), [virtual board](docs/platform.md), and [emulator package boundaries](docs/architecture.md) |
 | Write an application in Rust | [Guest SDK and example](docs/guest-sdk.md), [building the compiler](tools/rustc-dcpu32/README.md) |
 | Run the microkernel or trace a system call | [Guest OS](os/README.md) |
+| Run the single-threaded Rust std probe on both CPUs | [Guest std and POSIX](os/user/guest-std/README.md) |
 | Trace ARM64 IPC and the TB128FU POSIX console over 9P | [QEMU virt and tablet tests](os/arch/arm64/README.md) |
 | Debug the TB128FU client and update boot_b from Linux | [USB monitor](os/arch/arm64/README.md#usb-monitor) |
 | Check the TB128FU touchscreen and tap files | [Himax input](os/arch/arm64/README.md#himax-input) |

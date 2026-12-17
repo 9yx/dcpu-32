@@ -1,9 +1,11 @@
 use crate::{protocol::*, EIO};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use core::ffi::CStr;
 #[cfg(target_arch = "dcpu32")]
-use crate::{stat::{Timespec, UTIME_NOW}, transport::{call, call_words}};
-#[cfg(target_arch = "dcpu32")]
+use crate::stat::{Timespec, UTIME_NOW};
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+use crate::posix_ipc::{call, call_words};
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
 fn write_with(
@@ -33,7 +35,7 @@ fn write_with(
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
     loop {
         match attempt() {
@@ -45,6 +47,24 @@ pub(crate) fn restart_deferred<T>(mut attempt: impl FnMut() -> Result<T, u32>) -
 
 pub(crate) fn write_cancel_flag(initial: u32, written: usize) -> u32 {
     if initial != 0 && written != 0 { IO_WITH_PROGRESS } else { initial }
+}
+
+// The tablet has one caller, no pthread cancellation and no vector grants.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    write_with(fd, bytes, 0, call_deferred)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
+    read_inline(fd, bytes.len(), 0, |at, part| {
+        bytes[at..at + part.len()].copy_from_slice(part);
+    })
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
+    open_mode_request(path, flags, mode, 0)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -75,7 +95,7 @@ fn write_once(fd: i32, bytes: &[u8], cancel_flag: u32) -> Result<usize, u32> {
     }
     let input = &bytes[..bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX)];
     let capped = if bytes.len() > input.len() { (SOCKET_SEND_CAPPED as u32) << 16 } else { 0 };
-    let result = crate::transport::call_posix_deferred(dcpu32_os_abi::CALL_READ_BUFFER, [
+    let result = crate::posix_ipc::call_posix_deferred(dcpu32_os_abi::CALL_READ_BUFFER, [
         WRITE_FILE_BUFFER | capped | cancel_flag, fd as u32, input.as_ptr() as u32, input.len() as u32,
     ]).map(|words| words[1] as usize);
     match result {
@@ -171,7 +191,7 @@ pub fn pwrite(fd: i32, bytes: &[u8], offset: i64) -> Result<usize, u32> {
 
 /// Reads a batch of directory entries. Returns the number of entries,
 /// or zero at the end. The buffer must hold at least one entry.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn read_dir(fd: i32, entries: &mut [crate::dirent::DirEntry], flags: u32) -> Result<usize, u32> {
     use crate::dirent::DIRENT_BYTES;
     let count = unsafe {
@@ -181,7 +201,7 @@ pub fn read_dir(fd: i32, entries: &mut [crate::dirent::DirEntry], flags: u32) ->
 }
 
 /// The destination must be writable for the duration of the call.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) unsafe fn getdents_into(fd: i32, buffer: *mut u8, len: usize, flags: u32) -> Result<usize, u32> {
     use crate::dirent::{DIRENT_BYTES, DT_FORCE_TYPE};
     if len < DIRENT_BYTES || flags & !DT_FORCE_TYPE != 0 {
@@ -218,7 +238,7 @@ pub(crate) unsafe fn read_into(
             let size = (len - done).min(dcpu32_os_abi::IO_BUFFER_MAX);
             let operation = if done == 0 { READ_BUFFER | cancel_flag } else { READ_BUFFER };
             let result = restart_deferred(|| {
-                crate::transport::call_posix_deferred(dcpu32_os_abi::CALL_WRITE_BUFFER, [
+                crate::posix_ipc::call_posix_deferred(dcpu32_os_abi::CALL_WRITE_BUFFER, [
                     operation, fd as u32, buffer.wrapping_add(done) as u32, size as u32,
                 ]).map(|words| words[1] as usize)
             });
@@ -246,14 +266,14 @@ pub(crate) unsafe fn read_into(
     })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn read_inline(fd: i32, len: usize, cancel_flag: u32, mut copy: impl FnMut(usize, &[u8])) -> Result<usize, u32> {
     let mut done = 0;
     let mut operation = READ;
     loop {
         let size = INLINE.min(len - done);
         let flag = if done == 0 { cancel_flag } else { 0 };
-        let [_, result, lo, hi] = match crate::transport::call_posix_deferred(
+        let [_, result, lo, hi] = match crate::posix_ipc::call_posix_deferred(
             1, [operation | flag | ((size as u32) << 16), fd as u32, 0, 0],
         ) {
             Ok(reply) => reply,
@@ -297,7 +317,7 @@ pub fn ctermid() -> Result<&'static CStr, u32> {
 }
 
 /// Write the NUL-terminated name of the terminal associated with an open descriptor.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn ttyname(fd: i32, output: &mut [u8]) -> Result<&CStr, u32> {
     let device = call([TTYNAME, fd as u32, 0, 0])?;
     if let Some(slave) = crate::pty::PtyId::from_slave_device(device) {
@@ -316,7 +336,7 @@ pub fn ttyname(fd: i32, output: &mut [u8]) -> Result<&CStr, u32> {
     CStr::from_bytes_with_nul(output).map_err(|_| EIO)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn decode_terminal_path(device: u32) -> Result<&'static CStr, u32> {
     crate::terminal::TerminalDevice::from_rdev(device).map(terminal_path).ok_or(EIO)
 }
@@ -482,7 +502,7 @@ pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Result<(), u32> {
     use crate::termios::{Termios, TCSADRAIN, TCSAFLUSH, TCSANOW};
     if !matches!(action, TCSANOW | TCSADRAIN | TCSAFLUSH) {
@@ -672,12 +692,12 @@ pub fn setgroups(groups: &[u32]) -> Result<(), u32> {
 }
 
 /// Read the process file creation mask without replacing it.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn current_umask() -> Result<u32, u32> {
     call([UMASK_QUERY, 0, 0, 0])
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn umask(mask: u32) -> Result<u32, u32> {
     call([UMASK, mask, 0, 0])
 }
@@ -768,7 +788,7 @@ pub fn fchownat(dirfd: i32, path: &[u8], uid: u32, gid: u32, flags: u32) -> Resu
     path_at(FCHOWNAT | (flags << 16), dirfd, path, uid, gid).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn close(fd: i32) -> Result<(), u32> {
     call([CLOSE, fd as u32, 0, 0]).map(|_| ())
 }
@@ -795,7 +815,7 @@ pub fn pipe2(flags: u32) -> Result<(i32, i32), u32> {
     Ok((read as i32, write as i32))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn dup(fd: i32) -> Result<i32, u32> {
     call([DUP, fd as u32, 0, 0]).map(|fd| fd as i32)
 }
@@ -816,7 +836,7 @@ pub fn fcntl(fd: i32, command: u32, arg: u32) -> Result<i32, u32> {
     call([FCNTL, fd as u32, command, arg]).map(|value| value as i32)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn open(path: &[u8], flags: u32) -> Result<i32, u32> {
     open_mode(path, flags, 0o666)
 }
@@ -837,7 +857,7 @@ pub(crate) fn open_mode_internal(path: &[u8], flags: u32, mode: u32) -> Result<i
     open_mode_request(path, flags, mode, 0)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn open_mode_request(path: &[u8], flags: u32, mode: u32, cancel_flag: u32) -> Result<i32, u32> {
     restart_deferred(|| {
         begin_path(OPEN_BEGIN, path, flags, mode)?;
@@ -875,7 +895,7 @@ pub fn shm_unlink(name: &[u8]) -> Result<(), u32> {
     path_at(SHM_UNLINK, crate::AT_FDCWD, name, 0, 0).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn stat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
     stage_inspection_path(path)?;
     stat_result(STAT_FETCH, 0)
@@ -891,12 +911,12 @@ pub(crate) fn stat_identity(path: &[u8]) -> Result<(u32, u64), u32> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn fstat(fd: i32) -> Result<crate::stat::Stat, u32> {
     stat_result(FSTAT, fd)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn statvfs(path: &[u8]) -> Result<crate::statvfs::StatVfs, u32> {
     stage_inspection_path(path)?;
     statvfs_result(STATVFS_FETCH, 0)
@@ -907,7 +927,7 @@ pub fn fstatvfs(fd: i32) -> Result<crate::statvfs::StatVfs, u32> {
     statvfs_result(FSTATVFS, fd)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn statvfs_result(operation: u32, fd: i32) -> Result<crate::statvfs::StatVfs, u32> {
     let mut result = crate::statvfs::StatVfs::default();
     let status = unsafe {
@@ -934,25 +954,25 @@ pub fn lstat(path: &[u8]) -> Result<crate::stat::Stat, u32> {
     fstatat(crate::AT_FDCWD, path, crate::AT_SYMLINK_NOFOLLOW)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn readlink(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     readlinkat(crate::AT_FDCWD, path, output)
 }
 
 /// Resolve an existing path, writing a NUL-terminated absolute name.
 /// Returns the name without the terminator, or ERANGE if the output is short.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn realpath<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
     canonical_path(path, output, REALPATH)
 }
 
 /// Resolve a path as in POSIX `realpath -E`, allowing a missing final component.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn realpath_allow_missing<'a>(path: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], u32> {
     canonical_path(path, output, REALPATH | REALPATH_ALLOW_MISSING)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn canonical_path<'a>(path: &[u8], output: &'a mut [u8], operation: u32) -> Result<&'a [u8], u32> {
     let mut frame = [0; PATH_MAX];
     let length = canonical_frame(path, &mut frame, operation)?;
@@ -966,7 +986,7 @@ pub(crate) fn realpath_frame(path: &[u8], frame: &mut [u8; PATH_MAX]) -> Result<
     canonical_frame(path, frame, REALPATH)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn canonical_frame(path: &[u8], frame: &mut [u8; PATH_MAX], operation: u32) -> Result<usize, u32> {
     check_path(path)?;
     frame[..path.len()].copy_from_slice(path);
@@ -979,12 +999,12 @@ fn canonical_frame(path: &[u8], frame: &mut [u8; PATH_MAX], operation: u32) -> R
     Ok(length)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn readlinkat(dirfd: i32, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     unsafe { readlink_into(dirfd, path, output.as_mut_ptr(), output.len()) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) unsafe fn readlink_into(
     dirfd: i32, path: &[u8], output: *mut u8, capacity: usize,
 ) -> Result<usize, u32> {
@@ -998,7 +1018,7 @@ pub(crate) unsafe fn readlink_into(
     if count > size { Err(EIO) } else { Ok(count) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn stage_inspection_path(path: &[u8]) -> Result<(), u32> {
     begin_path(STAT_BEGIN, path, 0, 0)?;
     chunks(STAT_PATH, path).map(|_| ())
@@ -1049,12 +1069,12 @@ fn sync_file(fd: i32, data_only: bool) -> Result<(), u32> {
 }
 
 /// Write pending guest filesystem changes and request a storage flush.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn sync() -> Result<(), u32> {
     call([SYNC, 0, 0, 0]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn unlink(path: &[u8]) -> Result<(), u32> {
     begin_path(UNLINK_BEGIN, path, 0, 0)?;
     chunks(UNLINK_PATH, path).map(|_| ())
@@ -1078,7 +1098,7 @@ pub fn rmdir(path: &[u8]) -> Result<(), u32> {
     chunks(RMDIR_PATH, path).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mkdirat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
     path_at(MKDIRAT, dirfd, path, mode, 0).map(|_| ())
 }
@@ -1120,12 +1140,12 @@ pub fn mknodat(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<(), u3
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn unlinkat(dirfd: i32, path: &[u8], flags: u32) -> Result<(), u32> {
     path_at(UNLINKAT, dirfd, path, flags, 0).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn path_at(op: u32, dirfd: i32, path: &[u8], first: u32, second: u32) -> Result<usize, u32> {
     check_path(path)?;
     let mut request = [0; AT_PATH_HEADER + PATH_MAX - 1];
@@ -1141,7 +1161,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> Result<(), u32> {
     path_pair(RENAME, old, new, None)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn link(old: &[u8], new: &[u8]) -> Result<(), u32> {
     path_pair(LINK, old, new, None)
 }
@@ -1166,7 +1186,7 @@ pub fn symlinkat(target: &[u8], dirfd: i32, path: &[u8]) -> Result<(), u32> {
     path_pair(SYMLINKAT, target, path, Some([0, dirfd as u32, 0]))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn check_path(path: &[u8]) -> Result<(), u32> {
     if path.is_empty() {
         Err(crate::ENOENT)
@@ -1187,7 +1207,7 @@ pub fn pivot_root(new_root: &[u8], put_old: &[u8]) -> Result<(), u32> {
     path_pair(PIVOT_ROOT, new_root, put_old, None)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn path_pair(op: u32, old: &[u8], new: &[u8], anchors: Option<[u32; 3]>) -> Result<(), u32> {
     if (op != SYMLINKAT && old.is_empty()) || new.is_empty() {
         return Err(crate::ENOENT);
@@ -1235,7 +1255,7 @@ pub fn getcwd(output: &mut [u8]) -> Result<&[u8], u32> {
 /// Return the boot mount list as NUL-terminated absolute paths.
 /// If the archive service has exited, return the mount points known to POSIX.
 /// A short buffer returns `ERANGE` before any bytes are copied.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mount_points(output: &mut [u8]) -> Result<&[u8], u32> {
     if output.is_empty() {
         return Err(crate::EINVAL);
@@ -1274,7 +1294,7 @@ pub(crate) unsafe fn getcwd_into(buffer: *mut u8, len: usize) -> Result<usize, u
     Ok(count)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn begin_path(op: u32, path: &[u8], arg: u32, extra: u32) -> Result<(), u32> {
     if path.len() >= PATH_MAX {
         return Err(crate::ENAMETOOLONG);
@@ -1282,7 +1302,7 @@ fn begin_path(op: u32, path: &[u8], arg: u32, extra: u32) -> Result<(), u32> {
     call([op | ((path.len() as u32) << 16), arg, extra, 0]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn stat_result(operation: u32, fd: i32) -> Result<crate::stat::Stat, u32> {
     let mut result = crate::stat::Stat::default();
     let status = unsafe {
@@ -1295,17 +1315,17 @@ fn stat_result(operation: u32, fd: i32) -> Result<crate::stat::Stat, u32> {
     Ok(result)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn chunks(op: u32, bytes: &[u8]) -> Result<u32, u32> {
     chunks_with(op, bytes, call)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn call_deferred(words: Message) -> Result<u32, u32> {
-    crate::transport::call_posix_deferred(1, words).map(|reply| reply[1])
+    crate::posix_ipc::call_posix_deferred(1, words).map(|reply| reply[1])
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn chunks_with(op: u32, bytes: &[u8], send: impl Fn(Message) -> Result<u32, u32>) -> Result<u32, u32> {
     let mut result = 0;
     for (index, chunk) in bytes.chunks(INLINE).enumerate() {
@@ -1388,7 +1408,7 @@ pub(crate) fn fexec_encoded(fd: i32, args: &[u8]) -> Result<core::convert::Infal
     Err(EIO)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, u32> {
     let mode = match whence {
         crate::SEEK_SET | crate::SEEK_CUR | crate::SEEK_END => whence,
@@ -1407,7 +1427,7 @@ pub(crate) fn directory_position(fd: i32, position: Option<u64>) -> Result<u64, 
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn seek_position(fd: i32, position: u64, whence: u32) -> Result<u64, u32> {
     let [_, lo, hi, _] = call_words([
         LSEEK | (whence << 16),

@@ -121,9 +121,11 @@ mod ndbm;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod utmpx;
 mod protocol;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[path = "../arm64/requests.rs"]
 pub mod console_requests;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+use console_requests as transport;
 pub mod select;
 pub mod wordexp;
 pub mod socket;
@@ -231,8 +233,16 @@ pub const ESTALE: u32 = 116;
 pub const EDQUOT: u32 = 122;
 pub const ECANCELED: u32 = 125;
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 mod client;
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+mod posix_ipc;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use client::{
+    close, dup, lseek, open, open_mode, read, sync, unlink, write,
+    read_dir, tcsetattr, ttyname, stat, fstat, statvfs, mount_points, readlink,
+    realpath, realpath_allow_missing, umask, current_umask, mkdirat, unlinkat, link,
+};
 #[cfg(any(target_arch = "dcpu32", test))]
 mod legacy_des;
 #[cfg(target_arch = "dcpu32")]

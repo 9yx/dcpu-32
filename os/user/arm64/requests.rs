@@ -1,81 +1,21 @@
-//! Compact POSIX requests used by the two EL0 bootstrap tasks.
-use crate::protocol::{
-    CLOSE, GETDENTS_WIDE, OPEN_BEGIN, OPEN_CHUNK, READ, UNLINK_BEGIN, UNLINK_PATH, WRITE,
-};
+//! Register IPC and bounded staging for the tablet's two trusted EL0 tasks.
 use crate::{
-    protocol::{Message, TCSETATTR},
-    termios::{Termios, ECHO, TCSANOW},
+    posix_ipc::call_words,
+    protocol::{Message, READ},
 };
 pub const READ_KEY: Message = [READ | 8 << 16, 0, 0, 0];
-pub const READ_MORE: Message = [READ | 7 << 16, 0, 0, 0];
 
-pub fn no_echo() -> Message {
+pub fn no_echo() -> Result<(), u32> {
+    use crate::termios::{Termios, ECHO, TCSANOW};
     let mut term = Termios::INITIAL;
     term.c_lflag &= !ECHO;
-    let (flags, chars) = term.encode();
-    [TCSETATTR | TCSANOW << 16, 0, flags, chars]
+    crate::tcsetattr(0, TCSANOW, &term)
 }
 
-pub fn write(chunk: &[u8]) -> Message {
-    inline(WRITE, 1, chunk)
-}
-
-pub fn path(
-    buf: &[u8],
-    flags: Option<u32>,
-    call: impl Fn(Message) -> Result<Message, u32>,
-) -> Result<u32, u32> {
-    let len = buf.len();
-    let (begin, chunk) = match flags {
-        Some(_) => (OPEN_BEGIN, OPEN_CHUNK),
-        None => (UNLINK_BEGIN, UNLINK_PATH),
-    };
-    call([
-        begin | (len as u32) << 16,
-        flags.unwrap_or(0),
-        if flags.is_some() { 0o600 } else { 0 },
-        0,
-    ])?;
-    let mut result = 0;
-    for (i, bytes) in buf.chunks(8).enumerate() {
-        result = call(inline(chunk, (i * 8) as u32, bytes))?[1];
-    }
-    Ok(result)
-}
-pub fn close(fd: u32) -> Message {
-    [CLOSE, fd, 0, 0]
-}
-pub fn read_fd(fd: u32) -> Message {
-    [READ | 8 << 16, fd, 0, 0]
-}
-pub fn read_count(count: u32) -> Result<usize, u32> {
-    use crate::protocol::{READ_PIPE, READ_REGULAR};
-    match count & !(READ_REGULAR | READ_PIPE) {
-        n @ 0..=8 => Ok(n as usize),
-        _ => Err(crate::EIO),
-    }
-}
-pub fn write_fd(fd: u32, part: &[u8]) -> Message {
-    inline(WRITE, fd, part)
-}
-pub fn entry(fd: u32) -> Message {
-    [
-        GETDENTS_WIDE,
-        fd,
-        0,
-        core::mem::size_of::<crate::dirent::DirEntry>() as u32,
-    ]
-}
-
-fn inline(op: u32, arg: u32, chunk: &[u8]) -> Message {
-    let mut bytes = [0; 8];
-    bytes[..chunk.len()].copy_from_slice(chunk);
-    [
-        op | (chunk.len() as u32) << 16,
-        arg,
-        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
-    ]
+pub fn ipc(op: u32, peer: u32, words: Message) -> (u32, Message) {
+    let reply = crate::posix_ipc::invoke(op, peer, words);
+    assert_eq!(reply.status, 0);
+    (reply.endpoint, reply.words)
 }
 
 /// Truncated HMAC for a single USB console challenge.
@@ -90,15 +30,81 @@ pub fn proof(key: &[u8; 32], challenge: &[u8; 16]) -> [u8; 16] {
 use crate::{sysmem, EINVAL, EIO, O_RDWR};
 use dcpu32_os_abi::vm::{SharedMapRequest, SharedMapping, PROT_READ, PROT_WRITE};
 
-// A single blocked sender, with no arbitrary client pointers in the service.
-static mut INPUT: [u8; sysmem::CREATE_BYTES] = [0; sysmem::CREATE_BYTES];
+// Only PID 1 calls PID 2, synchronously. The server sees a bounded copy,
+// never the caller's address. Discard old lengths before every request.
+use dcpu32_os_abi::IO_BUFFER_MAX;
+static mut INPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut OUTPUT: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
+static mut INPUT_LEN: usize = 0;
+static mut OUTPUT_LEN: usize = 0;
 
 pub fn copy_input(pid: u32, dst: &mut [u8]) -> Result<(), u32> {
-    if pid != 1 || dst.len() > sysmem::CREATE_BYTES {
+    if pid != 1 || dst.len() > unsafe { INPUT_LEN } {
         return Err(EINVAL);
     }
     unsafe { dst.copy_from_slice(&(&*(&raw const INPUT))[..dst.len()]) };
     Ok(())
+}
+
+pub fn copy_output(pid: u32, src: &[u8]) -> Result<(), u32> {
+    if pid != 1 || src.len() > IO_BUFFER_MAX {
+        return Err(EINVAL);
+    }
+    unsafe {
+        (&mut *(&raw mut OUTPUT))[..src.len()].copy_from_slice(src);
+        OUTPUT_LEN = src.len();
+    }
+    Ok(())
+}
+
+fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+    let len = input.len().max(output.len());
+    if len > IO_BUFFER_MAX {
+        return Err(EINVAL);
+    }
+    unsafe {
+        (&mut *(&raw mut INPUT))[..input.len()].copy_from_slice(input);
+        INPUT_LEN = input.len();
+        OUTPUT_LEN = 0;
+    }
+    let reply = call_words([op, arg, 0, len as u32]);
+    unsafe { INPUT_LEN = 0 };
+    let count = reply?[1] as usize;
+    let copied = unsafe { OUTPUT_LEN };
+    // Stat replies use status zero and copy a full record. Stream replies
+    // report their byte count, including zero at end of directory.
+    use crate::protocol::{FSTAT, STATVFS_FETCH, STAT_FETCH};
+    let expected = if output.is_empty() {
+        0
+    } else if matches!(op, STAT_FETCH | FSTAT | STATVFS_FETCH) {
+        output.len()
+    } else {
+        count
+    };
+    if copied != expected || copied > output.len() {
+        return Err(EIO);
+    }
+    unsafe { output[..copied].copy_from_slice(&(&*(&raw const OUTPUT))[..copied]) };
+    Ok(count)
+}
+
+pub(crate) fn call_read_buffer(op: u32, arg: u32, bytes: &[u8]) -> Result<usize, u32> {
+    transfer(op, arg, bytes, &mut [])
+}
+
+// The shared client supplies an initialized, writable slice for each operation.
+pub(crate) unsafe fn call_buffer(op: u32, fd: i32, buf: *mut u8, len: usize) -> Result<usize, u32> {
+    let output = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    transfer(op, fd as u32, &[], output)
+}
+
+pub(crate) fn call_exchange_buffer(op: u32, frame: &mut [u8], size: usize) -> Result<usize, u32> {
+    let mut input = [0; crate::PATH_MAX];
+    if size > frame.len() || size > input.len() {
+        return Err(EINVAL);
+    }
+    input[..size].copy_from_slice(&frame[..size]);
+    transfer(op, size as u32, &input[..size], frame)
 }
 
 pub fn borrow(pid: u32, owner: u32, m: SharedMapping, writable: bool) -> Result<u32, u32> {
@@ -130,34 +136,22 @@ fn mapping(length: u32) -> SharedMapRequest {
 }
 
 /// One boot-lifetime mapping. The POSIX mapping lease pins the pages after close.
-pub fn panel_buffer(
-    constraints: sysmem::Constraints,
-    call: fn(Message) -> Result<Message, u32>,
-) -> Result<(u32, sysmem::Layout), u32> {
-    let control = path(sysmem::CONTROL, Some(O_RDWR), call)?;
+pub fn panel_buffer(constraints: sysmem::Constraints) -> Result<(u32, sysmem::Layout), u32> {
+    let control = crate::open(sysmem::CONTROL, O_RDWR)?;
     let result = (|| {
         let create = sysmem::create_request(constraints, 0);
-        unsafe { (&raw mut INPUT).write(create) };
-        if call([
-            crate::protocol::WRITE_FILE_BUFFER,
-            control,
-            0,
-            create.len() as u32,
-        ])?[1]
-            != create.len() as u32
+        if call_read_buffer(crate::protocol::WRITE_FILE_BUFFER, control as u32, &create)?
+            != create.len()
         {
             return Err(EIO);
         }
         let mut info = [0; sysmem::INFO_BYTES];
         let mut at = 0;
         while at < info.len() {
-            let [_, n, a, b] = call(read_fd(control))?;
-            let n = read_count(n)?;
-            if n == 0 || n > info.len() - at {
+            let n = crate::read(control, &mut info[at..])?;
+            if n == 0 {
                 return Err(EIO);
             }
-            info[at..at + n]
-                .copy_from_slice(&(u64::from(a) | u64::from(b) << 32).to_le_bytes()[..n]);
             at += n;
         }
         let (id, layout) = sysmem::decode_info(&info, 0)?;
@@ -166,13 +160,12 @@ pub fn panel_buffer(
         }
         let mut name = [0; sysmem::BUFFERS.len() + 11];
         let start = sysmem::buffer_path(id, &mut name);
-        let fd = path(&name[start..], Some(O_RDWR), call)?;
+        let fd = crate::open(&name[start..], O_RDWR)?;
         let bytes = mapping(layout.bytes).to_bytes();
-        unsafe { (&mut *(&raw mut INPUT))[..bytes.len()].copy_from_slice(&bytes) };
-        let mapped = call([crate::protocol::MAP_SHARED_FILE, fd, 0, bytes.len() as u32]);
-        let _ = call(close(fd));
-        Ok((mapped?[1], layout))
+        let mapped = call_read_buffer(crate::protocol::MAP_SHARED_FILE, fd as u32, &bytes);
+        let _ = crate::close(fd);
+        Ok((mapped? as u32, layout))
     })();
-    let _ = call(close(control));
+    let _ = crate::close(control);
     result
 }

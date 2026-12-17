@@ -91,6 +91,20 @@ pub unsafe fn syscall(service: u32, endpoint: u32, words: [u32; 4]) -> Reply {
     }
 }
 
+/// ARM64 EL0 implements the same six-register IPC contract with SVC.
+///
+/// # Safety
+/// All guest pointers passed to the service must satisfy its ABI.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[inline]
+pub unsafe fn syscall(mut service: u32, mut endpoint: u32, [mut a, mut b, mut c, mut d]: [u32; 4]) -> Reply {
+    unsafe {
+        core::arch::asm!("svc #0", inout("x8") service, inout("x0") endpoint,
+            inout("x1") a, inout("x2") b, inout("x3") c, inout("x4") d);
+    }
+    Reply { status: service as i32, endpoint, words: [a, b, c, d] }
+}
+
 /// Services provided by examples/handler.s.
 #[cfg(target_arch = "dcpu32")]
 pub mod dev {
