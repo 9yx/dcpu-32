@@ -123,6 +123,8 @@ was received. From this directory on Linux with usbfs access, run
 ```sh
 python3 -B usb_debug.py --follow
 python3 -B usb_debug.py --key down --key power
+python3 -B usb_debug.py run "echo hello"
+python3 -B usb_debug.py shell
 python3 -B usb_debug.py status
 python3 -B usb_debug.py regs
 python3 -B usb_debug.py break
@@ -130,6 +132,16 @@ python3 -B usb_debug.py step
 python3 -B usb_debug.py continue
 python3 -B test_usb_debug.py
 ```
+
+Use `run` for one command or `shell` for a prompt. Type `exit` or press
+Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
+`help`, `usb` and `echo TEXT`. Each line fits one display row, up to 20
+printable ASCII characters. The host submits indexed bytes followed by a
+newline. Disconnecting or pairing again discards unfinished input.
+[PID 1](../../user/arm64/console.rs) reads the line via POSIX and 9P
+and dispatches the same built-ins as the buttons. The prefix on typed
+lines keeps a literal `p` or `b` distinct from power and break events.
+There is no executable loader, pipe or redirection support in this prompt.
 
 The [host tool](usb_debug.py) checks the complete device and configuration
 descriptors. The test ID 1209:0001 is shared and only intended for the lab.

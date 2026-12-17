@@ -3,7 +3,8 @@ use crate::{
     protocol::{Message, READ, TCSETATTR, WRITE},
     termios::{Termios, ECHO, TCSANOW},
 };
-pub const READ_KEY: Message = [READ | 2 << 16, 0, 0, 0];
+pub const READ_KEY: Message = [READ | 8 << 16, 0, 0, 0];
+pub const READ_MORE: Message = [READ | 7 << 16, 0, 0, 0];
 
 pub fn no_echo() -> Message {
     let mut term = Termios::INITIAL;

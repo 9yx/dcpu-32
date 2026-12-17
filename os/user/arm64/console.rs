@@ -74,26 +74,64 @@ extern "C" fn console_main() -> ! {
     loop {
         write(b"\r> ");
         write(commands[selected]);
-        let (_, r) = ipc(1, 2, request::READ_KEY);
-        assert!(r[0] == 0 && r[1] == 2);
-        match r[2] as u8 {
-            b'b' => unsafe {
-                asm!("brk #0", "nop");
-            },
-            b'u' => selected = (selected + commands.len() - 1) % commands.len(),
-            b'd' => selected = (selected + 1) % commands.len(),
-            b'p' => {
-                write(b"\n");
-                match selected {
-                    0 => write(b"DCPU-32 aarch64"),
-                    1 => write(&clock((ticks() - start) / frequency())),
-                    2 => write(b"uname uptime help usb"),
-                    _ => write(b"\x12USB status above"),
+        let mut line = [0; 22];
+        let mut used = 0;
+        loop {
+            let req = if used == 0 {
+                request::READ_KEY
+            } else {
+                request::READ_MORE
+            };
+            let (_, r) = ipc(1, 2, req);
+            let n = r[1] as usize;
+            assert!(r[0] == 0 && (1..=8).contains(&n) && used + n <= line.len());
+            let bytes = (u64::from(r[2]) | (u64::from(r[3]) << 32)).to_le_bytes();
+            line[used..used + n].copy_from_slice(&bytes[..n]);
+            used += n;
+            if line[used - 1] == b'\n' {
+                break;
+            }
+        }
+        let command = match &line[..used - 1] {
+            b"b" => {
+                unsafe {
+                    asm!("brk #0", "nop");
                 }
-                write(b"\n");
+                continue;
+            }
+            b"u" => {
+                selected = (selected + commands.len() - 1) % commands.len();
+                continue;
+            }
+            b"d" => {
+                selected = (selected + 1) % commands.len();
+                continue;
+            }
+            b"p" => commands[selected].trim_ascii_end(),
+            [b':', text @ ..] => {
+                write(b"\r> ");
+                write(text);
+                if text.len() < 6 {
+                    write(&b"      "[text.len()..]);
+                }
+                text
             }
             _ => panic!(),
+        };
+        write(b"\n");
+        match command {
+            b"uname" => write(b"DCPU-32 aarch64"),
+            b"uptime" => write(&clock((ticks() - start) / frequency())),
+            b"help" => {
+                write(b"uname uptime help usb");
+                write(b"\necho TEXT");
+            }
+            b"usb" => write(b"\x12USB status above"),
+            b"echo" => (),
+            _ if command.starts_with(b"echo ") => write(&command[5..]),
+            _ => write(b"unknown command"),
         }
+        write(b"\n");
     }
 }
 
@@ -215,7 +253,8 @@ extern "C" fn posix_main(devices: u8) -> ! {
         screen.debug.calls = screen.debug.calls.wrapping_add(1);
         screen.debug.trace.rotate_left(1);
         screen.debug.trace[11] = (u64::from(req[0]) << 32) | u64::from(req[1]);
-        let mut input = None;
+        let mut input = [0u8; 22];
+        let mut len = 0;
         if req == request::READ_KEY {
             let frame: *const [u64; 34];
             unsafe {
@@ -242,7 +281,13 @@ extern "C" fn posix_main(devices: u8) -> ! {
                     },
                 );
             }
-            loop {
+            #[cfg(scripted_keys)]
+            if last == u64::MAX {
+                last -= 1;
+                len = 22;
+                input = *b":echo 123456789012345\n";
+            }
+            while len == 0 {
                 let now = ticks();
                 let sec = (now - start) / hz;
                 if sec != last {
@@ -272,18 +317,25 @@ extern "C" fn posix_main(devices: u8) -> ! {
                         bootloader();
                         continue;
                     }
-                    input = Some(match key {
+                    if let Action::Line(line, n) = key {
+                        input = line;
+                        len = n;
+                        break;
+                    }
+                    input[0] = match key {
                         Action::Break => b'b',
                         Action::Key(Key::Up) => b'u',
                         Action::Key(Key::Down) => b'd',
                         Action::Key(Key::Power) => b'p',
                         _ => continue,
-                    });
+                    };
+                    input[1] = b'\n';
+                    len = 2;
                     break;
                 }
             }
         }
-        let mut bytes = input.into_iter().flat_map(|key| [key, b'\n']);
+        let mut bytes = input[..len].iter().copied();
         let reply = server
             .request(caller, req, |b| screen.put(b), |_| Ok(bytes.next()))
             .unwrap();

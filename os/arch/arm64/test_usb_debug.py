@@ -11,6 +11,25 @@ import usb_debug as client
 
 
 class HostTest(unittest.TestCase):
+    def test_submit_one_line_and_read_only_new_output(self):
+        with patch.object(client, "status", return_value=(0, 1, bytes(8), 0)), \
+             patch.object(client, "receive", return_value=(513).to_bytes(4, "little")), \
+             patch.object(client, "send") as send, patch.object(client, "drain") as drain, \
+             patch("builtins.print") as output:
+            for bad in ("", "a" * 21, "a\np", "€", "\x1b"):
+                with self.assertRaises(ValueError):
+                    client.run_line(10, bad)
+            send.assert_not_called()
+            drain.side_effect = lambda fd, cursor, buf: buf.extend(
+                b"\r> echo 123456789012345\n123456789012345\n\r> uname ")
+            client.run_line(10, "echo 123456789012345")
+            output.assert_called_once_with("123456789012345", flush=True)
+            self.assertEqual([x.args for x in send.call_args_list],
+                             [(10, 0x58, ch, i) for i, ch in enumerate(b"echo 123456789012345\n")])
+            self.assertEqual(drain.call_args.args[:2], (10, 513))
+            with self.assertRaisesRegex(ValueError, "interleaved"):
+                client.run_line(10, "uname")
+
     def test_follow_cursor_and_filter_controls(self):
         def fake(fd, cmd):
             self.assertEqual((cmd.type, cmd.request, cmd.length), (192, 81, 64))

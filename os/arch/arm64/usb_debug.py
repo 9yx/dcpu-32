@@ -45,7 +45,7 @@ def transfer(fd, request):
     return fcntl.ioctl(fd, 0xc0005500 | ctypes.sizeof(Control) << 16, request, True)
 
 
-def drain(fd, cursor):
+def drain(fd, cursor, capture=None):
     buf = ctypes.create_string_buffer(64)
     for _ in range(32):
         req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, 1000, ctypes.addressof(buf))
@@ -58,7 +58,10 @@ def drain(fd, cursor):
         cursor = (start + n - 8) & 0xffffffff
         # Do not interpret escape sequences from the device in the host terminal.
         data = bytes(b for b in buf.raw[8:n] if b in (10, 13) or 32 <= b < 127)
-        os.write(sys.stdout.fileno(), data)
+        if capture is None:
+            os.write(sys.stdout.fileno(), data)
+        else:
+            capture.extend(data)
         if n < 60:
             break
     return cursor
@@ -134,17 +137,56 @@ def control(fd, command):
     send(fd, 0x57, ("bootloader", "break", "step", "continue").index(command) + 1)
 
 
+def run_line(fd, text):
+    if not (1 <= len(text) <= 20 and text.isascii() and text.isprintable()):
+        raise ValueError("Expected 1 to 20 printable ASCII characters")
+    if status(fd)[0]:
+        raise ValueError("Client stopped")
+    cursor = int.from_bytes(receive(fd, 0x59, 4), "little")
+    for offset, byte in enumerate(text.encode("ascii") + b"\n"):
+        send(fd, 0x58, byte, offset)
+    # EP0 resumes polling only once the client is waiting for input again.
+    output = bytearray()
+    drain(fd, cursor, output)
+    # Omit the tablet's command echo and its separate button menu prompt.
+    echo, _, reply = output.partition(b"\n")
+    body, prompt, _ = reply.rpartition(b"\n\r> ")
+    if echo != b"\r> " + text.encode("ascii").ljust(6) or not prompt:
+        raise ValueError("Incomplete or interleaved console reply")
+    print(body.decode("ascii"), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="log",
-                        choices=("log", "status", "regs", "break", "step", "continue", "bootloader", "update"))
+                        choices=("log", "status", "regs", "break", "step", "continue", "bootloader", "update", "run", "shell"))
+    parser.add_argument("line", nargs="?")
     parser.add_argument("--key", action="append", choices=KEYS, default=[])
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
+    if (args.command == "run") != (args.line is not None):
+        parser.error('use run "command" for a single line')
+    if (args.key or args.follow) and args.command != "log":
+        parser.error("--key and --follow require log mode")
     if args.command == "update":
         from tablet_update import update
         return update()
     with connect() as fd:
+        if args.command == "run":
+            return run_line(fd, args.line)
+        if args.command == "shell":
+            while True:
+                try:
+                    line = input("tablet> ")
+                except (EOFError, KeyboardInterrupt):
+                    return
+                if line == "exit":
+                    return
+                if line:
+                    try:
+                        run_line(fd, line)
+                    except ValueError as error:
+                        print(error, file=sys.stderr)
         if args.command == "status":
             return describe(fd)
         if args.command == "regs":

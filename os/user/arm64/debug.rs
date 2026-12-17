@@ -10,6 +10,7 @@ const QUALIFIER: &[u8] = &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0];
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Action {
+    Line([u8; 22], usize),
     Key(Key),
     Bootloader,
     Break,
@@ -34,6 +35,8 @@ static BUILD: [u8; 8] = *include_bytes!(concat!(env!("ARM64_PAIR"), "/build.id")
 const BUILD: [u8; 8] = *b"TESTONLY";
 
 pub struct Console {
+    line: [u8; 22],
+    typed: usize,
     proof: Option<[u8; 16]>,
     next: u16,
     difference: u16,
@@ -51,6 +54,8 @@ pub struct Console {
 impl Console {
     pub fn new() -> Self {
         Self {
+            line: [0; 22],
+            typed: 0,
             proof: None,
             next: 0,
             difference: 0,
@@ -67,11 +72,13 @@ impl Console {
         }
     }
     pub fn disconnect(&mut self) {
+        self.typed = 0;
         self.configured = false;
         self.authorized = false;
         self.proof = None;
     }
     fn challenge(&mut self, out: &mut [u8; 64]) {
+        self.typed = 0;
         self.authorized = false;
         self.next = 0;
         self.difference = 0;
@@ -151,6 +158,35 @@ impl Console {
             (0x40 | 0xc0, _, _, _, _) if !self.configured || !self.authorized => {
                 return Reply::Stall
             }
+            (0xc0, 0x59, 0, 0, 4) => {
+                out[..4].copy_from_slice(&self.end.to_le_bytes());
+                return Reply::Send(4);
+            }
+            (0x40, 0x58, byte, offset, 0) if self.stopped == 0 => {
+                if offset as usize != self.typed {
+                    self.typed = 0;
+                    return Reply::Stall;
+                }
+                match byte {
+                    32..=126 if self.typed < 20 => {
+                        self.typed += 1;
+                        self.line[self.typed] = byte as u8;
+                        return Reply::Ack;
+                    }
+                    10 if self.typed > 0 => {
+                        let len = self.typed + 2;
+                        self.typed = 0;
+                        // Distinguish typed lines from single-letter button events.
+                        self.line[0] = b':';
+                        self.line[len - 1] = b'\n';
+                        return Reply::Control(Action::Line(self.line, len));
+                    }
+                    _ => {
+                        self.typed = 0;
+                        return Reply::Stall;
+                    }
+                }
+            }
             (0xc0, 0x56, page @ 0..=7, 0, 48) => {
                 let (data, index): (&[u64], usize) = if page < 6 {
                     (&self.registers, page as usize)
@@ -201,6 +237,33 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_requires_pairing_order_and_explicit_submit() {
+        let mut dev = Console::new();
+        dev.configured = true;
+        let send =
+            |dev: &mut Console, ch, pos| dev.setup([64, 0x58, ch, 0, pos, 0, 0, 0], &mut [0; 64]);
+        assert_eq!(send(&mut dev, b'p', 0), Reply::Stall);
+        dev.authorized = true;
+        assert_eq!(send(&mut dev, b'p', 0), Reply::Ack);
+        assert_eq!(send(&mut dev, 10, 2), Reply::Stall);
+        assert_eq!(send(&mut dev, 10, 1), Reply::Stall);
+        assert_eq!(send(&mut dev, 27, 0), Reply::Stall);
+        for i in 0..20 {
+            assert_eq!(send(&mut dev, b'x', i), Reply::Ack);
+        }
+        assert_eq!(send(&mut dev, b'x', 20), Reply::Stall);
+        assert_eq!(send(&mut dev, b'p', 0), Reply::Ack);
+        dev.disconnect();
+        dev.configured = true;
+        dev.authorized = true;
+        assert_eq!(send(&mut dev, 10, 1), Reply::Stall);
+        assert_eq!(send(&mut dev, b'p', 0), Reply::Ack);
+        let Reply::Control(Action::Line(line, len)) = send(&mut dev, 10, 1) else {
+            panic!()
+        };
+        assert_eq!(&line[..len], b":p\n");
+    }
     #[test]
     fn enumeration_and_controls() {
         let mut dev = Console::new();
