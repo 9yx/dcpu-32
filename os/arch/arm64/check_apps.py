@@ -39,6 +39,9 @@ def check(fd):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    for _ in range(2):
+        run("dltest", "dlopen TLS 41->43 OK")
+        run("status", "0")
     assert {"C", "POSIX", "C.UTF-8", "ru_RU.UTF-8", "ru_RU.CP1251", "ru_RU.CP866",
             "ru_RU.ISO-8859-5", "ru_RU.KOI8-R"} <= set(run("locale -a").split())
     assert "UTF-8" in run("locale -m").split()

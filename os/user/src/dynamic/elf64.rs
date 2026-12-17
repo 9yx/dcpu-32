@@ -23,6 +23,9 @@ fn string(bytes: &[u8], at: usize) -> Option<&[u8]> {
 
 pub struct Dynamic<'a> {
     entries: &'a [u8],
+    pub tls_init: &'a [u8],
+    tls_size: usize,
+    tls_offset: usize,
     symbols: &'a [u8],
     strings: &'a [u8],
     rela: &'a [u8],
@@ -55,6 +58,37 @@ impl<'a> Dynamic<'a> {
         {
             return None;
         }
+        // Each library owns one aligned page relative to TPIDR_EL0.
+        let (tls_init, tls_size) = if text[56] == 4 {
+            let tls = span(text, 232, 56)?;
+            if word(tls, 0)? != 0x400000007 {
+                return None;
+            }
+            let len = word(tls, 32)?;
+            let mem = word(tls, 40)?;
+            let align = word(tls, 48)?;
+            if mem == 0 {
+                if len != 0 {
+                    return None;
+                }
+                (&data[..0], 0)
+            } else {
+                let start = word(tls, 8)?.checked_sub(word(text, 128)?)?;
+                if base != 0
+                    || len > mem
+                    || mem > 4096
+                    || !align.is_power_of_two()
+                    || align > 4096
+                    || start % align != 0
+                    || word(tls, 16)? != rw.checked_add(start)?
+                {
+                    return None;
+                }
+                (span(data, start, len)?, mem)
+            }
+        } else {
+            (&data[..0], 0)
+        };
         let mut tags = [None; 24];
         let mut terminated = false;
         let entries = span(data, at, size)?;
@@ -67,6 +101,7 @@ impl<'a> Dynamic<'a> {
                     break;
                 }
                 1 => (),
+                30 if value == 16 && tls_size != 0 => (), // DF_STATIC_TLS
                 2..=11 | 14 | 20 | 21 | 23 => {
                     if tags[tag].replace(value).is_some() {
                         return None;
@@ -105,6 +140,9 @@ impl<'a> Dynamic<'a> {
         };
         let image = Self {
             entries,
+            tls_init,
+            tls_size,
+            tls_offset: 0,
             symbols,
             strings,
             rela: relocations(tags[7], tags[8], tags[9], 24)?,
@@ -138,7 +176,8 @@ impl<'a> Dynamic<'a> {
             })
     }
 
-    pub fn rebase(&mut self, offset: usize) {
+    pub fn rebase(&mut self, offset: usize, slot: usize) {
+        self.tls_offset = (slot + 1) * 4096;
         self.bias += offset;
     }
 
@@ -169,8 +208,31 @@ impl<'a> Dynamic<'a> {
         Some((name, Some(self.bias.checked_add(value)?)))
     }
 
+    fn tls_symbol(&self, i: usize) -> Option<(&'a [u8], usize)> {
+        let s = span(self.symbols, i.checked_mul(24)?, 24)?;
+        let section = u16::from_le_bytes([s[6], s[7]]);
+        let at = word(s, 8)?;
+        if s[4] != 0x16
+            || s[5] != 0
+            || !(1..0xff00).contains(&section)
+            || at >= self.tls_size
+            || word(s, 16)? > self.tls_size - at
+        {
+            return None;
+        }
+        Some((string(self.strings, index(s, 0)?)?, at))
+    }
+
+    pub fn tls_lookup(&self, name: &[u8]) -> Option<usize> {
+        (1..self.symbols.len() / 24)
+            .filter_map(|i| self.tls_symbol(i))
+            .find_map(|(key, at)| (key == name).then_some(self.tls_offset + at))
+    }
     pub fn lookup(&self, name: &[u8]) -> Option<usize> {
         for i in 1..self.symbols.len() / 24 {
+            if self.symbols[i * 24 + 4] == 0x16 {
+                continue;
+            }
             let (key, address) = self.symbol(i)?;
             if key == name && address.is_some() {
                 return address;
@@ -201,6 +263,15 @@ impl<'a> Dynamic<'a> {
                 }
                 let offset = target - self.rw.start;
                 match kind {
+                    // Initial-exec TLS, definitions local to this module.
+                    1030 => {
+                        let at = if sym == 0 { 0 } else { self.tls_symbol(sym)?.1 };
+                        let offset_in_tls = at.wrapping_add(addend);
+                        if offset_in_tls >= self.tls_size {
+                            return None;
+                        }
+                        apply(offset, None, self.tls_offset + offset_in_tls)?
+                    }
                     // R_AARCH64_RELATIVE = B + A
                     1027 if sym == 0 => apply(offset, None, self.bias.wrapping_add(addend))?,
                     // ABS64, GLOB_DAT and JUMP_SLOT = S + A

@@ -154,3 +154,7 @@ impl Environment {
         result
     }
 }
+
+#[path="dlfcn.rs"]
+mod dlfcn;
+pub use dlfcn::{dlopen,dlsym,dlclose,dlerror};

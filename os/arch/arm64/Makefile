@@ -29,7 +29,7 @@ boot-test: tablet
 	python3 $(OUT)/tools/mkbootimg.py --header_version 2 --pagesize 4096 --base 0x40000000 --kernel_offset 0x80000 --dtb_offset 0x1f00000 --kernel $(OUT)/tablet/Image --dtb $(OUT)/../../local-hardware/ZUI-15-reference/from-boot/base.dtb --output $(OUT)/tablet/boot-test.img
 
 .PHONY: console apps libraries
-COMMANDS ?= libtable.so libcrc.so $(shell cat commands.txt)
+COMMANDS ?= libtable.so libcrc.so libtls.so dltest $(shell cat commands.txt)
 USER := $(OUT)/user/$(TARGET)/release
 libraries:
 	mkdir -p $(OUT) && chmod 700 $(OUT)

@@ -123,6 +123,7 @@ extern "C" fn console_main() -> ! {
         );
         assert_eq!(run(b"grep -q abc < /tmp/test"), Some(0));
         assert_eq!(run(b"grep -q abc < /tmp/missing"), Some(126));
+        assert_eq!(run(b"dltest"), Some(0));
         assert_eq!(run(b"cksum /tmp/test"), Some(0));
         assert_eq!(run(b"libcrc.so"), None);
         assert_eq!(run(b"mkdir /tmp/sub"), Some(0));

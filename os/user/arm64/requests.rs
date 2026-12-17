@@ -235,3 +235,8 @@ pub fn panel_buffer(constraints: sysmem::Constraints) -> Result<(u32, sysmem::La
     let _ = crate::close(control);
     result
 }
+
+// Private calls on the console's userspace port. Never sent to the POSIX server.
+pub const DL_OPEN:u32=0xffff_ff01;
+pub const DL_SYM:u32=0xffff_ff02;
+pub const DL_CLOSE:u32=0xffff_ff03;

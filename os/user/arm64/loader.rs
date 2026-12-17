@@ -65,6 +65,71 @@ fn read<'a>(file: &[u8], name: &[u8], buf: &'a mut [u8]) -> Result<Image<'a>, u3
     }
     Ok(image)
 }
+use executable::{Registry, Windows, CAP, TLS_BYTES};
+#[repr(align(4096))]
+struct Thread([u8; TLS_BYTES]);
+static mut TLS: Thread = Thread([0; TLS_BYTES]);
+static mut CACHE: [u8; CAP] = [0; CAP];
+static mut REGISTRY: Option<Registry> = None;
+
+// PID 1 invokes one command synchronously. During a callback only the
+// unoccupied tail of RW and TLS may be borrowed, never live application data.
+unsafe fn windows(registry: &Registry) -> Windows<'static> {
+    let tail = |base: usize| unsafe {
+        core::slice::from_raw_parts_mut(
+            (base + SPLIT + registry.used) as *mut u8,
+            CAP - registry.used,
+        )
+    };
+    let start = registry.tls_used();
+    Windows {
+        code: tail(STAGING),
+        data: tail(0x42200000),
+        tls: unsafe {
+            core::slice::from_raw_parts_mut(
+                (&raw mut TLS.0).cast::<u8>().add(start),
+                TLS_BYTES - start,
+            )
+        },
+    }
+}
+unsafe extern "C" fn command_port(
+    op: u32,
+    arg: u32,
+    src: *const u8,
+    n: usize,
+    dst: *mut u8,
+    m: usize,
+) -> i32 {
+    use request::{DL_CLOSE, DL_OPEN, DL_SYM};
+    if !matches!(op, DL_OPEN | DL_SYM | DL_CLOSE) {
+        return unsafe { request::local_port(op, arg, src, n, dst, m) };
+    }
+    let Some(registry) = (unsafe { &mut *(&raw mut REGISTRY) }).as_mut() else {
+        return -(os::ENOSYS as i32);
+    };
+    let input = unsafe { core::slice::from_raw_parts(src, n) };
+    let cache = unsafe { &mut *(&raw mut CACHE) };
+    let result = match op {
+        DL_OPEN => {
+            let name = input.strip_prefix(b"/data/lib/").unwrap_or(input);
+            let previous = registry.used;
+            let win = unsafe { windows(registry) };
+            let handle = registry.open(cache, win, None, name, arg, fetch);
+            if registry.used != previous {
+                assert!(publish(true))
+            }
+            handle.map(|h| h as usize)
+        }
+        DL_SYM => registry.symbol(cache, arg, input, (&raw const TLS) as usize),
+        _ => registry.close(arg).map(|()| 0),
+    };
+    result.map_or(-(os::EINVAL as i32), |n| n as i32)
+}
+fn fetch(name: &[u8], buf: &mut [u8]) -> Option<(usize, usize)> {
+    Loader::load(buf, name).ok().map(|m| (m.size, m.memory))
+}
+
 pub struct Loader {
     available: bool,
 }
@@ -207,13 +272,26 @@ impl Loader {
         data.fill(0);
         data[..image.data.len()].copy_from_slice(image.data);
         let text_len = image.text_len;
+        let mut registry = Registry::default();
+        let available = image.size <= SPLIT && image.memory <= SPLIT;
         if image.dynamic.is_some() {
             let size = image.size;
             let (app, lib) = buf.split_at_mut(SPLIT);
+            let (app_data, lib_data) = data.split_at_mut(SPLIT);
             let linked = executable::parse(&app[..size]).and_then(|image| {
-                executable::link(&image, lib, data, |name, buf| {
-                    Self::load(buf, name).ok().map(|m| (m.size, m.memory))
-                })
+                let win = Windows {
+                    code: lib,
+                    data: lib_data,
+                    tls: unsafe { &mut (&mut *(&raw mut TLS.0))[4096..] },
+                };
+                registry.open(
+                    unsafe { &mut *(&raw mut CACHE) },
+                    win,
+                    Some((&image, app_data)),
+                    &[],
+                    0,
+                    fetch,
+                )
             });
             if linked.is_none() {
                 super::write(b"Cannot link shared library");
@@ -223,11 +301,20 @@ impl Loader {
         } else {
             buf[text_len..].fill(0);
         }
+        unsafe { REGISTRY = available.then_some(registry) }
         assert!(publish(true));
         type Entry =
             unsafe extern "C" fn(*const u8, usize, *const Environment, request::BufferPort) -> i32;
         let entry: Entry = unsafe { core::mem::transmute(ENTRY) };
-        let code = unsafe { entry(line.as_ptr(), line.len(), env, request::local_port) };
+        let old_tp: usize;
+        unsafe {
+            core::arch::asm!("mrs {old}, tpidr_el0","msr tpidr_el0, {tp}",old=out(reg)old_tp,tp=in(reg)&raw const TLS);
+        }
+        let code = unsafe { entry(line.as_ptr(), line.len(), env, command_port) };
+        unsafe {
+            core::arch::asm!("msr tpidr_el0, {}",in(reg)old_tp);
+            REGISTRY = None;
+        }
         (code != -1).then_some(code)
     }
 }

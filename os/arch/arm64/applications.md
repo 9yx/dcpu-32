@@ -76,10 +76,43 @@ reserves the larger of its packaged file and RW memory size, rounded up to
 at 0x42180000 and writable data at 0x42380000. All dynamic objects use two PT_LOAD
 segments and PT_DYNAMIC. The loader uses DT_HASH for the symbol count,
 binds global symbols eagerly and limits RELA writes to aligned RW slots.
-It handles R_AARCH64_RELATIVE, ABS64, GLOB_DAT and JUMP_SLOT.
-There is no runtime dlopen/dlsym, TLS, lazy binding, symbol versioning or
-constructor support. The [DCPU-32 ELF32 loader](../../user/src/dynamic/elf.rs)
+It handles R_AARCH64_RELATIVE, ABS64, GLOB_DAT, JUMP_SLOT and TLS_TPREL.
+Symbol versioning, lazy binding and constructors are unsupported. The [DCPU-32 ELF32 loader](../../user/src/dynamic/elf.rs)
 retains its own ABI.
+
+## Loading at runtime
+
+The [ARM64 C entry points](../../user/arm64/dlfcn.rs) expose `dlopen`,
+`dlsym`, `dlclose` and `dlerror` to linked applications. Use a library basename
+or its absolute `/data/lib/` path. The current profile requires a named library.
+RTLD_NOW and RTLD_LAZY both bind eagerly. The default scope is local.
+RTLD_GLOBAL makes the dependency group available to later opens.
+An explicit handle searches the requested module and its dependencies.
+
+The console retains authenticated files in a 512 KiB cache for the duration
+of one command. Startup and later opens share the same eight slots. Runtime
+opening requires an executable that fits the 1536 KiB profile. Repeated
+opens increment a reference count. The last close invalidates the handle.
+Modules stay mapped until command exit, including mutable data and TLS.
+Reopening issues a fresh handle. A failed open leaves live modules intact.
+
+The fourth program header can describe PT_TLS in a shared library. The
+single command thread uses TPIDR_EL0 and one aligned 4 KiB page per library.
+The loader copies the initialization image and zeroes the rest. The
+initial-exec model supports module-defined TLS symbols and offsets.
+Thread creation, external TLS references and TLSDESC are outside this profile.
+
+After installing the new monitor and the checksum libraries, run the
+[diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
+error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
+across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
+The diagnostic is included in `apps` in addition to the 91 ported commands.
+
+```sh
+make install-apps COMMANDS="libtls.so dltest"
+python3 -B usb_debug.py run dltest
+python3 -B usb_debug.py run dltest
+```
 
 ## Console limits
 

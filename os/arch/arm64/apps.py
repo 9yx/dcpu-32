@@ -12,9 +12,10 @@ from usb_debug import Control, OUT, connect, transfer, run_line
 BLOCK = 2048
 HERE = Path(__file__).resolve().parent
 COMMANDS = (HERE / "commands.txt").read_text().split()
-LIBRARIES = ["libtable.so", "libcrc.so"]
+LIBRARIES = ["libtable.so", "libcrc.so", "libtls.so"]
+COMMANDS.append("dltest")
 ARTIFACTS = LIBRARIES + COMMANDS
-FIXTURES = "libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
+FIXTURES = "dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
 def package(image, key, generation, name):
@@ -34,21 +35,27 @@ def build(root, names):
     scripts = HERE / "../../user/arm64"
     if set(names).intersection([*LIBRARIES, "cksum"]):
         host = Path(subprocess.check_output(["rustc", "--print", "target-libdir"], text=True).strip())
+        required = set(names)
+        if "cksum" in required:
+            required.add("libcrc.so")
+        if "libcrc.so" in required:
+            required.add("libtable.so")
         for name in LIBRARIES:
+            if name not in required:
+                continue
             stem = Path(name).stem
             obj = root / (stem + ".o")
             shared = root / name
             inputs = [root / "libtable.so"] if name == "libcrc.so" else []
             subprocess.run(["rustc", "--edition", "2021", "--target", target, "--crate-type=lib",
                             "--emit=obj", "-Crelocation-model=pic", "-Copt-level=s", "-Cpanic=abort",
+                            scripts / "libtls.rs" if name == "libtls.so" else
                             HERE / f"../../programs/src/bin/cksum/{stem}.rs", "-o", obj], check=True)
             subprocess.run([host.parent / "bin/rust-lld", "-flavor", "gnu", "-shared", "-z", "defs",
                             "--hash-style=sysv", f"--soname={name}", "-z", "max-page-size=4096",
                             "-T", scripts / "dynamic.ld", obj, *inputs, "-o", shared], check=True)
             if name in names:
                 (root / "bin" / name).write_bytes(package(shared.read_bytes(), key, time.time_ns(), name))
-            if name == "libtable.so" and "libcrc.so" not in names and "cksum" not in names:
-                break
 
     def compile_one(name):
         if name in LIBRARIES:
@@ -68,6 +75,7 @@ def build(root, names):
                         "--extern", f"dcpu32_user={release}/libdcpu32_user.rlib",
                         "-L", f"dependency={root}/user/release/deps",
                         "-L", f"dependency={release}/deps", "--crate-name", "app_" + name,
+                        scripts / "dltest.rs" if name == "dltest" else
                         HERE / f"../../programs/src/bin/{name}.rs", "-o", output], check=True)
         output.write_bytes(package(output.read_bytes(), key, time.time_ns(), name))
         return output

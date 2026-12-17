@@ -6,6 +6,9 @@ fn main() {
     for name in std::env::args().skip(2) {
         let mut bytes = std::fs::read(std::path::Path::new(&dir).join(&name)).unwrap();
         let image = executable::parse(&bytes).unwrap();
+        if name == "libtls.so" {
+            check_runtime(&bytes);
+        }
         assert_eq!(image.name, name.as_bytes());
         assert_eq!(image.size, bytes.len());
         if name == "cksum" {
@@ -120,19 +123,34 @@ fn check_link(app: &[u8], library: &[u8], leaf: &[u8]) {
         let mut staging = vec![0xff; capacity];
         let mut data = vec![0; executable::LIMIT];
         let root = executable::parse(exe).unwrap();
-        let result = executable::link(&root, &mut staging, &mut data, |name, out| {
-            let file = match name {
-                b"libcrc.so" => crc,
-                b"libtable.so" => table,
-                b"libalt.so" => &alt,
-                _ => return None,
-            };
-            order.push(name.to_vec());
-            let m = executable::parse(file)?;
-            out.get_mut(..file.len())?.copy_from_slice(file);
-            Some((file.len(), m.memory))
-        });
-        result.map(|()| {
+        let (app_data, lib_data) = data.split_at_mut(executable::SPLIT);
+        let mut cache = vec![0; capacity];
+        let mut tls = vec![0; executable::TLS_BYTES];
+        let win = executable::Windows {
+            code: &mut staging,
+            data: lib_data,
+            tls: &mut tls[4096..],
+        };
+        let result = executable::Registry::default().open(
+            &mut cache,
+            win,
+            Some((&root, app_data)),
+            &[],
+            0,
+            |name, out| {
+                let file = match name {
+                    b"libcrc.so" => crc,
+                    b"libtable.so" => table,
+                    b"libalt.so" => &alt,
+                    _ => return None,
+                };
+                order.push(name.to_vec());
+                let m = executable::parse(file)?;
+                out.get_mut(..file.len())?.copy_from_slice(file);
+                Some((file.len(), m.memory))
+            },
+        );
+        result.map(|_| {
             assert_eq!(get(&data, slot), expected as u64);
             assert_eq!(staging.last(), Some(&0));
             order
@@ -218,4 +236,104 @@ fn check_link(app: &[u8], library: &[u8], leaf: &[u8]) {
         );
     }
     println!("Verified ELF64 imports, RELATIVE, GLOB_DAT, ABS64, JUMP_SLOT and malformed tables");
+}
+
+fn check_runtime(tls: &[u8]) {
+    use executable::{Registry, Windows, CAP, TLS_BYTES};
+    let mut registry = Registry::default();
+    let mut cache = vec![0; CAP];
+    let mut data = vec![0; CAP];
+    let mut code = vec![0xaa; CAP];
+    let mut thread = vec![0xff; TLS_BYTES];
+    let open = |r: &mut Registry,
+                cache: &mut [u8],
+                data: &mut [u8],
+                code: &mut [u8],
+                thread: &mut [u8],
+                mode| {
+        let win = Windows {
+            code: &mut code[r.used..],
+            data: &mut data[r.used..],
+            tls: &mut thread[r.tls_used()..],
+        };
+        r.open(cache, win, None, b"libtls.so", mode, |_, out| {
+            out[..tls.len()].copy_from_slice(tls);
+            Some((tls.len(), executable::parse(tls)?.memory))
+        })
+    };
+    for bad in [0, 3, 14, 16] {
+        assert!(open(
+            &mut registry,
+            &mut cache,
+            &mut data,
+            &mut code,
+            &mut thread,
+            bad
+        )
+        .is_none());
+    }
+    let h = open(
+        &mut registry,
+        &mut cache,
+        &mut data,
+        &mut code,
+        &mut thread,
+        2,
+    )
+    .unwrap();
+    let word = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    assert_eq!(word(&thread, 4096), 41);
+    assert_eq!(word(&thread, 4104), 0);
+    assert_eq!(
+        registry.symbol(&cache, h, b"dcpu_counter", 0x10000),
+        Some(0x11000)
+    );
+    let dyn_offset = word(tls, 184) as usize;
+    let rela = (dyn_offset..)
+        .step_by(16)
+        .find(|&at| word(tls, at) == 7)
+        .unwrap();
+    let entry = word(tls, rela + 8) as usize;
+    assert_eq!(word(&data, word(tls, entry) as usize - 0x200000), 4096);
+    thread[4096] = 43;
+    assert_eq!(
+        open(
+            &mut registry,
+            &mut cache,
+            &mut data,
+            &mut code,
+            &mut thread,
+            10
+        ),
+        Some(h)
+    );
+    registry.close(h).unwrap();
+    assert!(registry.symbol(&cache, h, b"dcpu_increment", 0).is_some());
+    registry.close(h).unwrap();
+    assert!(registry.close(h).is_none());
+    let h2 = open(
+        &mut registry,
+        &mut cache,
+        &mut data,
+        &mut code,
+        &mut thread,
+        2,
+    )
+    .unwrap();
+    assert_ne!(h2, h);
+    assert!(registry.symbol(&cache, h, b"dcpu_increment", 0).is_none());
+    assert_eq!(thread[4096], 43);
+    for (at, value) in [
+        (240, u64::MAX),
+        (264, 9),
+        (272, 4097),
+        (280, 3),
+        (entry + 16, 8),
+        (entry + 8, 1028),
+    ] {
+        let mut bad = tls.to_vec();
+        bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        assert!(executable::parse(&bad).is_none(), "TLS at {at}");
+    }
+    println!("Verified initial-exec TLS, handle lifetime, mode checks and malformed TLS records");
 }

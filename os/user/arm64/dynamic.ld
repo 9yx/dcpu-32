@@ -3,6 +3,7 @@ PHDRS {
     code PT_LOAD FILEHDR PHDRS FLAGS(5);
     data PT_LOAD FLAGS(6);
     dynamic PT_DYNAMIC FLAGS(6);
+    tls PT_TLS FLAGS(4);
 }
 SECTIONS {
     HIDDEN(base = DEFINED(app_main) ? 0x42000000 : 0);
@@ -20,6 +21,8 @@ SECTIONS {
     .data (base + 0x200000) : { *(.data .data.*) BYTE(0) } :data
     .got : { *(.got .got.plt) } :data
     .dynamic : { *(.dynamic) } :data :dynamic
+    .tdata : { *(.tdata .tdata.*) } :data :tls
+    .tbss (NOLOAD) : { *(.tbss .tbss.*) } :data :tls
     .bss (NOLOAD) : { *(.bss .bss.*) } :data
     ASSERT(. <= base + 0x200000 + capacity, "data exceeds RW window")
     /DISCARD/ : { *(.eh_frame*) }
