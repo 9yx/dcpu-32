@@ -79,16 +79,21 @@ def check_panel(ram):
     ])
     closed_pixels = b"".join(closed[y*4800+240:y*4800+4560] for y in range(1290, 1890))
     second_file = "aee5d6dc09de204050824cbb55a1f81e6867ebb9d50aa8e27cc7abd923069927"
+    first_file = "78116fa28230d7d3e48eb108cdd037e199c7f7a685adad46cbd49a3fbcf4c1ed"
+    preview = "bd4a266ca38a63f3f5fa2963d2145dd36497ce4d084e3715f1e0843a2d334422"
     states = [
         ("empty", empty),
         ("notes.txt", "d3a4e2d7fb2bb7a64ca45b27e4002a99d440608e742411c3c29c70c6566c9fed"),
         ("removed", empty),
         ("16 files", "17532e677399948eb09a806f1af35d3e1dc8066e54d7ef3790c4b60bb57519c8"),
         ("closed", hashlib.sha256(closed_pixels).hexdigest()),
-        ("first file", "78116fa28230d7d3e48eb108cdd037e199c7f7a685adad46cbd49a3fbcf4c1ed"),
+        ("first file", first_file),
         ("second file", second_file),
-        ("report-01.txt preview", "bd4a266ca38a63f3f5fa2963d2145dd36497ce4d084e3715f1e0843a2d334422"),
+        ("report-01.txt preview", preview),
         ("back to second file", second_file),
+        ("up to first file", first_file),
+        ("tap second file", preview),
+        ("tap Back", second_file),
     ]
     margin = b"\x18\x18\x18\xff" * 60
     start_text = (96 + 9 * 86) * 4800

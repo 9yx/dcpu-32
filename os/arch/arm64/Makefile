@@ -32,6 +32,7 @@ USER := $(OUT)/user/$(TARGET)/release
 console:
 	mkdir -p $(OUT) && chmod 700 $(OUT)
 	python3 pairing.py $(OUT)
+	python3 himax_firmware.py $(OUT)
 	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi --lib
 	ARM64_PAIR=$(OUT) rustc $(CONSOLE_FLAGS) -C debuginfo=1 -C force-frame-pointers=yes --edition 2021 --target $(TARGET) -C opt-level=3 -C panic=abort --extern dcpu32_gpi=$(USER)/libdcpu32_gpi.rlib -L dependency=$(OUT)/user/release/deps --extern dcpu32_user=$(USER)/libdcpu32_user.rlib -L dependency=$(USER)/deps -C link-arg=-T$(CURDIR)/../../user/arm64/console.ld ../../user/arm64/console.rs -o $(USER)/console
 	$(OBJCOPY) -I elf64-little -O binary $(USER)/console $(USER)/console.bin

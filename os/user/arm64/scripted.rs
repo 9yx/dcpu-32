@@ -1,4 +1,4 @@
-//! QEMU fixture replacing only the PMIC for the button test image.
+//! QEMU input fixture for the button and touch test image.
 use core::cell::Cell;
 pub fn command(second: u64) -> Option<&'static [u8]> {
     match second {
@@ -10,6 +10,10 @@ pub fn command(second: u64) -> Option<&'static [u8]> {
         7 => Some(b":files\n"),
         8 => Some(b"d\n"),
         9 | 10 => Some(b"p\n"),
+        // Move off the second file, tap it at (200,1450), then Back (800,1690).
+        11 => Some(b"u\n"),
+        12 => Some(b"t#(6J\n"),
+        13 => Some(b"t,@::\n"),
         _ => None,
     }
 }

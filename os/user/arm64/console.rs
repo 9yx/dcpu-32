@@ -16,9 +16,12 @@ mod display;
 #[path = "../../arch/arm64/dwc3.rs"]
 mod dwc3;
 mod files;
+#[path = "../../arch/arm64/himax.rs"]
+mod himax;
 mod panel;
 #[path = "../../arch/arm64/pm6125.rs"]
 mod pm6125;
+mod touch;
 use controls::{clock, Key, Keys};
 use debug::Action;
 #[cfg(not(scripted_keys))]
@@ -118,6 +121,35 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D'), status @ ..] => {
+                write(match *prefix {
+                    b'T' => b"\r> touch \n",
+                    b'S' => b"\r> tstat \n",
+                    b'I' => b"\r> tinfo \n",
+                    b'M' => b"\r> tmode \n",
+                    b'F' => b"\r> tfwst \n",
+                    _ => b"\r> tdiag \n",
+                });
+                write(status);
+                write(b"\n");
+                continue;
+            }
+            [b't', a, b, c, d] => {
+                let x = usize::from(a - 32) * 64 + usize::from(b - 32);
+                let y = usize::from(c - 32) * 64 + usize::from(d - 32);
+                if let Some(view) = browser.as_mut() {
+                    if panel::tap(view, x, y) {
+                        if !panel::refresh(Some(view)) {
+                            browser = None;
+                            write(b"\nGPI error\n");
+                        }
+                        continue;
+                    }
+                    b"usb".as_slice()
+                } else {
+                    b"files".as_slice()
+                }
+            }
             b"b" => {
                 unsafe {
                     asm!("brk #0", "nop");
@@ -369,6 +401,12 @@ extern "C" fn posix_main(devices: u8) -> ! {
 
     let mut keys = Keys::default();
     let mut pmic = None;
+    let mut sensor =
+        (devices & 8 != 0 && matches!(devices >> 4, 1 | 2)).then(himax::Sensor::default);
+    if let Some(s) = sensor.as_mut() {
+        display::draw(8, 0, b"Himax startup");
+        s.initialize(hz, devices >> 4);
+    }
     let mut last = u64::MAX;
     loop {
         let (caller, req) = ipc(2, 0, [0; 4]);
@@ -436,6 +474,18 @@ extern "C" fn posix_main(devices: u8) -> ! {
                         display::draw(5, 7, &clock(u64::from(t) % 86400));
                     }
                 }
+                if let Some((x, y)) = sensor.as_mut().and_then(himax::Sensor::poll) {
+                    input[..6].copy_from_slice(&[
+                        b't',
+                        32 + (x / 64) as u8,
+                        32 + (x % 64) as u8,
+                        32 + (y / 64) as u8,
+                        32 + (y % 64) as u8,
+                        10,
+                    ]);
+                    len = 6;
+                    break;
+                }
                 let local = pmic
                     .as_ref()
                     .and_then(Pmic::keys)
@@ -451,8 +501,29 @@ extern "C" fn posix_main(devices: u8) -> ! {
                         continue;
                     }
                     if let Action::Line(line, n) = key {
-                        input = line;
-                        len = n;
+                        let query = match &line[..n] {
+                            b":touch\n" => b'T',
+                            b":tstat\n" => b'S',
+                            b":tinfo\n" => b'I',
+                            b":tmode\n" => b'M',
+                            b":tfwst\n" => b'F',
+                            b":tdiag\n" => b'D',
+                            _ => 0,
+                        };
+                        if query != 0 {
+                            input[0] = query;
+                            input[1..21].copy_from_slice(
+                                &sensor
+                                    .as_mut()
+                                    .map(|s| s.status(query))
+                                    .unwrap_or(*b"No Himax device tree"),
+                            );
+                            input[21] = 10;
+                            len = 22;
+                        } else {
+                            input = line;
+                            len = n;
+                        }
                         break;
                     }
                     input[0] = match key {

@@ -1,3 +1,4 @@
+mod touch;
 mod browser;
 #[path = "../../arch/arm64/controls.rs"]
 mod controls;

@@ -18,6 +18,7 @@ For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is av
 | Run the microkernel or trace a system call | [Guest OS](os/README.md) |
 | Trace ARM64 IPC and the TB128FU POSIX console over 9P | [QEMU virt and tablet tests](os/arch/arm64/README.md) |
 | Debug the TB128FU client and update boot_b from Linux | [USB monitor](os/arch/arm64/README.md#usb-monitor) |
+| Check the TB128FU touchscreen and tap files | [Himax input](os/arch/arm64/README.md#himax-input) |
 | View /tmp on the tablet using GPI | [GPI file panel](os/arch/arm64/README.md#gpi-file-panel) |
 | Find hot functions and stacks of an application or count its calls to the guest POSIX service | [bpfprof](os/programs/src/bin/bpfprof.rs) · [Running and interpretation](docs/linux.md#профилирование-приложений) |
 | Load an eBPF filter from a guest process | [Guest example](os/user/src/bin/linux-bpf-probe.rs) · [Implementation and running](docs/linux.md#ebpf) |

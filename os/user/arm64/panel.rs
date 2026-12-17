@@ -148,6 +148,13 @@ fn paint(pixels: &mut [u8], browser: Option<&mut Browser>) -> GpiResult<()> {
     Ok(())
 }
 
+pub fn tap(view: &mut Browser, x: usize, y: usize) -> bool {
+    if (X..X + 2 * W).contains(&x) && (Y..Y + 2 * H).contains(&y) {
+        return view.tap((x - X) / 2, (y - Y) / 2);
+    }
+    true
+}
+
 pub fn refresh(browser: Option<&mut Browser>) -> bool {
     if paint(unsafe { &mut *(&raw mut PIXELS) }, browser).is_err() {
         return false;

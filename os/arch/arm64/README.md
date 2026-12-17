@@ -139,6 +139,57 @@ panel scanout and channel order require visual inspection.
 with a fixed 1 MiB pool. This allocator assumes single-core execution
 without preemption. The panel is a console view without a window manager.
 
+## Himax input
+
+On a matching TB128FU the sensor starts automatically. To inspect its status
+and open the browser from USB, run these commands from this directory.
+
+```sh
+python3 -B usb_debug.py run touch
+python3 -B usb_debug.py run files
+python3 -B usb_debug.py run tstat
+```
+
+The first probe borrows GPIO 0–3 and 80 for software SPI and active-low
+interrupt sampling. The console reads the event stack once per input
+tick (nominally 100 Hz) even when the interrupt pin is high. GPIO 86 is sampled only. An unrecognized chip ID restores
+the pins. The driver leaves the physical reset pin alone. For ICID 83102E00,
+the loader's chosen boot arguments must identify the BOE or BOE TG
+panel. [The build helper](himax_firmware.py) extracts the two SHA-256
+pinned 128 KiB payloads from the private ZUI boot reference. Without that
+reference QEMU can still build, but hardware startup is unavailable.
+The adapter transfers only the matching firmware to volatile controller
+SRAM, reads it back and waits for the algorithm overlay request and
+reload acknowledgement. Keep the resulting image local.
+The Khaje WEST register layout follows the
+[Khaje pin controller](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/spes-r-oss/drivers/pinctrl/qcom/pinctrl-khaje.c).
+The [SPI adapter](himax.rs) runs in PID 2. A validated single contact enters
+the same terminal read as button events via POSIX and 9P. PID 1 maps the
+physical coordinates into the doubled GPI surface. In the console a tap
+opens the browser. Tap a file, then Back to return, or Close to exit.
+Volume and power remain usable.
+
+`touch` prints the hexadecimal ICID, reset and IRQ levels, then the last
+accepted X and Y as two 16-bit hexadecimal values. Before the first contact
+the last field retains the first four raw bytes of a possible contact. On a startup failure
+both commands instead return ICID, pin levels and a word containing panel
+variant, failure stage and the low 16 bits of MCU status. Stages 01–02
+mean missing panel identity or firmware, 03–04 indicate safe mode or layout
+failure, 10–1A indicate a readback mismatch and 05–08 cover handshake,
+overlay and reload failures. Stage 09 means resume notification failed.
+Values are hexadecimal.
+
+`tstat` shows the IRQ-low sample count and total reads (16 bits each),
+the same pin levels, then the point status byte,
+checksums over 56 and 68 bytes and byte 55. A frame count alone does
+not establish working input.
+
+The following read-only diagnostics each return two register values with
+the same pin levels between them. Use `tinfo` for the firmware version
+and contact configuration, `tmode` for the MCU state and AP suspend flag,
+`tfwst` for reload and firmware status, and `tdiag` for the firmware debug
+word and overlay handshake.
+
 ## USB monitor
 
 Keep a trusted Linux host connected during boot. The first terminal read

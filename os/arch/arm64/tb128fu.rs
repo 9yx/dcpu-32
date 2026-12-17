@@ -33,6 +33,8 @@ pub fn matches(data: &[u8]) -> Option<u8> {
     let mut restart = 0;
     let mut spmi = 0;
     let mut usb = 0;
+    let mut touch = 0u16;
+    let mut variant = 0u8;
     loop {
         let token = word(tokens, 0)?;
         tokens = tokens.get(4..)?;
@@ -56,6 +58,16 @@ pub fn matches(data: &[u8]) -> Option<u8> {
                 let name = &names[..names.iter().position(|&b| b == 0)?];
                 let value = tokens.get(8..8 + len)?;
                 tokens = tokens.get((11 + len) & !3..)?;
+                if depth == 2 && path[1] == b"chosen" && name == b"bootargs" {
+                    for (bit, panel_name) in [
+                        (1, b"qcom,mdss_dsi_hx83102p_boe_2k_video".as_slice()),
+                        (2, b"qcom,mdss_dsi_hx83102p_boe_tg_2k_video"),
+                    ] {
+                        if value.windows(panel_name.len()).any(|s| s == panel_name) {
+                            variant |= bit;
+                        }
+                    }
+                }
                 let reserved = depth >= 2 && path[1] == b"reserved-memory";
                 if depth == 1 && name == b"compatible" {
                     soc = value.split(|&b| b == 0).any(|s| s == b"qcom,khaje");
@@ -98,6 +110,45 @@ pub fn matches(data: &[u8]) -> Option<u8> {
                     }
                 }
                 if depth >= 3 && path[1] == b"soc" {
+                    match (depth, path[2], name) {
+                        (3, b"pinctrl@400000", b"compatible")
+                            if value == b"qcom,khaje-pinctrl\0" =>
+                        {
+                            touch |= 1
+                        }
+                        (3, b"pinctrl@400000", b"reg")
+                            if word(value, 0) == Some(0x400000)
+                                && word(value, 4) == Some(0xc00000) =>
+                        {
+                            touch |= 2
+                        }
+                        (3, b"pinctrl@400000", b"phandle") if word(value, 0) == Some(0x6c) => {
+                            touch |= 4
+                        }
+                        (3, b"spi@4a80000", b"reg") if word(value, 0) == Some(0x4a80000) => {
+                            touch |= 8
+                        }
+                        (4, b"spi@4a80000", _) if path[3] == b"himax_ts@0" => {
+                            touch |= match name {
+                                b"compatible" if value == b"himax,hxcommon\0" => 16,
+                                b"reg" if word(value, 0) == Some(0) => 32,
+                                b"himax,irq-gpio"
+                                    if word(value, 0) == Some(0x6c)
+                                        && word(value, 4) == Some(80) =>
+                                {
+                                    64
+                                }
+                                b"himax,rst-gpio"
+                                    if word(value, 0) == Some(0x6c)
+                                        && word(value, 4) == Some(86) =>
+                                {
+                                    128
+                                }
+                                _ => 0,
+                            };
+                        }
+                        _ => (),
+                    }
                     match (depth, path[2], name) {
                         (3, b"clock-controller@1400000", b"reg")
                             if word(value, 0) == Some(0x1400000)
@@ -255,6 +306,8 @@ pub fn matches(data: &[u8]) -> Option<u8> {
             9 if depth == 0 && soc && khaje_id && panel && ram && splash && cells == 15 => {
                 return Some(
                     (((restart == 1023 && spmi == 7) as u8) << 2)
+                        | (variant << 4)
+                        | (((touch == 255) as u8) << 3)
                         | (spmi == 7) as u8
                         | (((usb == (63 | 128 | 256)) as u8) << 1),
                 )
