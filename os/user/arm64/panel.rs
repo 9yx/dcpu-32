@@ -33,7 +33,22 @@ fn rect(ps: &mut Gpi, x: i32, y: i32, w: i32, h: i32, color: usize) -> GpiResult
 
 fn label(ps: &mut Gpi, x: i32, y: i32, color: usize, text: &[u8]) -> GpiResult<()> {
     ps.set_foreground(color as i32)?;
-    ps.char_string_at(Point::new(x, y), &ImageFont::hercules(display::FONT), text)
+    let mut decoder = display::Decoder::default();
+    let mut glyphs = [0; 60];
+    let mut n = 0;
+    for glyph in text
+        .iter()
+        .filter_map(|&byte| decoder.push(byte))
+        .take(glyphs.len())
+    {
+        glyphs[n] = glyph;
+        n += 1;
+    }
+    ps.char_string_at(
+        Point::new(x, y),
+        &ImageFont::hercules(display::FONT),
+        &glyphs[..n],
+    )
 }
 
 fn preview(ps: &mut Gpi, name: &[u8], persistent: bool) -> GpiResult<()> {

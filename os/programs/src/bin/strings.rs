@@ -21,10 +21,7 @@ use dcpu32_user::{ffi::iswprint, read, ENOMEM, EOVERFLOW};
 use lines::BufferedOutput;
 use scan::{Error, Scanner};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"strings";
 

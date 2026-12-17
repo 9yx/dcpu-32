@@ -20,10 +20,7 @@ use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, ENOENT, ENOMEM, ENOTDIR, O_RDONLY, PATH_MAX, close, open, read, realpath_allow_missing, stat};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"msgfmt";
 

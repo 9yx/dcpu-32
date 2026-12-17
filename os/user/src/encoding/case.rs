@@ -176,7 +176,7 @@ pub(crate) fn properties(value: u32) -> u16 {
     index.checked_sub(1).map_or(0, |previous| (PROPERTY_TRANSITIONS[previous] & PROPERTY_MASK) as u16)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn property_ranges() -> impl Iterator<Item = (u32, u32)> {
     unicode17::PROPERTIES.iter().map(|&(start, end, _)| (start, end))
 }

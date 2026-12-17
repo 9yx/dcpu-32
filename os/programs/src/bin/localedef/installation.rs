@@ -1,7 +1,7 @@
 //! Prepare compiled locale records before publishing them through POSIX files.
 
 use alloc::vec::Vec;
-use dcpu32_programs::{file_copy::split_name, io::write_all};
+use dcpu32_programs::{path::split_name, io::write_all};
 use dcpu32_user::{
     EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, O_CREAT, O_EXCL, O_WRONLY, PATH_MAX,
     chmod, close, current_umask, fchmod, fsync, lstat, open_mode,

@@ -90,7 +90,7 @@ pub(crate) fn path_value(
 }
 
 /// Query a limit in the caller's pathname namespace.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn pathconf(path: &[u8], name: i32) -> Result<Option<i32>, u32> {
     validate_path_variable(name)?;
     crate::client::stage_inspection_path(path)?;
@@ -98,15 +98,15 @@ pub fn pathconf(path: &[u8], name: i32) -> Result<Option<i32>, u32> {
 }
 
 /// Query the object held by an open descriptor, including a pipe or terminal.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn fpathconf(fd: i32, name: i32) -> Result<Option<i32>, u32> {
     validate_path_variable(name)?;
     read(crate::protocol::FPATHCONF, fd, name)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn read(op: u32, fd: i32, name: i32) -> Result<Option<i32>, u32> {
-    match crate::transport::call([op, fd as u32, name as u32, 0])? {
+    match crate::posix_ipc::call([op, fd as u32, name as u32, 0])? {
         PATH_CONF_UNAVAILABLE => Ok(None),
         value => i32::try_from(value).map(Some).map_err(|_| crate::EOVERFLOW),
     }

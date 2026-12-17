@@ -94,3 +94,6 @@ pub(crate) use guest::{allocate, release, resize, with_heap_lock, ALIGN};
 #[cfg(target_arch = "aarch64")]
 #[path = "../arm64/pages.rs"]
 pub mod tablet;
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub(crate) use {heap::ALIGN, tablet::{allocate,release}};

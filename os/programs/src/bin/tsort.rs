@@ -13,10 +13,7 @@ use dcpu32_programs::{fields::blank_fields, io::{diagnostic, input, write_all}, 
 use graph::Graph;
 use lines::{BufferedOutput, for_each_line};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();

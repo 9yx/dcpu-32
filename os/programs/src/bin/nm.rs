@@ -21,10 +21,7 @@ use elf32::{Elf, Symbol};
 use lines::BufferedOutput;
 use object_file::load;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"nm";
 

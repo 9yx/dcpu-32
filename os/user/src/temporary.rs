@@ -54,13 +54,13 @@ fn encode_suffix(suffix: &mut [u8], mut value: u32) {
 
 /// Replace the last six `X` bytes with a unique suffix and open a new file in
 /// read/write mode. The requested permissions are `0600`, subject to umask.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mkstemp(template: &mut [u8]) -> Result<i32, u32> {
     mkostemp(template, 0)
 }
 
 /// Like mkstemp, with optional descriptor and file status flags set at open.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mkostemp(template: &mut [u8], flags: u32) -> Result<i32, u32> {
     use crate::{O_APPEND, O_CLOEXEC, O_CLOFORK, O_CREAT, O_DSYNC, O_EXCL, O_RDWR, O_RSYNC, O_SYNC};
 
@@ -80,15 +80,18 @@ pub fn unnamed_file() -> Result<i32, u32> {
 
 /// Replace the last six `X` bytes and create a new directory with requested
 /// permissions `0700`, subject to umask.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mkdtemp(template: &mut [u8]) -> Result<(), u32> {
     create_name(template, seed()?, |path| crate::mkdir(path, 0o700))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn seed() -> Result<u32, u32> {
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
     let pid = crate::getpid()?;
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    let time = 0u32;
+    #[cfg(target_arch = "dcpu32")]
     let time = crate::time::monotonic_micros().unwrap_or(0) as u32;
     Ok(time ^ pid.wrapping_mul(STEP) ^ SEQUENCE.fetch_add(STEP, Ordering::Relaxed))
 }

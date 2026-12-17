@@ -14,10 +14,7 @@ use dcpu32_user::{
 };
 use lines::{BufferedOutput, LineReader};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 struct Input<'a> {
     path: &'a [u8],

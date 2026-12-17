@@ -58,7 +58,7 @@ def drain(fd, cursor, capture=None):
             print(f"[console cursor moved to {start}]", file=sys.stderr)
         cursor = (start + n - 8) & 0xffffffff
         # Do not interpret escape sequences from the device in the host terminal.
-        data = bytes(b for b in buf.raw[8:n] if b in (10, 13) or 32 <= b < 127)
+        data = bytes(b for b in buf.raw[8:n] if b in (10, 13) or 32 <= b < 127 or (capture is not None and (b == 9 or b >= 128)))
         if capture is None:
             os.write(sys.stdout.fileno(), data)
         else:
@@ -139,12 +139,13 @@ def control(fd, command):
 
 
 def run_line(fd, text):
-    if not (1 <= len(text) <= 20 and text.isascii() and text.isprintable()):
-        raise ValueError("Expected 1 to 20 printable ASCII characters")
+    encoded = text.encode("utf-8")
+    if not (1 <= len(encoded) <= 96 and text.isprintable()):
+        raise ValueError("Expected printable text in 1 to 96 UTF-8 bytes")
     if status(fd)[0]:
         raise ValueError("Client stopped")
     cursor = int.from_bytes(receive(fd, 0x59, 4), "little")
-    for offset, byte in enumerate(text.encode("ascii") + b"\n"):
+    for offset, byte in enumerate(encoded + b"\n"):
         send(fd, 0x58, byte, offset)
     # EP0 resumes polling only once the client is waiting for input again.
     output = bytearray()
@@ -152,9 +153,9 @@ def run_line(fd, text):
     # Omit the tablet's command echo and its separate button menu prompt.
     echo, _, reply = output.partition(b"\n")
     body, prompt, _ = reply.rpartition(b"\n\r> ")
-    if echo != b"\r> " + text.encode("ascii").ljust(6) or not prompt:
+    if echo != b"\r> " + encoded.ljust(6) or not prompt:
         raise ValueError("Incomplete or interleaved console reply")
-    print(body.decode("ascii"), flush=True)
+    print("".join(c for c in body.decode("utf-8", "replace") if c.isprintable() or c in "\r\n\t"), flush=True)
 
 
 def screen_rgb(fd):

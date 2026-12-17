@@ -23,10 +23,7 @@ use dcpu32_user::{
 use keywords::{CATEGORIES, Category, Keyword, Kind, langinfo};
 use lines::BufferedOutput;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"locale";
 const CHARMAP_DIRECTORY: &[u8] = b"/usr/share/i18n/charmaps";

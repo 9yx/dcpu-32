@@ -578,15 +578,7 @@ pub fn temporary_directory(parent: i32, prefix: &[u8; 2]) -> Result<[u8; 15], u3
     Err(EEXIST)
 }
 
-pub fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
-    let Some(end) = path.iter().rposition(|&byte| byte != b'/').map(|index| index + 1) else {
-        return (b"/", b".");
-    };
-    match path[..end].iter().rposition(|&byte| byte == b'/') {
-        Some(slash) => (&path[..=slash], &path[slash + 1..end]),
-        None => (b".", &path[..end]),
-    }
-}
+pub use crate::path::split_name;
 
 fn guard_destination(parent: i32, path: &[u8], source: Identity) -> CopyResult<()> {
     let flags = O_SEARCH | O_CLOEXEC;

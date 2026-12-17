@@ -112,9 +112,9 @@ pub mod linux_process;
 #[cfg(target_arch = "dcpu32")]
 pub mod capability;
 pub mod resource;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 mod printf;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 mod monetary;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod ndbm;
@@ -136,7 +136,7 @@ pub mod memfd;
 pub mod statvfs;
 #[cfg(target_arch = "dcpu32")]
 pub mod walk;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub mod temporary;
 #[cfg(target_arch = "dcpu32")]
 pub use client::{bind_mount, fstatvfs, mount_points, pivot_root, statvfs};
@@ -240,6 +240,8 @@ mod posix_ipc;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use client::{
     close, dup, lseek, open, open_mode, read, sync, unlink, write,
+    chmod, fchmodat, mkdir, rmdir, isatty, faccessat, getpid, renameat, linkat, symlinkat, lstat, fsync, rename, fcntl,
+    ftruncate, fchmod, mkfifo, tcgetwinsize, getcwd, fchdir, chdir, openat, fstatat,
     read_dir, tcsetattr, ttyname, stat, fstat, statvfs, mount_points, readlink,
     realpath, realpath_allow_missing, umask, current_umask, mkdirat, unlinkat, link,
 };
@@ -255,6 +257,9 @@ pub mod pthread;
 mod transport;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod fmtmsg;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[path = "../arm64/ctype.rs"]
+pub mod ffi;
 #[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 #[cfg(any(target_arch = "dcpu32", test))]

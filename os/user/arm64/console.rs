@@ -57,6 +57,7 @@ extern "C" fn console_main() -> ! {
     let commands: [&[u8]; 7] = [
         b"uname ", b"uptime", b"gpi   ", b"files ", b"data  ", b"help  ", b"usb   ",
     ];
+    let mut env = dcpu32_programs::tablet::Environment::default();
     let mut last_status = 0;
     let mut selected = 0;
     let mut graphical = false;
@@ -87,7 +88,14 @@ extern "C" fn console_main() -> ! {
         })
         .unwrap();
         assert_eq!(&data, b"abcdefghijk");
-        use dcpu32_programs::tablet::run;
+        let mut russian = env.clone();
+        russian.set(b"LANG=ru_RU.UTF-8").unwrap();
+        assert!(russian.set(b"LANG=invalid").is_err());
+        assert_eq!(
+            dcpu32_programs::tablet::run(b"grep -q abc /tmp/test", &russian),
+            Some(0)
+        );
+        let run = |line: &[u8]| dcpu32_programs::tablet::run(line, &env);
         assert_eq!(dcpu32_user::stat(b"/tmp/test").unwrap().st_size, 11);
         assert_eq!(
             dcpu32_user::realpath(b"/tmp/test", &mut [0; 20]).unwrap(),
@@ -98,7 +106,7 @@ extern "C" fn console_main() -> ! {
         assert_eq!(run(b"sync"), Some(0));
         assert_eq!(run(b"true"), Some(0));
         assert_eq!(run(b"false"), Some(1));
-        assert_eq!(run(b"cmp /tmp/test /tmp/test"), None); // beyond USB limit
+        assert_eq!(run(b"cmp /tmp/test /tmp/test"), Some(0));
         files::execute(b"put t abcdefghijk", |_| {}).unwrap();
         assert_eq!(run(b"cmp /tmp/test /tmp/t"), Some(0));
         assert_eq!(run(b"unlink /tmp/t"), Some(0));
@@ -116,7 +124,7 @@ extern "C" fn console_main() -> ! {
         } else {
             commands[selected]
         });
-        let mut line = [0; 22];
+        let mut line = [0; debug::LINE_BYTES];
         let mut used = 0;
         loop {
             let limit = if used == 0 { 8 } else { 7 };
@@ -244,13 +252,24 @@ extern "C" fn console_main() -> ! {
             b"ufspt" => ufs::probe(),
             #[cfg(provision)]
             b"format userdata" => ufs::provision(),
+            line if line.starts_with(b"LANG=")
+                || line.starts_with(b"LC_")
+                || line.starts_with(b"LOCPATH=") =>
+            {
+                last_status = u64::from(env.set(line).is_err());
+                write(if last_status == 0 {
+                    b"OK"
+                } else {
+                    b"invalid locale"
+                });
+            }
             b"apps" => write(dcpu32_programs::tablet::NAMES),
             b"status" => {
                 let mut digits = [0; 20];
                 write(dcpu32_programs::io::number(last_status, &mut digits));
             }
             _ => {
-                if let Some(status) = dcpu32_programs::tablet::run(command) {
+                if let Some(status) = dcpu32_programs::tablet::run(command, &env) {
                     last_status = u64::from(status as u8);
                     if command.starts_with(b"echo") && !command.windows(2).any(|w| w == b"\\c") {
                         continue;
@@ -282,6 +301,7 @@ extern "C" fn console_main() -> ! {
 }
 
 struct Screen {
+    decoder: display::Decoder,
     row: usize,
     col: usize,
     history: [[u8; 23]; 12],
@@ -385,6 +405,9 @@ impl Screen {
             return;
         }
         self.debug.put(byte);
+        let Some(byte) = self.decoder.push(byte) else {
+            return;
+        };
         match byte {
             b'\r' => self.col = 0,
             b'\n' => {
@@ -430,6 +453,7 @@ extern "C" fn posix_main(board: u32) -> ! {
         .mount_devices_from(unsafe { &mut *(&raw mut MOUNT) }, 2)
         .unwrap();
     let mut screen = Screen {
+        decoder: Default::default(),
         row: 2,
         col: 0,
         history: [[b' '; 23]; 12],
@@ -465,7 +489,7 @@ extern "C" fn posix_main(board: u32) -> ! {
         screen.debug.calls = screen.debug.calls.wrapping_add(1);
         screen.debug.trace.rotate_left(1);
         screen.debug.trace[11] = (u64::from(req[0]) << 32) | u64::from(req[1]);
-        let mut input = [0u8; 22];
+        let mut input = [0u8; debug::LINE_BYTES];
         let mut len = 0;
         if req == request::READ_KEY {
             let frame: *const [u64; 34];
@@ -497,7 +521,7 @@ extern "C" fn posix_main(board: u32) -> ! {
             if last == u64::MAX {
                 last -= 1;
                 len = 22;
-                input = *b":echo 123456789012345\n";
+                input[..22].copy_from_slice(b":echo 123456789012345\n");
             }
             while len == 0 {
                 let now = ticks();
@@ -560,7 +584,7 @@ extern "C" fn posix_main(board: u32) -> ! {
                             _ => 0,
                         };
                         if &line[..n] == b":gpu\n" {
-                            input = *b"GGPU FDT 0000 CPU GPI\n";
+                            input[..22].copy_from_slice(b"GGPU FDT 0000 CPU GPI\n");
                             for (i, digit) in input[9..13].iter_mut().enumerate() {
                                 *digit =
                                     b"0123456789ABCDEF"[usize::from((gpu >> (12 - 4 * i)) & 15)];

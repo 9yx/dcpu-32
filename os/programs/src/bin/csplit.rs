@@ -23,10 +23,7 @@ use dcpu32_user::{
 use sections::{Sections, decimal};
 use regular_output::{same_file, truncate_output};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 const NAME: &[u8] = b"csplit";
 
 fn run(start: &Startup<'_>) -> i32 {

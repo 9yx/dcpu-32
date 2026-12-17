@@ -4,8 +4,12 @@ pub const SIZE: usize = 0xf0_0000;
 pub const WIDTH: usize = 1200;
 pub const HEIGHT: usize = 2000;
 const _: () = assert!(WIDTH * HEIGHT * 4 <= SIZE);
-// Unmodified VileR MDA reconstruction, see crates/hgc/assets/FONT.md.
-pub const FONT: &[u8; 256 * 14] = include_bytes!("../../../crates/hgc/assets/mda9.f14");
+// Original MDA ASCII plus tablet Cyrillic glyphs. See crates/hgc/assets/FONT.md.
+#[path = "cyrillic.rs"]
+mod cyrillic;
+pub use cyrillic::Decoder;
+pub const FONT: &[u8; 256 * 14] =
+    &cyrillic::extend(*include_bytes!("../../../crates/hgc/assets/mda9.f14"));
 
 // Only the visible area of the validated splash reservation is readable.
 // The terminal owns the single core for the duration of this iteration.

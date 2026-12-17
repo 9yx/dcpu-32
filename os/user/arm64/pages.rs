@@ -47,11 +47,22 @@ impl TabletAllocator {
 
 unsafe impl GlobalAlloc for TabletAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        (*(&raw mut HEAP))
-            .allocate(layout.size(), layout.align(), &mut *(&raw mut FREE))
-            .map_or(ptr::null_mut(), NonNull::as_ptr)
+        allocate(layout.size(), layout.align())
     }
     unsafe fn dealloc(&self, address: *mut u8, _: Layout) {
-        (*(&raw mut HEAP)).release(NonNull::new_unchecked(address), &mut *(&raw mut FREE))
+        release(address)
+    }
+}
+
+pub(crate) fn allocate(size: usize, alignment: usize) -> *mut u8 {
+    unsafe {
+        (*(&raw mut HEAP))
+            .allocate(size, alignment, &mut *(&raw mut FREE))
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+}
+pub(crate) unsafe fn release(address: *mut u8) {
+    if let Some(address) = NonNull::new(address) {
+        unsafe { (*(&raw mut HEAP)).release(address, &mut *(&raw mut FREE)) }
     }
 }

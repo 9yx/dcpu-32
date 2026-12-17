@@ -18,10 +18,7 @@ use dcpu32_user::{
     EINVAL, ENOENT, ENOMEM, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"gencat";
 

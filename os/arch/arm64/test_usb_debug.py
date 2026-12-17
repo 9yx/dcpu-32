@@ -45,7 +45,7 @@ class HostTest(unittest.TestCase):
              patch.object(client, "receive", return_value=(513).to_bytes(4, "little")), \
              patch.object(client, "send") as send, patch.object(client, "drain") as drain, \
              patch("builtins.print") as output:
-            for bad in ("", "a" * 21, "a\np", "€", "\x1b"):
+            for bad in ("", "a" * 97, "a\np", "€" * 33, "\x1b"):
                 with self.assertRaises(ValueError):
                     client.run_line(10, bad)
             send.assert_not_called()
@@ -58,6 +58,14 @@ class HostTest(unittest.TestCase):
             self.assertEqual(drain.call_args.args[:2], (10, 513))
             with self.assertRaisesRegex(ValueError, "interleaved"):
                 client.run_line(10, "uname")
+
+            send.reset_mock()
+            drain.side_effect = lambda fd, cursor, buf: buf.extend(
+                "\r> echo Ёж\nЁж\n\r> uname ".encode())
+            client.run_line(10, "echo Ёж")
+            output.assert_called_with("Ёж", flush=True)
+            self.assertEqual([x.args for x in send.call_args_list],
+                             [(10, 0x58, ch, i) for i, ch in enumerate("echo Ёж\n".encode())])
 
     def test_follow_cursor_and_filter_controls(self):
         def fake(fd, cmd):

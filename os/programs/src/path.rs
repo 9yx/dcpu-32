@@ -2,7 +2,7 @@
 
 pub use dcpu32_user::path_component::parent_component;
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod guest {
     use dcpu32_user::{
         chdir, close, fchdir, fstatat, openat, stat, stat::Stat, AT_FDCWD, EINVAL, ENAMETOOLONG,
@@ -79,9 +79,9 @@ mod guest {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) use guest::{directory_stat, enter_directory};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use guest::{with_path_at, with_path_from};
 
 /// Build an absolute logical path, checking each directory discarded by `..`.
@@ -151,5 +151,15 @@ mod tests {
         let parent = parent_component(path).unwrap();
         assert_eq!(parent, b"//a//\xff/..");
         assert_eq!(parent_component(parent), Some(b"//a//\xff".as_slice()));
+    }
+}
+
+pub fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
+    let Some(end) = path.iter().rposition(|&byte| byte != b'/').map(|index| index + 1) else {
+        return (b"/", b".");
+    };
+    match path[..end].iter().rposition(|&byte| byte == b'/') {
+        Some(slash) => (&path[..=slash], &path[slash + 1..end]),
+        None => (b".", &path[..end]),
     }
 }

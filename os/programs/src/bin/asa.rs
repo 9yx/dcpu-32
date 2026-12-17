@@ -11,10 +11,7 @@ use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{EINTR, read};
 use lines::BufferedOutput;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"asa";
 

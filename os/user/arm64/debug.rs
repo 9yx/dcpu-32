@@ -1,6 +1,11 @@
 //! USB control requests for the local debug console. No arbitrary memory access.
 use super::controls::Key;
 use super::display;
+#[cfg(not(test))]
+const LIMIT: usize = dcpu32_programs::tablet::COMMAND_BYTES;
+#[cfg(test)]
+const LIMIT: usize = 96;
+pub const LINE_BYTES: usize = LIMIT + 2;
 
 // Each run packs an 8-bit repetition count and the framebuffer RGB value.
 // Capture once so a clock tick during the USB transfer cannot tear the frame.
@@ -37,7 +42,7 @@ const QUALIFIER: &[u8] = &[10, 6, 0, 2, 0, 0, 0, 64, 1, 0];
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Action {
-    Line([u8; 22], usize),
+    Line([u8; LINE_BYTES], usize),
     Key(Key),
     Bootloader,
     Break,
@@ -65,7 +70,7 @@ pub struct Console {
     capture: &'static mut [u32],
     runs: usize,
     generation: u16,
-    line: [u8; 22],
+    line: [u8; LINE_BYTES],
     typed: usize,
     proof: Option<[u8; 16]>,
     next: u16,
@@ -87,7 +92,7 @@ impl Console {
             capture: &mut [],
             runs: 0,
             generation: 0,
-            line: [0; 22],
+            line: [0; LINE_BYTES],
             typed: 0,
             proof: None,
             next: 0,
@@ -234,7 +239,7 @@ impl Console {
                     return Reply::Stall;
                 }
                 match byte {
-                    32..=126 if self.typed < 20 => {
+                    32..=126 | 128..=255 if self.typed < LIMIT => {
                         self.typed += 1;
                         self.line[self.typed] = byte as u8;
                         return Reply::Ack;
@@ -242,6 +247,11 @@ impl Console {
                     10 if self.typed > 0 => {
                         let len = self.typed + 2;
                         self.typed = 0;
+                        if !core::str::from_utf8(&self.line[1..len - 1])
+                            .is_ok_and(|s| !s.chars().any(char::is_control))
+                        {
+                            return Reply::Stall;
+                        }
                         // Distinguish typed lines from single-letter button events.
                         self.line[0] = b':';
                         self.line[len - 1] = b'\n';
@@ -341,10 +351,10 @@ mod tests {
         assert_eq!(send(&mut dev, 10, 2), Reply::Stall);
         assert_eq!(send(&mut dev, 10, 1), Reply::Stall);
         assert_eq!(send(&mut dev, 27, 0), Reply::Stall);
-        for i in 0..20 {
+        for i in 0..LIMIT as u8 {
             assert_eq!(send(&mut dev, b'x', i), Reply::Ack);
         }
-        assert_eq!(send(&mut dev, b'x', 20), Reply::Stall);
+        assert_eq!(send(&mut dev, b'x', LIMIT as u8), Reply::Stall);
         assert_eq!(send(&mut dev, b'p', 0), Reply::Ack);
         dev.disconnect();
         dev.configured = true;
@@ -355,6 +365,15 @@ mod tests {
             panic!()
         };
         assert_eq!(&line[..len], b":p\n");
+        assert_eq!(send(&mut dev, 0xd1, 0), Reply::Ack);
+        assert_eq!(send(&mut dev, 10, 1), Reply::Stall);
+        for (i, &byte) in "Ёж".as_bytes().iter().enumerate() {
+            assert_eq!(send(&mut dev, byte, i as u8), Reply::Ack);
+        }
+        let Reply::Control(Action::Line(line, len)) = send(&mut dev, 10, 4) else {
+            panic!()
+        };
+        assert_eq!(&line[..len], ":Ёж\n".as_bytes());
     }
     #[test]
     fn enumeration_and_controls() {

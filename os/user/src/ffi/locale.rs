@@ -9,11 +9,16 @@ use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassReco
 use crate::{
     format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC, RUSSIAN_NUMERIC_CP1251,
         RUSSIAN_NUMERIC_CP866, RUSSIAN_NUMERIC_KOI8_R},
-    calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT,
+    calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, EINVAL, ENOENT,
 };
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
 
+#[cfg(target_arch = "dcpu32")]
+use crate::pthread::Mutex;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+use super::Mutex;
+#[cfg_attr(all(target_arch = "aarch64", target_os = "none"), path="locale/installed.rs")]
 mod installed;
 
 pub const LC_CTYPE: c_int = 0;
@@ -1007,6 +1012,9 @@ pub unsafe extern "C" fn freelocale(locale: *mut Locale) {
 #[no_mangle]
 pub unsafe extern "C" fn uselocale(locale: *mut Locale) -> *mut Locale {
     // The fourth word in the thread control block is the selected locale.
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    let current = &raw mut super::CURRENT;
+    #[cfg(target_arch = "dcpu32")]
     let current = unsafe { super::__dcpu_errno_location().add(3).cast::<*mut Locale>() };
     let previous = unsafe { current.read() };
     if !locale.is_null() {
@@ -1029,6 +1037,9 @@ pub unsafe extern "C" fn getlocalename_l(category: c_int, locale: *mut Locale) -
         return unsafe { (*locale).name(category).as_ptr() };
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    use super::{locale_name_buffer, LOCALE_NAME_BYTES};
+    #[cfg(target_arch = "dcpu32")]
     use crate::pthread::keys::{locale_name_buffer, LOCALE_NAME_BYTES};
     const _: () = assert!(COMPOSITE_CAPACITY <= LOCALE_NAME_BYTES);
 

@@ -22,7 +22,7 @@ impl<'a> NamedClass<'a> {
         self.members.binary_search_by_key(&scalar, |bytes| u32::from_le_bytes(*bytes)).is_ok()
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn members(self) -> impl Iterator<Item = char> + 'a {
         self.members.iter().filter_map(|bytes| char::from_u32(u32::from_le_bytes(*bytes)))
     }

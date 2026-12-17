@@ -1,7 +1,7 @@
 //! Byte-oriented pattern matching for POSIX fnmatch and the shell.
 
 use crate::encoding::case::CaseMapping;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use crate::{encoding::Charmap, locale_data::classes::{Class, ClassRecord, NamedClass}};
 
 pub(crate) mod collating;
@@ -279,7 +279,7 @@ enum PatternClasses {
     Locale(PatternCtype),
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) type WideClass = fn(u32, bool) -> i32;
 
 /// Character classes and encoding selected for an individual expansion.
@@ -289,16 +289,16 @@ pub struct PatternCtype(CtypeKind);
 #[derive(Clone, Copy)]
 enum CtypeKind {
     Portable,
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Builtin(Charmap, fn(&[u8]) -> Option<WideClass>),
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Installed(Charmap, &'static ClassRecord<'static>),
 }
 
 impl PatternCtype {
     pub const PORTABLE: Self = Self(CtypeKind::Portable);
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn new(
         map: Charmap, record: Option<&'static ClassRecord<'static>>, builtin: fn(&[u8]) -> Option<WideClass>,
     ) -> Self {
@@ -312,7 +312,7 @@ impl PatternCtype {
     pub fn is_multibyte(self) -> bool {
         match self.0 {
             CtypeKind::Portable => false,
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             CtypeKind::Builtin(map, _) | CtypeKind::Installed(map, _) => map == Charmap::Utf8,
         }
     }
@@ -320,9 +320,9 @@ impl PatternCtype {
     pub fn case_mapping(self) -> CaseMapping {
         match self.0 {
             CtypeKind::Portable => CaseMapping::PORTABLE,
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             CtypeKind::Builtin(map, _) => CaseMapping::new(map, None),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             CtypeKind::Installed(map, record) => CaseMapping::new(map, Some(*record)),
         }
     }
@@ -330,9 +330,9 @@ impl PatternCtype {
     pub(crate) fn class(self, name: &[u8]) -> Option<ByteClass> {
         match self.0 {
             CtypeKind::Portable => portable_class(name),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             CtypeKind::Builtin(map, lookup) => Some(ByteClass(ByteClassKind::Wide(map, lookup(name)?))),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             CtypeKind::Installed(map, record) => ByteClass::installed(name, map, *record),
         }
     }
@@ -344,11 +344,11 @@ pub struct ByteClass(ByteClassKind);
 #[derive(Clone, Copy)]
 enum ByteClassKind {
     Portable(fn(u8) -> bool),
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Wide(Charmap, WideClass),
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Installed(Charmap, ClassRecord<'static>, Class),
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Named(Charmap, NamedClass<'static>),
 }
 
@@ -356,12 +356,12 @@ impl ByteClass {
     pub fn contains(self, byte: u8) -> bool {
         match self.0 {
             ByteClassKind::Portable(class) => class(byte),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Wide(map, class) => map.decode_byte(byte).is_some_and(|ch| wide_contains(map, class, ch)),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Installed(map, record, class) =>
                 map.decode_byte(byte).is_some_and(|ch| record.contains(ch as u32, class)),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Named(map, class) =>
                 map.decode_byte(byte).is_some_and(|ch| class.contains(ch as u32)),
         }
@@ -370,11 +370,11 @@ impl ByteClass {
     pub fn contains_scalar(self, character: char) -> bool {
         match self.0 {
             ByteClassKind::Portable(class) => u8::try_from(character as u32).is_ok_and(class),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Wide(map, class) => wide_contains(map, class, character),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Installed(_, record, class) => record.contains(character as u32, class),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Named(_, class) => class.contains(character as u32),
         }
     }
@@ -384,7 +384,7 @@ impl ByteClass {
         match self.0 {
             ByteClassKind::Portable(class) => (0..=u8::MAX).filter(|&value| class(value))
                 .map(char::from).try_for_each(visit),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Wide(Charmap::Utf8, _) => {
                 let mut visit = visit;
                 (0..=127).map(char::from).filter(|&ch| self.contains_scalar(ch)).try_for_each(&mut visit)?;
@@ -395,17 +395,17 @@ impl ByteClass {
                 }
                 Ok(())
             }
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Wide(charmap, _) => (0..=u8::MAX).filter_map(|byte| charmap.decode_byte(byte))
                 .filter(|&ch| self.contains_scalar(ch)).try_for_each(visit),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Installed(_, record, class) => record.members(class).try_for_each(visit),
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             ByteClassKind::Named(_, class) => class.members().try_for_each(visit),
         }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn installed(name: &[u8], map: Charmap, record: ClassRecord<'static>) -> Option<Self> {
         if let Some(class) = Class::named(name) {
             Some(Self(ByteClassKind::Installed(map, record, class)))
@@ -416,7 +416,7 @@ impl ByteClass {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn wide_contains(map: Charmap, class: WideClass, character: char) -> bool {
     let code = character as u32;
     class(code, !character.is_ascii() && map.unicode(code)) != 0

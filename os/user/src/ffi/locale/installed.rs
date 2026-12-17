@@ -14,12 +14,14 @@ use crate::{
         classes::{ctype_payload, read_builtin_ctype_record, read_class_record},
         collation::{BuiltinOrder, COLLATE_CATEGORY, UnicodeOrder, read_builtin_record as read_builtin_collation, read_record as read_collation},
     },
-    pthread::Mutex,
+
     stat::{S_IFMT, S_IFREG},
     EACCES, EFBIG, EINTR, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, EPERM,
     O_CLOEXEC, O_DIRECTORY, O_NONBLOCK, O_RDONLY, PATH_MAX, close, fstat, open, read, read_dir,
 };
 
+
+use super::Mutex;
 
 struct Record {
     next: *mut Record,

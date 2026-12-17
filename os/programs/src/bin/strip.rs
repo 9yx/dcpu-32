@@ -21,10 +21,7 @@ use alloc::{borrow::Cow, vec::Vec};
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 use dcpu32_user::{PATH_MAX, realpath_allow_missing};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"strip";
 

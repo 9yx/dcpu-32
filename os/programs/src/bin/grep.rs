@@ -20,10 +20,7 @@ use fixed::Fold;
 use lines::{BufferedOutput, LineReader};
 use patterns::{Matcher, Pattern, Syntax};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"grep";
 

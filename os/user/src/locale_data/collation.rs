@@ -5,7 +5,7 @@ use super::{LocaleCodeset, RECORD_MAX, write_parts};
 
 mod ranges;
 mod reverse;
-#[cfg(any(test, target_arch = "dcpu32"))]
+#[cfg(any(test, any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"))))]
 mod equivalents;
 pub use ranges::{RangeWeights, encoded_ordinal, max_encoded_ordinal};
 
@@ -405,18 +405,18 @@ impl<'a> CollationRecord<'a> {
         }
     }
 
-    #[cfg(any(test, target_arch = "dcpu32"))]
+    #[cfg(any(test, any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"))))]
     pub(crate) fn with_equivalents(codeset: LocaleCodeset, table: &'a [u8]) -> Option<Self> {
         Some(Self { entries: equivalents::rows(table)?, ..Self::identity(codeset) })
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn for_pattern_codeset(self, codeset: LocaleCodeset) -> Self {
         Self { codeset, ..self }
     }
 
     fn identity_primary(self, scalar: u32) -> u32 {
-        #[cfg(any(test, target_arch = "dcpu32"))]
+        #[cfg(any(test, any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"))))]
         let scalar = equivalents::representative(self.entries, scalar);
         scalar + 1
     }

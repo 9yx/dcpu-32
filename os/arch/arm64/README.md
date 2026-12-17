@@ -73,8 +73,8 @@ preemption or isolation between the two trusted tasks.
 After FDT validation the [tablet memory map](memory.rs) enables the MMU
 and caches on one core. EL0 shares a single identity mapping with separate
 privileged kernel pages. Code and working buffers use write-back RAM.
-The splash framebuffer and dedicated DWC3 DMA page at 0x40780000 stay
-uncached, as do the three UFS DMA pages at 0x40781000. Peripheral registers use Device mappings.
+The splash framebuffer and dedicated DWC3 DMA page at 0x40800000 stay
+uncached, as do the three UFS DMA pages at 0x40801000. Peripheral registers use Device mappings.
 
 Volume buttons cycle through seven built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
@@ -310,8 +310,8 @@ Use `run` for one command or `shell` for a prompt. Type `exit` or press
 Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
 `help`, `usb`, `gpi`, `files`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
 Bare filenames use volatile /tmp. Use an absolute /data path to persist a file. The put command replaces the file.
-Each line fits one display row, up to 20
-printable ASCII characters. The host submits indexed bytes followed by a
+Commands accept up to 96 UTF-8 bytes. The screen shows the first 23 cells per row
+with ASCII and Russian letters. USB returns the full line within the log buffer. The host submits indexed bytes followed by a
 newline. Disconnecting or pairing again discards unfinished input.
 [PID 1](../../user/arm64/console.rs) reads the line via POSIX and 9P
 and dispatches the same built-ins as the buttons. The prefix on typed
@@ -320,7 +320,25 @@ Type `apps` to list the [guest programs linked into the console](../../programs/
 Use `status` for the last program exit code. See [application coverage](applications.md).
 For example, try `put a HELLO`, `cksum /tmp/a`, `head /tmp/a` and `unlink /tmp/a`.
 The original Rust entry functions receive a StartBlock with space-separated
-arguments and an empty environment. They return to PID 1 and share its
+arguments and a session locale environment. Try these commands in order.
+
+```text
+locale -a
+LANG=ru_RU.UTF-8
+locale decimal_point
+LC_NUMERIC=C
+locale decimal_point
+LC_NUMERIC=
+put /tmp/r Привет мир
+wc -m /tmp/r
+cut -c1-3 /tmp/r
+```
+
+The decimal point changes from comma to period. Clearing an override restores
+the inherited setting. The default after reboot is `LANG=C.UTF-8` with
+`LOCPATH=/data/locale`. Use `LC_ALL` to override every category.
+Legacy locale encodings affect guest programs. The console expects UTF-8.
+Commands return to PID 1 and share its
 allocator and descriptors. File inputs for streaming tools use a single
 component under /tmp or /data. The console retains stdin for events. The prompt
 has no executable loader, shell quoting, pipes or redirection.

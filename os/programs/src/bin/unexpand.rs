@@ -10,10 +10,7 @@ mod tabs;
 
 use dcpu32_programs::startup::Startup;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     tabs::run(start, true)

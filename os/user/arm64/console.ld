@@ -2,8 +2,8 @@ ENTRY(user_entry)
 SECTIONS {
     . = 0x40500000;
     .text : { KEEP(*(.entry)) *(.text .text.*) }
-    .dma 0x40780000 : { KEEP(*(.dma)) }
-    .ufs_dma 0x40781000 : { KEEP(*(.ufs_dma)) . = 0x40784000; }
+    .dma 0x40800000 : { KEEP(*(.dma)) }
+    .ufs_dma 0x40801000 : { KEEP(*(.ufs_dma)) . = 0x40804000; }
     ASSERT(SIZEOF(.dma) == 4096, "DWC3 needs one uncached page")
     .rodata : { KEEP(*(.build_id)) *(.rodata .rodata.*) }
     .data : { *(.data .data.*) }

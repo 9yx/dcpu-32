@@ -18,10 +18,7 @@ use dcpu32_user::{
     regex::{CaptureRegex, CompileError, MatchOptions, Syntax},
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut operands = start.operands().peekable();

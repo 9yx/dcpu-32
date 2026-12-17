@@ -15,10 +15,7 @@ use dcpu32_user::{EINTR, current_umask, fstat, read, stat::{S_IFMT, S_IFREG}};
 use lines::BufferedOutput;
 use uu::Format;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"uuencode";
 

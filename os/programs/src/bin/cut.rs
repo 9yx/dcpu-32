@@ -16,10 +16,7 @@ use dcpu32_user::{ffi::{ctype_codeset, __dcpu_mb_cur_max}, ENOMEM};
 
 use lines::{BufferedOutput, for_each_line};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"cut";
 

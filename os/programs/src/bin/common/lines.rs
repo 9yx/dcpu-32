@@ -42,16 +42,17 @@ impl LineReader {
                 }
             }
 
-            let bytes = &self.block[self.start..self.end];
-            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
+            let begin = self.start;
+            if let Some(newline) = self.block[begin..self.end].iter().position(|&byte| byte == b'\n') {
                 self.start += newline + 1;
                 if self.pending.is_empty() {
-                    return Ok(Some((&bytes[..newline], true)));
+                    return Ok(Some((&self.block[begin..begin + newline], true)));
                 }
                 self.pending.try_reserve(newline).map_err(|_| ENOMEM)?;
-                self.pending.extend_from_slice(&bytes[..newline]);
+                self.pending.extend_from_slice(&self.block[begin..begin + newline]);
                 return Ok(Some((&self.pending, true)));
             }
+            let bytes = &self.block[begin..self.end];
             self.pending.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
             self.pending.extend_from_slice(bytes);
             self.start = self.end;

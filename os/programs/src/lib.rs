@@ -39,10 +39,10 @@ pub mod test_expression;
 pub mod tr;
 pub mod uniq;
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod test_command;
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod pwd;
 
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
@@ -82,6 +82,8 @@ pub mod file_remove;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub mod startup;
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+extern crate alloc;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 extern crate self as dcpu32_programs;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]

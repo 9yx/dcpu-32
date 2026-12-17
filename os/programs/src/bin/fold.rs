@@ -13,10 +13,7 @@ use dcpu32_programs::{fold::Fold, io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::read;
 use lines::{BufferedOutput, LineReader};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
