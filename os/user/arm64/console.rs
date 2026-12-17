@@ -21,6 +21,8 @@ mod panel;
 #[path = "../../arch/arm64/pm6125.rs"]
 mod pm6125;
 mod touch;
+mod ufs;
+mod volume;
 use controls::{clock, Key, Keys};
 use debug::Action;
 #[cfg(not(scripted_keys))]
@@ -52,8 +54,8 @@ fn write(text: &[u8]) {
 
 #[no_mangle]
 extern "C" fn console_main() -> ! {
-    let commands: [&[u8]; 6] = [
-        b"uname ", b"uptime", b"gpi   ", b"files ", b"help  ", b"usb   ",
+    let commands: [&[u8]; 7] = [
+        b"uname ", b"uptime", b"gpi   ", b"files ", b"data  ", b"help  ", b"usb   ",
     ];
     let mut last_status = 0;
     let mut selected = 0;
@@ -207,7 +209,7 @@ extern "C" fn console_main() -> ! {
                 graphical = false;
                 write(b"\x12USB status above");
             }
-            b"gpi" | b"files" => {
+            b"gpi" | b"files" | b"data" | b"files /data" => {
                 #[cfg(scripted_keys)]
                 if graphical && command == b"gpi" {
                     for i in 0..16 {
@@ -217,12 +219,18 @@ extern "C" fn console_main() -> ! {
                         files::execute(&cmd, |_| {}).unwrap();
                     }
                 }
-                browser = (command == b"files").then(browser::Browser::default);
+                let persistent = matches!(command, b"data" | b"files /data");
+                browser = (command != b"gpi").then_some(browser::Browser {
+                    persistent,
+                    ..Default::default()
+                });
                 graphical = panel::refresh(browser.as_mut());
                 #[cfg(scripted_keys)]
                 assert!(graphical);
                 if graphical {
-                    write(if browser.is_some() {
+                    write(if persistent {
+                        b"Files /data"
+                    } else if browser.is_some() {
                         b"Files /tmp"
                     } else {
                         b"GPI /tmp"
@@ -232,6 +240,10 @@ extern "C" fn console_main() -> ! {
                     write(b"GPI error");
                 }
             }
+            b"ufs" => ufs::report(),
+            b"ufspt" => ufs::probe(),
+            #[cfg(provision)]
+            b"format userdata" => ufs::provision(),
             b"apps" => write(dcpu32_programs::tablet::NAMES),
             b"status" => {
                 let mut digits = [0; 20];
@@ -253,7 +265,10 @@ extern "C" fn console_main() -> ! {
                     )
                 {
                     if let Some(b) = browser.as_mut() {
-                        *b = Default::default();
+                        *b = browser::Browser {
+                            persistent: b.persistent,
+                            ..Default::default()
+                        };
                     }
                     if !panel::refresh(browser.as_mut()) {
                         browser = None;
@@ -407,6 +422,7 @@ static mut MOUNT: ArchiveMount =
 
 #[no_mangle]
 extern "C" fn posix_main(board: u32) -> ! {
+    ufs::configure(board);
     let devices = board as u8;
     let gpu = (board >> 8) as u16;
     let server = unsafe { &mut *(&raw mut files::SERVER) };

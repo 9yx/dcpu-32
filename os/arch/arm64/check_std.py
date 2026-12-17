@@ -26,7 +26,7 @@ def check(image):
                     time.sleep(0.1)
                     if ram.exists():
                         with ram.open("rb") as f:
-                            f.seek(0x40700000 - 0x40000000)
+                            f.seek(0x40780000 - 0x40000000)
                             output = f.read(4096).rstrip(b"\0")
                         if output.replace(b"\r\n", b"\n") == b"guest std ok\n":
                             print("ARM64 guest std ok")

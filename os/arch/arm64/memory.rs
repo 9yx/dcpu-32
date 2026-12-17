@@ -46,7 +46,7 @@ extern "C" {
     static kernel_sp: u8;
 }
 
-pub unsafe fn enable(devices: u8) {
+pub unsafe fn enable(devices: u32) {
     let tables = &mut *(&raw mut TABLES);
     let mut next = 1;
     let mut map = |a, b, attr| tables.map(&mut next, a, b, attr);
@@ -57,10 +57,10 @@ pub unsafe fn enable(devices: u8) {
     map(0x40080000, text, RAM | UXN | RO);
     map(text, 0x404ff000, RAM | XN);
     // EL0 IPC fixtures, then the flat console image. Both linker scripts
-    // enforce the page boundaries. USB descriptors occupy a dedicated page.
-    map(0x404ff000, 0x40700000, RAM | USER | RO | PXN);
-    map(0x40700000, 0x40701000, UNCACHED | USER);
-    map(0x40701000, end, RAM | USER | XN);
+    // enforce the page boundaries. USB and UFS use separate DMA pages.
+    map(0x404ff000, 0x40780000, RAM | USER | RO | PXN);
+    map(0x40780000, 0x40784000, UNCACHED | USER);
+    map(0x40784000, end, RAM | USER | XN);
     map(end, shared, RAM | XN);
     map(shared, stacks, RAM | USER | XN);
     map(stacks, &raw const kernel_sp as usize, RAM | XN);
@@ -70,6 +70,9 @@ pub unsafe fn enable(devices: u8) {
         UNCACHED | USER,
     );
     let mut port = |addr| map(addr, addr + PAGE, DEVICE | USER);
+    if devices & (1 << 24) != 0 {
+        port(0x4804000);
+    }
     if devices & 1 != 0 {
         // PM6125 core, observer channels, owner and PON APID 141.
         for addr in [0x1c40000, 0x1c41000, 0x1c0a000, 0x26d0000] {

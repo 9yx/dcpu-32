@@ -37,6 +37,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
     let mut restart = 0;
     let mut spmi = 0;
     let mut usb = 0;
+    let mut ufs = 0;
     let mut touch = 0u16;
     let mut gpu = adreno::Resources::default();
     let mut variant = 0u8;
@@ -74,6 +75,21 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     }
                 }
                 if depth == 3 {
+                    if path[1] == b"soc" && path[2] == b"ufshc@4804000" {
+                        ufs |= match name {
+                            b"compatible" if value == b"qcom,ufshc\0" => 1,
+                            b"reg"
+                                if len == 16
+                                    && word(value, 0)? == 0x4804000
+                                    && word(value, 4)? == 0x3000 =>
+                            {
+                                2
+                            }
+                            b"status" if value == b"ok\0" || value == b"okay\0" => 4,
+                            b"non-removable" => 8,
+                            _ => 0,
+                        };
+                    }
                     gpu.property(path[1], path[2], name, value);
                 }
                 let reserved = depth >= 2 && path[1] == b"reserved-memory";
@@ -317,7 +333,11 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     | (((touch == 255) as u8) << 3)
                     | (spmi == 7) as u8
                     | (((usb == (63 | 128 | 256)) as u8) << 1);
-                return Some(u32::from(devices) | (u32::from(gpu.bits()) << 8));
+                return Some(
+                    u32::from(devices)
+                        | (u32::from(gpu.bits()) << 8)
+                        | (u32::from(ufs == 15) << 24),
+                );
             }
             _ => return None,
         }
@@ -343,7 +363,7 @@ pub unsafe fn init(dtb: usize) -> u32 {
         halt()
     };
     CAN_RESET = devices & 4 != 0;
-    memory::enable(devices as u8);
+    memory::enable(devices);
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);

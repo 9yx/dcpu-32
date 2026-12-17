@@ -36,15 +36,19 @@ fn label(ps: &mut Gpi, x: i32, y: i32, color: usize, text: &[u8]) -> GpiResult<(
     ps.char_string_at(Point::new(x, y), &ImageFont::hercules(display::FONT), text)
 }
 
-fn preview(ps: &mut Gpi, name: &[u8]) -> GpiResult<()> {
+fn preview(ps: &mut Gpi, name: &[u8], persistent: bool) -> GpiResult<()> {
     // Files created by put contain one short line of printable ASCII.
     let mut text = [0; 40];
-    let mut length = 0;
-    let read = files::read(name, |bytes| {
-        let n = bytes.len().min(text.len() - length);
-        text[length..length + n].copy_from_slice(&bytes[..n]);
-        length += n;
-    });
+    let mut path = [0; 26];
+    let input = if persistent {
+        path[..6].copy_from_slice(b"/data/");
+        path[6..6 + name.len()].copy_from_slice(name);
+        &path[..6 + name.len()]
+    } else {
+        name
+    };
+    let read = files::preview(input, &mut text);
+    let length = read.unwrap_or(0);
     rect(ps, 65, 69, 420, 160, SHADOW)?;
     rect(ps, 59, 75, 420, 160, INK)?;
     rect(ps, 61, 77, 416, 156, PAPER)?;
@@ -74,15 +78,26 @@ fn paint(pixels: &mut [u8], browser: Option<&mut Browser>) -> GpiResult<()> {
     rect(&mut ps, 5, 261, 530, 34, TITLE)?;
     rect(&mut ps, 15, 271, 20, 12, PAPER)?;
     rect(&mut ps, 15, 283, 9, 3, PAPER)?;
-    label(&mut ps, 46, 273, WHITE, b"/tmp   |   RAM files")?;
+    let persistent = browser.as_ref().is_some_and(|b| b.persistent);
+    label(
+        &mut ps,
+        46,
+        273,
+        WHITE,
+        if persistent {
+            b"/data  |   UFS files"
+        } else {
+            b"/tmp   |   RAM files"
+        },
+    )?;
     label(&mut ps, 493, 273, WHITE, b"GPI")?;
     rect(&mut ps, 6, 36, 528, 220, LIGHT)?;
     let mut count = 0;
     let mut selected = [0; 20];
     let mut len = 0;
     let mut result = Ok(());
-    files::visit(|name| {
-        if result.is_err() {
+    files::list(if persistent { b"/data" } else { b"/tmp" }, |name| {
+        if result.is_err() || count >= 16 {
             return;
         }
         let x = 18 + 264 * (count / 8) as i32;
@@ -107,7 +122,17 @@ fn paint(pixels: &mut [u8], browser: Option<&mut Browser>) -> GpiResult<()> {
     .map_err(|_| dcpu32_gpi::GpiError::DEVICE_ERROR)?;
     result?;
     if count == 0 {
-        label(&mut ps, 144, 144, INK, b"No files   /   put NAME TEXT")?;
+        label(
+            &mut ps,
+            144,
+            144,
+            INK,
+            if persistent {
+                b"No files   /   put /data/x HI"
+            } else {
+                b"No files   /   put NAME TEXT"
+            },
+        )?;
     } else {
         rect(&mut ps, 269, 36, 1, 220, PAPER)?;
     }
@@ -128,7 +153,7 @@ fn paint(pixels: &mut [u8], browser: Option<&mut Browser>) -> GpiResult<()> {
     if let Some(b) = browser {
         b.count = count;
         if b.preview && len != 0 {
-            preview(&mut ps, &selected[..len])?;
+            preview(&mut ps, &selected[..len], persistent)?;
         } else {
             label(&mut ps, 116, 14, TITLE, b"VOL +/-  Select    POWER  Open")?;
             if b.selected == count {

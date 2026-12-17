@@ -24,7 +24,7 @@ SECTIONS {
         server_sp = .;
         . += 0x10000;
         monitor_sp = .;
-        . += 0x800000;
+        . += 0x600000;
         kernel_sp = .;
     }
     ASSERT(kernel_sp <= 0x41c00000, "kernel overlaps tablet FDT window")

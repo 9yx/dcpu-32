@@ -1,6 +1,7 @@
-//! Button focus for the /tmp list. The last position returns to the console.
+//! Button focus for the file list. The last position returns to the console.
 #[derive(Default)]
 pub struct Browser {
+    pub persistent: bool,
     pub selected: usize,
     pub count: usize,
     pub preview: bool,

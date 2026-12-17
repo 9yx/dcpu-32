@@ -4,7 +4,7 @@ use super::BlockDevice;
 use crate::{EINVAL, ENODEV, EROFS};
 
 mod recovery;
-pub use recovery::{repair_gpt, restore_primary_gpt, GptRepair};
+pub use recovery::{named_gpt, repair_gpt, restore_primary_gpt, GptRepair};
 
 mod writer;
 pub use writer::{SinglePartition, TableKind};
@@ -309,7 +309,7 @@ impl Gpt {
     fn visit<D: BlockDevice>(
         &self,
         device: &mut D,
-        mut visit: impl FnMut(&mut D, u32, bool, Partition) -> Result<(), u32>,
+        mut visit: impl FnMut(&mut D, u32, &[u8], Partition) -> Result<(), u32>,
     ) -> Result<(), u32> {
         let mut sector = [0; 512];
         let mut loaded = u64::MAX;
@@ -335,7 +335,7 @@ impl Gpt {
                 device.capacity(),
                 self.backup,
             )?;
-            visit(device, index, entry[..16] == BASIC_DATA, partition)?;
+            visit(device, index, &entry[..128], partition)?;
         }
         Ok(())
     }
@@ -346,8 +346,8 @@ impl Gpt {
         matches: &mut impl FnMut(&mut D, Partition) -> Result<bool, u32>,
     ) -> Result<Partition, u32> {
         let mut selected = None;
-        self.visit(device, |device, index, basic_data, p| {
-            if selected.is_none() && basic_data && matches(device, p)? {
+        self.visit(device, |device, index, entry, p| {
+            if selected.is_none() && entry[..16] == BASIC_DATA && matches(device, p)? {
                 selected = Some((index, p));
             }
             Ok(())

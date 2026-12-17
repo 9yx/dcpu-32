@@ -77,7 +77,10 @@ fn logical_units<D: BlockDevice>(device: &mut D) -> Result<u64, u32> {
     // header and table to identify a unique logical sector size.
     let mut found = None;
     for units in [1, 2, 4, 8] {
-        if (capacity / units).saturating_sub(1).min(u64::from(u32::MAX)) != protected
+        if (capacity / units)
+            .saturating_sub(1)
+            .min(u64::from(u32::MAX))
+            != protected
             || capacity % units != 0
         {
             continue;
@@ -85,7 +88,8 @@ fn logical_units<D: BlockDevice>(device: &mut D) -> Result<u64, u32> {
         if protected != u64::from(u32::MAX) {
             return Ok(units);
         }
-        if Gpt::verified(device, units, false).is_ok() || Gpt::verified(device, units, true).is_ok() {
+        if Gpt::verified(device, units, false).is_ok() || Gpt::verified(device, units, true).is_ok()
+        {
             if found.replace(units).is_some() {
                 return Err(EINVAL);
             }
@@ -182,4 +186,52 @@ fn write_other<D: BlockDevice>(device: &mut D, source: &Gpt) -> Result<(), u32> 
     device.flush()?;
     device.write_sector(header_block, header[..512].try_into().unwrap())?;
     device.flush()
+}
+
+/// Select an unambiguous writable GPT partition by its exact ASCII label.
+/// Require identical valid tables and never fall back to a recovered copy.
+pub fn named_gpt<D: BlockDevice>(
+    device: &mut D,
+    sector_size: u32,
+    name: &str,
+) -> Result<super::Partition, u32> {
+    if !matches!(sector_size, 512 | 1024 | 2048 | 4096)
+        || name.is_empty()
+        || name.len() > 36
+        || !name.is_ascii()
+        || name.contains('\0')
+    {
+        return Err(EINVAL);
+    }
+    let units = u64::from(sector_size / 512);
+    let primary = Gpt::read(device, units, false)?;
+    let backup = Gpt::read(device, units, true)?;
+    for table in [&primary, &backup] {
+        if table.count > 256 || table.entry_size != 128 {
+            return Err(EINVAL);
+        }
+        table.check_crc(device)?;
+    }
+    if !copies_agree(device, &primary, &backup)? {
+        return Err(EINVAL);
+    }
+    check_disjoint(device, &primary)?;
+    let mut label = [0; 72];
+    for (dst, byte) in label.iter_mut().step_by(2).zip(name.bytes()) {
+        *dst = byte;
+    }
+    let mut result = None;
+    primary.visit(device, |_, _, entry, part| {
+        if entry[56..128] == label {
+            if result.is_some() || entry[16..32] == [0; 16] {
+                return Err(EINVAL);
+            }
+            if entry[55] & 0x10 != 0 {
+                return Err(EROFS);
+            }
+            result = Some(part);
+        }
+        Ok(())
+    })?;
+    result.ok_or(ENODEV)
 }

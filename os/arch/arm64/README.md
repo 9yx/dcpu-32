@@ -65,17 +65,18 @@ from [ArchiveMount](../../user/src/ninep/mount.rs). Its local
 [TerminalConnection](../../user/src/ninep/terminal.rs) carries terminal data
 through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
 connects the same POSIX service to an ArchiveMount with tmpfs. A local
-9P session dispatches requests to BootExports with NoDisk and a fixed
-RAM buffer. There is no persistent storage, general shell,
+9P session dispatches requests to BootTrees with a fixed RAM buffer for
+/tmp and an optional [UFS volume](#persistent-storage) at /data. The
+console still lacks a general shell,
 preemption or isolation between the two trusted tasks.
 
 After FDT validation the [tablet memory map](memory.rs) enables the MMU
 and caches on one core. EL0 shares a single identity mapping with separate
 privileged kernel pages. Code and working buffers use write-back RAM.
-The splash framebuffer and dedicated DWC3 DMA page at 0x40700000 stay
-uncached. Peripheral registers use Device mappings.
+The splash framebuffer and dedicated DWC3 DMA page at 0x40780000 stay
+uncached, as do the three UFS DMA pages at 0x40781000. Peripheral registers use Device mappings.
 
-Volume buttons cycle through six built-ins. A short power press runs the
+Volume buttons cycle through seven built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
 RTC, if available, shows the raw hardware clock modulo one day. The
 [PM6125 adapter](pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
@@ -120,6 +121,45 @@ so repeated boots may exhaust its retry count. This was a single IPC
 test on one unit. It did not establish reliable cold boot or recovery.
 
 
+## Persistent storage
+
+On the provisioned TB128FU, try these commands in the USB shell.
+
+```text
+put /data/a HELLO
+sync
+ls /data
+data
+usb
+cksum /data/a
+```
+
+Select `data` with the volume buttons or run `files /data` over USB.
+The panel displays up to 16 entries and previews the first 40 bytes of
+short text files. Use `ls /data` for the whole directory. After a reboot,
+repeat the checksum before changing the file. The temporary directory
+stays separate and is cleared by reboot.
+
+[UFSHCI](../../user/arm64/ufs.rs) uses the idle firmware-initialized
+controller, LUN 0, one synchronous transfer slot and 4096-byte pages.
+`ufs` reads controller registers. `ufspt` verifies both GPT copies and
+reports the start and length of userdata in hexadecimal pages. The driver
+requires the measured capacity and partition bounds of this specific unit.
+It refuses writes outside that range. A timeout disables transfers until
+reboot. [The volume adapter](../../user/arm64/volume.rs) translates
+512-byte sectors with read-modify-write and issues SYNCHRONIZE CACHE on flush.
+Run `make check-volume` here to check the boundary blocks and remount a
+formatted in-memory volume.
+
+[PID 2](../../user/arm64/files.rs) mounts the existing Rust exFAT filesystem
+through ExfatExport and PlacedTree. If verification or mounting fails, the
+RAM session stays available. Normal images never format storage. The separate
+installer built with `make monitor CONSOLE_FLAGS="--cfg provision"` disables
+mounting and includes a destructive `format userdata` command for initial
+setup only. It refuses existing exFAT signatures. Formatting replaces
+filesystem metadata and does not securely erase the medium. Never use the
+installer as the daily image.
+
 ## GPI file panel
 
 Select `gpi` and press power, or run `python3 -B usb_debug.py run gpi`.
@@ -133,7 +173,7 @@ and press power to return to the console. An empty directory starts on
 `Close`. USB commands stay available. A `put` or `rm` command returns focus
 to the start of the list. The preview uses the same POSIX reads as `cat`.
 
-[The panel](../../user/arm64/panel.rs) lists /tmp with the same POSIX
+[The panel](../../user/arm64/panel.rs) lists /tmp or /data with the same POSIX
 directory reader as `ls`. PID 1 uses the existing GPI presentation space,
 device rectangle fills and Hercules image font on a 540×300 indexed surface.
 GPI uses [Vello CPU](../../gpi/src/coverage.rs) for coverage. On first
@@ -269,8 +309,7 @@ python3 -B test_usb_debug.py
 Use `run` for one command or `shell` for a prompt. Type `exit` or press
 Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
 `help`, `usb`, `gpi`, `files`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
-Files live in /tmp and disappear on restart. Use a single filename without
-spaces or its absolute /tmp path. The put command replaces the file.
+Bare filenames use volatile /tmp. Use an absolute /data path to persist a file. The put command replaces the file.
 Each line fits one display row, up to 20
 printable ASCII characters. The host submits indexed bytes followed by a
 newline. Disconnecting or pairing again discards unfinished input.
@@ -283,7 +322,7 @@ For example, try `put a HELLO`, `cksum /tmp/a`, `head /tmp/a` and `unlink /tmp/a
 The original Rust entry functions receive a StartBlock with space-separated
 arguments and an empty environment. They return to PID 1 and share its
 allocator and descriptors. File inputs for streaming tools use a single
-component under /tmp. The console retains stdin for events. The prompt
+component under /tmp or /data. The console retains stdin for events. The prompt
 has no executable loader, shell quoting, pipes or redirection.
 
 Follow [the common client](../../user/src/client.rs) through

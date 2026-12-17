@@ -977,6 +977,11 @@ fn gpt_repair_can_resume_in_either_direction_after_each_flush_failure() {
         flushes_left: Cell::new(flushes),
     };
     partition.write(&mut device(16), [1; 16], [2; 16]).unwrap();
+    use crate::block::partition::named_gpt;
+    let found = named_gpt(&mut device(0), 4096, "exFAT").unwrap();
+    assert_eq!((found.start, found.blocks, found.recovered), (partition.start(), 2048, false));
+    assert_eq!(named_gpt(&mut device(0), 4096, "ex"), Err(crate::ENODEV));
+    assert!(named_gpt(&mut device(0), 512, "exFAT").is_err());
     let expected = sectors.borrow().0.clone();
     let mut damaged = expected.clone();
     damaged[8][16] ^= 1;
@@ -995,6 +1000,9 @@ fn gpt_repair_can_resume_in_either_direction_after_each_flush_failure() {
     let last_table = last_header - 32;
     let mut damaged = expected.clone();
     damaged[last_header][16] ^= 1;
+    sectors.borrow_mut().0.clone_from(&damaged);
+    assert!(named_gpt(&mut device(0), 4096, "exFAT").is_err());
+    assert_eq!(sectors.borrow().0, damaged);
     damaged[last_table][15] ^= 1;
     for flushes in 0..3 {
         sectors.borrow_mut().0.clone_from(&damaged);

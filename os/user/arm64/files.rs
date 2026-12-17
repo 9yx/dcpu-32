@@ -11,11 +11,60 @@ use dcpu32_user::{
 
 const SIZE: usize = core::mem::size_of::<DirEntry>();
 static mut STORAGE: [u8; TMPFS_BYTES] = [0; TMPFS_BYTES];
-static mut SESSION: Session<BootExports<'static, NoDisk>> = Session::with_capacity(
-    BootExports::new(NoDisk, unsafe { &mut *(&raw mut STORAGE) }),
-    1024,
-    BootExports::<NoDisk>::FID_CAPACITY,
-);
+type RamSession = Session<BootExports<'static, NoDisk>>;
+#[cfg(all(tablet_storage, not(provision)))]
+use dcpu32_user::{
+    block::BlockDevice,
+    exfat::{Filesystem, UpcaseTable},
+    ninep::{BootTrees, ExfatExport, ExfatNodes, PlacedTree},
+};
+
+#[cfg(all(tablet_storage, not(provision)))]
+type Storage = PlacedTree<'static, ExfatExport<'static, super::ufs::Data>>;
+
+enum Root {
+    Ram(RamSession),
+    #[cfg(all(tablet_storage, not(provision)))]
+    Disk(Session<BootTrees<'static, Storage>>),
+}
+
+#[cfg(all(tablet_storage, not(provision)))]
+fn mount() -> Result<Storage, u32> {
+    static mut UPCASE: UpcaseTable = [0; 65536];
+    static mut NODES: ExfatNodes = ExfatNodes::new();
+    let disk = super::ufs::userdata()?;
+    let count = disk.capacity();
+    let fs = Filesystem::mount(disk, 0, count, unsafe { &mut *(&raw mut UPCASE) })?;
+    let geometry = fs.geometry();
+    if geometry.serial != super::ufs::SERIAL || geometry.from_backup || geometry.sector_shift != 12
+    {
+        return Err(EINVAL);
+    }
+    PlacedTree::new(
+        ExfatExport::new(fs, unsafe { &mut *(&raw mut NODES) }),
+        b"/data",
+    )
+}
+
+fn root() -> Root {
+    // Only the first request can claim the backing buffers.
+    let ram = unsafe { &mut *(&raw mut STORAGE) };
+    #[cfg(all(tablet_storage, not(provision)))]
+    if let Ok(storage) = mount() {
+        return Root::Disk(Session::with_capacity(
+            BootTrees::with_root(storage, ram),
+            1024,
+            BootTrees::<Storage>::FID_CAPACITY,
+        ));
+    }
+    Root::Ram(Session::with_capacity(
+        BootExports::new(NoDisk, ram),
+        1024,
+        BootExports::<NoDisk>::FID_CAPACITY,
+    ))
+}
+
+static mut SESSION: Option<Root> = None;
 static mut FRAME: [u8; 1024] = [0; 1024];
 static mut ROOT: ArchiveMount =
     ArchiveMount::new(unsafe { &mut *(&raw mut FRAME) }, exchange).with_tmpfs();
@@ -25,7 +74,12 @@ fn exchange(frame: &mut [u8], n: usize) -> Result<usize, u32> {
     let mut reply = [0; 1024];
     // Single synchronous caller in the trusted terminal service.
     let session = unsafe { &mut *(&raw mut SESSION) };
-    let len = session.handle(&frame[..n], &mut reply).map_err(|_| EIO)?;
+    let len = match session.get_or_insert_with(root) {
+        Root::Ram(s) => s.handle(&frame[..n], &mut reply),
+        #[cfg(all(tablet_storage, not(provision)))]
+        Root::Disk(s) => s.handle(&frame[..n], &mut reply),
+    }
+    .map_err(|_| EIO)?;
     frame[..len].copy_from_slice(&reply[..len]);
     Ok(len)
 }
@@ -57,12 +111,18 @@ pub fn devices(frame: &mut [u8], n: usize) -> Result<usize, u32> {
 }
 
 fn path(name: &[u8], flags: Option<u32>) -> Result<i32, u32> {
-    let mut buf = [0; 25];
-    buf[..5].copy_from_slice(b"/tmp/");
-    let len = if flags == Some(O_DIRECTORY) {
-        4
+    let mut buf = [0; 26];
+    let dir = flags == Some(O_DIRECTORY);
+    let prefix: &[u8] = if name.starts_with(b"/data/") || (dir && name == b"/data") {
+        b"/data/"
     } else {
-        let name = name.strip_prefix(b"/tmp/").unwrap_or(name);
+        b"/tmp/"
+    };
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let len = if dir {
+        prefix.len() - 1
+    } else {
+        let name = name.strip_prefix(prefix).unwrap_or(name);
         if name.is_empty()
             || name.len() > 20
             || matches!(name, b"." | b"..")
@@ -70,8 +130,9 @@ fn path(name: &[u8], flags: Option<u32>) -> Result<i32, u32> {
         {
             return Err(EINVAL);
         }
-        buf[5..5 + name.len()].copy_from_slice(name);
-        5 + name.len()
+        let end = prefix.len() + name.len();
+        buf[prefix.len()..end].copy_from_slice(name);
+        end
     };
     match flags {
         Some(flags) => dcpu32_user::open_mode(&buf[..len], flags, 0o600),
@@ -85,8 +146,8 @@ fn opened(name: &[u8], flags: u32, action: impl FnOnce(i32) -> Result<(), u32>) 
     result.and(dcpu32_user::close(fd))
 }
 
-pub fn visit(mut item: impl FnMut(&[u8])) -> Result<(), u32> {
-    opened(b"", O_DIRECTORY, |fd| {
+pub fn list(path: &[u8], mut item: impl FnMut(&[u8])) -> Result<(), u32> {
+    opened(path, O_DIRECTORY, |fd| {
         let mut entry = DirEntry::EMPTY;
         while dcpu32_user::read_dir(fd, core::slice::from_mut(&mut entry), 0)? != 0 {
             let name = entry.name();
@@ -97,6 +158,15 @@ pub fn visit(mut item: impl FnMut(&[u8])) -> Result<(), u32> {
         }
         Ok(())
     })
+}
+
+pub fn preview(name: &[u8], out: &mut [u8]) -> Result<usize, u32> {
+    let mut size = 0;
+    opened(name, O_RDONLY, |fd| {
+        size = dcpu32_user::read(fd, out)?;
+        Ok(())
+    })?;
+    Ok(size)
 }
 
 pub fn read(name: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
@@ -111,9 +181,9 @@ pub fn read(name: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
 }
 
 pub fn execute(command: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
-    if command == b"ls" || command == b"ls /tmp" {
+    if matches!(command, b"ls" | b"ls /tmp" | b"ls /data") {
         let mut first = true;
-        visit(|name| {
+        list(command.strip_prefix(b"ls ").unwrap_or(b"/tmp"), |name| {
             if !first {
                 emit(b"\n");
             }
@@ -151,7 +221,7 @@ pub fn run(command: &[u8]) {
         write(match code {
             ENOENT => b"no such file",
             EINVAL => b"invalid name or args",
-            ENOSPC => b"tmp full",
+            ENOSPC => b"volume full",
             _ => b"file error",
         });
     }
