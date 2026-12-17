@@ -98,6 +98,7 @@ unsafe fn getenv(name: *const c_char) -> *mut c_char {
 }
 
 #[derive(Clone)]
+#[repr(transparent)]
 pub struct Environment([[u8; 97]; KEYS.len()]);
 
 impl Default for Environment {

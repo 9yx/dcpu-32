@@ -14,7 +14,10 @@ impl<'a> Startup<'a> {
     pub unsafe fn new(block: *const StartBlock) -> Option<Self> {
         let Some(block) = (unsafe { block.as_ref() }) else {
             // A direct boot task starts with A=0, without arguments.
-            return Some(Self { args: None, env: &[] });
+            return Some(Self {
+                args: None,
+                env: &[],
+            });
         };
         let args = unsafe { Args::from_start(block) }?;
         if block.envp.is_null() {
@@ -25,7 +28,10 @@ impl<'a> Startup<'a> {
             count += 1;
         }
         let env = unsafe { core::slice::from_raw_parts(block.envp, count) };
-        Some(Self { args: Some(args), env })
+        Some(Self {
+            args: Some(args),
+            env,
+        })
     }
 
     pub fn name(&self) -> Option<&'a [u8]> {
@@ -47,7 +53,9 @@ impl<'a> Startup<'a> {
     }
 
     pub fn environment(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + '_ {
-        self.env.iter().map(|&ptr| unsafe { CStr::from_ptr(ptr) }.to_bytes())
+        self.env
+            .iter()
+            .map(|&ptr| unsafe { CStr::from_ptr(ptr) }.to_bytes())
     }
 }
 
@@ -61,7 +69,12 @@ mod tests {
         let argv = [c"time".as_ptr(), null()];
         let mut environment = [c"KEY=value".as_ptr(); 141];
         environment[140] = null();
-        let block = StartBlock { version: 1, argc: 1, argv: argv.as_ptr(), envp: environment.as_ptr() };
+        let block = StartBlock {
+            version: 1,
+            argc: 1,
+            argv: argv.as_ptr(),
+            envp: environment.as_ptr(),
+        };
         let startup = unsafe { Startup::new(&block) }.unwrap();
         assert_eq!(startup.environment().len(), 140);
         assert_eq!(startup.environment().last(), Some(b"KEY=value".as_slice()));
@@ -100,13 +113,30 @@ macro_rules! entry {
     };
 }
 
-/// In-process tablet commands return to the console and share its allocator.
+/// Each tablet executable has private data and returns to the EL0 console.
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 macro_rules! entry {
     ($run:path; allocator) => {
-        pub(super) fn invoke(start: &$crate::startup::Startup<'_>) -> i32 {
-            $run(start)
+        #[global_allocator]
+        static HEAP: dcpu32_user::allocator::tablet::TabletAllocator =
+            unsafe { dcpu32_user::allocator::tablet::TabletAllocator::new() };
+        #[panic_handler]
+        fn panic(_: &core::panic::PanicInfo) -> ! {
+            unsafe { core::arch::asm!("svc #2", options(noreturn)) }
+        }
+
+        #[no_mangle]
+        #[link_section = ".entry"]
+        unsafe extern "C" fn app_main(
+            bytes: *const u8,
+            len: usize,
+            env: *const $crate::tablet::Environment,
+            port: dcpu32_user::console_requests::BufferPort,
+        ) -> i32 {
+            unsafe { dcpu32_user::console_requests::use_port(port) };
+            let line = unsafe { core::slice::from_raw_parts(bytes, len) };
+            $crate::tablet::run(line, unsafe { &*env }, $run).unwrap_or(-1)
         }
     };
 }

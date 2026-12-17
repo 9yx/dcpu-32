@@ -152,6 +152,7 @@ struct Dma {
     trb: [u32; 4],
     setup: [u8; 8],
     data: [u8; 64],
+    upload: [u8; 2048],
 }
 #[link_section = ".dma"]
 static mut DMA: Dma = Dma {
@@ -159,12 +160,15 @@ static mut DMA: Dma = Dma {
     trb: [0; 4],
     setup: [0; 8],
     data: [0; 64],
+    upload: [0; 2048],
 };
 fn transfer(ep: usize, kind: u32, len: usize) -> Result<()> {
     unsafe {
         let trb = &raw mut DMA.trb;
         let addr = if kind == 2 {
             (&raw mut DMA.setup) as u32
+        } else if ep == 0 && kind == 5 {
+            (&raw mut DMA.upload) as u32
         } else {
             (&raw mut DMA.data) as u32
         };
@@ -176,7 +180,9 @@ fn transfer(ep: usize, kind: u32, len: usize) -> Result<()> {
 enum Phase {
     Setup,
     Data,
+    Receive(usize),
     WaitStatus(usize),
+    OutStatus,
     Status(usize),
 }
 pub struct Port {
@@ -293,6 +299,10 @@ impl Port {
                 self.phase = Phase::Data;
                 transfer(1, 5, len)?;
             }
+            Reply::Receive(index) => {
+                self.phase = Phase::Receive(index);
+                transfer(0, 5, 2048)?;
+            }
             Reply::Ack => (),
             Reply::Control(key) => self.pending = Some(key),
             Reply::Stall => {
@@ -334,6 +344,18 @@ impl Port {
             match ((e >> 6) & 15, &self.phase) {
                 (1, _) if e & (1 << 12) != 0 => return Err(message(b"USB DMA error")),
                 (1, Phase::Setup) if ep == 0 => self.setup(console)?,
+                (1, Phase::Receive(index)) if ep == 0 => {
+                    unsafe {
+                        if ptr::read_volatile(&raw const DMA.trb[2]) & 0xffffff == 0 {
+                            console.received(*index, (&raw const DMA.upload).cast());
+                        }
+                    }
+                    self.phase = Phase::OutStatus;
+                }
+                (3, Phase::OutStatus) if ep == 1 && (e >> 12) & 3 == 2 => {
+                    self.phase = Phase::Status(1);
+                    transfer(1, 4, 0)?;
+                }
                 (1, Phase::Data) if ep == 1 => self.phase = Phase::WaitStatus(0),
                 (3, Phase::WaitStatus(dir)) if ep == *dir && (e >> 12) & 3 == 2 => {
                     self.phase = Phase::Status(ep);

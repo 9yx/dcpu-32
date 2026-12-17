@@ -132,6 +132,9 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):
         command = [qemu, "-machine", machine, "-cpu", "cortex-a53",
                    "-object", f"memory-backend-file,id=mem,size=512M,mem-path={ram},share=on",
                    "-m", "512M", "-nodefaults", "-display", "none", "-kernel", image, "-dtb", tree]
+        if scripted:
+            package = Path(image).parents[1] / "apps.pkg"
+            command.extend(["-device", f"loader,file={package},addr=0x42600000,force-raw=on"])
         with subprocess.Popen(command) as proc:
             try:
                 deadline = time.monotonic() + 6

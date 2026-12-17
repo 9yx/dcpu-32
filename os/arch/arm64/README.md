@@ -56,8 +56,8 @@ The separate `target/arm64/tablet/Image` uses the same EL0 IPC exchange.
 The [tablet adapter](tb128fu.rs) checks the loader's FDT for Khaje 518,
 the Himax 1200×2000 coordinate range, RAM and the 15 MiB continuous splash
 reservation at 0x5c000000. It assumes the loader kept the panel active with
-packed 32-bit pixels and a 4800-byte stride. It uses the unchanged
-[MDA bitmap](../../../crates/hgc/assets/FONT.md) under CC BY-SA 4.0.
+packed 32-bit pixels and a 4800-byte stride. It extends the
+[MDA bitmap](../../../crates/hgc/assets/FONT.md) under CC BY-SA 4.0 with Russian glyphs.
 After the IPC test the two tasks enter a separately linked [EL0 console](../../user/arm64/console.rs)
 at 0x40500000. PID 1 uses the existing POSIX protocol over synchronous IPC.
 PID 2 runs [Server::request](../../user/src/server.rs) with the boot descriptors
@@ -316,7 +316,7 @@ newline. Disconnecting or pairing again discards unfinished input.
 [PID 1](../../user/arm64/console.rs) reads the line via POSIX and 9P
 and dispatches the same built-ins as the buttons. The prefix on typed
 lines keeps a literal `p` or `b` distinct from power and break events.
-Type `apps` to list the [guest programs linked into the console](../../programs/src/tablet.rs).
+Type `apps` to list the [installed ELF programs](applications.md).
 Use `status` for the last program exit code. See [application coverage](applications.md).
 For example, try `put a HELLO`, `cksum /tmp/a`, `head /tmp/a` and `unlink /tmp/a`.
 The original Rust entry functions receive a StartBlock with space-separated
@@ -338,10 +338,9 @@ The decimal point changes from comma to period. Clearing an override restores
 the inherited setting. The default after reboot is `LANG=C.UTF-8` with
 `LOCPATH=/data/locale`. Use `LC_ALL` to override every category.
 Legacy locale encodings affect guest programs. The console expects UTF-8.
-Commands return to PID 1 and share its
-allocator and descriptors. File inputs for streaming tools use a single
+Commands use their own heap and share PID 1 descriptors. File inputs for streaming tools use a single
 component under /tmp or /data. The console retains stdin for events. The prompt
-has no executable loader, shell quoting, pipes or redirection.
+loads individual executables by name. Shell quoting, pipes and redirection are unavailable.
 
 Follow [the common client](../../user/src/client.rs) through
 [POSIX IPC](../../user/src/posix_ipc.rs) to the [guest trap](../../../guest/sdk/src/lib.rs).
@@ -355,7 +354,7 @@ The [host tool](usb_debug.py) checks the complete device and configuration
 descriptors. The test ID 1209:0001 is shared and only intended for the lab.
 The [control protocol](../../user/arm64/debug.rs) returns the latest 1024
 terminal bytes by cursor and accepts up, down and power as short key events.
-It carries no early kernel output, memory operations or arbitrary commands.
+The paired host can also install authenticated ELF files as described in the [application guide](applications.md).
 The host answers a challenge with a truncated HMAC-SHA256 using
 `target/arm64/monitor.key`. Keep that file and every image and ELF
 containing it private. This lab protocol provides no encryption or device

@@ -14,8 +14,8 @@ const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 const AF: u64 = 1 << 10;
 
 #[repr(align(4096))]
-struct Tables([[u64; 512]; 32]);
-static mut TABLES: Tables = Tables([[0; 512]; 32]);
+struct Tables([[u64; 512]; 40]);
+static mut TABLES: Tables = Tables([[0; 512]; 40]);
 
 impl Tables {
     fn map(&mut self, next: &mut usize, start: usize, end: usize, attr: u64) {
@@ -69,6 +69,11 @@ pub unsafe fn enable(devices: u32) {
         super::BASE + super::WIDTH * super::HEIGHT * 4,
         UNCACHED | USER,
     );
+    if devices & (1 << 25) != 0 {
+        map(0x42000000, 0x42200000, RAM | XN);
+        map(0x42200000, 0x42800000, RAM | USER | XN);
+        AVAILABLE = true;
+    }
     let mut port = |addr| map(addr, addr + PAGE, DEVICE | USER);
     if devices & (1 << 24) != 0 {
         port(0x4804000);
@@ -108,4 +113,38 @@ pub unsafe fn enable(devices: u32) {
         mair=in(reg) 0x44ffu64, tcr=in(reg)tcr, root=in(reg)tables.0.as_ptr(),
         tmp=out(reg) _,
     );
+}
+
+// Only the trusted console can request publication, between commands.
+// No guest-supplied addresses. The staging area is always non-executable.
+static mut AVAILABLE: bool = false;
+pub unsafe fn publish(commit: bool) -> bool {
+    if !AVAILABLE || !commit {
+        return AVAILABLE;
+    }
+    const BASE: usize = 0x42000000;
+    let tables = &mut *(&raw mut TABLES);
+    let base = tables.0.as_ptr() as usize;
+    let mut index = 0;
+    for shift in [30, 21] {
+        index = (tables.0[index][(BASE >> shift) & 511] as usize - base) / PAGE;
+    }
+    let entries = &mut tables.0[index];
+    let mut protect = |attr: u64| {
+        for (i, entry) in entries.iter_mut().enumerate() {
+            core::ptr::write_volatile(entry, (BASE + i * PAGE) as u64 | attr | AF | 3);
+        }
+        // Only permissions change, on the one online core.
+        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+    };
+    protect(RAM | XN);
+    core::ptr::copy_nonoverlapping(0x42400000 as *const u8, BASE as *mut u8, 0x200000);
+    let ctr: u64;
+    asm!("mrs {}, ctr_el0",out(reg)ctr);
+    for address in (BASE..BASE + 0x200000).step_by(4 << ((ctr >> 16) & 15)) {
+        asm!("dc cvau, {}",in(reg)address);
+    }
+    asm!("dsb ish", "ic iallu", "dsb ish", "isb");
+    protect(RAM | RO | USER | PXN);
+    true
 }

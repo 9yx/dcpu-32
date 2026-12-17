@@ -1,26 +1,43 @@
 """Exercise guest utilities through a paired tablet with an empty /tmp."""
-from contextlib import redirect_stdout
-from io import StringIO
-from pathlib import Path
-import re
+import argparse
+from apps import COMMANDS, upload
 
-from usb_debug import connect, run_line
+from usb_debug import OUT, connect, run_line, status
+
+
+def replace_grep(fd):
+    image = (OUT / "bin/grep").read_bytes()
+    before = status(fd)
+    start = run_line(fd, "uptime")
+    old = run_line(fd, "app-id grep")
+    other = run_line(fd, "app-id wc")
+    assert int(old) > 0 and int(other) > 0
+    assert int.from_bytes(image[-40:-32], "little") > int(old), "Rebuild grep first"
+    damaged = bytearray(image)
+    damaged[4096] ^= 1
+    try:
+        upload(fd, bytes(damaged))
+    except RuntimeError as error:
+        if str(error) != "Executable was not installed":
+            raise
+    else:
+        raise AssertionError("Corrupt executable accepted")
+    assert run_line(fd, "app-id grep") == old
+    upload(fd, image)
+    assert run_line(fd, "app-id wc") == other
+    assert run_line(fd, "uptime") >= start
+    after = status(fd)
+    assert after[2] == before[2] and after[3] > before[3]
 
 
 def check(fd):
     def run(command, expected=None):
-        output = StringIO()
-        with redirect_stdout(output):
-            run_line(fd, command)
-        value = output.getvalue().strip()
-        print(command, repr(value))
+        value = run_line(fd, command).strip()
         if expected is not None and value != expected:
             raise AssertionError((command, value, expected))
         return value
 
-    registry = Path(__file__).resolve().parents[2] / "programs/src/tablet.rs"
-    names = re.findall(r' = "([a-z]+)",', registry.read_text())
-    assert sorted(run("apps").split()) == sorted(names)
+    assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
     assert {"C", "POSIX", "C.UTF-8", "ru_RU.UTF-8", "ru_RU.CP1251", "ru_RU.CP866",
             "ru_RU.ISO-8859-5", "ru_RU.KOI8-R"} <= set(run("locale -a").split())
@@ -51,5 +68,10 @@ def check(fd):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
+    args = parser.parse_args()
     with connect() as device:
+        if args.replace_grep:
+            replace_grep(device)
         check(device)

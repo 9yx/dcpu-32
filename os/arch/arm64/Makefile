@@ -20,6 +20,7 @@ check-tablet: tablet
 	rustc --test --edition 2021 ../../user/arm64/test_debug.rs -o $(OUT)/test-controls
 	$(OUT)/test-controls
 	$(MAKE) tablet OUT=$(OUT)/scripted CONSOLE_FLAGS="--cfg scripted_keys"
+	python3 -B apps.py fixture $(OUT)/scripted
 	python3 check_tablet.py $(QEMU) $(OUT)/scripted/tablet/Image --scripted
 	python3 check_tablet.py $(QEMU) $(OUT)/tablet/Image
 
@@ -27,13 +28,25 @@ check-tablet: tablet
 boot-test: tablet
 	python3 $(OUT)/tools/mkbootimg.py --header_version 2 --pagesize 4096 --base 0x40000000 --kernel_offset 0x80000 --dtb_offset 0x1f00000 --kernel $(OUT)/tablet/Image --dtb $(OUT)/../../local-hardware/ZUI-15-reference/from-boot/base.dtb --output $(OUT)/tablet/boot-test.img
 
-.PHONY: console
+.PHONY: console apps libraries
+COMMANDS ?= $(shell cat commands.txt)
 USER := $(OUT)/user/$(TARGET)/release
-console:
+libraries:
 	mkdir -p $(OUT) && chmod 700 $(OUT)
+	python3 pairing.py $(OUT) --key-only
+	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi -p dcpu32-collation -p dcpu32-programs --features dcpu32-user/exfat --lib
+apps: libraries
+	python3 -B apps.py build $(OUT) $(COMMANDS)
+	rustc --edition 2021 ../../user/arm64/check_elf.rs -o $(OUT)/check-elf
+	$(OUT)/check-elf $(OUT)/bin $(COMMANDS)
+
+.PHONY: install-apps
+install-apps: apps
+	python3 -B apps.py install $(COMMANDS)
+
+console: libraries
 	python3 pairing.py $(OUT)
 	python3 himax_firmware.py $(OUT)
-	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi -p dcpu32-programs --features dcpu32-user/exfat --lib
 	ARM64_PAIR=$(OUT) rustc --cfg tablet_storage $(CONSOLE_FLAGS) -C debuginfo=1 -C force-frame-pointers=yes --edition 2021 --target $(TARGET) -C opt-level=3 -C panic=abort --extern dcpu32_programs=$(USER)/libdcpu32_programs.rlib --extern dcpu32_gpi=$(USER)/libdcpu32_gpi.rlib -L dependency=$(OUT)/user/release/deps --extern dcpu32_user=$(USER)/libdcpu32_user.rlib -L dependency=$(USER)/deps -C link-arg=-T$(CURDIR)/../../user/arm64/console.ld ../../user/arm64/console.rs -o $(USER)/console
 	$(OBJCOPY) -I elf64-little -O binary $(USER)/console $(USER)/console.bin
 

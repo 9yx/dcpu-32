@@ -68,6 +68,11 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         }
         return Some(&raw const FRAMES[0]);
     }
+    if svc && op == 8 && (0x40500000..0x40800000).contains(&saved.pc) {
+        HANDLER = *saved;
+        HANDLER.x[0] = tablet::publish(saved.x[0] == 1) as u64;
+        return Some(&raw const HANDLER);
+    }
     if svc && op != 2 {
         // A step ending at an IPC boundary must not step the server.
         if saved.pstate & MASK_DEBUG == 0 {

@@ -9,7 +9,10 @@ use dcpu32_user::{
     TMPFS_BYTES,
 };
 
-const SIZE: usize = core::mem::size_of::<DirEntry>();
+const SIZE: usize = 4096;
+const _: () = assert!(core::mem::size_of::<DirEntry>() <= SIZE);
+// One full UFS sector plus 9P framing per transfer.
+const FRAME_BYTES: usize = SIZE + 128;
 static mut STORAGE: [u8; TMPFS_BYTES] = [0; TMPFS_BYTES];
 type RamSession = Session<BootExports<'static, NoDisk>>;
 #[cfg(all(tablet_storage, not(provision)))]
@@ -53,25 +56,25 @@ fn root() -> Root {
     if let Ok(storage) = mount() {
         return Root::Disk(Session::with_capacity(
             BootTrees::with_root(storage, ram),
-            1024,
+            FRAME_BYTES as u32,
             BootTrees::<Storage>::FID_CAPACITY,
         ));
     }
     Root::Ram(Session::with_capacity(
         BootExports::new(NoDisk, ram),
-        1024,
+        FRAME_BYTES as u32,
         BootExports::<NoDisk>::FID_CAPACITY,
     ))
 }
 
 static mut SESSION: Option<Root> = None;
-static mut FRAME: [u8; 1024] = [0; 1024];
+static mut FRAME: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
 static mut ROOT: ArchiveMount =
     ArchiveMount::new(unsafe { &mut *(&raw mut FRAME) }, exchange).with_tmpfs();
 static mut SCRATCH: [u8; SIZE] = [0; SIZE];
 
 fn exchange(frame: &mut [u8], n: usize) -> Result<usize, u32> {
-    let mut reply = [0; 1024];
+    let mut reply = [0; FRAME_BYTES];
     // Single synchronous caller in the trusted terminal service.
     let session = unsafe { &mut *(&raw mut SESSION) };
     let len = match session.get_or_insert_with(root) {

@@ -9,9 +9,26 @@ import unittest
 from unittest.mock import patch
 
 import usb_debug as client
+import apps
 
 
 class HostTest(unittest.TestCase):
+    def test_application_package_and_activation(self):
+        image = bytes(0x2001)
+        key = bytes(32)
+        data = apps.package(image, key, 42, "grep")
+        self.assertEqual(len(data) % apps.BLOCK, 0)
+        self.assertEqual(data[-40:-32], (42).to_bytes(8, "little"))
+        self.assertEqual(data[-32:], hmac.digest(key, b"DC32-ARM64-ELF-v1" + data[:-32], "sha256"))
+        with patch.object(apps, "transfer", return_value=apps.BLOCK) as send, \
+             patch.object(apps, "run_line", side_effect=["OK", "42", "install error 22"]):
+            apps.upload(10, data)
+            self.assertEqual(send.call_count, len(data) // apps.BLOCK)
+            with self.assertRaises(RuntimeError):
+                apps.upload(10, data)
+            with self.assertRaises(ValueError):
+                apps.upload(10, data[:-1])
+
     def test_screenshot_png(self):
         from PIL import Image
 

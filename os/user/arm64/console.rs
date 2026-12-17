@@ -14,9 +14,11 @@ mod debug;
 mod display;
 #[path = "../../arch/arm64/dwc3.rs"]
 mod dwc3;
+mod executable;
 mod files;
 #[path = "../../arch/arm64/himax.rs"]
 mod himax;
+mod loader;
 mod panel;
 #[path = "../../arch/arm64/pm6125.rs"]
 mod pm6125;
@@ -65,8 +67,23 @@ extern "C" fn console_main() -> ! {
     let start = ticks();
     request::no_echo().unwrap();
     write(b"POSIX / 9P2000.L\n\n\n\nVOL +/-  select\nPOWER    run\n\n");
+    let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        let fd = dcpu32_user::open_mode(
+            b"/tmp/block",
+            dcpu32_user::O_RDWR | dcpu32_user::O_CREAT,
+            0o600,
+        )
+        .unwrap();
+        assert_eq!(request::write_block(fd, &[0x55; 4096]), Ok(4096));
+        dcpu32_user::close(fd).unwrap();
+        let fd = dcpu32_user::open(b"/tmp/block", dcpu32_user::O_RDONLY).unwrap();
+        let mut block = [0; 4096];
+        assert_eq!(request::read_block(fd, &mut block), Ok(4096));
+        assert!(block.iter().all(|&b| b == 0x55));
+        dcpu32_user::close(fd).unwrap();
+        dcpu32_user::unlink(b"/tmp/block").unwrap();
         assert_eq!(
             request::proof(&[0x55; 32], &[0x33; 16]),
             [125, 238, 243, 105, 166, 6, 180, 74, 243, 82, 67, 180, 118, 114, 224, 233]
@@ -91,11 +108,8 @@ extern "C" fn console_main() -> ! {
         let mut russian = env.clone();
         russian.set(b"LANG=ru_RU.UTF-8").unwrap();
         assert!(russian.set(b"LANG=invalid").is_err());
-        assert_eq!(
-            dcpu32_programs::tablet::run(b"grep -q abc /tmp/test", &russian),
-            Some(0)
-        );
-        let run = |line: &[u8]| dcpu32_programs::tablet::run(line, &env);
+        assert_eq!(apps.run(b"grep -q abc /tmp/test", &russian), Some(0));
+        let mut run = |line: &[u8]| apps.run(line, &env);
         assert_eq!(dcpu32_user::stat(b"/tmp/test").unwrap().st_size, 11);
         assert_eq!(
             dcpu32_user::realpath(b"/tmp/test", &mut [0; 20]).unwrap(),
@@ -263,13 +277,26 @@ extern "C" fn console_main() -> ! {
                     b"invalid locale"
                 });
             }
-            b"apps" => write(dcpu32_programs::tablet::NAMES),
+            b"install-app" => {
+                let blocks = unsafe { (*(&raw mut SCREEN)).as_mut().unwrap().debug.take_upload() };
+                match apps.install(blocks) {
+                    Ok(()) => write(b"OK"),
+                    Err(error) => {
+                        write(b"install error ");
+                        write(dcpu32_programs::io::number(error as u64, &mut [0; 20]));
+                    }
+                }
+            }
+            [b'a', b'p', b'p', b'-', b'i', b'd', b' ', name @ ..] => write(
+                dcpu32_programs::io::number(apps.version(name), &mut [0; 20]),
+            ),
+            b"apps" => apps.list(),
             b"status" => {
                 let mut digits = [0; 20];
                 write(dcpu32_programs::io::number(last_status, &mut digits));
             }
             _ => {
-                if let Some(status) = dcpu32_programs::tablet::run(command, &env) {
+                if let Some(status) = apps.run(command, &env) {
                     last_status = u64::from(status as u8);
                     if command.starts_with(b"echo") && !command.windows(2).any(|w| w == b"\\c") {
                         continue;
@@ -464,6 +491,7 @@ extern "C" fn posix_main(board: u32) -> ! {
         graphical: false,
         diagnostics: [[b' '; 23]; 7],
     };
+    screen.debug.upload_enabled = board & (1 << 25) != 0;
     screen.debug.reset_supported = devices & 4 != 0;
     unsafe {
         SCREEN = Some(screen);

@@ -57,7 +57,68 @@ pub fn copy_output(pid: u32, src: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
+// A separately linked application must use PID 1's staging buffers.
+// The port is installed only in the application's copy of this module.
+pub type BufferPort = unsafe extern "C" fn(u32, u32, *const u8, usize, *mut u8, usize) -> i32;
+static mut PORT: Option<BufferPort> = None;
+
+pub unsafe fn use_port(port: BufferPort) {
+    unsafe { PORT = Some(port) }
+}
+
+pub unsafe extern "C" fn local_port(
+    op: u32,
+    arg: u32,
+    src: *const u8,
+    n: usize,
+    dst: *mut u8,
+    m: usize,
+) -> i32 {
+    let input = unsafe { core::slice::from_raw_parts(src, n) };
+    let output = unsafe { core::slice::from_raw_parts_mut(dst, m) };
+    match transfer(op, arg, input, output) {
+        Ok(n) => n as i32,
+        Err(e) => -(e as i32),
+    }
+}
+
+pub fn read_block(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
+    transfer(crate::protocol::READ_BUFFER, fd as u32, &[], bytes)
+}
+pub fn write_block(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    transfer(
+        crate::protocol::WRITE_FILE_BUFFER,
+        fd as u32,
+        bytes,
+        &mut [],
+    )
+}
+pub fn authentic(key: &[u8; 32], image: &[u8], tag: &[u8]) -> bool {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+    mac.update(b"DC32-ARM64-ELF-v1");
+    mac.update(image);
+    mac.verify_slice(tag).is_ok()
+}
+
 fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+    if let Some(port) = unsafe { PORT } {
+        let n = unsafe {
+            port(
+                op,
+                arg,
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        return if n < 0 {
+            Err(n.unsigned_abs())
+        } else {
+            Ok(n as usize)
+        };
+    }
     let len = input.len().max(output.len());
     if len > IO_BUFFER_MAX {
         return Err(EINVAL);

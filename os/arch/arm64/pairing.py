@@ -13,4 +13,5 @@ if not key.exists():
         f.write(secrets.token_bytes(32))
 if key.is_symlink() or key.stat().st_mode & 0o077 or key.stat().st_size != 32:
     raise SystemExit("Expected private 32-byte monitor.key")
-(root / "build.id").write_bytes(secrets.token_bytes(8))
+if sys.argv[2:] != ["--key-only"]:
+    (root / "build.id").write_bytes(secrets.token_bytes(8))

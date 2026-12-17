@@ -45,11 +45,11 @@ def transfer(fd, request):
     return fcntl.ioctl(fd, 0xc0005500 | ctypes.sizeof(Control) << 16, request, True)
 
 
-def drain(fd, cursor, capture=None):
+def drain(fd, cursor, capture=None, timeout=10000):
     buf = ctypes.create_string_buffer(64)
     for _ in range(32):
         # A command or a physical button can repaint the screen before EP0 resumes polling.
-        req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, 10000, ctypes.addressof(buf))
+        req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, timeout, ctypes.addressof(buf))
         n = transfer(fd, req)
         if not 8 <= n <= 60 or buf.raw[:4] != b"DC32":
             raise SystemExit("Invalid DCPU-32 reply")
@@ -149,13 +149,18 @@ def run_line(fd, text):
         send(fd, 0x58, byte, offset)
     # EP0 resumes polling only once the client is waiting for input again.
     output = bytearray()
-    drain(fd, cursor, output)
+    if text == "install-app":
+        drain(fd, cursor, output, timeout=120000)
+    else:
+        drain(fd, cursor, output)
     # Omit the tablet's command echo and its separate button menu prompt.
     echo, _, reply = output.partition(b"\n")
     body, prompt, _ = reply.rpartition(b"\n\r> ")
     if echo != b"\r> " + encoded.ljust(6) or not prompt:
         raise ValueError("Incomplete or interleaved console reply")
-    print("".join(c for c in body.decode("utf-8", "replace") if c.isprintable() or c in "\r\n\t"), flush=True)
+    message = "".join(c for c in body.decode("utf-8", "replace") if c.isprintable() or c in "\r\n\t")
+    print(message, flush=True)
+    return message
 
 
 def screen_rgb(fd):

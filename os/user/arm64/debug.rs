@@ -53,6 +53,7 @@ pub enum Action {
 #[derive(Debug, PartialEq)]
 pub enum Reply {
     Send(usize),
+    Receive(usize),
     Address(u8),
     Ack,
     Control(Action),
@@ -75,6 +76,8 @@ pub struct Console {
     proof: Option<[u8; 16]>,
     next: u16,
     difference: u16,
+    pub upload_enabled: bool,
+    uploaded: usize,
     pub authorized: bool,
     pub reset_supported: bool,
     pub stopped: u8,
@@ -97,6 +100,8 @@ impl Console {
             proof: None,
             next: 0,
             difference: 0,
+            upload_enabled: false,
+            uploaded: 0,
             authorized: false,
             reset_supported: false,
             stopped: 0,
@@ -114,6 +119,7 @@ impl Console {
         self
     }
     pub fn disconnect(&mut self) {
+        self.uploaded = 0;
         self.runs = 0;
         self.typed = 0;
         self.configured = false;
@@ -121,6 +127,7 @@ impl Console {
         self.proof = None;
     }
     fn challenge(&mut self, out: &mut [u8; 64]) {
+        self.uploaded = 0;
         self.runs = 0;
         self.typed = 0;
         self.authorized = false;
@@ -142,6 +149,18 @@ impl Console {
         }
         out[..4].copy_from_slice(b"DCM2");
         out[4..20].copy_from_slice(&nonce);
+    }
+    pub fn take_upload(&mut self) -> usize {
+        core::mem::take(&mut self.uploaded)
+    }
+    pub fn received(&mut self, index: usize, bytes: *const u8) {
+        #[cfg(not(test))]
+        unsafe {
+            super::loader::receive(index, bytes)
+        }
+        #[cfg(test)]
+        let _ = bytes;
+        self.uploaded = index + 1;
     }
     pub fn put(&mut self, byte: u8) {
         self.log[self.end as usize % self.log.len()] = byte;
@@ -201,6 +220,17 @@ impl Console {
             }
             (0x40 | 0xc0, _, _, _, _) if !self.configured || !self.authorized => {
                 return Reply::Stall
+            }
+            (0x40, 0x5c, n, 0, 2048)
+                if self.upload_enabled
+                    && self.stopped == 0
+                    && n < 1024
+                    && (n == 0 || n as usize == self.uploaded) =>
+            {
+                if n == 0 {
+                    self.uploaded = 0;
+                }
+                return Reply::Receive(n as usize);
             }
             (0xc0, 0x5a, 0, 0, 16) => {
                 self.generation = self.generation.wrapping_add(1);
@@ -374,6 +404,22 @@ mod tests {
             panic!()
         };
         assert_eq!(&line[..len], ":Ёж\n".as_bytes());
+    }
+    #[test]
+    fn upload_requires_an_authenticated_ordered_transfer() {
+        let mut dev = Console::new();
+        dev.configured = true;
+        dev.upload_enabled = true;
+        let send = |d: &mut Console, i| d.setup([0x40, 0x5c, i, 0, 0, 0, 0, 8], &mut [0; 64]);
+        assert_eq!(send(&mut dev, 0), Reply::Stall);
+        dev.authorized = true;
+        assert_eq!(send(&mut dev, 1), Reply::Stall);
+        assert_eq!(send(&mut dev, 0), Reply::Receive(0));
+        assert_eq!(send(&mut dev, 1), Reply::Stall);
+        dev.received(0, core::ptr::null());
+        assert_eq!(send(&mut dev, 1), Reply::Receive(1));
+        dev.disconnect();
+        assert_eq!(dev.take_upload(), 0);
     }
     #[test]
     fn enumeration_and_controls() {
