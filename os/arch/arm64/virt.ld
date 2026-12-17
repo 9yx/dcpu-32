@@ -11,7 +11,7 @@ SECTIONS {
         *(.bss .bss.*)
         . = ALIGN(16);
         bss_end = .;
-        . += 0x40000;
+        . += 0x100000;
         client_sp = .;
         . += 0x200000;
         server_sp = .;

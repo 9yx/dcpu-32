@@ -11,9 +11,10 @@ use dcpu32_user::{
 
 const SIZE: usize = core::mem::size_of::<DirEntry>();
 static mut STORAGE: [u8; TMPFS_BYTES] = [0; TMPFS_BYTES];
-static mut SESSION: Session<BootExports<'static, NoDisk>> = Session::new(
+static mut SESSION: Session<BootExports<'static, NoDisk>> = Session::with_capacity(
     BootExports::new(NoDisk, unsafe { &mut *(&raw mut STORAGE) }),
     1024,
+    BootExports::<NoDisk>::FID_CAPACITY,
 );
 static mut FRAME: [u8; 1024] = [0; 1024];
 static mut ROOT: ArchiveMount =
@@ -84,27 +85,34 @@ fn opened(name: &[u8], flags: u32, action: impl FnOnce(u32) -> Result<(), u32>) 
     result.and(call(request::close(fd)).map(|_| ()))
 }
 
+pub fn visit(mut item: impl FnMut(&[u8])) -> Result<(), u32> {
+    opened(b"", O_DIRECTORY, |fd| {
+        while call(request::entry(fd))?[1] != 0 {
+            let entry = unsafe { ENTRY };
+            let name = entry.name();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            item(name);
+        }
+        Ok(())
+    })
+}
+
 pub fn execute(command: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), u32> {
     if command == b"ls" || command == b"ls /tmp" {
-        return opened(b"", O_DIRECTORY, |fd| {
-            let mut first = true;
-            while call(request::entry(fd))?[1] != 0 {
-                let entry = unsafe { ENTRY };
-                let name = entry.name();
-                if matches!(name, b"." | b"..") {
-                    continue;
-                }
-                if !first {
-                    emit(b"\n");
-                }
-                emit(name);
-                first = false;
+        let mut first = true;
+        visit(|name| {
+            if !first {
+                emit(b"\n");
             }
-            if first {
-                emit(b"(empty)");
-            }
-            Ok(())
-        });
+            emit(name);
+            first = false;
+        })?;
+        if first {
+            emit(b"(empty)");
+        }
+        return Ok(());
     }
     if let Some(args) = command.strip_prefix(b"put ") {
         let split = args.iter().position(|&b| b == b' ').ok_or(EINVAL)?;

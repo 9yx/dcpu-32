@@ -1,5 +1,15 @@
 //! QEMU fixture replacing only the PMIC for the button test image.
 use core::cell::Cell;
+pub fn command(second: u64) -> Option<&'static [u8]> {
+    match second {
+        2 => Some(b":gpi\n"),
+        3 => Some(b":put notes.txt hello\n"),
+        4 => Some(b":rm notes.txt\n"),
+        5 => Some(b":gpi\n"),
+        6 => Some(b":usb\n"),
+        _ => None,
+    }
+}
 pub struct Pmic(Cell<usize>);
 impl Pmic {
     pub fn probe(_: u64) -> Option<Self> {

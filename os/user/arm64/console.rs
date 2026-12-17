@@ -15,6 +15,7 @@ mod display;
 #[path = "../../arch/arm64/dwc3.rs"]
 mod dwc3;
 mod files;
+mod panel;
 #[path = "../../arch/arm64/pm6125.rs"]
 mod pm6125;
 use controls::{clock, Key, Keys};
@@ -58,8 +59,9 @@ fn write(text: &[u8]) {
 
 #[no_mangle]
 extern "C" fn console_main() -> ! {
-    let commands: [&[u8]; 4] = [b"uname ", b"uptime", b"help  ", b"usb   "];
+    let commands: [&[u8]; 5] = [b"uname ", b"uptime", b"gpi   ", b"help  ", b"usb   "];
     let mut selected = 0;
+    let mut graphical = false;
     let start = ticks();
     assert_eq!(ipc(1, 2, request::no_echo()).1[0], 0);
     write(b"POSIX / 9P2000.L\n\n\n\nVOL +/-  select\nPOWER    run\n\n");
@@ -139,12 +141,38 @@ extern "C" fn console_main() -> ! {
             b"uptime" => write(&clock((ticks() - start) / frequency())),
             b"help" => {
                 write(b"uname uptime help usb");
-                write(b"\necho TEXT ls cat rm\nput NAME TEXT");
+                write(b"\necho TEXT ls cat rm\nput NAME TEXT   gpi");
             }
-            b"usb" => write(b"\x12USB status above"),
+            b"usb" => {
+                graphical = false;
+                write(b"\x12USB status above");
+            }
+            b"gpi" => {
+                #[cfg(scripted_keys)]
+                if graphical {
+                    for i in 0..16 {
+                        let mut cmd = *b"put report-00.txt ok";
+                        cmd[11] += i / 10;
+                        cmd[12] += i % 10;
+                        files::execute(&cmd, |_| {}).unwrap();
+                    }
+                }
+                graphical = panel::refresh();
+                #[cfg(scripted_keys)]
+                assert!(graphical);
+                write(if graphical { b"GPI /tmp" } else { b"GPI error" });
+            }
             b"echo" => (),
             _ if command.starts_with(b"echo ") => write(&command[5..]),
-            _ => files::run(command),
+            _ => {
+                files::run(command);
+                if graphical
+                    && (command.starts_with(b"put ") || command.starts_with(b"rm "))
+                    && !panel::refresh()
+                {
+                    write(b"\nGPI error");
+                }
+            }
         }
         write(b"\n");
     }
@@ -157,6 +185,8 @@ struct Screen {
     debug: debug::Console,
     port: Option<dwc3::Port>,
     attempted: bool,
+    graphical: bool,
+    diagnostics: [[u8; 23]; 7],
 }
 impl Screen {
     fn poll_usb(&mut self) -> Option<Action> {
@@ -185,13 +215,32 @@ impl Screen {
         }
     }
     fn put(&mut self, byte: u8) {
+        if byte == 0x14 {
+            panel::present(true);
+            self.graphical = true;
+            if self.row >= 14 {
+                self.row = 9;
+                display::draw(9, 0, &[b' '; 23]);
+            }
+            return;
+        }
         // DC2 requests the local terminal's USB copy mode.
         if byte == 0x12 {
+            if self.graphical {
+                panel::present(false);
+                self.graphical = false;
+                for (i, line) in self.diagnostics.iter().enumerate() {
+                    display::draw(14 + i, 0, line);
+                }
+            }
             if !self.attempted {
                 self.attempted = true;
                 display::draw(8, 0, b"USB probe");
                 if self.has_usb {
-                    match dwc3::Port::start(|i, line| display::draw(14 + i, 0, line)) {
+                    match dwc3::Port::start(|i, line| {
+                        self.diagnostics[i] = *line;
+                        display::draw(14 + i, 0, line)
+                    }) {
                         Ok(port) => {
                             self.port = Some(port);
                             display::draw(8, 0, b"USB waiting");
@@ -210,7 +259,7 @@ impl Screen {
             b'\n' => {
                 self.row += 1;
                 self.col = 0;
-                let limit = if self.attempted && self.has_usb {
+                let limit = if self.graphical || (self.attempted && self.has_usb) {
                     14
                 } else {
                     21
@@ -248,6 +297,8 @@ extern "C" fn posix_main(devices: u8) -> ! {
         port: None,
         debug: debug::Console::new(),
         attempted: false,
+        graphical: false,
+        diagnostics: [[b' '; 23]; 7],
     };
     screen.debug.reset_supported = devices & 4 != 0;
     unsafe {
@@ -306,9 +357,17 @@ extern "C" fn posix_main(devices: u8) -> ! {
                 let sec = (now - start) / hz;
                 if sec != last {
                     last = sec;
-                    if let Some(port) = &screen.port {
+                    #[cfg(scripted_keys)]
+                    if let Some(line) = scripted::command(sec) {
+                        len = line.len();
+                        input[..len].copy_from_slice(line);
+                        break;
+                    }
+                    if let Some(port) = screen.port.as_ref().filter(|_| !screen.graphical) {
                         for (row, line) in port.status().iter().enumerate() {
-                            display::draw([14, 15, 16, 20][row], 0, line);
+                            let i = [0, 1, 2, 6][row];
+                            screen.diagnostics[i] = *line;
+                            display::draw(14 + i, 0, line);
                         }
                     }
                     display::draw(4, 7, &clock(sec));
@@ -357,18 +416,10 @@ extern "C" fn posix_main(devices: u8) -> ! {
     }
 }
 
-// This bootstrap service has only static storage. No heap is mapped yet.
-struct NoHeap;
+// One core, masked interrupts and synchronous IPC only.
+use dcpu32_user::allocator::tablet::TabletAllocator;
 #[global_allocator]
-static HEAP: NoHeap = NoHeap;
-unsafe impl core::alloc::GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
-        core::ptr::null_mut()
-    }
-    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {
-        unreachable!()
-    }
-}
+static HEAP: TabletAllocator = unsafe { TabletAllocator::new() };
 
 // Only one EL0 context owns the monitor at a time, on a single core.
 static mut SCREEN: Option<Screen> = None;

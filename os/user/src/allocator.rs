@@ -1,5 +1,5 @@
 //! Page-backed allocator shared by C and opt-in Rust applications.
-#[cfg(any(test, target_arch = "dcpu32"))]
+#[cfg(any(test, target_arch = "dcpu32", target_arch = "aarch64"))]
 mod heap;
 #[cfg(target_arch = "dcpu32")]
 mod buffer;
@@ -90,3 +90,7 @@ mod guest {
 pub use guest::Allocator;
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use guest::{allocate, release, resize, with_heap_lock, ALIGN};
+
+#[cfg(target_arch = "aarch64")]
+#[path = "../arm64/pages.rs"]
+pub mod tablet;

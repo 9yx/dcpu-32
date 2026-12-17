@@ -1,0 +1,144 @@
+//! PID 1 paints an indexed GPI surface. PID 2 presents it during a
+//! synchronous terminal write, while the producer is blocked.
+use super::{display, files, write};
+use dcpu32_gpi::{font::ImageFont, Gpi, GpiResult, Point, Rect, Rgb};
+
+const W: usize = 540;
+const H: usize = 300;
+const X: usize = 60;
+const Y: usize = 1290;
+const _: () = assert!(X + W * 2 <= display::WIDTH && Y + H * 2 <= display::HEIGHT);
+static mut PIXELS: [u8; W * H] = [0; W * H];
+static mut PRESENTED: bool = false;
+const INK: usize = 0;
+const PAPER: usize = 1;
+const TITLE: usize = 2;
+const WHITE: usize = 3;
+const SHADOW: usize = 4;
+const LIGHT: usize = 5;
+const ACCENT: usize = 6;
+const COLORS: [Rgb; 7] = [
+    Rgb::new(21, 35, 51),
+    Rgb::new(228, 235, 237),
+    Rgb::new(12, 82, 96),
+    Rgb::WHITE,
+    Rgb::new(112, 135, 147),
+    Rgb::new(246, 249, 250),
+    Rgb::new(35, 145, 129),
+];
+
+fn rect(ps: &mut Gpi, x: i32, y: i32, w: i32, h: i32, color: usize) -> GpiResult<()> {
+    ps.fill_device_rectangle(Rect::new(x, y, x + w, y + h), color as i32)
+}
+
+fn label(ps: &mut Gpi, x: i32, y: i32, color: usize, text: &[u8]) -> GpiResult<()> {
+    ps.set_foreground(color as i32)?;
+    ps.char_string_at(Point::new(x, y), &ImageFont::hercules(display::FONT), text)
+}
+
+fn paint(pixels: &mut [u8]) -> GpiResult<()> {
+    pixels.fill(SHADOW as u8);
+    let mut ps = Gpi::new(pixels, W as u32, H as u32, &COLORS)?;
+    for (i, c) in COLORS.iter().enumerate() {
+        ps.set_logical_color(i as u8, *c)?;
+    }
+    rect(&mut ps, 0, 2, 538, 298, WHITE)?;
+    rect(&mut ps, 2, 2, 536, 296, PAPER)?;
+    rect(&mut ps, 5, 261, 530, 34, TITLE)?;
+    rect(&mut ps, 15, 271, 20, 12, PAPER)?;
+    rect(&mut ps, 15, 283, 9, 3, PAPER)?;
+    label(&mut ps, 46, 273, WHITE, b"/tmp   |   RAM files")?;
+    label(&mut ps, 493, 273, WHITE, b"GPI")?;
+    rect(&mut ps, 6, 36, 528, 220, LIGHT)?;
+    let mut count = 0;
+    let mut result = Ok(());
+    files::visit(|name| {
+        if result.is_err() {
+            return;
+        }
+        let x = 18 + 264 * (count / 8) as i32;
+        let y = 236 - 27 * (count % 8) as i32;
+        result = (|| {
+            rect(&mut ps, x, y - 2, 12, 16, ACCENT)?;
+            rect(&mut ps, x + 2, y + 7, 8, 2, WHITE)?;
+            rect(&mut ps, x + 2, y + 3, 6, 2, WHITE)?;
+            label(&mut ps, x + 23, y, INK, name)
+        })();
+        count += 1;
+    })
+    .map_err(|_| dcpu32_gpi::GpiError::DEVICE_ERROR)?;
+    result?;
+    if count == 0 {
+        label(&mut ps, 144, 144, INK, b"No files   /   put NAME TEXT")?;
+    } else {
+        rect(&mut ps, 269, 36, 1, 220, PAPER)?;
+    }
+    let mut total = *b"00 files";
+    total[0] += count as u8 / 10;
+    total[1] += count as u8 % 10;
+    label(
+        &mut ps,
+        16,
+        14,
+        INK,
+        match count {
+            1 => b"1 file",
+            0..=9 => &total[1..],
+            _ => &total,
+        },
+    )?;
+    label(&mut ps, 354, 14, TITLE, b"9P2000.L  /  POSIX")?;
+    Ok(())
+}
+
+pub fn refresh() -> bool {
+    if paint(unsafe { &mut *(&raw mut PIXELS) }).is_err() {
+        return false;
+    }
+    unsafe {
+        (&raw mut PRESENTED).write_volatile(false);
+    }
+    write(&[0x14]);
+    unsafe { (&raw const PRESENTED).read_volatile() }
+}
+
+pub fn present(show: bool) {
+    let frame = unsafe { &*(&raw const PIXELS) };
+    for (row, line) in frame.chunks_exact(W).enumerate() {
+        for (col, &index) in line.iter().enumerate() {
+            let pixel = if show {
+                0xff000000 | COLORS[index as usize].to_u32()
+            } else {
+                0xff181818
+            };
+            let offset = (Y + row * 2) * display::WIDTH + X + col * 2;
+            for dy in [0, display::WIDTH] {
+                unsafe {
+                    let p = (display::BASE as *mut u32).add(offset + dy);
+                    p.write_volatile(pixel);
+                    p.add(1).write_volatile(pixel);
+                }
+            }
+        }
+    }
+    unsafe {
+        core::arch::asm!("dsb sy");
+    }
+    if show {
+        // Check one physical pixel per logical pel before acknowledging.
+        let matches = frame.chunks_exact(W).enumerate().all(|(row, line)| {
+            let start = (Y + row * 2) * display::WIDTH + X;
+            line.iter().enumerate().all(|(col, &index)| {
+                let p = unsafe {
+                    (display::BASE as *const u32)
+                        .add(start + col * 2)
+                        .read_volatile()
+                };
+                p == (0xff000000 | COLORS[index as usize].to_u32())
+            })
+        });
+        unsafe {
+            (&raw mut PRESENTED).write_volatile(matches);
+        }
+    }
+}

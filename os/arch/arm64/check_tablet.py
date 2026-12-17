@@ -1,5 +1,6 @@
 """Boot the tablet Image with a synthetic FDT and inspect physical RAM."""
 from pathlib import Path
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ def expected(scripted, second, board=False):
         lines[8] = b"USB no device tree"
         lines[9:] = [b"> echo 123456789012345", b"123456789012345", b"> uname"]
         lines.extend([b"DCPU-32 aarch64", b"> usb", b"USB status above", b"> help",
-                      b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT", b"> help"])
+                      b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT   gpi", b"> help"])
     for row, text in enumerate(lines):
         for i, char in enumerate(text):
             for y in range(14):
@@ -63,6 +64,38 @@ def expected(scripted, second, board=False):
                         offset = ((96 + 86 * row + 5 * y + dy) * 1200 + 80 + 45 * i + 5 * x) * 4
                         data[offset:offset + 20] = pixel * 5
     return data
+
+
+def check_panel(ram):
+    # Reviewed BGRA pixels for the scripted terminal sequence. Include the
+    # two side margins in the bounds check, independent of the GPI palette.
+    empty = "6945c5c38b07319905529fa73b1b49f3f8a36df2b03dc0f2b57e07ce7374b86e"
+    states = [
+        ("empty", empty),
+        ("notes.txt", "d3a4e2d7fb2bb7a64ca45b27e4002a99d440608e742411c3c29c70c6566c9fed"),
+        ("removed", empty),
+        ("16 files", "17532e677399948eb09a806f1af35d3e1dc8066e54d7ef3790c4b60bb57519c8"),
+        ("closed", "a18d098cf866be97de7b797bebdd96d39cfc73918b7f7fd5ee4f7d178155d2de"),
+    ]
+    margin = b"\x18\x18\x18\xff" * 60
+    with ram.open("rb") as f:
+        for state, wanted in states:
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                time.sleep(0.06)
+                f.seek(SPLASH + 1290 * 4800)
+                data = memoryview(f.read(600 * 4800))
+                digest = hashlib.sha256()
+                for start in range(0, len(data), 4800):
+                    row = data[start:start+4800]
+                    if row[:240] != margin or row[-240:] != margin:
+                        raise RuntimeError("GPI panel changed the screen margins")
+                    digest.update(row[240:-240])
+                if digest.hexdigest() == wanted:
+                    break
+            else:
+                raise RuntimeError(f"GPI mismatch for {state}, got {digest.hexdigest()}")
+    print("GPI /tmp panel verified through create, delete, full directory and close")
 
 
 def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):
@@ -94,6 +127,8 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):
                                 f.seek(address)
                                 if f.read(len(wanted)) != wanted:
                                     raise RuntimeError("unapproved address modified")
+                if scripted:
+                    check_panel(ram)
                 result = "splash untouched"
                 if valid:
                     result = "buttons and commands" if scripted else "IPC, POSIX console and uptime"

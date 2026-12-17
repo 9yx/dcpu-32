@@ -66,10 +66,10 @@ from [ArchiveMount](../../user/src/ninep/mount.rs). Its local
 through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
 connects the same POSIX service to an ArchiveMount with tmpfs. A local
 9P session dispatches requests to BootExports with NoDisk and a fixed
-RAM buffer. There is no persistent storage, heap, general shell,
+RAM buffer. There is no persistent storage, general shell,
 preemption or address-space isolation. Both tasks are trusted.
 
-Volume buttons cycle through four built-ins. A short power press runs the
+Volume buttons cycle through five built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
 RTC, if available, shows the raw hardware clock modulo one day. The
 [PM6125 adapter](pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
@@ -114,6 +114,26 @@ so repeated boots may exhaust its retry count. This was a single IPC
 test on one unit. It did not establish reliable cold boot or recovery.
 
 
+## GPI file panel
+
+Select `gpi` and press power, or run `python3 -B usb_debug.py run gpi`.
+The panel occupies the diagnostic area below the console. Try
+`put notes.txt hello` and `rm notes.txt` in the USB shell. The panel
+refreshes after each change. Select `usb` to restore controller diagnostics.
+Both commands leave the USB monitor connected.
+
+[The panel](../../user/arm64/panel.rs) lists /tmp with the same POSIX
+directory reader as `ls`. PID 1 uses the existing GPI presentation space,
+device rectangle fills and Hercules image font on a 540×300 indexed surface.
+A synchronous terminal write of DC4 asks PID 2 to expand the palette
+at 2× scale. It checks one framebuffer pixel per logical pel before
+acknowledging the draw. This verifies memory contents only. Actual
+panel scanout and channel order require visual inspection.
+
+[The page source](../../user/arm64/pages.rs) backs the guest allocator
+with a fixed 1 MiB pool. This allocator assumes single-core execution
+without preemption. The panel is a console view without a window manager.
+
 ## USB monitor
 
 Keep a trusted Linux host connected during boot. The first terminal read
@@ -141,7 +161,7 @@ python3 -B test_usb_debug.py
 
 Use `run` for one command or `shell` for a prompt. Type `exit` or press
 Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
-`help`, `usb`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
+`help`, `usb`, `gpi`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
 Files live in /tmp and disappear on restart. Use a single filename without
 spaces or its absolute /tmp path. The put command replaces the file.
 Each line fits one display row, up to 20
