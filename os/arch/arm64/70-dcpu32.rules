@@ -1,0 +1,2 @@
+# Lab tablet monitor v2, active local desktop session only.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", ATTR{bcdDevice}=="0102", ATTR{bDeviceClass}=="00", TAG+="uaccess"

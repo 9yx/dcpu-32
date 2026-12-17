@@ -16,6 +16,8 @@ For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is av
 | Understand instructions, the MMU, and devices | [ISA specification](docs/isa.md), [virtual board](docs/platform.md), and [emulator package boundaries](docs/architecture.md) |
 | Write an application in Rust | [Guest SDK and example](docs/guest-sdk.md), [building the compiler](tools/rustc-dcpu32/README.md) |
 | Run the microkernel or trace a system call | [Guest OS](os/README.md) |
+| Trace ARM64 IPC and the TB128FU POSIX console over 9P | [QEMU virt and tablet tests](os/arch/arm64/README.md) |
+| Debug the TB128FU client and update boot_b from Linux | [USB monitor](os/arch/arm64/README.md#usb-monitor) |
 | Find hot functions and stacks of an application or count its calls to the guest POSIX service | [bpfprof](os/programs/src/bin/bpfprof.rs) · [Running and interpretation](docs/linux.md#профилирование-приложений) |
 | Load an eBPF filter from a guest process | [Guest example](os/user/src/bin/linux-bpf-probe.rs) · [Implementation and running](docs/linux.md#ebpf) |
 | Test IPv4/TCP in the guest | [Guest TCP](os/README.md#гостевой-tcp) |

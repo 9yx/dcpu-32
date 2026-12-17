@@ -1,0 +1,206 @@
+# ARM64 IPC on QEMU virt
+
+Install Rust with the `aarch64-unknown-none-softfloat` target, Cargo, GNU
+objcopy, make, timeout and qemu-system-aarch64. From the repository root run
+
+```sh
+make -C os/arch/arm64 check
+```
+
+The check boots `target/arm64/Image` and expects
+`ARM64 EL0 IPC 41 -> 42 OK` on the PL011 UART and a successful semihosting exit.
+
+Follow [_start and the two EL0 tasks](entry.S), [the EL1 adapter](../../kernel/src/arm64.rs)
+and [Kernel::syscall_trap](../../kernel/src/scheduler.rs). The client sends 41 to
+PID 2. The server receives it and replies with 42. The client also checks that
+its saved x19 survived the context switch. The adapter keeps full integer frames
+and translates the five message words and operation into the existing 32-bit ABI.
+
+The [Image header](https://docs.kernel.org/arch/arm64/booting.html), linker
+addresses and FDT bounds assume [QEMU virt](https://www.qemu.org/docs/master/system/arm/virt.html)
+with 128 MiB of RAM, one CPU and EL1 entry. The test only checks the FDT header.
+Both trusted tasks share memory with the kernel. Interrupts stay masked.
+There is no MMU isolation, timer preemption, POSIX server or device discovery yet.
+This image uses QEMU-specific addresses and semihosting. Do not flash it or
+pass it to fastboot on a tablet.
+
+## TB128FU hardware reference
+
+Use Python 3 and the device-tree-compiler tools `fdtget` and `fdtoverlay`.
+The [offline checker](tb128fu.py) reads a [v2 Android boot image](https://source.android.com/docs/core/architecture/bootloader/boot-image-header)
+and a [v0 overlay table](https://source.android.com/docs/core/architecture/dto/partitions).
+It accepts the observed 4096-byte page layout without a recovery overlay.
+Run from the repository root with a new output directory.
+
+```sh
+python3 -B os/arch/arm64/test_tb128fu.py
+python3 -B os/arch/arm64/tb128fu.py boot.img dtbo.img snapshot output
+```
+
+The snapshot consists of `board.txt` (model, physical size, SoC ID and DTB
+index), `buses.txt` (sysfs driver symlinks) and `interrupts.txt` (Linux IRQ
+table). See `observed()` for the expected fields. The tool checks the base
+SoC ID and looks for Himax overlays with matching SPI address, chip select,
+GPIO line, display bounds, UFS and DSI addresses. A different firmware may
+reorder both tables. An incompatible base index stops the check. The tool
+scans all overlay indices instead of carrying the running overlay index across
+builds. It does not check PMIC variants, panel wiring, reserved memory or
+firmware authenticity. Use the resulting trees only as driver references.
+Keep vendor images and device captures out of Git.
+
+## TB128FU console
+
+Run `make -C os/arch/arm64 check-tablet` with the same toolchain and dtc.
+The separate `target/arm64/tablet/Image` uses the same EL0 IPC exchange.
+[Startup](entry.S) requires load address 0x40080000 and EL1 or EL2.
+The [tablet adapter](tb128fu.rs) checks the loader's FDT for Khaje 518,
+the Himax 1200×2000 coordinate range, RAM and the 15 MiB continuous splash
+reservation at 0x5c000000. It assumes the loader kept the panel active with
+packed 32-bit pixels and a 4800-byte stride. It uses the unchanged
+[MDA bitmap](../../../crates/hgc/assets/FONT.md) under CC BY-SA 4.0.
+After the IPC test the two tasks enter a separately linked [EL0 console](../../user/arm64/console.rs)
+at 0x40500000. PID 1 uses the existing POSIX protocol over synchronous IPC.
+PID 2 runs [Server::request](../../user/src/server.rs) with the boot descriptors
+from [ArchiveMount](../../user/src/ninep/mount.rs). Its local
+[TerminalConnection](../../user/src/ninep/terminal.rs) carries terminal data
+through the 9P client and server. Only the boot terminal is connected. There
+is no filesystem backing for other paths, heap, general shell,
+preemption or address-space isolation. Both tasks are trusted.
+
+Volume buttons cycle through four built-ins. A short power press runs the
+selection. Release all keys between presses. UP measures elapsed time.
+RTC, if available, shows the raw hardware clock modulo one day. The
+[PM6125 adapter](pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
+[Linux v5 arbiter layout](https://github.com/torvalds/linux/blob/v6.12/drivers/spmi/spmi-pmic-arb.c).
+The adapter checks the board mapping before using the captured APIDs.
+Input is polled on one core during a blocking terminal read. This is a
+short hardware test with active polling and no power management.
+
+[The check](check_tablet.py) compares the full reserved area in QEMU guest RAM
+against the console at seconds 0 and 1 at both entry levels. It checks a
+wrong address too. A separate scripted image feeds volume and power levels
+and checks the resulting uname and help output. QEMU does not model the
+physical PMIC or its permissions. To include locally extracted trees, run from this directory
+
+```sh
+python3 check_tablet.py qemu-system-aarch64 ../../../target/arm64/tablet/Image \
+  ../../../local-hardware/ZUI-15-reference/from-boot/candidate-*.dtb
+```
+
+QEMU supplies RAM and patches the memory node. This cannot verify physical
+display scanout, the loader's placement or the panel stride.
+
+The optional `boot-test` make target uses [AOSP mkbootimg](https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/tags/android-12.0.0_r1/mkbootimg.py)
+in `target/arm64/tools/` and the public ZUI base tree at
+`local-hardware/ZUI-15-reference/from-boot/base.dtb`. It builds a v2
+container without a ramdisk. On P89990GA1 with S000020 ROW the bootloader
+accepted the download but rejected the boot command with `unknown command`.
+The same bootloader rejected a direct write to `boot_b`. Userspace fastbootd
+accepted the write. On 2026-12-17, after selecting B and rebooting, the
+operator saw both lines on the physical TB128FU display:
+
+```text
+DCPU-32   ARM64
+EL0 IPC 41 -> 42 OK
+```
+
+The first IPC-only host image SHA-256 was
+`e34b8fda5b5bfa1e9d6af4639b6a2094cc9e701952c3d3cfd8b411f1fcc90dc7`.
+Partition readback was unavailable. Slot A was still marked successful
+immediately before reboot. The experiment does not mark B successful,
+so repeated boots may exhaust its retry count. This was a single IPC
+test on one unit. It did not establish reliable cold boot or recovery.
+
+
+## USB monitor
+
+Keep a trusted Linux host connected during boot. The first terminal read
+starts USB automatically. Select `usb` to see status.
+The screen shows the probe result above the command history. A waiting
+controller still needs host enumeration. Online means SET_CONFIGURATION
+was received. From this directory on Linux with usbfs access, run
+
+```sh
+python3 -B usb_debug.py --follow
+python3 -B usb_debug.py --key down --key power
+python3 -B usb_debug.py status
+python3 -B usb_debug.py regs
+python3 -B usb_debug.py break
+python3 -B usb_debug.py step
+python3 -B usb_debug.py continue
+python3 -B test_usb_debug.py
+```
+
+The [host tool](usb_debug.py) checks the complete device and configuration
+descriptors. The test ID 1209:0001 is shared and only intended for the lab.
+The [control protocol](../../user/arm64/debug.rs) returns the latest 1024
+terminal bytes by cursor and accepts up, down and power as short key events.
+It carries no early kernel output, memory operations or arbitrary commands.
+The host answers a challenge with a truncated HMAC-SHA256 using
+`target/arm64/monitor.key`. Keep that file and every image and ELF
+containing it private. This lab protocol provides no encryption or device
+authentication. Use [the udev rule](70-dcpu32.rules) for a local active
+session and provide separate access to both Fastboot modes.
+
+[The EL1 monitor](monitor.rs) snapshots PID 1 at a blocking terminal read.
+`break` delivers a console event over the existing POSIX and 9P path to
+a fixed BRK instruction. The monitor reports integer registers, PC, SP,
+PSTATE, ESR, FAR and the last 12 IPC requests. PC and LR resolve through
+addr2line when the local build ID matches. Step within the client up to
+the next IPC boundary. A fault permits inspection and reboot only.
+Early boot, kernel hangs and server hangs still require physical recovery.
+
+### Updating the tablet
+
+Use the board files and tools above, including `candidate-17.dtb`, plus
+Android platform-tools fastboot on PATH or set FASTBOOT to its absolute path.
+For initial setup, use an unlocked TB128FU already on B with a successful A.
+Enter Fastboot manually, then run from this directory
+
+```sh
+make monitor
+python3 -B tablet_update.py bootstrap
+```
+
+For later builds run `make update`. [The updater](tablet_update.py) checks
+the tested payload, requests a reboot, follows the same physical USB port
+through Fastboot and fastbootd, checks the slot and snapshot state, writes
+only boot_b, selects B again and checks the returning build ID and client.
+Avoid concurrent builds or debug commands during an update. On failure,
+inspect the current mode before retrying. A manual Fastboot entry followed
+by bootstrap can recover a missing monitor while B remains bootable.
+
+The board tree must declare storage of the hard reset reason. Linux maps
+[PM6125 bootloader mode](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/pm6125.dtsi)
+to 2 and uses [Gen2 reboot reason bits](https://github.com/torvalds/linux/blob/v6.12/drivers/power/reset/qcom-pon.c).
+Only an authenticated bootloader request writes this byte. The adapter
+checks EE0 ownership and reads it back before requesting a PSCI reset.
+
+The [DWC3 adapter](dwc3.rs) runs inside the trusted EL0 terminal service.
+It polls EP0 while waiting for input. Its register and TRB layout follows
+[Linux DWC3](https://github.com/torvalds/linux/tree/v6.12/drivers/usb/dwc3).
+It assumes the loader left a powered, clocked, halted device controller
+with the USB2 PHY ready and identity DMA. The clock offsets are inferred
+from the [related GCC layout](https://github.com/torvalds/linux/blob/master/drivers/clk/qcom/gcc-sm6115.c).
+On the high-speed-only TB128FU it disables internal DWC3 clock gating
+as requested by the device tree and selects the UTMI clock in
+[Qualcomm QSCRATCH](https://github.com/torvalds/linux/blob/v6.12/drivers/usb/dwc3/dwc3-qcom.c#L517-L532)
+after reset. It leaves external clocks, regulators and the SMMU alone.
+When the loader selects software session validity, USB startup
+sets UTMI_OTG_VBUS_VALID before RUN. Connect a trusted host first and
+leave it attached for the test. This build has no automatic cable detection.
+The initial rows show core ID and clock selection. After startup those
+three rows track event count, last event and the first four SETUP bytes as
+a little-endian word. The remaining rows show GCTL, USB2 PHY configuration,
+HS control and live device status. A missing
+prerequisite may leave USB unavailable. A failed probe requires a restart
+for another attempt. The test suite uses simulated register events and
+checks the absent-device path in QEMU. Physical enumeration and a console
+round trip are separate hardware checks.
+
+Timeout diagnostics show the stage and the last 32-bit register value in
+hex. `pre-reset` and `post-reset` wait for DSTS bit 29 to clear, `reset`
+waits for DCTL bit 30, and `run` waits for DSTS bit 22. `EP0 OUT` and
+`EP0 IN` show DEPCMD for physical endpoints 0 and 1. Bit 10 indicates a
+pending command and bits 15:12 give the completion status. Selecting
+`usb` again preserves the first failure until reboot.

@@ -1,0 +1,46 @@
+TARGET := aarch64-unknown-none-softfloat
+OUT := $(abspath ../../../target/arm64)
+OBJCOPY ?= objcopy
+QEMU ?= qemu-system-aarch64
+
+FEATURE := arm64-virt
+.PHONY: build check tablet check-tablet
+build:
+	cargo rustc --manifest-path ../../kernel/Cargo.toml --locked --release --target $(TARGET) --target-dir $(OUT) --features $(FEATURE) --bin arm64-virt -- -C link-arg=-T$(CURDIR)/virt.ld
+	$(OBJCOPY) -I elf64-little -O binary $(OUT)/$(TARGET)/release/arm64-virt $(OUT)/Image
+
+check: build
+	timeout 10 $(QEMU) -machine virt -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -kernel $(OUT)/Image > $(OUT)/uart.log
+	grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $(OUT)/uart.log
+
+tablet: console
+	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=tb128fu OUT=$(OUT)/tablet
+
+check-tablet: tablet
+	rustc --test --edition 2021 ../../user/arm64/test_debug.rs -o $(OUT)/test-controls
+	$(OUT)/test-controls
+	$(MAKE) tablet OUT=$(OUT)/scripted CONSOLE_FLAGS="--cfg scripted_keys"
+	python3 check_tablet.py $(QEMU) $(OUT)/scripted/tablet/Image --scripted
+	python3 check_tablet.py $(QEMU) $(OUT)/tablet/Image
+
+.PHONY: boot-test
+boot-test: tablet
+	python3 $(OUT)/tools/mkbootimg.py --header_version 2 --pagesize 4096 --base 0x40000000 --kernel_offset 0x80000 --dtb_offset 0x1f00000 --kernel $(OUT)/tablet/Image --dtb $(OUT)/../../local-hardware/ZUI-15-reference/from-boot/base.dtb --output $(OUT)/tablet/boot-test.img
+
+.PHONY: console
+USER := $(OUT)/user/$(TARGET)/release
+console:
+	mkdir -p $(OUT) && chmod 700 $(OUT)
+	python3 pairing.py $(OUT)
+	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user --lib
+	ARM64_PAIR=$(OUT) rustc $(CONSOLE_FLAGS) -C debuginfo=1 -C force-frame-pointers=yes --edition 2021 --target $(TARGET) -C opt-level=3 -C panic=abort --extern dcpu32_user=$(USER)/libdcpu32_user.rlib -L dependency=$(USER)/deps -C link-arg=-T$(CURDIR)/../../user/arm64/console.ld ../../user/arm64/console.rs -o $(USER)/console
+	$(OBJCOPY) -I elf64-little -O binary $(USER)/console $(USER)/console.bin
+
+.PHONY: monitor update
+monitor: check-tablet boot-test
+	python3 -B -c "import check_tablet as c; c.run('$(QEMU)', '$(OUT)/tablet/Image', '$(OUT)/../../local-hardware/ZUI-15-reference/from-boot/candidate-17.dtb', True, board=True)"
+	python3 -B test_usb_debug.py
+	python3 -B tablet_update.py seal
+
+update: monitor
+	python3 -B usb_debug.py update
