@@ -67,7 +67,13 @@ through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
 connects the same POSIX service to an ArchiveMount with tmpfs. A local
 9P session dispatches requests to BootExports with NoDisk and a fixed
 RAM buffer. There is no persistent storage, general shell,
-preemption or address-space isolation. Both tasks are trusted.
+preemption or isolation between the two trusted tasks.
+
+After FDT validation the [tablet memory map](memory.rs) enables the MMU
+and caches on one core. EL0 shares a single identity mapping with separate
+privileged kernel pages. Code and working buffers use write-back RAM.
+The splash framebuffer and dedicated DWC3 DMA page at 0x40700000 stay
+uncached. Peripheral registers use Device mappings.
 
 Volume buttons cycle through six built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
@@ -131,9 +137,19 @@ to the start of the list. The preview uses the same POSIX reads as `cat`.
 directory reader as `ls`. PID 1 uses the existing GPI presentation space,
 device rectangle fills and Hercules image font on a 540×300 indexed surface.
 A synchronous terminal write of DC4 asks PID 2 to expand the palette
-at 2× scale. It checks one framebuffer pixel per logical pel before
-acknowledging the draw. This verifies memory contents only. Actual
+at 2× scale. GPI uses [Vello CPU](../../gpi/src/coverage.rs) for coverage.
+The Adreno GPU is unused. PID 2 compares each row with its previous
+indexed frame, writes changed 2×2 blocks and checks the upper pixel pair
+of each changed block before acknowledging the draw. Hiding the panel
+or failing verification forces a full repaint next time. This verifies
+memory contents only. Actual
 panel scanout and channel order require visual inspection.
+
+With an empty tablet directory, run `python3 -B usb_debug.py run 'put tap.txt HELLO'`
+then `python3 -B bench_panel.py`. The [benchmark](bench_panel.py) expects
+only that fixture and leaves it intact. It reports five USB command-to-prompt
+times after one warm-up round. These include IPC and USB latency and do
+not measure physical touch or display refresh.
 
 [The page source](../../user/arm64/pages.rs) backs the guest allocator
 with a fixed 1 MiB pool. This allocator assumes single-core execution

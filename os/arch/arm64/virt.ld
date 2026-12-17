@@ -2,14 +2,21 @@ ENTRY(_start)
 SECTIONS {
     . = 0x40080000;
     .text : { KEEP(*(.text.boot)) *(.text .text.*) }
+    . = ALIGN(4096);
+    text_end = .;
     .rodata : { *(.rodata .rodata.*) }
     .data : { *(.data .data.*) }
+    .fixture 0x404ff000 : { KEEP(*(.fixture)) }
     .user 0x40500000 : { KEEP(*(.user)) }
+    user_end = ALIGN(4096);
     .bss (NOLOAD) : {
         . = ALIGN(16);
         bss_start = .;
         *(.bss .bss.*)
-        . = ALIGN(16);
+        . = ALIGN(4096);
+        shared_start = .;
+        *(.snapshot)
+        . = ALIGN(4096);
         bss_end = .;
         . += 0x100000;
         client_sp = .;

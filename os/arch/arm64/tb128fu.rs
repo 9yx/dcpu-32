@@ -3,6 +3,8 @@ use core::{arch::asm, ptr};
 
 #[path = "display.rs"]
 mod display;
+#[path = "memory.rs"]
+mod memory;
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
 fn word(data: &[u8], offset: usize) -> Option<usize> {
     Some(u32::from_be_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
@@ -336,6 +338,7 @@ pub unsafe fn init(dtb: usize) -> u8 {
         halt()
     };
     CAN_RESET = devices & 4 != 0;
+    memory::enable(devices);
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);

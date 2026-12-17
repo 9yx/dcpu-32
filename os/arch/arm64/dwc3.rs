@@ -145,8 +145,7 @@ fn cmd(ep: usize, command: u32, p0: u32, p1: u32) -> Result<()> {
     Ok(())
 }
 
-// The MMU and data cache are off. Keep the event ring and transfer buffers
-// in the linked image for the entire boot, even on a timeout.
+// The linker and tablet identity map reserve one non-cacheable page for DMA.
 #[repr(C, align(4096))]
 struct Dma {
     events: [u32; 256],
@@ -154,6 +153,7 @@ struct Dma {
     setup: [u8; 8],
     data: [u8; 64],
 }
+#[link_section = ".dma"]
 static mut DMA: Dma = Dma {
     events: [0; 256],
     trb: [0; 4],

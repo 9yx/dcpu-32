@@ -263,9 +263,14 @@ impl Screen {
         }
         let last = limit - 1;
         let shift = self.row - last;
-        self.history.copy_within(shift..self.row - 9, 0);
-        for (i, line) in self.history[..last - 9].iter().enumerate() {
-            display::draw(9 + i, 0, line);
+        for i in 0..last - 9 {
+            let line = self.history[i + shift];
+            let old = &self.history[i];
+            if let Some(first) = (0..23).find(|&j| old[j] != line[j]) {
+                let end = (first..23).rfind(|&j| old[j] != line[j]).unwrap() + 1;
+                display::draw(9 + i, first, &line[first..end]);
+                self.history[i] = line;
+            }
         }
         self.row = last;
     }
@@ -356,10 +361,12 @@ impl Screen {
                 self.clear_line();
             }
             _ if self.col < 23 => {
-                if self.row >= 9 {
-                    self.history[self.row - 9][self.col] = byte;
+                if self.row < 9 || self.history[self.row - 9][self.col] != byte {
+                    if self.row >= 9 {
+                        self.history[self.row - 9][self.col] = byte;
+                    }
+                    display::draw(self.row, self.col, &[byte]);
                 }
-                display::draw(self.row, self.col, &[byte]);
                 self.col += 1;
             }
             _ => (),

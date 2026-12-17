@@ -166,43 +166,57 @@ pub fn refresh(browser: Option<&mut Browser>) -> bool {
     unsafe { (&raw const PRESENTED).read_volatile() }
 }
 
+// Owned by PID 2. A hidden panel shares its area with USB diagnostics,
+// so its next presentation must replace every pixel.
+const INVALID: u8 = u8::MAX;
+static mut PREVIOUS: [u8; W * H] = [INVALID; W * H];
+const _: () = assert!(X % 2 == 0 && display::WIDTH % 2 == 0 && display::BASE % 8 == 0);
+
 pub fn present(show: bool) {
     let frame = unsafe { &*(&raw const PIXELS) };
+    let previous = unsafe { &mut *(&raw mut PREVIOUS) };
+    let colors = COLORS.map(|c| u64::from(0xff000000 | c.to_u32()) * 0x100000001);
+    let mut matches = true;
     for (row, line) in frame.chunks_exact(W).enumerate() {
+        let old = &mut previous[row * W..(row + 1) * W];
+        if show && old == line {
+            continue;
+        }
+        let offset = (Y + row * 2) * display::WIDTH + X;
+        let dst = (display::BASE + offset * 4) as *mut u64;
         for (col, &index) in line.iter().enumerate() {
-            let pixel = if show {
-                0xff000000 | COLORS[index as usize].to_u32()
+            if show && index == old[col] {
+                continue;
+            }
+            let pair = if show {
+                colors[index as usize]
             } else {
-                0xff181818
+                0xff181818ff181818
             };
-            let offset = (Y + row * 2) * display::WIDTH + X + col * 2;
-            for dy in [0, display::WIDTH] {
-                unsafe {
-                    let p = (display::BASE as *mut u32).add(offset + dy);
-                    p.write_volatile(pixel);
-                    p.add(1).write_volatile(pixel);
+            unsafe {
+                dst.add(col).write_volatile(pair);
+                dst.add(col + display::WIDTH / 2).write_volatile(pair);
+            }
+        }
+        if show {
+            for (col, &index) in line.iter().enumerate() {
+                if index != old[col]
+                    && unsafe { dst.add(col).read_volatile() } != colors[index as usize]
+                {
+                    matches = false;
+                    break;
                 }
             }
+            old.copy_from_slice(line);
         }
     }
     unsafe {
         core::arch::asm!("dsb sy");
     }
-    if show {
-        // Check one physical pixel per logical pel before acknowledging.
-        let matches = frame.chunks_exact(W).enumerate().all(|(row, line)| {
-            let start = (Y + row * 2) * display::WIDTH + X;
-            line.iter().enumerate().all(|(col, &index)| {
-                let p = unsafe {
-                    (display::BASE as *const u32)
-                        .add(start + col * 2)
-                        .read_volatile()
-                };
-                p == (0xff000000 | COLORS[index as usize].to_u32())
-            })
-        });
-        unsafe {
-            (&raw mut PRESENTED).write_volatile(matches);
-        }
+    if !show || !matches {
+        previous.fill(INVALID);
+    }
+    unsafe {
+        (&raw mut PRESENTED).write_volatile(show && matches);
     }
 }

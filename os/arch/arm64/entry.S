@@ -125,6 +125,8 @@ restore:
     ldr x30, [x30, #240]
     eret
 
+.ltorg
+.section .fixture, "ax"
 // Trusted EL0 fixtures. x8 = operation, x0 = peer, x1..x4 = payload.
 .global client, server
 client:

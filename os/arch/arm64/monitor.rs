@@ -12,6 +12,14 @@ static mut HANDLER: Frame = Frame {
     pc: 0,
     pstate: 0x3c0,
 };
+// Only expose a copy to the debug service. Trap return always uses FRAMES.
+#[link_section = ".snapshot"]
+static mut SNAPSHOT: [u64; 34] = [0; 34];
+unsafe fn snapshot() -> u64 {
+    let dst = &raw mut SNAPSHOT;
+    dst.cast::<Frame>().write(FRAMES[0]);
+    dst as u64
+}
 const SS: u64 = 1 << 21;
 const MASK_DEBUG: u64 = 1 << 9;
 
@@ -37,7 +45,7 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
     }
     if root == 1 && svc && op == 3 {
         HANDLER = *saved;
-        HANDLER.x[0] = (&raw const FRAMES[0]) as u64;
+        HANDLER.x[0] = snapshot();
         return Some(&raw const HANDLER);
     }
     if root != 0 {
@@ -83,7 +91,7 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         pc: 0x40500008,
         pstate: 0x3c0,
     };
-    HANDLER.x[0] = (&raw const FRAMES[0]) as u64;
+    HANDLER.x[0] = snapshot();
     HANDLER.x[1] = esr;
     HANDLER.x[2] = if matches!(class, 0x20 | 0x24) { far } else { 0 };
     Some(&raw const HANDLER)

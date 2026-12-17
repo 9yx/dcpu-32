@@ -1,0 +1,108 @@
+//! Single-core TB128FU identity map, installed once after validating the FDT.
+//! Keep the two trusted clients in one address space and DMA outside the cache.
+use core::arch::asm;
+
+const PAGE: usize = 4096;
+const USER: u64 = 1 << 6;
+const RO: u64 = 1 << 7;
+const PXN: u64 = 1 << 53;
+const UXN: u64 = 1 << 54;
+const XN: u64 = PXN | UXN;
+const RAM: u64 = 0b11 << 8; // inner shareable, MAIR index 0
+const UNCACHED: u64 = (0b10 << 8) | (1 << 2) | XN;
+const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
+const AF: u64 = 1 << 10;
+
+#[repr(align(4096))]
+struct Tables([[u64; 512]; 32]);
+static mut TABLES: Tables = Tables([[0; 512]; 32]);
+
+impl Tables {
+    fn map(&mut self, next: &mut usize, start: usize, end: usize, attr: u64) {
+        assert_eq!(start % PAGE, 0);
+        let base = self.0.as_ptr() as usize;
+        for addr in (start..end).step_by(PAGE) {
+            let mut table = 0;
+            for shift in [30, 21] {
+                let slot = &mut self.0[table][(addr >> shift) & 511];
+                if *slot == 0 {
+                    *slot = (base + *next * PAGE) as u64 | 3;
+                    *next += 1;
+                }
+                table = (*slot as usize - base) / PAGE;
+            }
+            let slot = &mut self.0[table][(addr >> 12) & 511];
+            assert_eq!(*slot, 0);
+            *slot = addr as u64 | attr | AF | 3;
+        }
+    }
+}
+
+extern "C" {
+    static text_end: u8;
+    static user_end: u8;
+    static shared_start: u8;
+    static monitor_sp: u8;
+    static kernel_sp: u8;
+}
+
+pub unsafe fn enable(devices: u8) {
+    let tables = &mut *(&raw mut TABLES);
+    let mut next = 1;
+    let mut map = |a, b, attr| tables.map(&mut next, a, b, attr);
+    let text = &raw const text_end as usize;
+    let end = &raw const user_end as usize;
+    let shared = &raw const shared_start as usize;
+    let stacks = &raw const monitor_sp as usize;
+    map(0x40080000, text, RAM | UXN | RO);
+    map(text, 0x404ff000, RAM | XN);
+    // EL0 IPC fixtures, then the flat console image. Both linker scripts
+    // enforce the page boundaries. USB descriptors occupy a dedicated page.
+    map(0x404ff000, 0x40700000, RAM | USER | RO | PXN);
+    map(0x40700000, 0x40701000, UNCACHED | USER);
+    map(0x40701000, end, RAM | USER | XN);
+    map(end, shared, RAM | XN);
+    map(shared, stacks, RAM | USER | XN);
+    map(stacks, &raw const kernel_sp as usize, RAM | XN);
+    map(
+        super::BASE,
+        super::BASE + super::WIDTH * super::HEIGHT * 4,
+        UNCACHED | USER,
+    );
+    let mut port = |addr| map(addr, addr + PAGE, DEVICE | USER);
+    if devices & 1 != 0 {
+        // PM6125 core, observer channels, owner and PON APID 141.
+        for addr in [0x1c40000, 0x1c41000, 0x1c0a000, 0x26d0000] {
+            port(addr);
+        }
+        for i in 0..16 {
+            port(0x3e00000 + i * PAGE);
+        }
+    }
+    if devices & 2 != 0 {
+        for addr in [0x141a000, 0x4e0c000, 0x4ef8000] {
+            port(addr);
+        }
+    }
+    if devices & 8 != 0 {
+        for gpio in [0, 1, 2, 3, 80, 86] {
+            port(0x500000 + gpio * PAGE);
+        }
+    }
+    if devices & 4 != 0 {
+        map(0xc125000, 0xc126000, DEVICE);
+    }
+
+    // 4 KiB granule, 39-bit TTBR0, 32-bit physical addresses. Disable TTBR1.
+    // MAIR: normal WBWA, normal non-cacheable, Device-nGnRnE.
+    let tcr: u64 = (1 << 23) | (3 << 12) | (1 << 10) | (1 << 8) | 25;
+    asm!(
+        "dsb sy", "ic iallu", "dsb sy", "isb",
+        "msr mair_el1, {mair}", "msr tcr_el1, {tcr}", "msr ttbr0_el1, {root}",
+        "isb", "tlbi vmalle1", "dsb sy", "isb",
+        "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, #1", "orr {tmp}, {tmp}, #4", "orr {tmp}, {tmp}, #0x1000",
+        "msr sctlr_el1, {tmp}", "isb",
+        mair=in(reg) 0x44ffu64, tcr=in(reg)tcr, root=in(reg)tables.0.as_ptr(),
+        tmp=out(reg) _,
+    );
+}
