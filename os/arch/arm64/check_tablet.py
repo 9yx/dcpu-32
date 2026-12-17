@@ -40,7 +40,7 @@ DTS = """ /dts-v1/;
 """
 
 
-def expected(scripted, second, board=False):
+def expected(scripted, second, board=False, history=None):
     data = bytearray(b"\x18\x18\x18\xff" * (1200 * 2000))
     data.extend(bytes(0xf00000 - len(data)))
     lines = [b"DCPU-32   ARM64", b"EL0 IPC 41 -> 42 OK", b"POSIX / 9P2000.L", b"",
@@ -54,6 +54,8 @@ def expected(scripted, second, board=False):
         lines[9:] = [b"> echo 123456789012345", b"123456789012345", b"> uname"]
         lines.extend([b"DCPU-32 aarch64", b"> usb", b"USB status above", b"> help",
                       b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT   gpi", b"> help"])
+    if history is not None:
+        lines[9:] = history
     for row, text in enumerate(lines):
         for i, char in enumerate(text):
             for y in range(14):
@@ -70,14 +72,25 @@ def check_panel(ram):
     # Reviewed BGRA pixels for the scripted terminal sequence. Include the
     # two side margins in the bounds check, independent of the GPI palette.
     empty = "6945c5c38b07319905529fa73b1b49f3f8a36df2b03dc0f2b57e07ce7374b86e"
+    # Without a USB node the terminal grows back into the former panel,
+    # placing the next prompt on row 14 after the status reply.
+    closed = expected(True, 6, history=[
+        b"OK", b"> gpi", b"GPI /tmp", b"> usb", b"USB status above", b"> help",
+    ])
+    closed_pixels = b"".join(closed[y*4800+240:y*4800+4560] for y in range(1290, 1890))
     states = [
         ("empty", empty),
         ("notes.txt", "d3a4e2d7fb2bb7a64ca45b27e4002a99d440608e742411c3c29c70c6566c9fed"),
         ("removed", empty),
         ("16 files", "17532e677399948eb09a806f1af35d3e1dc8066e54d7ef3790c4b60bb57519c8"),
-        ("closed", "a18d098cf866be97de7b797bebdd96d39cfc73918b7f7fd5ee4f7d178155d2de"),
+        ("closed", hashlib.sha256(closed_pixels).hexdigest()),
     ]
     margin = b"\x18\x18\x18\xff" * 60
+    start_text = (96 + 9 * 86) * 4800
+    end_text = 1290 * 4800
+    history = expected(True, 5, history=[
+        b"> rm notes.txt", b"OK", b"> gpi", b"GPI /tmp", b"> help",
+    ])[start_text:end_text]
     with ram.open("rb") as f:
         for state, wanted in states:
             deadline = time.monotonic() + 4
@@ -92,6 +105,10 @@ def check_panel(ram):
                         raise RuntimeError("GPI panel changed the screen margins")
                     digest.update(row[240:-240])
                 if digest.hexdigest() == wanted:
+                    if state == "16 files":
+                        f.seek(SPLASH + start_text)
+                        if f.read(len(history)) != history:
+                            continue
                     break
             else:
                 raise RuntimeError(f"GPI mismatch for {state}, got {digest.hexdigest()}")

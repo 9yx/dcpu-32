@@ -151,6 +151,7 @@ python3 -B usb_debug.py run ls
 python3 -B usb_debug.py run "cat /tmp/note"
 python3 -B usb_debug.py run "rm note"
 python3 -B usb_debug.py shell
+python3 -B usb_debug.py screenshot
 python3 -B usb_debug.py status
 python3 -B usb_debug.py regs
 python3 -B usb_debug.py break
@@ -190,6 +191,25 @@ PSTATE, ESR, FAR and the last 12 IPC requests. PC and LR resolve through
 addr2line when the local build ID matches. Step within the client up to
 the next IPC boundary. A fault permits inspection and reboot only.
 Early boot, kernel hangs and server hangs still require physical recovery.
+
+### USB screenshots
+
+Run `python3 -B usb_debug.py screenshot [file.png]` from this directory
+with Pillow installed. Without a filename it prints the path to a new
+private PNG under `target/arm64`. Existing files are never overwritten.
+Capture works while the console waits for input or the client is stopped.
+The USB monitor must still be responsive.
+
+After host authentication, request 0x5a reads the visible 1200×2000
+[framebuffer](display.rs) once and returns the dimensions, frame number
+and run count. The [monitor](../../user/arm64/debug.rs) keeps up to
+131072 RGB runs of 1–255 pixels in 512 KiB. A more complex frame fails
+explicitly. Request 0x5b returns numbered pages of 14 runs from that
+snapshot. A new capture, pairing or disconnect invalidates the previous
+snapshot. The host checks frame and page numbers and decoded length
+before saving. Pixels use the GPI framebuffer convention 0xAARRGGBB.
+This shows the contents of video memory, including diagnostics, without
+measuring the physical panel's color order, backlight or orientation.
 
 ### Updating the tablet
 

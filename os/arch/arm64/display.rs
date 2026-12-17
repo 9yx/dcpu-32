@@ -7,6 +7,12 @@ const _: () = assert!(WIDTH * HEIGHT * 4 <= SIZE);
 // Unmodified VileR MDA reconstruction, see crates/hgc/assets/FONT.md.
 pub const FONT: &[u8; 256 * 14] = include_bytes!("../../../crates/hgc/assets/mda9.f14");
 
+// Only the visible area of the validated splash reservation is readable.
+// The terminal owns the single core for the duration of this iteration.
+pub fn pixels() -> impl Iterator<Item = u32> {
+    (0..WIDTH * HEIGHT).map(|i| unsafe { (BASE as *const u32).add(i).read_volatile() })
+}
+
 // Assume packed 32-bit pixels. Grayscale is independent of RGB/BGR order.
 pub fn draw(row: usize, column: usize, text: &[u8]) {
     const SCALE: usize = 5;

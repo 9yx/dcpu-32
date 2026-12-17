@@ -2,6 +2,7 @@ import ctypes
 import hmac
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 import tablet_update as updater
 import unittest
@@ -11,6 +12,34 @@ import usb_debug as client
 
 
 class HostTest(unittest.TestCase):
+    def test_screenshot_png(self):
+        from PIL import Image
+
+        def fake(fd, code, size, page=0, **kwargs):
+            if code == 0x5a:
+                return struct.pack("<4sHHHHI", b"DCS1", 1200, 2000, 3, 0, 10000)
+            self.assertEqual((code, size), (0x5b, 60))
+            return struct.pack("<HH", 3, page) + bytes([0x33, 0x22, 0x11, 240]) * 14
+
+        with tempfile.TemporaryDirectory() as work, patch.object(client, "receive", fake), patch("builtins.print"):
+            path = Path(work) / "screen.png"
+            client.screenshot(10, path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with Image.open(path) as frame:
+                self.assertEqual(frame.size, (1200, 2000))
+                self.assertEqual(frame.getpixel((1199, 1999)), (17, 34, 51))
+            with self.assertRaises(FileExistsError):
+                client.screenshot(10, path)
+
+    def test_reject_stale_short_and_invalid_screenshots(self):
+        for generation, page, count, reason in [(2, 0, 1, "changed"), (1, 1, 1, "changed"),
+                                                 (1, 0, 0, "Invalid"), (1, 0, 1, "Incomplete")]:
+            header = struct.pack("<4sHHHHI", b"DCS1", 1200, 2000, 1, 0, 1)
+            packet = struct.pack("<HH4B", generation, page, 1, 2, 3, count) + bytes(52)
+            with patch.object(client, "receive", side_effect=[header, packet]):
+                with self.assertRaisesRegex(ValueError, reason):
+                    client.screen_rgb(10)
+
     def test_submit_one_line_and_read_only_new_output(self):
         with patch.object(client, "status", return_value=(0, 1, bytes(8), 0)), \
              patch.object(client, "receive", return_value=(513).to_bytes(4, "little")), \

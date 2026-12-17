@@ -69,9 +69,9 @@ def drain(fd, cursor, capture=None):
     return cursor
 
 
-def receive(fd, code, size, page=0):
+def receive(fd, code, size, page=0, timeout=1500):
     data = ctypes.create_string_buffer(size)
-    n = transfer(fd, Control(0xc0, code, page, 0, size, 1500, ctypes.addressof(data)))
+    n = transfer(fd, Control(0xc0, code, page, 0, size, timeout, ctypes.addressof(data)))
     if n != size:
         raise ValueError(f"Short monitor response ({n}/{size})")
     return data.raw
@@ -158,22 +158,56 @@ def run_line(fd, text):
     print(body.decode("ascii"), flush=True)
 
 
+def screen_rgb(fd):
+    header = receive(fd, 0x5a, 16, timeout=15000)
+    magic, width, height, generation, reserved, runs = struct.unpack("<4sHHHHI", header)
+    if (magic, width, height, reserved) != (b"DCS1", 1200, 2000, 0):
+        raise ValueError("Invalid screenshot header")
+    if not 0 < runs <= 128 * 1024:
+        raise ValueError("Screenshot exceeds the monitor capture buffer")
+    data = bytearray()
+    for page in range((runs + 13) // 14):
+        packet = receive(fd, 0x5b, 60, page)
+        if struct.unpack_from("<HH", packet) != (generation, page):
+            raise ValueError("Screenshot changed during transfer")
+        for i in range(min(14, runs - page * 14)):
+            b, g, r, count = struct.unpack_from("4B", packet, 4 + 4 * i)
+            if not count or len(data) + count * 3 > width * height * 3:
+                raise ValueError("Invalid screenshot run")
+            data.extend(bytes((r, g, b)) * count)
+    if len(data) != width * height * 3:
+        raise ValueError("Incomplete screenshot")
+    return (width, height), bytes(data)
+
+
+def screenshot(fd, filename):
+    from PIL import Image
+    path = Path(filename) if filename else OUT / f"screen-{time.time_ns()}.png"
+    size, rgb = screen_rgb(fd)
+    image = Image.frombytes("RGB", size, rgb)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        image.save(stream, format="PNG")
+    print(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="log",
-                        choices=("log", "status", "regs", "break", "step", "continue", "bootloader", "update", "run", "shell"))
+                        choices=("log", "status", "regs", "break", "step", "continue", "bootloader", "update", "run", "shell", "screenshot"))
     parser.add_argument("line", nargs="?")
     parser.add_argument("--key", action="append", choices=KEYS, default=[])
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
-    if (args.command == "run") != (args.line is not None):
-        parser.error('use run "command" for a single line')
+    if args.command != "screenshot" and (args.command == "run") != (args.line is not None):
+        parser.error('use run "command" or screenshot [file.png]')
     if (args.key or args.follow) and args.command != "log":
         parser.error("--key and --follow require log mode")
     if args.command == "update":
         from tablet_update import update
         return update()
     with connect() as fd:
+        if args.command == "screenshot":
+            return screenshot(fd, args.line)
         if args.command == "run":
             return run_line(fd, args.line)
         if args.command == "shell":

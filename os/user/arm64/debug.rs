@@ -1,5 +1,32 @@
 //! USB control requests for the local debug console. No arbitrary memory access.
 use super::controls::Key;
+use super::display;
+
+// Each run packs an 8-bit repetition count and the framebuffer RGB value.
+// Capture once so a clock tick during the USB transfer cannot tear the frame.
+fn capture(output: &mut [u32]) -> usize {
+    let mut used = 0;
+    let mut run: u32 = 0;
+    for pixel in display::pixels() {
+        let rgb = pixel & 0x00ff_ffff;
+        if run >> 24 == 255 || run & 0x00ff_ffff != rgb {
+            if run != 0 {
+                if used == output.len() {
+                    return 0;
+                }
+                output[used] = run;
+                used += 1;
+            }
+            run = rgb;
+        }
+        run += 1 << 24;
+    }
+    if used == output.len() {
+        return 0;
+    }
+    output[used] = run;
+    used + 1
+}
 
 // Lab-only VID/PID. A vendor interface with no non-control endpoints.
 const DEVICE: &[u8] = &[
@@ -35,6 +62,9 @@ static BUILD: [u8; 8] = *include_bytes!(concat!(env!("ARM64_PAIR"), "/build.id")
 const BUILD: [u8; 8] = *b"TESTONLY";
 
 pub struct Console {
+    capture: &'static mut [u32],
+    runs: usize,
+    generation: u16,
     line: [u8; 22],
     typed: usize,
     proof: Option<[u8; 16]>,
@@ -54,6 +84,9 @@ pub struct Console {
 impl Console {
     pub fn new() -> Self {
         Self {
+            capture: &mut [],
+            runs: 0,
+            generation: 0,
             line: [0; 22],
             typed: 0,
             proof: None,
@@ -71,13 +104,19 @@ impl Console {
             configured: false,
         }
     }
+    pub fn with_capture(mut self, buffer: &'static mut [u32]) -> Self {
+        self.capture = buffer;
+        self
+    }
     pub fn disconnect(&mut self) {
+        self.runs = 0;
         self.typed = 0;
         self.configured = false;
         self.authorized = false;
         self.proof = None;
     }
     fn challenge(&mut self, out: &mut [u8; 64]) {
+        self.runs = 0;
         self.typed = 0;
         self.authorized = false;
         self.next = 0;
@@ -158,6 +197,33 @@ impl Console {
             (0x40 | 0xc0, _, _, _, _) if !self.configured || !self.authorized => {
                 return Reply::Stall
             }
+            (0xc0, 0x5a, 0, 0, 16) => {
+                self.generation = self.generation.wrapping_add(1);
+                self.runs = capture(self.capture);
+                out[..4].copy_from_slice(b"DCS1");
+                out[4..6].copy_from_slice(&(display::WIDTH as u16).to_le_bytes());
+                out[6..8].copy_from_slice(&(display::HEIGHT as u16).to_le_bytes());
+                out[8..10].copy_from_slice(&self.generation.to_le_bytes());
+                out[10..12].fill(0);
+                out[12..16].copy_from_slice(&(self.runs as u32).to_le_bytes());
+                return Reply::Send(16);
+            }
+            (0xc0, 0x5b, page, 0, 60) => {
+                let start = page as usize * 14;
+                if start >= self.runs {
+                    return Reply::Stall;
+                }
+                out[..2].copy_from_slice(&self.generation.to_le_bytes());
+                out[2..4].copy_from_slice(&page.to_le_bytes());
+                out[4..60].fill(0);
+                for (bytes, word) in out[4..60]
+                    .chunks_exact_mut(4)
+                    .zip(&self.capture[start..self.runs])
+                {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                return Reply::Send(60);
+            }
             (0xc0, 0x59, 0, 0, 4) => {
                 out[..4].copy_from_slice(&self.end.to_le_bytes());
                 return Reply::Send(4);
@@ -237,6 +303,32 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screenshot_is_scoped_to_one_authenticated_capture() {
+        let mut dev = Console::new().with_capture(Box::leak(Box::new([0; 3])));
+        dev.configured = true;
+        let mut out = [0; 64];
+        let header = [192, 0x5a, 0, 0, 0, 0, 16, 0];
+        let page = [192, 0x5b, 0, 0, 0, 0, 60, 0];
+        assert_eq!(dev.setup(header, &mut out), Reply::Stall);
+        dev.authorized = true;
+        assert_eq!(dev.setup(page, &mut out), Reply::Stall);
+        assert_eq!(dev.setup(header, &mut out), Reply::Send(16));
+        assert_eq!(&out[12..16], &3u32.to_le_bytes());
+        assert_eq!(dev.setup(page, &mut out), Reply::Send(60));
+        assert_eq!(
+            &out[..16],
+            &[1, 0, 0, 0, 0x56, 0x34, 0x12, 255, 0x56, 0x34, 0x12, 44, 0x33, 0x22, 0x11, 1]
+        );
+        assert_eq!(&out[16..60], &[0; 44]);
+        assert_eq!(
+            dev.setup([192, 0x5b, 1, 0, 0, 0, 60, 0], &mut out),
+            Reply::Stall
+        );
+        dev.disconnect();
+        assert_eq!(dev.setup(page, &mut out), Reply::Stall);
+        assert_eq!(capture(&mut [0; 2]), 0);
+    }
     #[test]
     fn line_requires_pairing_order_and_explicit_submit() {
         let mut dev = Console::new();

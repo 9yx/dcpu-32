@@ -181,6 +181,7 @@ extern "C" fn console_main() -> ! {
 struct Screen {
     row: usize,
     col: usize,
+    history: [[u8; 23]; 12],
     has_usb: bool,
     debug: debug::Console,
     port: Option<dwc3::Port>,
@@ -189,6 +190,28 @@ struct Screen {
     diagnostics: [[u8; 23]; 7],
 }
 impl Screen {
+    // Rows 0..9 hold the status area. Keep the prompt at the bottom when
+    // the terminal fills or the GPI panel takes the lower seven rows.
+    fn scroll(&mut self, limit: usize) {
+        if self.row < limit {
+            return;
+        }
+        let last = limit - 1;
+        let shift = self.row - last;
+        self.history.copy_within(shift..self.row - 9, 0);
+        for (i, line) in self.history[..last - 9].iter().enumerate() {
+            display::draw(9 + i, 0, line);
+        }
+        self.row = last;
+    }
+
+    fn clear_line(&mut self) {
+        if self.row >= 9 {
+            self.history[self.row - 9].fill(b' ');
+        }
+        display::draw(self.row, 0, &[b' '; 23]);
+    }
+
     fn poll_usb(&mut self) -> Option<Action> {
         let port = self.port.as_mut()?;
         let configured = self.debug.configured;
@@ -219,8 +242,8 @@ impl Screen {
             panel::present(true);
             self.graphical = true;
             if self.row >= 14 {
-                self.row = 9;
-                display::draw(9, 0, &[b' '; 23]);
+                self.scroll(14);
+                self.clear_line();
             }
             return;
         }
@@ -264,12 +287,13 @@ impl Screen {
                 } else {
                     21
                 };
-                if self.row >= limit {
-                    self.row = 9;
-                }
-                display::draw(self.row, 0, &[b' '; 23]);
+                self.scroll(limit);
+                self.clear_line();
             }
             _ if self.col < 23 => {
+                if self.row >= 9 {
+                    self.history[self.row - 9][self.col] = byte;
+                }
                 display::draw(self.row, self.col, &[byte]);
                 self.col += 1;
             }
@@ -279,6 +303,8 @@ impl Screen {
 }
 
 static mut TERMINAL: TerminalConnection = TerminalConnection::new();
+// Keep the capture off the stack of both the service and the trap handler.
+static mut CAPTURE: [u32; 128 * 1024] = [0; 128 * 1024];
 static mut FRAME: [u8; 512] = [0; 512];
 static mut MOUNT: ArchiveMount =
     ArchiveMount::devices(unsafe { &mut *(&raw mut FRAME) }, |_, _| Err(ENOSYS))
@@ -293,9 +319,10 @@ extern "C" fn posix_main(devices: u8) -> ! {
     let mut screen = Screen {
         row: 2,
         col: 0,
+        history: [[b' '; 23]; 12],
         has_usb: devices & 2 != 0,
         port: None,
-        debug: debug::Console::new(),
+        debug: debug::Console::new().with_capture(unsafe { &mut *(&raw mut CAPTURE) }),
         attempted: false,
         graphical: false,
         diagnostics: [[b' '; 23]; 7],

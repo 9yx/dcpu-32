@@ -1,5 +1,12 @@
 #[path = "../../arch/arm64/controls.rs"]
 mod controls;
 mod debug;
+mod display {
+    pub const WIDTH: usize = 300;
+    pub const HEIGHT: usize = 1;
+    pub fn pixels() -> impl Iterator<Item = u32> {
+        std::iter::repeat_n(0xff123456, 299).chain([0xff112233])
+    }
+}
 #[path = "../../arch/arm64/dwc3.rs"]
 mod dwc3;
