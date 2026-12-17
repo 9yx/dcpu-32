@@ -60,7 +60,7 @@ impl Entry {
         }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     fn decode(input: &[u8]) -> Option<Self> {
         let [
             facility, id, key, owner, group, creator, creator_group, mode, flags,
@@ -82,14 +82,14 @@ impl Entry {
 }
 
 /// A coherent snapshot restricted to facilities visible to the caller.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub struct Snapshot {
     data: [u8; dcpu32_os_abi::IO_BUFFER_MAX],
     length: usize,
     used: u32,
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 impl Snapshot {
     pub fn read(mask: u32) -> Result<Self, u32> {
         use crate::{EINVAL, EIO, protocol::SYSV_IPC_SNAPSHOT, transport::call_buffer};

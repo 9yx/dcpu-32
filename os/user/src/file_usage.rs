@@ -14,7 +14,7 @@ pub struct User {
     pub usage: u32,
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn snapshot(path: &[u8], filesystem: bool) -> Result<Snapshot, u32> {
     use crate::{EINVAL, EIO, ENAMETOOLONG, PATH_MAX, protocol::FILE_USAGE, transport::call_exchange_buffer};
 
@@ -34,13 +34,13 @@ pub fn snapshot(path: &[u8], filesystem: bool) -> Result<Snapshot, u32> {
     Ok(Snapshot { buffer, length })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub struct Snapshot {
     buffer: [u8; crate::PATH_MAX],
     length: usize,
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 impl Snapshot {
     pub fn users(&self) -> impl Iterator<Item = User> + '_ {
         self.buffer[..self.length].chunks_exact(RECORD_BYTES).map(|record| {

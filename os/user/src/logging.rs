@@ -34,7 +34,7 @@ impl Record {
     pub(crate) fn new(priority: u16, tag: &[u8], pid: Option<u32>) -> Self {
         let mut record = Self { bytes: [0; LOG_RECORD_MAX], length: 0, truncated: false };
         let time =
-            CivilTime::from_epoch((crate::time::realtime_micros().unwrap_or(0) / 1_000_000) as i64);
+            CivilTime::from_epoch(crate::time::clock_gettime(crate::time::CLOCK_REALTIME).map_or(0, |ts| ts.tv_sec));
         let _ = write!(
             &mut record,
             "<{}>{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z ",

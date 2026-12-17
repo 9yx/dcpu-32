@@ -10,10 +10,7 @@ mod lines;
 use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::logging;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"logger";
 const DEFAULT_PRIORITY: u16 = (1 << 3) | 5;

@@ -50,7 +50,7 @@ pub mod glob;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod integer;
 pub mod lock;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod logging;
 #[cfg(target_arch = "dcpu32")]
 pub mod login;

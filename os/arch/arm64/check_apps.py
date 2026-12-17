@@ -39,6 +39,15 @@ def check(fd):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    assert run("logger -t arm64 ready").endswith(" arm64: ready")
+    assert run("ipcs").startswith("IPC status from POSIX service")
+    assert " 1cr" in run("fuser /")
+    run("env HOME=/tmp nohup true", "nohup: /tmp/nohup.out: appending output")
+    try:
+        run("status", "0")
+        run("ls", "nohup.out")
+    finally:
+        run("rm nohup.out", "OK")
     for _ in range(2):
         run("proctest", "fork exec waitpid OK")
         run("status", "0")

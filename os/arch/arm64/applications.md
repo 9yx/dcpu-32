@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 97 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 101 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -66,7 +66,7 @@ with a different environment.
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 96 commands still link statically. Install the monitor supporting
+The other 100 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -129,7 +129,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 97 ported commands.
+The diagnostic is included in `apps` in addition to the 101 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -154,25 +154,24 @@ The console, GPI panel, storage and USB recovery remain in the boot image.
 Run `python3 -B check_apps.py` with an empty /tmp to check the installed list
 and exercise locale handling. It restores LANG to C.UTF-8.
 
-## Separate executables (97)
+The ipcs utility reports the facilities exposed by the server. System V queues,
+shared memory and semaphore sets are currently absent from the tablet service.
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold gencat getconf gettext grep head iconv id join kill link ln locale localedef ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm od paste patch pathchk pax pr printf pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
+## Separate executables (101)
+
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcs join kill link ln locale localedef logger ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
 gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
-## Shell, processes, IPC and scheduling (9)
+## Shell, processes, IPC and scheduling (7)
 
-bpfprof ipcrm ipcs make nohup ps sh time timeout
+bpfprof ipcrm make ps sh time timeout
 
-## Paths, permissions, file metadata and traversal (1)
+## Terminal, accounts and system information (6)
 
-fuser
-
-## Terminal, accounts and system information (7)
-
-logger logname man more newgrp tput write
+logname man more newgrp tput write
 
 ## Text, archives, language and build tools (6)
 

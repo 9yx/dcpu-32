@@ -29,6 +29,7 @@ false
 file
 find
 fold
+fuser
 gencat
 getconf
 gettext
@@ -36,12 +37,14 @@ grep
 head
 iconv
 id
+ipcs
 join
 kill
 link
 ln
 locale
 localedef
+logger
 ls
 mesg
 mkdir
@@ -52,6 +55,7 @@ ngettext
 nice
 nl
 nm
+nohup
 od
 paste
 patch
