@@ -5,14 +5,14 @@ from apps import COMMANDS, upload
 from usb_debug import OUT, connect, run_line, status
 
 
-def replace_grep(fd):
-    image = (OUT / "bin/grep").read_bytes()
+def replace(fd, name, unchanged):
+    image = (OUT / "bin" / name).read_bytes()
     before = status(fd)
     start = run_line(fd, "uptime")
-    old = run_line(fd, "app-id grep")
-    other = run_line(fd, "app-id wc")
+    old = run_line(fd, "app-id " + name)
+    other = run_line(fd, "app-id " + unchanged)
     assert int(old) > 0 and int(other) > 0
-    assert int.from_bytes(image[-40:-32], "little") > int(old), "Rebuild grep first"
+    assert int.from_bytes(image[-40:-32], "little") > int(old), f"Rebuild {name} first"
     damaged = bytearray(image)
     damaged[4096] ^= 1
     try:
@@ -22,9 +22,9 @@ def replace_grep(fd):
             raise
     else:
         raise AssertionError("Corrupt executable accepted")
-    assert run_line(fd, "app-id grep") == old
+    assert run_line(fd, "app-id " + name) == old
     upload(fd, image)
-    assert run_line(fd, "app-id wc") == other
+    assert run_line(fd, "app-id " + unchanged) == other
     assert run_line(fd, "uptime") >= start
     after = status(fd)
     assert after[2] == before[2] and after[3] > before[3]
@@ -74,8 +74,10 @@ def check(fd):
             run("bc < /tmp/calc", "42")
         finally:
             run("rm calc", "OK")
+        assert int(run("app-id libcrc.so")) > 0
         run("put /tmp/in abcdefgh", "OK")
         try:
+            run("cksum /tmp/in", "1095960684 8 /tmp/in")
             run("tr a-z A-Z < /tmp/in", "ABCDEFGH")
             run("status", "0")
             run("wc -c < /tmp/in", "8")
@@ -99,8 +101,11 @@ def check(fd):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
+    parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
     args = parser.parse_args()
     with connect() as device:
         if args.replace_grep:
-            replace_grep(device)
+            replace(device, "grep", "wc")
+        if args.replace_lib:
+            replace(device, "libcrc.so", "cksum")
         check(device)

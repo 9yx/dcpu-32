@@ -12,11 +12,13 @@ from usb_debug import Control, OUT, connect, transfer, run_line
 BLOCK = 2048
 HERE = Path(__file__).resolve().parent
 COMMANDS = (HERE / "commands.txt").read_text().split()
-FIXTURES = "cmp echo false grep mkdir rmdir sync true unlink".split()
+LIBRARIES = ["libcrc.so"]
+ARTIFACTS = LIBRARIES + COMMANDS
+FIXTURES = "libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
 def package(image, key, generation, name):
-    if not 4096 < len(image) <= 0x200000 - 56 or len(key) != 32 or name not in COMMANDS:
+    if not 4096 < len(image) <= 0x200000 - 56 or len(key) != 32 or name not in ARTIFACTS:
         raise ValueError("Invalid executable, command or key size")
     body = (image + bytes(-(len(image) + 56) % BLOCK) + name.encode().ljust(16, b"\0")
             + generation.to_bytes(8, "little"))
@@ -29,11 +31,33 @@ def build(root, names):
     key = (root / "monitor.key").read_bytes()
     (root / "bin").mkdir(exist_ok=True)
 
+    scripts = HERE / "../../user/arm64"
+    crc = root / "bin/libcrc.so"
+    if "cksum" in names or "libcrc.so" in names:
+        # Keep an unsigned linker input separate from the installed package.
+        obj = root / "libcrc.o"
+        shared = root / "libcrc.so"
+        subprocess.run(["rustc", "--edition", "2021", "--target", target, "--crate-type=lib",
+                        "--emit=obj", "-Crelocation-model=pic", "-Copt-level=s", "-Cpanic=abort",
+                        HERE / "../../programs/src/bin/cksum/libcrc.rs", "-o", obj], check=True)
+        host = Path(subprocess.check_output(["rustc", "--print", "target-libdir"], text=True).strip())
+        subprocess.run([host.parent / "bin/rust-lld", "-flavor", "gnu", "-shared",
+                        "--hash-style=sysv", "--soname=libcrc.so", "-z", "max-page-size=4096",
+                        "-T", scripts / "dynamic.ld", obj, "-o", shared], check=True)
+        if "libcrc.so" in names:
+            crc.write_bytes(package(shared.read_bytes(), key, time.time_ns(), crc.name))
+
     def compile_one(name):
+        if name == crc.name:
+            return crc
+        link = [f"-Clink-arg=-T{scripts}/apps.ld"]
+        if name == "cksum":
+            link = [f"-Clink-arg=-T{scripts}/dynamic.ld", "-Clink-arg=-eapp_main",
+                    "-Clink-arg=--hash-style=sysv", f"-Clink-arg={shared}"]
         output = root / "bin" / name
         subprocess.run(["rustc", "--edition", "2021", "--target", target, "-Copt-level=s",
                         "-Cpanic=abort", "-Cstrip=symbols", "-Clink-arg=-zmax-page-size=4096",
-                        f"-Clink-arg=-T{HERE}/../../user/arm64/apps.ld",
+                        *link,
                         "--extern", f"dcpu32_programs={release}/libdcpu32_programs.rlib",
                         "--extern", f"dcpu32_collation={release}/libdcpu32_collation.rlib",
                         "--extern", f"num_bigint={release}/libnum_bigint.rlib",
@@ -53,7 +77,7 @@ def upload(fd, data):
     if len(data) % BLOCK or not 4096 < len(data) <= 0x200000:
         raise ValueError("Invalid executable size")
     name = data[-56:-40].rstrip(b"\0").decode("ascii")
-    if name not in COMMANDS:
+    if name not in ARTIFACTS:
         raise ValueError("Invalid command name")
     generation = str(int.from_bytes(data[-40:-32], "little"))
     for index in range(len(data) // BLOCK):
@@ -71,7 +95,7 @@ if __name__ == "__main__":
     if action in ("build", "fixture"):
         root = Path(args.pop(0))
         names = FIXTURES if action == "fixture" else args
-        if not names or not set(names) <= set(COMMANDS):
+        if not names or not set(names) <= set(ARTIFACTS):
             raise SystemExit("Unknown command")
         outputs = build(root, names)
         if action == "fixture":
@@ -79,9 +103,9 @@ if __name__ == "__main__":
             if len(blob) + 4 > 0x200000:
                 raise ValueError("QEMU fixture is too large")
             (root / "apps.pkg").write_bytes(blob + bytes(4))
-    elif action == "install" and set(args) <= set(COMMANDS):
+    elif action == "install" and set(args) <= set(ARTIFACTS):
         with connect() as port:
-            for name in args or COMMANDS:
+            for name in args or ARTIFACTS:
                 print(name, flush=True)
                 upload(port, (OUT / "bin" / name).read_bytes())
     else:

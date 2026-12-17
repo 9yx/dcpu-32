@@ -51,7 +51,7 @@ def expected(scripted, second, board=False, history=None):
     if scripted:
         lines[3] = b"BREAK STEP OK"
         lines[8] = b"USB no device tree"
-        lines[9:] = [b"> echo 123456789012345", b"123456789012345", b"> uname"]
+        lines[9:] = [b"1129056003 11 /tmp/test", b"> echo 123456789012345", b"123456789012345", b"> uname"]
         lines.extend([b"DCPU-32 aarch64", b"> usb", b"USB status above", b"> help",
                       b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT gpi files", b"> help"])
     if history is not None:

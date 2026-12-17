@@ -1,9 +1,17 @@
 //! The console owns the staging window except while the server polls USB.
-use super::executable::{self, Image, BLOCK, ENTRY, LIMIT};
+use super::executable::{self, Image, BLOCK, ENTRY, LIMIT, SPLIT};
 use dcpu32_user::{self as os, console_requests as request, ffi::Environment};
 const STAGING: usize = 0x42400000;
 const KEY: &[u8; 32] = include_bytes!(concat!(env!("ARM64_PAIR"), "/monitor.key"));
 const BIN: &[u8] = b"/data/bin";
+const LIB: &[u8] = b"/data/lib";
+fn directory(name: &[u8]) -> &'static [u8] {
+    if executable::library_name(name) {
+        LIB
+    } else {
+        BIN
+    }
+}
 const BACKUP: &[u8] = b"/data/previous";
 
 fn publish(commit: bool) -> bool {
@@ -96,18 +104,19 @@ impl Loader {
         name[..image.name.len()].copy_from_slice(image.name);
         let name = &name[..image.name.len()];
         let version = image.generation;
-        for dir in [BIN, BACKUP] {
+        let primary = directory(name);
+        for dir in [primary, BACKUP] {
             match os::mkdir(dir, 0o755) {
                 Ok(()) | Err(os::EEXIST) => (),
                 Err(e) => return Err(e),
             }
         }
         let mut dst = [0; 40];
-        let dst = path(BIN, name, &mut dst);
+        let dst = path(primary, name, &mut dst);
         let mut old = [0; 40];
         let old = path(BACKUP, name, &mut old);
         let mut tmp = [0; 40];
-        let temp = path(BIN, name, &mut tmp).len();
+        let temp = path(primary, name, &mut tmp).len();
         tmp[temp..temp + 4].copy_from_slice(b".new");
         let tmp = &tmp[..temp + 4];
         let fd = os::open_mode(tmp, os::O_CREAT | os::O_EXCL | os::O_WRONLY, 0o755)?;
@@ -137,11 +146,10 @@ impl Loader {
         }
         saved
     }
-    fn load<'a>(&'a mut self, name: &[u8]) -> Result<Image<'a>, u32> {
-        if !executable::valid_name(name) {
+    fn load<'a>(buf: &'a mut [u8], name: &[u8]) -> Result<Image<'a>, u32> {
+        if !executable::valid_name(name) && !executable::library_name(name) {
             return Err(os::EINVAL);
         }
-        let buf = self.buffer()?;
         #[cfg(scripted_keys)]
         {
             // QEMU supplies independently signed test files instead of UFS.
@@ -154,7 +162,7 @@ impl Loader {
                 }
                 let bytes = &fixtures[4..4 + n];
                 if executable::parse(bytes).is_some_and(|image| image.name == name) {
-                    buf[..n].copy_from_slice(bytes);
+                    buf.get_mut(..n).ok_or(os::EINVAL)?.copy_from_slice(bytes);
                     return check(&buf[..n]);
                 }
                 fixtures = &fixtures[4 + n..];
@@ -164,35 +172,64 @@ impl Loader {
         #[cfg(not(scripted_keys))]
         {
             let mut file = [0; 40];
-            let dst = path(BIN, name, &mut file);
+            let primary = directory(name);
+            let dst = path(primary, name, &mut file);
             let dir = if matches!(os::lstat(dst), Err(os::ENOENT)) {
                 BACKUP
             } else {
-                BIN
+                primary
             };
             read(path(dir, name, &mut file), name, buf)
         }
     }
     pub fn version(&mut self, name: &[u8]) -> u64 {
-        self.load(name).map_or(0, |image| image.generation)
+        self.buffer()
+            .and_then(|buf| Self::load(buf, name))
+            .map_or(0, |image| image.generation)
     }
     pub fn run(&mut self, line: &[u8], env: &Environment) -> Option<i32> {
         let name = line
             .split(u8::is_ascii_whitespace)
             .find(|s| !s.is_empty())?;
-        let image = match self.load(name) {
+        if !executable::valid_name(name) {
+            return None;
+        }
+        let buf = self.buffer().ok()?;
+        let image = match Self::load(buf, name) {
             Ok(image) => image,
-            Err(os::ENOENT | os::EINVAL | os::ENOSYS) => return None,
+            Err(os::ENOENT | os::ENOSYS) => return None,
             Err(_) => {
                 super::write(b"Cannot load executable");
                 return Some(126);
             }
         };
         let data = unsafe { core::slice::from_raw_parts_mut(0x42200000 as *mut u8, LIMIT) };
+        data.fill(0);
         data[..image.data.len()].copy_from_slice(image.data);
-        data[image.data.len()..].fill(0);
         let text_len = image.text_len;
-        self.buffer().ok()?[text_len..].fill(0);
+        if image.dynamic.is_some() {
+            let size = image.size;
+            let (app, lib) = buf.split_at_mut(SPLIT);
+            let (app_data, lib_data) = data.split_at_mut(SPLIT);
+            let linked = (|| {
+                // Reborrow the authenticated prefix, leaving the library slot disjoint.
+                let dynamic = executable::parse(&app[..size])?.dynamic?;
+                let dependency = Self::load(lib, dynamic.needed?).ok()?;
+                lib_data[..dependency.data.len()].copy_from_slice(dependency.data);
+                let provider = dependency.dynamic?;
+                provider.relocate(lib_data, None)?;
+                dynamic.relocate(app_data, Some(&provider))?;
+                Some(dependency.text_len)
+            })();
+            let Some(length) = linked else {
+                super::write(b"Cannot link shared library");
+                return Some(126);
+            };
+            lib[length..].fill(0);
+            app[text_len..].fill(0);
+        } else {
+            buf[text_len..].fill(0);
+        }
         assert!(publish(true));
         type Entry =
             unsafe extern "C" fn(*const u8, usize, *const Environment, request::BufferPort) -> i32;

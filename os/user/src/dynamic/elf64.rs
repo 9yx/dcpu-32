@@ -1,0 +1,206 @@
+//! Eager AArch64 binding for the tablet's two-segment ELF64 profile.
+//! All table references borrow the original file, never relocated memory.
+use core::ops::Range;
+
+fn span(bytes: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    bytes.get(at..at.checked_add(len)?)
+}
+fn word(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(
+        u64::from_le_bytes(span(bytes, at, 8)?.try_into().ok()?)
+            .try_into()
+            .ok()?,
+    )
+}
+fn index(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(span(bytes, at, 4)?.try_into().ok()?) as usize)
+}
+fn string(bytes: &[u8], at: usize) -> Option<&[u8]> {
+    let s = bytes.get(at..)?;
+    let len = s.iter().position(|&b| b == 0)?;
+    (len != 0).then_some(&s[..len])
+}
+
+pub struct Dynamic<'a> {
+    pub needed: Option<&'a [u8]>,
+    symbols: &'a [u8],
+    strings: &'a [u8],
+    rela: &'a [u8],
+    plt: &'a [u8],
+    rx: Range<usize>,
+    rw: Range<usize>,
+    bias: usize,
+}
+
+impl<'a> Dynamic<'a> {
+    pub fn parse(
+        text: &'a [u8],
+        data: &[u8],
+        mem: usize,
+        base: usize,
+        bias: usize,
+        name: &[u8],
+    ) -> Option<Self> {
+        // The third PHDR must describe the very same bytes by file and virtual address.
+        let ph = span(text, 176, 56)?;
+        let rw = word(text, 136)?;
+        let at = word(ph, 8)?.checked_sub(word(text, 128)?)?;
+        let size = word(ph, 32)?;
+        if word(ph, 0)? != 0x600000002
+            || at % 8 != 0
+            || word(ph, 16)? != rw.checked_add(at)?
+            || size != word(ph, 40)?
+            || size % 16 != 0
+            || size > 1024
+        {
+            return None;
+        }
+        let mut tags = [None; 24];
+        let mut terminated = false;
+        for pair in span(data, at, size)?.chunks_exact(16) {
+            let tag = word(pair, 0)?;
+            let value = word(pair, 8)?;
+            match tag {
+                0 => {
+                    terminated = true;
+                    break;
+                }
+                1..=11 | 14 | 20 | 21 | 23 => {
+                    if tags[tag].replace(value).is_some() {
+                        return None;
+                    }
+                }
+                // DT_RELACOUNT is only an optimization. Every entry is checked below.
+                0x6fff_fff9 => (),
+                _ => return None,
+            }
+        }
+        if !terminated || tags[11] != Some(24) {
+            return None;
+        }
+        let table = |addr: usize, len| span(text, addr.checked_sub(base)?, len);
+        let strings = table(tags[5]?, tags[10]?)?;
+        let hash = table(tags[4]?, 8)?;
+        let count = index(hash, 4)?;
+        if !(1..=4096).contains(&count) || strings.first() != Some(&0) || strings.last() != Some(&0)
+        {
+            return None;
+        }
+        let symbols = table(tags[6]?, count * 24)?;
+        let needed = match (base, tags[1], tags[14]) {
+            (0, None, Some(id)) if string(strings, id)? == name => None,
+            (0, _, _) => return None,
+            (_, Some(id), None) => Some(string(strings, id)?),
+            _ => return None,
+        };
+        let relocations = |addr, len, kind, expected| match (addr, len, kind) {
+            (None, None, None) => Some(&[][..]),
+            (Some(addr), Some(len), Some(k))
+                if k == expected && len % 24 == 0 && len <= 4096 * 24 =>
+            {
+                table(addr, len)
+            }
+            _ => None,
+        };
+        let image = Self {
+            needed,
+            symbols,
+            strings,
+            rela: relocations(tags[7], tags[8], tags[9], 24)?,
+            plt: relocations(tags[23], tags[2], tags[20], 7)?,
+            rx: base..base.checked_add(text.len())?,
+            rw: rw..rw.checked_add(mem)?,
+            bias,
+        };
+        // Check even at installation, when the dependency may not be present yet.
+        image.visit(|_, _, _| Some(()))?;
+        Some(image)
+    }
+
+    fn symbol(&self, i: usize) -> Option<(&'a [u8], Option<usize>)> {
+        let s = span(self.symbols, i.checked_mul(24)?, 24)?;
+        let name = string(self.strings, index(s, 0)?)?;
+        let section = u16::from_le_bytes([s[6], s[7]]);
+        let value = word(s, 8)?;
+        let len = word(s, 16)?;
+        // Global default-visible functions and objects only. No TLS, IFUNC or special indices.
+        if !matches!(s[4], 0x10..=0x12) || s[5] != 0 || section >= 0xff00 {
+            return None;
+        }
+        if section == 0 {
+            return (value == 0 && self.needed.is_some()).then_some((name, None));
+        }
+        let region = if self.rx.contains(&value) {
+            &self.rx
+        } else {
+            &self.rw
+        };
+        if !region.contains(&value)
+            || len > region.end - value
+            || (s[4] == 0x12 && (value % 4 != 0 || !self.rx.contains(&value)))
+        {
+            return None;
+        }
+        Some((name, Some(self.bias.checked_add(value)?)))
+    }
+
+    pub fn lookup(&self, name: &[u8]) -> Option<usize> {
+        for i in 1..self.symbols.len() / 24 {
+            let (key, address) = self.symbol(i)?;
+            if key == name {
+                return address;
+            }
+        }
+        None
+    }
+
+    fn visit(
+        &self,
+        mut apply: impl FnMut(usize, Option<&[u8]>, usize) -> Option<()>,
+    ) -> Option<()> {
+        for (entries, plt) in [(self.rela, false), (self.plt, true)] {
+            for r in entries.chunks_exact(24) {
+                let target = word(r, 0)?;
+                let kind = index(r, 8)?;
+                let sym = index(r, 12)?;
+                let addend = word(r, 16)?;
+                if kind == 0 {
+                    continue;
+                }
+                if target % 8 != 0
+                    || target < self.rw.start
+                    || target.checked_add(8)? > self.rw.end
+                    || plt != (kind == 1026)
+                {
+                    return None;
+                }
+                let offset = target - self.rw.start;
+                match kind {
+                    // R_AARCH64_RELATIVE = B + A
+                    1027 if sym == 0 => apply(offset, None, self.bias.wrapping_add(addend))?,
+                    // ABS64, GLOB_DAT and JUMP_SLOT = S + A
+                    257 | 1025 | 1026 => {
+                        let (key, address) = self.symbol(sym)?;
+                        match address {
+                            Some(s) => apply(offset, None, s.wrapping_add(addend))?,
+                            None => apply(offset, Some(key), addend)?,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+    pub fn relocate(&self, data: &mut [u8], provider: Option<&Self>) -> Option<()> {
+        self.visit(|offset, key, addend| {
+            let value = match key {
+                Some(name) => provider?.lookup(name)?.wrapping_add(addend),
+                None => addend,
+            };
+            data.get_mut(offset..offset + 8)?
+                .copy_from_slice(&value.to_le_bytes());
+            Some(())
+        })
+    }
+}

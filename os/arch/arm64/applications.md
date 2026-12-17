@@ -38,9 +38,44 @@ The console needs usable RAM through 0x42800000 for this feature.
 Each executable starts with fresh data, BSS and heap. These trusted programs
 run sequentially within PID 1 and share its file descriptors and privileges.
 There is no process isolation or Linux binary compatibility.
-These ELF64 programs are statically linked. Rebuild and install affected commands
-after changing shared Rust code. The [DCPU-32 shared object reader](../../user/src/dynamic/elf.rs)
-accepts ELF32 and cannot load AArch64 shared libraries.
+## Shared libraries
+
+`cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`. The other 90 commands
+still link statically. Install the monitor supporting dynamic ELF first.
+For the first installation, put the library on disk before the executable.
+Later, replace the library independently. The next launch reads the new file.
+
+```sh
+make install-apps COMMANDS="libcrc.so cksum"
+python3 -B usb_debug.py run 'app-id cksum'
+make install-apps COMMANDS=libcrc.so
+python3 -B usb_debug.py run 'app-id libcrc.so'
+python3 -B usb_debug.py run 'app-id cksum'
+```
+
+With all programs installed and an empty `/tmp`, run `make apps COMMANDS=libcrc.so`
+then `python3 -B check_apps.py --replace-lib` to test rejection of a damaged
+upload, replacement, unchanged application version and a known checksum.
+The library uses the same HMAC, version check and backup directory as commands.
+Only commands appear in `apps`. A missing dependency or unresolved symbol
+stops execution with status 126 before the kernel publishes code.
+
+Follow the [Rust export](../../programs/src/bin/cksum/libcrc.rs),
+[linker script](../../user/arm64/dynamic.ld), [ELF64 reader](../../user/src/dynamic/elf64.rs)
+and [loader](../../user/arm64/loader.rs). The tablet profile supports one
+direct `DT_NEEDED` in an AArch64 ET_EXEC and a matching ET_DYN with `DT_SONAME`
+and no further dependencies. Names are `lib` plus lowercase ASCII letters
+and `.so`, up to 16 bytes total. The executable gets 1536 KiB and the
+library gets 512 KiB of each RX, RW and staging window. Library code starts
+at 0x42180000 and writable data at 0x42380000. Both objects use two PT_LOAD
+segments and PT_DYNAMIC. The loader uses DT_HASH for the symbol count,
+binds global symbols eagerly and limits RELA writes to aligned RW slots.
+It handles R_AARCH64_RELATIVE, ABS64, GLOB_DAT and JUMP_SLOT.
+There is no runtime dlopen/dlsym, TLS, lazy binding, symbol versioning or
+constructor support. The [DCPU-32 ELF32 loader](../../user/src/dynamic/elf.rs)
+retains its own ABI.
+
+## Console limits
 
 Use `put /tmp/in abc`, then `tr a-z A-Z < /tmp/in` for file input.
 The console restores its event descriptor after the program exits. Interactive
