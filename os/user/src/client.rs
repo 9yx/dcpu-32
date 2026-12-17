@@ -1,7 +1,7 @@
 use crate::{protocol::*, EIO};
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use core::ffi::CStr;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use crate::stat::{Timespec, UTIME_NOW};
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use crate::posix_ipc::{call, call_words};
@@ -57,7 +57,14 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
-    if fd == 0 && crate::ffi::running_command() { return Err(crate::EBADF); }
+    if fd == 0 && crate::ffi::running_command() {
+        // Inline reads of eight bytes on fd 0 are reserved for the console event loop.
+        if fstat(fd)?.st_mode & crate::stat::S_IFMT != crate::stat::S_IFREG {
+            return Err(crate::EBADF);
+        }
+        let count = bytes.len().min(4096);
+        return crate::transport::read_block(fd, &mut bytes[..count]);
+    }
     read_inline(fd, bytes.len(), 0, |at, part| {
         bytes[at..at + part.len()].copy_from_slice(part);
     })
@@ -168,6 +175,30 @@ pub fn read_byte_with_sigmask(fd: i32, mask: crate::signal::SigSet) -> Result<Op
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn read_uncancellable(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), 0) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub(crate) fn read_uncancellable(fd:i32,bytes:&mut [u8])->Result<usize,u32>{
+    read(fd,bytes)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn pread(fd:i32,bytes:&mut [u8],offset:i64)->Result<usize,u32>{
+    let size=bytes.len().min(dcpu32_os_abi::IO_BUFFER_MAX);
+    let mut header=[0;PREAD_HEADER];
+    header[..4].copy_from_slice(&fd.to_le_bytes());
+    header[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    header[8..].copy_from_slice(&offset.to_le_bytes());
+    crate::transport::transfer(PREAD_BUFFER,PREAD_HEADER as u32,&header,&mut bytes[..size])
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn pwrite(fd:i32,bytes:&[u8],offset:i64)->Result<usize,u32>{
+    let mut request=[0;dcpu32_os_abi::IO_BUFFER_MAX];
+    let size=bytes.len().min(request.len()-PWRITE_HEADER)+PWRITE_HEADER;
+    request[..PWRITE_HEADER].copy_from_slice(&offset.to_le_bytes());
+    request[PWRITE_HEADER..size].copy_from_slice(&bytes[..size-PWRITE_HEADER]);
+    crate::transport::call_read_buffer(PWRITE_BUFFER,fd as u32,&request[..size])
 }
 
 /// Read at an absolute offset without changing the open description's cursor.
@@ -306,7 +337,7 @@ pub fn tcgetpgrp(fd: i32) -> Result<i32, u32> {
     call([TCGETPGRP, fd as u32, 0, 0]).map(|group| group as i32)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcgetsid(fd: i32) -> Result<i32, u32> {
     call([TCGETSID, fd as u32, 0, 0]).map(|session| session as i32)
 }
@@ -465,7 +496,7 @@ pub(crate) fn terminal_output_state(fd: i32) -> Result<TerminalOutputState, u32>
     Ok(TerminalOutputState { device: u64::from(lo) | (u64::from(hi) << 32), generation })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcsetwinsize(fd: i32, size: &crate::termios::WinSize) -> Result<(), u32> {
     call([TCSETWINSIZE, fd as u32, size.encode(), 0]).map(|_| ())
 }
@@ -484,7 +515,7 @@ pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
     call([TCSETPGRP, fd as u32, group as u32, 0]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcgetattr(fd: i32) -> Result<crate::termios::Termios, u32> {
     use crate::termios::Termios;
     let mut bytes = [0; Termios::WIRE_LEN];
@@ -580,22 +611,22 @@ pub fn getpid() -> Result<u32, u32> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getuid() -> Result<u32, u32> {
     call([GETUID, 0, 0, 0])
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn geteuid() -> Result<u32, u32> {
     call([GETEUID, 0, 0, 0])
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getgid() -> Result<u32, u32> {
     call([GETGID, 0, 0, 0])
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getegid() -> Result<u32, u32> {
     call([GETEGID, 0, 0, 0])
 }
@@ -665,12 +696,12 @@ pub fn setegid(gid: u32) -> Result<(), u32> {
     call([SETEGID, gid, 0, 0]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getgroups(groups: &mut [u32]) -> Result<usize, u32> {
     unsafe { getgroups_into(groups.as_mut_ptr(), groups.len()) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) unsafe fn getgroups_into(groups: *mut u32, capacity: usize) -> Result<usize, u32> {
     if capacity == 0 {
         return Ok(call([GETGROUPS, 0, 0, 0])? as usize);
@@ -721,12 +752,12 @@ pub fn fchmodat(dirfd: i32, path: &[u8], mode: u32, flags: u32) -> Result<(), u3
     path_at(CHMODAT, dirfd, path, mode, flags).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn futimens(fd: i32, times: Option<[Timespec; 2]>) -> Result<(), u32> {
     send_file_times(FUTIMENS, fd, b"", times)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn utimensat(dirfd: i32, path: &[u8], times: Option<[Timespec; 2]>, flags: u32) -> Result<(), u32> {
     if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
         return Err(crate::EINVAL);
@@ -746,7 +777,7 @@ pub fn utimes(path: &[u8], times: Option<[crate::select::Timeval; 2]>) -> Result
     utimensat(crate::AT_FDCWD, path, times, 0)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn send_file_times(op: u32, fd: i32, path: &[u8], times: Option<[Timespec; 2]>) -> Result<(), u32> {
     let mut request = [0; TIMES_HEADER + PATH_MAX - 1];
     let times = times.unwrap_or([Timespec::new(0, UTIME_NOW); 2]);
@@ -779,12 +810,12 @@ pub fn lchown(path: &[u8], uid: u32, gid: u32) -> Result<(), u32> {
     fchownat(crate::AT_FDCWD, path, uid, gid, crate::AT_SYMLINK_NOFOLLOW)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> Result<(), u32> {
     call([FCHOWN, fd as u32, uid, gid]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn fchownat(dirfd: i32, path: &[u8], uid: u32, gid: u32, flags: u32) -> Result<(), u32> {
     if flags & !crate::AT_SYMLINK_NOFOLLOW != 0 {
         return Err(crate::EINVAL);
@@ -824,7 +855,7 @@ pub fn dup(fd: i32) -> Result<i32, u32> {
     call([DUP, fd as u32, 0, 0]).map(|fd| fd as i32)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn dup2(fd: i32, target: i32) -> Result<i32, u32> {
     call([DUP2, fd as u32, target as u32, 0]).map(|fd| fd as i32)
 }
@@ -851,7 +882,7 @@ pub fn open_mode(path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
     crate::pthread::cancellation::checkpoint_io(open_mode_request(path, flags, mode, CANCELLABLE_IO))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn open_internal(path: &[u8], flags: u32) -> Result<i32, u32> {
     open_mode_internal(path, flags, 0o666)
 }
@@ -880,7 +911,7 @@ pub fn openat(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32
     openat_request(dirfd, path, flags, mode, CANCELLABLE_IO)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn openat_internal(dirfd: i32, path: &[u8], flags: u32, mode: u32) -> Result<i32, u32> {
     openat_request(dirfd, path, flags, mode, 0)
 }
@@ -1124,7 +1155,7 @@ pub fn mkfifoat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
 }
 
 /// Create a filesystem socket node with no bound endpoint.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mk_socket_at(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
     path_at(MKSPECIALAT, dirfd, path, mode, crate::stat::S_IFSOCK).map(|_| ())
 }
@@ -1136,7 +1167,7 @@ pub fn mknod(path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
 }
 
 /// Create a FIFO or a privileged device node with the pathname rules of `mkfifoat`.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn mknodat(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
     use crate::stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
     if mode & !(S_IFMT | 0o7777) != 0 {
@@ -1430,7 +1461,7 @@ pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, u32> {
     seek_position(fd, offset as u64, mode).map(|position| position as i64)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn directory_position(fd: i32, position: Option<u64>) -> Result<u64, u32> {
     match position {
         Some(position) => seek_position(fd, position, DIR_POSITION_SET),

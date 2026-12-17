@@ -17,10 +17,7 @@ use dcpu32_programs::{io::{diagnostic, input, number}, startup::Startup};
 use dcpu32_user::{EINTR, ENOENT, ENOMEM, PATH_MAX, read, realpath_allow_missing, stat};
 use source::{Keyword, Message};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"xgettext";
 const HEADER: &[u8] = b"msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=n != 1;\\n\"\n";

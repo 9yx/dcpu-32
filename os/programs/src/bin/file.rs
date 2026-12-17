@@ -23,10 +23,7 @@ use dcpu32_user::{
     stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"file";
 const CANNOT_OPEN: &[u8] = b"cannot open";

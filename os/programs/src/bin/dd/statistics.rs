@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use dcpu32_programs::io::{number, write_all};
+#[cfg(target_arch = "dcpu32")]
 use dcpu32_user::signal::{raise, sigaction, SigAction, SA_RESETHAND, SIGINT};
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ impl Statistics {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn install_interrupt_handler() -> Result<(), u32> {
     if !sigaction(SIGINT, None)?.is_ignored() {
         sigaction(SIGINT, Some(SigAction::handler(interrupted, 0, SA_RESETHAND)))?;
@@ -68,6 +70,7 @@ pub fn install_interrupt_handler() -> Result<(), u32> {
     Ok(())
 }
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn interrupted(_: i32) {
     let source = &SNAPSHOTS[ACTIVE.load(Ordering::Acquire)];
     let mut snapshot = Statistics::default();

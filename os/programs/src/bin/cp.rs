@@ -9,10 +9,7 @@ use dcpu32_programs::{
 use dcpu32_user::{close, lstat, openat, stat, umask, AT_FDCWD, ELOOP, ENOENT, O_CLOEXEC, O_SEARCH,
                   stat::{S_IFDIR, S_IFLNK, S_IFMT}};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut options = Options {

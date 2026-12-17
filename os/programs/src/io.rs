@@ -1,12 +1,12 @@
 //! File descriptor I/O for guest entry points.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use core::{ffi::CStr, ptr};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use crate::startup::Startup;
 use dcpu32_user::{
     EBADF, ESPIPE, O_RDONLY, SEEK_CUR, close, lseek, open, read, write,
 };
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use dcpu32_user::{
     EINVAL, ENOMEM, allocator::Buffer,
     ffi::{LC_COLLATE, LC_MESSAGES, YESEXPR, collation_profile, locale_name_from_environment,
@@ -46,7 +46,7 @@ pub fn read_confirmation_from(fd: i32) -> Result<bool, u32> {
     Ok(matches!(first, Some(b'y' | b'Y')))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn select_pattern_locale(start: &Startup<'_>) {
     let _ = unsafe { select_environment_ctype() };
     if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
@@ -55,13 +55,13 @@ pub fn select_pattern_locale(start: &Startup<'_>) {
 }
 
 /// Read affirmative responses in the selected POSIX locale.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub struct LocalizedConfirmation {
     affirmative: Regex,
     response: Buffer<u8>,
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 impl LocalizedConfirmation {
     pub fn from_environment(start: &Startup<'_>) -> Result<Self, u32> {
         select_pattern_locale(start);
@@ -113,19 +113,18 @@ pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
 
 pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Result<T, u32> {
     if file == b"-" {
-        // The tablet currently owns stdin for its command and touch event loop.
-        #[cfg(target_arch = "aarch64")]
-        return Err(EBADF);
-        #[cfg(target_arch = "dcpu32")]
         return read(0);
     }
     // A console command must reach EOF without consuming the event stream
     // or opening an endless device. Keep streamed inputs within the two file trees.
     #[cfg(target_arch = "aarch64")]
     if file.strip_prefix(b"/tmp/").or_else(|| file.strip_prefix(b"/data/"))
-        .is_none_or(|name| matches!(name, b"" | b"." | b"..") || name.contains(&b'/')) {
+        .is_none_or(|name| name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))) {
         return Err(dcpu32_user::EACCES);
     }
+    #[cfg(target_arch = "aarch64")]
+    let fd = open(file, O_RDONLY | dcpu32_user::O_NONBLOCK | dcpu32_user::O_NOFOLLOW)?;
+    #[cfg(target_arch = "dcpu32")]
     let fd = open(file, O_RDONLY)?;
     let result = read(fd);
     let closed = close(fd);

@@ -835,6 +835,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let result=self.uts_request(caller,process_id,slot,request);
             return Some(result.map_or_else(|e|[e,0,0,0],|v|[0,v,0,0]));
         }
+        if operation == REALTIME {
+            if request != [REALTIME, 0, 0, 0] { return Some([EINVAL, 0, 0, 0]); }
+            return Some(match self.fs.realtime() {
+                Ok(now) => [0, now.tv_sec as u32, (now.tv_sec >> 32) as u32, now.tv_nsec as u32],
+                Err(error) => [error, 0, 0, 0],
+            });
+        }
         if matches!(operation, PIDFD_OPEN | PIDFD_TARGET) {
             let result = if operation == PIDFD_OPEN {
                 let [_, pid, flags, _] = request;

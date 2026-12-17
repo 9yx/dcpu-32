@@ -77,6 +77,12 @@ extern "C" fn console_main() -> ! {
         )
         .unwrap();
         assert_eq!(request::write_block(fd, &[0x55; 4096]), Ok(4096));
+        assert_eq!(dcpu32_user::lstat(b"/tmp/block").unwrap().st_size, 4096);
+        assert_eq!(dcpu32_user::pwrite(fd, b"abc", 13), Ok(3));
+        let mut sample = [0; 3];
+        assert_eq!(dcpu32_user::pread(fd, &mut sample, 13), Ok(3));
+        assert_eq!(&sample, b"abc");
+        assert_eq!(dcpu32_user::pwrite(fd, &[0x55; 3], 13), Ok(3));
         dcpu32_user::close(fd).unwrap();
         let fd = dcpu32_user::open(b"/tmp/block", dcpu32_user::O_RDONLY).unwrap();
         let mut block = [0; 4096];
@@ -115,6 +121,8 @@ extern "C" fn console_main() -> ! {
             dcpu32_user::realpath(b"/tmp/test", &mut [0; 20]).unwrap(),
             b"/tmp/test"
         );
+        assert_eq!(run(b"grep -q abc < /tmp/test"), Some(0));
+        assert_eq!(run(b"grep -q abc < /tmp/missing"), Some(126));
         assert_eq!(run(b"mkdir /tmp/sub"), Some(0));
         assert_eq!(run(b"rmdir /tmp/sub"), Some(0));
         assert_eq!(run(b"sync"), Some(0));
@@ -462,6 +470,22 @@ impl Screen {
     }
 }
 
+// Synchronous service on a single core. Anchor the counter once before
+// mounting 9P so filesystem timestamps do not require per-write SPMI reads.
+static mut RTC_ORIGIN: Option<(u64, u32)> = None;
+fn realtime() -> Result<dcpu32_user::stat::Timespec, u32> {
+    // Without a PMIC, keep the default tmpfs timestamp.
+    let Some((origin, seconds)) = (unsafe { RTC_ORIGIN }) else {
+        return Ok(dcpu32_user::stat::Timespec::new(0, 0));
+    };
+    let delta = ticks().wrapping_sub(origin);
+    let hz = frequency();
+    Ok(dcpu32_user::stat::Timespec::new(
+        i64::from(seconds) + (delta / hz) as i64,
+        ((delta % hz) * 1_000_000_000 / hz) as i32,
+    ))
+}
+
 static mut TERMINAL: TerminalConnection = TerminalConnection::new();
 // Keep the capture off the stack of both the service and the trap handler.
 static mut CAPTURE: [u32; 128 * 1024] = [0; 128 * 1024];
@@ -472,6 +496,13 @@ static mut MOUNT: ArchiveMount =
 
 #[no_mangle]
 extern "C" fn posix_main(board: u32) -> ! {
+    if board & 1 != 0 {
+        if let Some(seconds) = Pmic::probe(frequency()).and_then(|device| device.rtc()) {
+            unsafe {
+                RTC_ORIGIN = Some((ticks(), seconds));
+            }
+        }
+    }
     ufs::configure(board);
     let devices = board as u8;
     let gpu = (board >> 8) as u16;

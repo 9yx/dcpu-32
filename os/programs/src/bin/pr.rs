@@ -22,19 +22,18 @@ use dcpu32_user::{
     calendar::{TimeLocale, TimeZone, format::format_localized},
     encoding::case::CaseMapping,
     ffi::{locale_regex_case, select_environment_ctype, wcwidth},
-    signal::{SIGINT, SigAction, raise, sigaction},
     time::{CLOCK_REALTIME, clock_gettime},
 };
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::signal::{SIGINT, SigAction, raise, sigaction};
 use layout::{Io, Options, Tabs};
 use lines::{BufferedOutput, LineReader};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
@@ -127,6 +126,7 @@ fn run(start: &Startup<'_>) -> i32 {
         paths.push(b"-");
     }
     let terminal = isatty(1).unwrap_or(false);
+    #[cfg(target_arch = "dcpu32")]
     if terminal && sigaction(SIGINT, Some(SigAction::handler(interrupt, 0, 0))).is_err() {
         diagnostic(b"pr", b"", b"cannot install interrupt handler");
         return 1;
@@ -196,6 +196,7 @@ fn run(start: &Startup<'_>) -> i32 {
     for (path, message) in errors {
         diagnostic(b"pr", path, message);
     }
+    #[cfg(target_arch = "dcpu32")]
     if check_interrupt().is_err() {
         let _ = sigaction(SIGINT, Some(SigAction::DEFAULT));
         let _ = raise(SIGINT);

@@ -2,7 +2,7 @@
 use alloc::{ffi::CString, vec::Vec};
 use core::{ffi::{c_ulong, CStr}, ptr};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::ffi::{bindtextdomain, dgettext, dngettext, setenv, setlocale, LC_MESSAGES};
+use dcpu32_user::ffi::{bindtextdomain, dgettext, dngettext, setlocale, LC_MESSAGES};
 
 use super::c_escape;
 
@@ -153,13 +153,15 @@ fn translate(start: &Startup<'_>, request: Request<'_>) -> Result<(), &'static [
 }
 
 fn configure(start: &Startup<'_>, domain: &CStr) -> Result<(), &'static [u8]> {
+    // The tablet startup adapter has already installed this environment.
+    #[cfg(target_arch = "dcpu32")]
     for name in [c"LC_ALL", c"LC_MESSAGES", c"LANG", c"LANGUAGE", c"NLSPATH"] {
         let value = start.environment().find_map(|entry| {
             entry.strip_prefix(name.to_bytes()).and_then(|tail| tail.strip_prefix(b"="))
         });
         if let Some(value) = value {
             let value = cstring(value)?;
-            if unsafe { setenv(name.as_ptr(), value.as_ptr(), 1) } != 0 {
+            if unsafe { dcpu32_user::ffi::setenv(name.as_ptr(), value.as_ptr(), 1) } != 0 {
                 return Err(b"cannot initialize locale environment");
             }
         }

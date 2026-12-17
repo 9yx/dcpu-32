@@ -959,6 +959,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
+    pub(crate) fn realtime(&self) -> Result<crate::stat::Timespec, u32> {
+        self.tmp.now()
+    }
+
     pub(crate) const fn set_clock(&mut self, clock: fn() -> Result<crate::stat::Timespec, u32>) {
         self.tmp.set_clock(clock);
     }

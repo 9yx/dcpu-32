@@ -9,8 +9,57 @@ pub const COMMAND_BYTES: usize = 96;
 type Command = fn(&Startup<'_>) -> i32;
 
 pub fn run(line: &[u8], env: &Environment, command: Command) -> Option<i32> {
-    env.with(|envp| invoke(line, envp, command))
-        .unwrap_or(Some(126))
+    if matches!(line, b"ls" | b"ls /tmp" | b"ls /data" | b"uname") {
+        return None;
+    }
+    let Some(at) = line.windows(3).rposition(|s| s == b" < ") else {
+        return env
+            .with(|envp| invoke(line, envp, command))
+            .unwrap_or(Some(126));
+    };
+    let path = &line[at + 3..];
+    if !matches!(
+        line.split(|&b| b == b' ').next()?,
+        b"tr"
+            | b"bc"
+            | b"tee"
+            | b"wc"
+            | b"cat"
+            | b"grep"
+            | b"sort"
+            | b"sed"
+            | b"dd"
+            | b"iconv"
+            | b"pr"
+            | b"tail"
+            | b"head"
+            | b"cut"
+            | b"uniq"
+    ) {
+        return env
+            .with(|envp| invoke(line, envp, command))
+            .unwrap_or(Some(126));
+    }
+    use dcpu32_user::{
+        close, dup, dup2, fstat,
+        stat::{S_IFMT, S_IFREG},
+    };
+    let result = crate::io::input(path, |fd| {
+        if fd == 0 || fstat(fd)?.st_mode & S_IFMT != S_IFREG {
+            return Err(dcpu32_user::EINVAL);
+        }
+        let saved = dup(0)?;
+        let result = dup2(fd, 0).and_then(|_| {
+            let code = env
+                .with(|envp| invoke(&line[..at], envp, command))
+                .unwrap_or(Some(126));
+            dup2(saved, 0)?;
+            Ok(code)
+        });
+        close(saved)?;
+        result
+    });
+    result.unwrap_or(Some(126))
 }
 
 fn invoke(line: &[u8], envp: *const *const core::ffi::c_char, command: Command) -> Option<i32> {
@@ -38,7 +87,7 @@ fn invoke(line: &[u8], envp: *const *const core::ffi::c_char, command: Command) 
     // All strings and both vectors are NUL-terminated and live through dispatch.
     let start = unsafe { Startup::new(&block) }?;
     // Keep the console's short "cat name" form as a /tmp shortcut.
-    if start.name()? == b"cat"
+    if matches!(start.name()?, b"cat" | b"rm")
         && start
             .operands()
             .next()

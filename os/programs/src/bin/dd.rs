@@ -25,10 +25,7 @@ use options::{Options, Skip};
 use records::Records;
 use statistics::Statistics;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"dd";
 type Failure<'a> = (&'a [u8], &'static [u8]);
@@ -41,6 +38,7 @@ fn run(start: &Startup<'_>) -> i32 {
             return 1;
         }
     };
+    #[cfg(target_arch = "dcpu32")]
     if statistics::install_interrupt_handler().is_err() {
         diagnostic(NAME, b"", b"cannot handle SIGINT");
         return 1;

@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 58 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 91 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -38,30 +38,45 @@ The console needs usable RAM through 0x42800000 for this feature.
 Each executable starts with fresh data, BSS and heap. These trusted programs
 run sequentially within PID 1 and share its file descriptors and privileges.
 There is no process isolation or Linux binary compatibility.
+These ELF64 programs are statically linked. Rebuild and install affected commands
+after changing shared Rust code. The [DCPU-32 shared object reader](../../user/src/dynamic/elf.rs)
+accepts ELF32 and cannot load AArch64 shared libraries.
+
+Use `put /tmp/in abc`, then `tr a-z A-Z < /tmp/in` for file input.
+The console restores its event descriptor after the program exits. Interactive
+stdin, pipelines and shell quoting are unavailable. Bare `ls`, `ls /tmp`,
+`ls /data`, `uname`, `cat name` and `rm name` retain the console shortcuts.
+Use `ls -l /tmp`, `uname -a` or `rm /tmp/name` to invoke the ELF variants.
+The RTC is read-only. Its raw value on the test tablet gives a date in 1974,
+while the 9P mount reports the Unix epoch for new files in `/tmp`. Do not rely
+on wall time or file timestamps for build ordering.
+While commands share the synchronous console, `sleep`
+accepts at most one second, `stty` only reports settings, and `tail -f` is
+unavailable. The ARM64 runtime does not deliver process signals.
 The console, GPI panel, storage and USB recovery remain in the boot image.
 Run `python3 -B check_apps.py` with an empty /tmp to check the installed list
 and exercise locale handling. It restores LANG to C.UTF-8.
 
-## Separate executables (58)
+## Separate executables (91)
 
-ar asa basename cat cksum cmp comm csplit ctags cut df dirname echo expand expr false fold gencat getconf grep head join link ln locale localedef mesg mkdir mkfifo msgfmt nl nm od paste pathchk printf pwd readlink realpath rmdir sed sort split strings strip sync tabs test true tsort tty unexpand uniq unlink uudecode uuencode wc what
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo expand expr false file fold gencat getconf gettext grep head iconv id join link ln locale localedef ls mesg mkdir mkfifo msgfmt mv ngettext nl nm od paste patch pathchk pax pr printf pwd readlink realpath rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xgettext zcat
 
 ## Desktop and spooler (6)
 
 gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
-## Shell, processes, IPC and scheduling (15)
+## Shell, processes, IPC and scheduling (14)
 
-bpfprof env ipcrm ipcs kill make nice nohup ps renice sh sleep time timeout xargs
+bpfprof env ipcrm ipcs kill make nice nohup ps renice sh time timeout xargs
 
-## Paths, permissions, file metadata and traversal (11)
+## Paths, permissions, file metadata and traversal (2)
 
-chgrp chmod chown cp du find fuser ls mv rm touch
+find fuser
 
-## Terminal, accounts and system information (12)
+## Terminal, accounts and system information (7)
 
-date id logger logname man more newgrp stty tput uname who write
+logger logname man more newgrp tput write
 
-## Text, archives, language and build tools (24)
+## Text, archives, language and build tools (6)
 
-awk bc cal compress dd diff ed file gettext iconv lex m4 ngettext patch pax pr sccs tail tee tr uncompress xgettext yacc zcat
+awk ed lex m4 sccs yacc

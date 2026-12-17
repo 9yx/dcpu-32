@@ -5,14 +5,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use dcpu32_programs::{accounts, io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{
-    allocator::Allocator, ffi::{iswprint, mbrtowc, select_environment_ctype, MbState},
+     ffi::{iswprint, mbrtowc, select_environment_ctype, MbState},
     getegid, geteuid, getgid, getgroups, getuid, ENOENT, ENOMEM, NGROUPS_MAX,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

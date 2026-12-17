@@ -5,10 +5,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{
     close, fcntl, open_mode, read, select::FD_SETSIZE,
-    signal::{raise, sigaction, SigAction, SigInfo, UContext, SIGINT, SIGPIPE, SI_KERNEL},
+
     F_DUPFD, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY, PIPE_BUF,
 };
 
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::signal::{raise, sigaction, SigAction, SigInfo, UContext, SIGINT, SIGPIPE, SI_KERNEL};
 const NAME: &[u8] = b"tee";
 static WRITING_OPERAND: AtomicBool = AtomicBool::new(false);
 
@@ -33,6 +35,7 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
+    #[cfg(target_arch = "dcpu32")]
     if ignore_interrupt && sigaction(SIGINT, Some(SigAction::IGNORE)).is_err() {
         diagnostic(NAME, b"", b"cannot ignore SIGINT");
         return 1;
@@ -50,6 +53,7 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
+    #[cfg(target_arch = "dcpu32")]
     if files.iter().any(Option::is_some) && catch_operand_sigpipe().is_err() {
         diagnostic(NAME, b"", b"cannot handle SIGPIPE");
         return 1;
@@ -99,6 +103,7 @@ fn run(start: &Startup<'_>) -> i32 {
     status
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn catch_operand_sigpipe() -> Result<(), u32> {
     if sigaction(SIGPIPE, None)?.is_default() {
         sigaction(SIGPIPE, Some(SigAction::with_info(broken_pipe, 0, 0)))?;
@@ -106,6 +111,7 @@ fn catch_operand_sigpipe() -> Result<(), u32> {
     Ok(())
 }
 
+#[cfg(target_arch = "dcpu32")]
 unsafe extern "C" fn broken_pipe(signal: i32, info: *mut SigInfo, _: *mut UContext) {
     // The signal trampoline provides a valid SigInfo for SA_SIGINFO handlers.
     if WRITING_OPERAND.load(Ordering::Relaxed) && unsafe { (*info).si_code } == SI_KERNEL {

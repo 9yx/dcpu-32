@@ -16,6 +16,11 @@ mod multibyte;
 mod wctype;
 pub use {ctype::*, langinfo::*, locale::*, multibyte::*, wctype::*};
 
+#[path="../src/ffi/gettext.rs"]
+mod gettext;
+pub use gettext::*;
+fn __dcpu_errno_location()->*mut i32 { &raw mut ERRNO }
+
 pub fn wcwidth(value: i32) -> i32 {
     locale::columns()(value as u32)
 }

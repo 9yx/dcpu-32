@@ -22,18 +22,18 @@ impl<'a> Group<'a> {
 }
 
 /// Look up a group by name in the guest namespace.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getgrnam<'a>(name: &[u8], buffer: &'a mut [u8]) -> Result<Option<Group<'a>>, u32> {
     lookup_group(Key::Login(name), super::uninit_bytes(buffer)).map(|found| found.map(|(group, _)| group))
 }
 
 /// Look up a group by GID in the guest namespace.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getgrgid(gid: u32, buffer: &mut [u8]) -> Result<Option<Group<'_>>, u32> {
     lookup_group(Key::Id(gid), super::uninit_bytes(buffer)).map(|found| found.map(|(group, _)| group))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn lookup_group<'a>(
     key: Key<'_>, output: &'a mut [MaybeUninit<u8>],
 ) -> Result<Option<(Group<'a>, &'a mut [MaybeUninit<u8>])>, u32> {
@@ -43,7 +43,7 @@ pub(crate) fn lookup_group<'a>(
     })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn group_at(
     fd: i32, offset: i64, output: &mut [MaybeUninit<u8>],
 ) -> Result<Option<(Group<'_>, &mut [MaybeUninit<u8>], i64)>, u32> {

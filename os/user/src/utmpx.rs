@@ -2,7 +2,7 @@
 
 use crate::select::Timeval;
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) mod database;
 
 pub const EMPTY: i16 = 0;
@@ -97,7 +97,7 @@ impl Utmpx {
 
 /// Visit a stable view of the current accounting database, or an explicitly
 /// supplied file in the native format. An absent default database is empty.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn visit(
     file: Option<&[u8]>, mut record: impl FnMut(Utmpx) -> Result<(), u32>,
 ) -> Result<(), u32> {

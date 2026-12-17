@@ -4,7 +4,7 @@
 
 //! User-side interfaces for the DCPU-32 microkernel.
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", test, all(target_arch = "aarch64", target_os = "none")))]
 pub mod accounts;
 pub mod aio;
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -118,7 +118,7 @@ mod printf;
 mod monetary;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod ndbm;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", test, all(target_arch = "aarch64", target_os = "none")))]
 pub mod utmpx;
 mod protocol;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -134,7 +134,7 @@ pub mod stat;
 pub mod linux_file;
 pub mod memfd;
 pub mod statvfs;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod walk;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub mod temporary;
@@ -239,6 +239,7 @@ mod client;
 mod posix_ipc;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use client::{
+    getuid, geteuid, getgid, getegid, getgroups, fchown, fchownat, mkfifoat, mknodat, mk_socket_at, tcgetsid, tcgetattr, tcsetwinsize, dup2, futimens, utimensat, readlinkat, pread, pwrite,
     close, dup, lseek, open, open_mode, read, sync, unlink, write,
     chmod, fchmodat, mkdir, rmdir, isatty, faccessat, getpid, renameat, linkat, symlinkat, lstat, fsync, rename, fcntl,
     ftruncate, fchmod, mkfifo, tcgetwinsize, getcwd, fchdir, chdir, openat, fstatat,
@@ -247,6 +248,9 @@ pub use client::{
 };
 #[cfg(any(target_arch = "dcpu32", test))]
 mod legacy_des;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[path="../arm64/time.rs"]
+pub mod time;
 #[cfg(target_arch = "dcpu32")]
 pub mod time;
 #[cfg(target_arch = "dcpu32")]
@@ -268,7 +272,7 @@ mod stdio;
 pub mod uio;
 #[cfg(target_arch = "dcpu32")]
 pub mod file_io;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod utsname;
 #[cfg(target_arch = "dcpu32")]
 pub mod vm;

@@ -15,10 +15,7 @@ use dcpu32_user::{
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const CLEANUP: Options = Options {
     confirmation: Confirmation::Force, directories: true, recursive: true, verbose: false,

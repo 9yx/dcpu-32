@@ -39,6 +39,10 @@ fn run(start: &Startup<'_>) -> i32 {
     if allow_options && matches!(first, Some(b"-a" | b"-g")) && args.next().is_some() {
         return error(b"", b"usage: stty [-a|-g] or stty mode ...");
     }
+    #[cfg(target_arch = "aarch64")]
+    if first.is_some() && !(allow_options && matches!(first, Some(b"-a" | b"-g"))) {
+        return error(b"", b"shared console settings are read-only");
+    }
     let Ok(original) = tcgetattr(0) else {
         return error(b"", b"cannot read terminal settings from standard input");
     };

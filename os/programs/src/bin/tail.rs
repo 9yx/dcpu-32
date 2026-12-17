@@ -11,10 +11,7 @@ use dcpu32_user::{
     time::nanosleep,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"tail";
 const BUFFER: usize = 4096;
@@ -72,6 +69,11 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let file = args.next().unwrap_or(b"-");
+    #[cfg(target_arch = "aarch64")]
+    if follow {
+        diagnostic(b"tail", b"-f", b"requires concurrent processes");
+        return 1;
+    }
     if args.next().is_some() || (reverse && (follow || position.as_ref()
         .is_some_and(|(unit, _, signed)| *unit == Unit::Bytes || *signed)))
     {

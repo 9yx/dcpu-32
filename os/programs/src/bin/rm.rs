@@ -8,10 +8,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{isatty, stat, AT_FDCWD};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut options = Options {

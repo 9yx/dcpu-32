@@ -36,6 +36,8 @@ def build(root, names):
                         f"-Clink-arg=-T{HERE}/../../user/arm64/apps.ld",
                         "--extern", f"dcpu32_programs={release}/libdcpu32_programs.rlib",
                         "--extern", f"dcpu32_collation={release}/libdcpu32_collation.rlib",
+                        "--extern", f"num_bigint={release}/libnum_bigint.rlib",
+                        "--extern", f"miniz_oxide={release}/libminiz_oxide.rlib",
                         "--extern", f"dcpu32_user={release}/libdcpu32_user.rlib",
                         "-L", f"dependency={root}/user/release/deps",
                         "-L", f"dependency={release}/deps", "--crate-name", "app_" + name,

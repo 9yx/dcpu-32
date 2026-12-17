@@ -9,11 +9,15 @@ use crate::{
     allocator::{allocate, release, ALIGN},
     encoding::conversion::Converter,
     message_catalog::{self, mo::Layout},
-    pthread::Mutex,
+
     stat::{S_IFMT, S_IFREG},
     EINTR, EINVAL, ENOMEM, ENOENT, O_CLOEXEC, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
+#[cfg(target_arch = "dcpu32")]
+use crate::pthread::Mutex;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+use super::Mutex;
 use super::locale::{self, Locale, MessageName, LC_MESSAGES};
 
 const DEFAULT_DOMAIN: &CStr = c"messages";

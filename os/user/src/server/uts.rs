@@ -255,7 +255,9 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             #[cfg(target_arch = "dcpu32")]
             let mut identity = crate::utsname::kernel_identity()?;
-            #[cfg(not(target_arch = "dcpu32"))]
+            #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+            let mut identity = dcpu32_os_abi::utsname::Utsname::new([b"DCPU-32", b"", env!("CARGO_PKG_VERSION").as_bytes(), b"TB128FU", b"aarch64"]);
+            #[cfg(not(any(target_arch = "dcpu32", all(target_arch="aarch64", target_os="none"))))]
             let mut identity =
                 dcpu32_os_abi::utsname::Utsname::new([b"DCPU-32", b"", b"", b"", b"dcpu32"]);
             identity.set_nodename(&self.uts.names[group]);

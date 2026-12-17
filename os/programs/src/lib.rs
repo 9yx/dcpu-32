@@ -1,6 +1,6 @@
 #![no_std]
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use dcpu32_user::accounts;
 #[cfg(all(test, feature = "text-extras"))]
 mod bc;
@@ -73,11 +73,11 @@ pub mod gdi_spool;
 pub mod io;
 #[cfg(target_arch = "dcpu32")]
 pub mod kill_command;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod ownership;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod file_copy;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod file_remove;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub mod startup;

@@ -19,7 +19,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, openat, read_dir,
+     close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, openat, read_dir,
     readlinkat, stat, tcgetwinsize,
     calendar::{TimeLocale, TimeZone},
     ffi::wcwidth,
@@ -29,10 +29,7 @@ use dcpu32_user::{
     O_NOFOLLOW, O_RDONLY, PATH_MAX,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"ls";
 

@@ -3,8 +3,7 @@
 
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 use dcpu32_user::{
-    EOVERFLOW, exit,
-    signal::{SIGALRM, SigAction, sigaction},
+    EOVERFLOW,
     stat::Timespec,
     time::nanosleep,
 };
@@ -22,6 +21,9 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some(duration) = duration(operand) else {
         return usage();
     };
+    #[cfg(target_arch = "dcpu32")]
+    use dcpu32_user::signal::{SIGALRM, SigAction, sigaction};
+    #[cfg(target_arch = "dcpu32")]
     if sigaction(SIGALRM, Some(SigAction::handler(alarm_received, 0, 0))).is_err() {
         diagnostic(b"sleep", b"", b"cannot install alarm handler");
         return 1;
@@ -69,8 +71,9 @@ fn duration(operand: &[u8]) -> Option<Timespec> {
     Some(Timespec::new(seconds, nanos))
 }
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn alarm_received(_: i32) {
-    exit(0);
+    dcpu32_user::exit(0);
 }
 
 fn usage() -> i32 {

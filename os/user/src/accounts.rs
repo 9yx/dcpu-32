@@ -4,23 +4,23 @@ use core::{ffi::CStr, mem::MaybeUninit, slice};
 use crate::{EIO, ERANGE};
 
 mod group;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod database;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) use database::Cursor;
 pub use group::Group;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod trusted;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use trusted::{numeric_gid, TrustedAccounts};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use group::{getgrgid, getgrnam};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) use group::{group_at, lookup_group};
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) const PASSWD: &[u8] = b"/etc/passwd";
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) const GROUP: &[u8] = b"/etc/group";
 const NAME: u8 = 0;
 const PASSWORD: u8 = 1;
@@ -59,13 +59,13 @@ pub struct Passwd<'a> {
 }
 
 /// Look up a login in the guest namespace. Returns ERANGE if its record does not fit.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getpwnam<'a>(name: &[u8], buffer: &'a mut [u8]) -> Result<Option<Passwd<'a>>, u32> {
     passwd(Key::Login(name), uninit_bytes(buffer))
 }
 
 /// Look up a UID in the guest namespace. Returns ERANGE if its record does not fit.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getpwuid(uid: u32, buffer: &mut [u8]) -> Result<Option<Passwd<'_>>, u32> {
     passwd(Key::Id(uid), uninit_bytes(buffer))
 }
@@ -75,14 +75,14 @@ fn uninit_bytes(buffer: &mut [u8]) -> &mut [MaybeUninit<u8>] {
     unsafe { slice::from_raw_parts_mut(buffer.as_mut_ptr().cast(), buffer.len()) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn passwd<'a>(key: Key<'_>, output: &'a mut [MaybeUninit<u8>]) -> Result<Option<Passwd<'a>>, u32> {
     search_database(PASSWD, |fd| {
         scan_passwd(key, output, |buffer| read_block(fd, buffer)).map(|entry| entry.map(|(entry, _)| entry))
     })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn passwd_at(
     fd: i32, offset: i64, output: &mut [MaybeUninit<u8>],
 ) -> Result<Option<(Passwd<'_>, i64)>, u32> {
@@ -111,56 +111,56 @@ fn scan_passwd<'a>(
     }, entry.consumed)))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn home(login: &[u8], output: &mut [u8]) -> Result<Option<usize>, u32> {
     lookup(PASSWD, Key::Login(login), PASSWD_LAST, Some(HOME), output)
         .map(|found| found.map(|entry| entry.length))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn uid(login: &[u8]) -> Option<u32> {
     lookup(PASSWD, Key::Login(login), PASSWD_LAST, None, &mut []).ok()??.id
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn user_ids(login: &[u8]) -> Option<(u32, u32)> {
     let entry = lookup(PASSWD, Key::Login(login), PASSWD_LAST, None, &mut []).ok()??;
     Some((entry.id?, entry.primary_gid?))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn user_name(id: u32, output: &mut [u8]) -> Option<usize> {
     Some(lookup(PASSWD, Key::Id(id), PASSWD_LAST, Some(NAME), output).ok()??.length)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn group_name(id: u32, output: &mut [u8]) -> Option<usize> {
     Some(lookup(GROUP, Key::Id(id), GROUP_LAST, Some(NAME), output).ok()??.length)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn gid(name: &[u8]) -> Option<u32> {
     lookup(GROUP, Key::Login(name), GROUP_LAST, None, &mut []).ok()??.id
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn has_user(id: u32) -> bool {
     lookup(PASSWD, Key::Id(id), PASSWD_LAST, None, &mut []).ok().flatten().is_some()
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn has_group(id: u32) -> bool {
     lookup(GROUP, Key::Id(id), GROUP_LAST, None, &mut []).ok().flatten().is_some()
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn lookup(file: &[u8], key: Key<'_>, last: u8, wanted: Option<u8>, output: &mut [u8]) -> Result<Option<Match>, u32> {
     with_database(file, |fd| {
         Ok(scan(key, last, Capture::Selected(wanted), uninit_bytes(output), |buffer| read_block(fd, buffer)))
     }).unwrap_or(Ok(None))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn for_each_group(login: &[u8], mut add: impl FnMut(u32) -> Result<(), u32>) -> Result<(), u32> {
     match with_database(GROUP, |fd| memberships(login, &mut add, |buffer| read_block(fd, buffer))) {
         Err(crate::ENOENT) => Ok(()),
@@ -168,7 +168,7 @@ pub fn for_each_group(login: &[u8], mut add: impl FnMut(u32) -> Result<(), u32>)
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn search_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<Option<T>, u32>) -> Result<Option<T>, u32> {
     // A missing database behaves like an empty one. Propagate other I/O errors.
     match with_database(file, visit) {
@@ -177,7 +177,7 @@ fn search_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<Option<T>, 
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn with_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<T, u32>) -> Result<T, u32> {
     let fd = crate::client::open_internal(file, crate::O_RDONLY | crate::O_CLOEXEC)?;
     let result = visit(fd);
@@ -185,7 +185,7 @@ fn with_database<T>(file: &[u8], visit: impl FnOnce(i32) -> Result<T, u32>) -> R
     result.and_then(|value| closed.map(|()| value))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn read_block(fd: i32, buffer: &mut [u8]) -> Result<usize, u32> {
     loop {
         match crate::client::read_uncancellable(fd, buffer) {

@@ -91,6 +91,7 @@ pub static mut SERVER: Server =
     Server::with_process_ops(NoDisk, |_, _| Err(ENOSYS), |_, _, _| Err(ENOSYS), unsafe {
         &mut *(&raw mut SCRATCH)
     })
+    .with_clock(super::realtime)
     .with_archive(unsafe { &mut *(&raw mut ROOT) })
     .with_buffer_copy(request::copy_output)
     .with_input_copy(request::copy_input)

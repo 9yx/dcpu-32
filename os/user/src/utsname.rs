@@ -1,9 +1,10 @@
 //! Identity of the running guest system.
 pub use dcpu32_os_abi::utsname::Utsname;
+#[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::utsname::SYSTEM_IDENTITY;
 
 pub fn uname() -> Result<Utsname, u32> {
-    let mut name = core::mem::MaybeUninit::uninit();
+    let mut name = core::mem::MaybeUninit::new(Utsname::new([b""; 5]));
     unsafe {
         read_identity(name.as_mut_ptr())?;
         // SYSTEM_IDENTITY writes the entire record on success.
@@ -84,6 +85,7 @@ pub(crate) unsafe fn read_identity(output: *mut Utsname) -> Result<(), u32> {
     unsafe {crate::transport::call_buffer(crate::protocol::UTS_UNAME, 0, output.cast(), Utsname::BYTES)}.map(|_| ())
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub(crate) fn kernel_identity() -> Result<Utsname, u32> {
     let mut output = core::mem::MaybeUninit::<Utsname>::uninit();
     let reply = crate::transport::invoke(SYSTEM_IDENTITY, output.as_mut_ptr() as u32, [0; 4]);

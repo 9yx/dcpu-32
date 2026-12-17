@@ -19,10 +19,7 @@ use dcpu32_user::{
 };
 use parse::{Format, Section, extend, push};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"patch";
 

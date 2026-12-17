@@ -10,15 +10,11 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator,
     walk::{Control, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, Visit, walk_tree},
     EACCES, ENOENT,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Report {

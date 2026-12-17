@@ -101,7 +101,7 @@ pub fn authentic(key: &[u8; 32], image: &[u8], tag: &[u8]) -> bool {
     mac.verify_slice(tag).is_ok()
 }
 
-fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+pub(crate) fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Result<usize, u32> {
     if let Some(port) = unsafe { PORT } {
         let n = unsafe {
             port(
@@ -134,10 +134,15 @@ fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Result<usize,
     let copied = unsafe { OUTPUT_LEN };
     // Stat replies use status zero and copy a full record. Stream replies
     // report their byte count, including zero at end of directory.
-    use crate::protocol::{FSTAT, STATVFS_FETCH, STAT_FETCH};
+    use crate::protocol::{FSTAT, FSTATAT_FETCH, FSTATVFS, STATVFS_FETCH, STAT_FETCH};
     let expected = if output.is_empty() {
         0
-    } else if matches!(op, STAT_FETCH | FSTAT | STATVFS_FETCH) {
+    } else if op == crate::protocol::GETGROUPS {
+        count.checked_mul(4).ok_or(EIO)?
+    } else if matches!(
+        op & 0xffff,
+        STAT_FETCH | FSTAT | FSTATAT_FETCH | STATVFS_FETCH | FSTATVFS
+    ) {
         output.len()
     } else {
         count

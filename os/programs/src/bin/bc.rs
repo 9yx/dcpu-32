@@ -9,12 +9,9 @@ use dcpu32_programs::{
     io::{diagnostic, rewind_unread, write_all},
     startup::Startup,
 };
-use dcpu32_user::{EINTR, O_RDONLY, allocator::Allocator, close, isatty, open, read};
+use dcpu32_user::{EINTR, O_RDONLY,  close, isatty, open, read};
 
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
-
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"bc";
 

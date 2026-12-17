@@ -1,6 +1,6 @@
 //! POSIX range-lock arguments and the client service protocol.
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use crate::{
     client::restart_deferred, protocol::{CANCELLABLE_IO, FILE_LOCK}, transport::call_exchange_buffer, EINVAL, EIO,
 };
@@ -69,7 +69,7 @@ pub fn fcntl_lock(fd: i32, command: u32, lock: &mut Flock) -> Result<(), u32> {
     fcntl_lock_request(fd, command, lock, flag)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn fcntl_lock_request(fd: i32, command: u32, lock: &mut Flock, flag: u32) -> Result<(), u32> {
     if !matches!(command, F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) {
         return Err(EINVAL);

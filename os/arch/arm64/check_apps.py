@@ -61,7 +61,36 @@ def check(fd):
             run("sed s/мир/Ёж/ /tmp/r", "Привет Ёж")
             run("expr 41 + 1", "42")
         finally:
-            run("rm /tmp/r", "OK")
+            run("rm /tmp/r")
+        run("ls", "(empty)")
+        run("uname -m", "aarch64")
+        assert run("id -u").isdigit()
+        assert "декабрь" in run("cal 12 2026")
+        assert run("stty -g").startswith("dcpu32-v5:")
+        run("sleep .01")
+        run("status", "0")
+        run("put calc 41+1", "OK")
+        try:
+            run("bc < /tmp/calc", "42")
+        finally:
+            run("rm calc", "OK")
+        run("put /tmp/in abcdefgh", "OK")
+        try:
+            run("tr a-z A-Z < /tmp/in", "ABCDEFGH")
+            run("status", "0")
+            run("wc -c < /tmp/in", "8")
+            run("tr a-z A-Z < /tmp/missing")
+            run("status", "126")
+            run("cp /tmp/in /tmp/copy")
+            run("status", "0")
+            run("chmod 600 /tmp/copy")
+            run("status", "0")
+            assert "copy" in run("ls -l /tmp")
+            run("mv /tmp/copy /tmp/moved")
+            run("cat /tmp/moved", "abcdefgh")
+        finally:
+            run("rm -f /tmp/in /tmp/copy /tmp/moved")
+        run("ls", "(empty)")
     finally:
         run("LC_NUMERIC=", "OK")
         run("LANG=C.UTF-8", "OK")

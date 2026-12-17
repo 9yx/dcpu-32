@@ -14,7 +14,7 @@ const NAME_BYTES: usize = (NAME_MAX + 1).next_multiple_of(8);
 
 /// Get the current directory cookie, or resume at a saved cookie.
 /// A cookie returned after reading a directory is opaque and can use all 64 bits.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn directory_position(fd: i32, cookie: Option<u64>) -> Result<u64, u32> {
     crate::client::directory_position(fd, cookie)
 }

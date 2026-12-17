@@ -23,10 +23,7 @@ use dcpu32_user::{
     utmpx::{self, Utmpx, BOOT_TIME, DEAD_PROCESS, INIT_PROCESS, LOGIN_PROCESS, NEW_TIME, OLD_TIME, USER_PROCESS},
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const USERS: u16 = 1 << USER_PROCESS;
 const CLOCK_TIMES: u16 = (1 << OLD_TIME) | (1 << NEW_TIME);
