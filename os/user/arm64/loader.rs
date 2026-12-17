@@ -299,6 +299,21 @@ impl Loader {
                 Err(_) => Some(126),
             };
         }
+        let mut argv = [0u8; dcpu32_programs::tablet::COMMAND_BYTES + 1];
+        let mut len = 0;
+        for arg in line
+            .split(u8::is_ascii_whitespace)
+            .filter(|a| !a.is_empty())
+        {
+            if len + arg.len() >= argv.len() {
+                break;
+            }
+            argv[len..len + arg.len()].copy_from_slice(arg);
+            len += arg.len() + 1;
+        }
+        unsafe {
+            core::arch::asm!("svc #10",in("x0")argv.as_ptr(),in("x1")len);
+        }
         os::exit(Self::enter(buf, size, line, env))
     }
     fn enter(buf: &mut [u8], size: usize, line: &[u8], env: &Environment) -> i32 {

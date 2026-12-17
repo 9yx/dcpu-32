@@ -347,9 +347,21 @@ pub fn tcgetsid(fd: i32) -> Result<i32, u32> {
 }
 
 /// Name of the process's controlling terminal, independent of open descriptors.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn ctermid() -> Result<&'static CStr, u32> {
-    call([CTERMID, 0, 0, 0]).and_then(decode_terminal_path)
+    let device = call([CTERMID, 0, 0, 0]);
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    if device == Err(crate::ENOSYS) && crate::getsid(0)? == 1 {
+        // The tablet has one boot console and no PTY controller. Require
+        // a real console descriptor when the session port is unavailable.
+        for fd in 0..3 {
+            if call([TTYNAME, fd, 0, 0]) == Ok(crate::terminal::TTY_RDEV) {
+                return decode_terminal_path(crate::terminal::TTY_RDEV);
+            }
+        }
+        return Err(crate::ENOTTY);
+    }
+    device.and_then(decode_terminal_path)
 }
 
 /// Write the NUL-terminated name of the terminal associated with an open descriptor.

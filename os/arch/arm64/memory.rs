@@ -111,6 +111,13 @@ pub unsafe fn enable(devices: u32) {
         }
         PROCESSES = true;
     }
+    // All tasks use the same virtual layout. Published RX pages are added
+    // separately as they start out kernel-only.
+    USER_PAGES = tables.0[..next]
+        .iter()
+        .flatten()
+        .filter(|&&e| e & (USER | AF | 3) == USER | AF | 3)
+        .count() as u32;
     // 4 KiB granule, 39-bit TTBR0, 32-bit physical addresses. Disable TTBR1.
     // MAIR: normal WBWA, normal non-cacheable, Device-nGnRnE.
     let tcr: u64 = (1 << 23) | (3 << 12) | (1 << 10) | (1 << 8) | 25;
@@ -127,6 +134,10 @@ pub unsafe fn enable(devices: u32) {
 
 // Only the trusted console can request publication, between commands.
 // No guest-supplied addresses. The staging area is always non-executable.
+static mut USER_PAGES: u32 = 0;
+pub unsafe fn user_pages(slot: usize) -> u32 {
+    USER_PAGES + if PUBLISHED[slot] { 512 } else { 0 }
+}
 static mut AVAILABLE: bool = false;
 pub unsafe fn publish(commit: bool) -> bool {
     if !AVAILABLE || !commit {

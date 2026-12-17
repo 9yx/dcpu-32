@@ -10,7 +10,10 @@ use crate::{
 };
 
 const BOOT_CONSOLE_SESSION: i32 = 1;
+#[cfg(target_arch="dcpu32")]
 const RECORD: &[u8] = b"/etc/console-login";
+#[cfg(target_arch="aarch64")]
+const RECORD: &[u8] = b"/data/etc/console-login";
 
 pub(crate) fn read_name(buffer: &mut [u8; LOGIN_NAME_MAX + 1]) -> Result<&[u8], u32> {
     let terminal = ctermid().map_err(no_terminal)?;

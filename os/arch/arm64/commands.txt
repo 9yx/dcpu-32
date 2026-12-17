@@ -44,6 +44,7 @@ link
 ln
 locale
 localedef
+logname
 logger
 ls
 mesg
@@ -63,6 +64,7 @@ pathchk
 pax
 pr
 printf
+ps
 pwd
 readlink
 realpath
@@ -81,6 +83,7 @@ tabs
 tail
 tee
 test
+time
 touch
 tr
 true

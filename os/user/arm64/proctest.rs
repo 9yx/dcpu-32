@@ -5,7 +5,25 @@ use dcpu32_user as os;
 dcpu32_programs::entry!(run; allocator);
 
 static mut MARK: u32 = 41;
-fn run(_: &Startup<'_>) -> i32 {
+fn run(start: &Startup<'_>) -> i32 {
+    if start.operands().next() == Some(b"resize".as_slice()) {
+        let test = || -> Result<(), u32> {
+            let path = b"/data/resizeprobe";
+            let fd = os::open_mode(path, os::O_WRONLY | os::O_CREAT | os::O_EXCL, 0o600)?;
+            let result = (|| {
+                write_all(fd, b"test")?;
+                os::ftruncate(fd, 0)?;
+                if os::fstat(fd)?.st_size != 0 {
+                    return Err(os::EIO);
+                }
+                Ok(())
+            })();
+            let closed = os::close(fd);
+            os::unlink(path)?;
+            result.and(closed)
+        };
+        return test().err().unwrap_or(0) as i32;
+    }
     match exercise() {
         Ok(()) => {
             let _ = write_all(1, b"fork exec waitpid OK\n");
@@ -16,6 +34,20 @@ fn run(_: &Startup<'_>) -> i32 {
 }
 fn exercise() -> Result<(), u32> {
     let me = os::getpid()?;
+    let mut tasks = [os::process::ProcessStatus::EMPTY; os::process::MAX_TASKS];
+    let count = os::process::snapshot_long(&mut tasks)?;
+    if !tasks[..count]
+        .iter()
+        .any(|t| t.pid == me && t.parent == 1 && t.virtual_kib.unwrap_or_default() > 0)
+    {
+        return Err(94);
+    }
+    let mut args = [0; os::process::ARGUMENT_BYTES];
+    let n = os::process::arguments(me, &mut args)?;
+    if !args[..n].starts_with(b"proctest\0") {
+        return Err(95);
+    }
+
     let fd = os::open_mode(
         b"/tmp/process",
         os::O_RDWR | os::O_CREAT | os::O_EXCL,
@@ -94,6 +126,10 @@ fn exercise() -> Result<(), u32> {
     }
     if os::waitpid(-1, 0)? != (child, 73 << 8) {
         return Err(91);
+    }
+    let usage = os::time::getrusage(os::time::RUSAGE_CHILDREN)?;
+    if usage.ru_stime.tv_sec == 0 && usage.ru_stime.tv_usec == 0 {
+        return Err(96);
     }
     os::close(fd)
 }

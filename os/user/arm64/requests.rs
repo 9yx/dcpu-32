@@ -108,6 +108,15 @@ pub fn exec_caller(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
         Err(r.words[0])
     }
 }
+pub fn getsid(pid: i32) -> Result<i32, u32> {
+    let reply = invoke(dcpu32_os_abi::GETSID, pid as u32, [0; 4]);
+    if reply.status == 0 {
+        Ok(reply.words[0] as i32)
+    } else {
+        Err(reply.words[0])
+    }
+}
+
 pub fn fork() -> Result<i32, u32> {
     crate::posix_ipc::call([crate::protocol::FORK, 0, 0, 0]).map(|pid| pid as i32)
 }

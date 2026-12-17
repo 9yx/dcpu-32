@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 101 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 104 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -62,11 +62,19 @@ failed exec and a successful exec with an empty argument and FD_CLOEXEC.
 Use `python3 -B usb_debug.py run 'env -i K=value env'` to try replacement
 with a different environment.
 
+Use `ps -ef` to see the console and running commands. The
+scheduler records the original argument list up to its snapshot limit.
+The environment is excluded. `time true` reports wall time and the CPU
+time accounted to waited children, including service work charged to them.
+The console login record for `logname` lives at `/data/etc/console-login`.
+The regular file must belong to UID 0 and disallow writes by group and
+others. Without a configured record the command reports no login name.
+
 ## Shared libraries
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 100 commands still link statically. Install the monitor supporting
+The other 103 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -129,7 +137,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 101 ported commands.
+The diagnostic is included in `apps` in addition to the 104 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -144,6 +152,8 @@ The console restores its event descriptor after the program exits. Interactive
 stdin, pipelines and shell quoting are unavailable. Bare `ls`, `ls /tmp`,
 `ls /data`, `uname`, `cat name` and `rm name` retain the console shortcuts.
 Use `ls -l /tmp`, `uname -a` or `rm /tmp/name` to invoke the ELF variants.
+The 9P exFAT mount uses the POSIX clock for changes including ftruncate.
+Dates earlier than 1980 are clamped to the earliest exFAT timestamp.
 The RTC is read-only. Its raw value on the test tablet gives a date in 1974,
 while the 9P mount reports the Unix epoch for new files in `/tmp`. Do not rely
 on wall time or file timestamps for build ordering.
@@ -157,21 +167,21 @@ and exercise locale handling. It restores LANG to C.UTF-8.
 The ipcs utility reports the facilities exposed by the server. System V queues,
 shared memory and semaphore sets are currently absent from the tablet service.
 
-## Separate executables (101)
+## Separate executables (104)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcs join kill link ln locale localedef logger ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcs join kill link ln locale localedef logname logger ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
 gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
-## Shell, processes, IPC and scheduling (7)
+## Shell, processes, IPC and scheduling (5)
 
-bpfprof ipcrm make ps sh time timeout
+bpfprof ipcrm make sh timeout
 
-## Terminal, accounts and system information (6)
+## Terminal, accounts and system information (5)
 
-logname man more newgrp tput write
+man more newgrp tput write
 
 ## Text, archives, language and build tools (6)
 

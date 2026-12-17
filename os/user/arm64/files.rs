@@ -37,7 +37,10 @@ fn mount() -> Result<Storage, u32> {
     static mut NODES: ExfatNodes = ExfatNodes::new();
     let disk = super::ufs::userdata()?;
     let count = disk.capacity();
-    let fs = Filesystem::mount(disk, 0, count, unsafe { &mut *(&raw mut UPCASE) })?;
+    // 9P truncation uses TimeUpdate::Now. The exFAT codec bounds RTC
+    // values to the on-disk timestamp range, even before the clock is set.
+    let fs = Filesystem::mount(disk, 0, count, unsafe { &mut *(&raw mut UPCASE) })?
+        .with_clock(super::realtime);
     let geometry = fs.geometry();
     if geometry.serial != super::ufs::SERIAL || geometry.from_backup || geometry.sector_shift != 12
     {

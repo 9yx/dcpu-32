@@ -1,7 +1,7 @@
 //! Process scheduling and snapshots.
 pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
 pub use dcpu32_os_abi::process::{ProcessDetail, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED};
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use dcpu32_os_abi::process::{
     PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, SNAPSHOT_PROCFS_LOCAL, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_LONG, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
     SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
@@ -104,7 +104,7 @@ pub fn proc_cmdline(pid: u32, offset: u64, output: &mut [u8]) -> Result<usize, u
 
 /// Read the available prefix of the original argv with NUL separators.
 /// The final argument may be incomplete. The returned length can be zero.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn arguments(pid: u32, output: &mut [u8]) -> Result<usize, u32> {
     use dcpu32_os_abi::process::READ_ARGUMENTS;
 
@@ -127,7 +127,7 @@ pub fn procfs_snapshot(output: &mut [ProcessStatus], local_ids: bool) -> Result<
     snapshot_inner(output, if local_ids { SNAPSHOT_PROCFS_LOCAL } else { SNAPSHOT_PROCFS }, PROCFS_RECORD_BYTES)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
 }
@@ -286,24 +286,24 @@ pub fn sched_yield() -> Result<(), u32> {
 }
 
 /// Include the mapped virtual address space size in each returned record.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn snapshot_with_memory(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_MEMORY, MEMORY_RECORD_BYTES)
 }
 
 /// Include the calendar timestamp recorded when the process was created.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn snapshot_with_start_time(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES)
 }
 
 /// Include memory accounting, start times and scheduler wait categories.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn snapshot_long(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_LONG, LONG_RECORD_BYTES)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn snapshot_inner(output: &mut [ProcessStatus], version: u32, stride: usize) -> Result<usize, u32> {
     let mut bytes = [0; dcpu32_os_abi::process::SNAPSHOT_OUTPUT_MAX];
     let capacity = output.len().min(MAX_TASKS);

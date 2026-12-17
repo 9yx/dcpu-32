@@ -509,6 +509,7 @@ extern "C" fn posix_main(board: u32) -> ! {
         if let Some(seconds) = Pmic::probe(frequency()).and_then(|device| device.rtc()) {
             unsafe {
                 RTC_ORIGIN = Some((ticks(), seconds));
+                asm!("svc #11",in("x0")seconds as u64);
             }
         }
     }

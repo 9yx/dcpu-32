@@ -40,7 +40,9 @@ mod exfat_limits;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use exec::{execvp, execvp_iter};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use client::{execve,pipe,pipe2};
+pub use client::{ctermid, execve, pipe, pipe2};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use console_requests::getsid;
 mod filesystem;
 pub mod format;
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -52,7 +54,7 @@ mod integer;
 pub mod lock;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod logging;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod login;
 mod record_locks;
 pub mod ninep;
@@ -280,6 +282,8 @@ pub mod file_io;
 pub mod utsname;
 #[cfg(target_arch = "dcpu32")]
 pub mod vm;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod vm { pub use dcpu32_os_abi::vm::PAGE_SIZE; }
 #[cfg(target_arch = "dcpu32")]
 pub mod virtio;
 #[cfg(target_arch = "dcpu32")]

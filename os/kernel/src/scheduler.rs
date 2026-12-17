@@ -515,6 +515,20 @@ impl Kernel {
         }
     }
 
+    /// Record a trusted loader's initial launch before the first exec.
+    #[cfg(feature = "tb128fu")]
+    pub fn record_launch(&mut self, argv: &[u8]) {
+        let task = &mut self.tasks[self.current];
+        let name = argv.split(|&b| b == 0).next().unwrap_or_default();
+        let n = name.len().min(NAME_BYTES - 1);
+        task.command.fill(0);
+        task.command[..n].copy_from_slice(&name[..n]);
+        self.arguments[self.current] = ProcessArguments {
+            launch: LaunchArguments::capture(argv),
+            owner: process::argument_owner(task),
+        };
+    }
+
     pub fn set_boot_names(&mut self, names: &[CommandName]) {
         for (task, name) in self.tasks[..self.slot_end].iter_mut().zip(names) {
             task.command = *name;

@@ -12,7 +12,6 @@ use dcpu32_programs::{
     io::{diagnostic, number, read_bounded_file, write_all}, startup::Startup,
 };
 use dcpu32_user::{
-    allocator::Allocator,
     calendar::TimeZone,
     getpid,
     process::{arguments, snapshot, snapshot_long, snapshot_with_memory, snapshot_with_start_time,
@@ -22,10 +21,7 @@ use dcpu32_user::{
 };
 use namelist::Namelist;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 #[derive(Clone, Copy)]
 enum Selection {

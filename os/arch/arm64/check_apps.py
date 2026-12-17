@@ -39,6 +39,14 @@ def check(fd):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    run("proctest resize", "")
+    run("status", "0")
+    listing = run("env K=marker ps -ef")
+    assert "[console]" in listing and "ps -ef" in listing and "marker" not in listing
+    assert "child" in run("ps -el")
+    timing = run("time false").splitlines()
+    assert [line.split()[0] for line in timing] == ["real", "user", "sys"]
+    run("status", "1")
     assert run("logger -t arm64 ready").endswith(" arm64: ready")
     assert run("ipcs").startswith("IPC status from POSIX service")
     assert " 1cr" in run("fuser /")

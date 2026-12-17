@@ -68,12 +68,47 @@ unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
     Ok(slot as u32)
 }
 
+fn micros() -> u64 {
+    let (ticks, hz): (u64, u64);
+    unsafe {
+        core::arch::asm!("isb","mrs {}, cntvct_el0","mrs {}, cntfrq_el0",out(reg)ticks,out(reg)hz);
+    }
+    ticks / hz * 1_000_000 + ticks % hz * 1_000_000 / hz
+}
+
+fn private_output(address: usize, len: usize) -> bool {
+    let stack = &raw const client_sp as usize;
+    [(stack - 0x100000, stack), (0x42200000, 0x42400000)]
+        .into_iter()
+        .any(|(lo, hi)| address >= lo && address <= hi && len <= hi - address)
+}
+
+unsafe fn transfer(op: scheduler::BufferOperation<'_>) -> Result<(), u32> {
+    use scheduler::BufferOperation::*;
+    match op {
+        WriteUser {
+            root,
+            address,
+            bytes,
+        } if root == CURRENT.unwrap().root && private_output(address as usize, bytes.len()) => {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+            Ok(())
+        }
+        #[cfg(feature = "tb128fu")]
+        CountUserPages { root, output } => {
+            *output = tablet::memory::user_pages(root as usize);
+            Ok(())
+        }
+        _ => Err(14),
+    }
+}
+
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
 unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let selected = kernel.selected(|_, _, _| Err(14));
     kernel.release_retired(|_| {});
-    let context = selected.as_ref().unwrap();
-    CURRENT = Some(*context);
+    let context = *selected.as_ref().unwrap();
+    CURRENT = Some(context);
     let frame = &mut FRAMES[context.root as usize];
     let slot = context.root as usize;
     if slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
@@ -96,6 +131,7 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         frame.x[i] = context.regs[i] as u64;
     }
     frame.x[8] = context.regs[11] as u64;
+    kernel.account_dispatch(micros() as u32);
     frame
 }
 
@@ -116,6 +152,11 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
         &[0, 1].map(|i| [i as u32, FRAMES[i].pc as u32, FRAMES[i].sp as u32]),
         0,
     );
+    let mut names = [[0; dcpu32_os_abi::process::NAME_BYTES]; 2];
+    names[0][..7].copy_from_slice(b"console");
+    names[1][..5].copy_from_slice(b"posix");
+    kernel.set_boot_names(&names);
+    kernel.sample_clock(micros());
     select(kernel)
 }
 
@@ -127,6 +168,24 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     }
     let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
     let mut context = CURRENT.unwrap();
+    #[cfg(feature = "tb128fu")]
+    if esr >> 26 == 0x15 && (0x40500000..0x40800000).contains(&saved.pc) {
+        if context.root >= 2 && esr & 0xffff == 10 {
+            let (addr, n) = (saved.x[0] as usize, saved.x[1] as usize);
+            if n <= dcpu32_os_abi::process::ARGUMENT_BYTES && private_output(addr, n) {
+                kernel.record_launch(core::slice::from_raw_parts(addr as *const u8, n));
+            }
+            FRAMES[context.root as usize] = *saved;
+            return &raw const FRAMES[context.root as usize];
+        }
+        if context.root == 1 && esr & 0xffff == 11 {
+            kernel.sample_clock(micros());
+            kernel.init_realtime(saved.x[0] * 1_000_000);
+            FRAMES[1] = *saved;
+            return &raw const FRAMES[1];
+        }
+    }
+    let entered = micros();
     if context.root >= 2 && (esr >> 26 != 0x15 || esr & 0xffff != 0) {
         use scheduler::{FaultKind, UserFault};
         let kind = match esr >> 26 {
@@ -143,6 +202,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
             saved.pc
         };
         context.pc = saved.pc as u32;
+        kernel.account_trap(entered as u32, false);
         kernel.fault_trap(
             context,
             UserFault {
@@ -151,6 +211,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
             },
             |_, _, _| Err(14),
         );
+        kernel.account_kernel(entered as u32, micros());
         return select(kernel);
     }
     if esr >> 26 != 0x15 {
@@ -167,9 +228,9 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
                 return &raw const FRAMES[0];
             }
         }
-        (1, 0, 2 | 3 | 5 | 7 | 8 | 9) | (0, 0, 1 | 6) | (2.., 0, 0 | 1 | 6 | 19..=22 | 64..=67) => {
-            ()
-        }
+        (1, 0, 2 | 3 | 5 | 7 | 8 | 9)
+        | (0, 0, 1 | 6)
+        | (2.., 0, 0 | 1 | 6 | 14 | 16 | 19..=22 | 59 | 64..=68 | 70) => (),
         (2.., 0, 26) if saved.x[1] == 0 || (saved.x[0] as i32) > 2 => (),
         (2.., 0, _) => {
             // Unsupported system calls and signals aimed at the console
@@ -189,6 +250,8 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
         context.regs[i] = saved.x[i] as u32;
     }
     context.regs[11] = saved.x[8] as u32;
+    kernel.account_trap(entered as u32, true);
+    kernel.sample_clock(entered);
     kernel.syscall_trap(
         context,
         |parent, slot| duplicate(parent, slot),
@@ -203,6 +266,13 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
             }
             let bytes =
                 core::slice::from_raw_parts((req.args + 4) as *const u8, req.args_len as usize - 4);
+            // The POSIX block also contains envp. Only publish argv in ps.
+            let count = (req.args as *const u16).read_unaligned() as usize;
+            let mut end = 0;
+            for _ in 0..count {
+                end += bytes[end..].iter().position(|&b| b == 0).ok_or(22u32)? + 1;
+            }
+            let bytes = &bytes[..end];
             let name = bytes.split(|&b| b == 0).next().unwrap_or_default();
             let mut command = [0; dcpu32_os_abi::process::NAME_BYTES];
             let n = name.len().min(command.len() - 1);
@@ -216,9 +286,10 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
                 arguments: scheduler::LaunchArguments::capture(bytes),
             })
         },
-        |_| fault(),
+        |op| transfer(op),
         |_| fault(),
     );
+    kernel.account_kernel(entered as u32, micros());
     select(kernel)
 }
 
