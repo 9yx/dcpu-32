@@ -52,7 +52,7 @@ def expected(scripted, second, board=False):
         lines[8] = b"USB no device tree"
         lines[9:] = [b"> echo 123456789012345", b"123456789012345", b"> uname"]
         lines.extend([b"DCPU-32 aarch64", b"> usb", b"USB status above", b"> help",
-                      b"uname uptime help usb", b"echo TEXT", b"> help"])
+                      b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT", b"> help"])
     for row, text in enumerate(lines):
         for i, char in enumerate(text):
             for y in range(14):

@@ -4,7 +4,6 @@ use core::arch::{asm, global_asm};
 use dcpu32_user::{
     console_requests as request,
     ninep::{ArchiveMount, TerminalConnection},
-    server::Server,
     Message, ENOSYS,
 };
 
@@ -15,6 +14,7 @@ mod debug;
 mod display;
 #[path = "../../arch/arm64/dwc3.rs"]
 mod dwc3;
+mod files;
 #[path = "../../arch/arm64/pm6125.rs"]
 mod pm6125;
 use controls::{clock, Key, Keys};
@@ -69,6 +69,21 @@ extern "C" fn console_main() -> ! {
             request::proof(&[0x55; 32], &[0x33; 16]),
             [125, 238, 243, 105, 166, 6, 180, 74, 243, 82, 67, 180, 118, 114, 224, 233]
         );
+        files::execute(b"put test abcdefghijk", |_| {}).unwrap();
+        files::execute(b"ls", |name| assert_eq!(name, b"test")).unwrap();
+        let mut data = [0; 11];
+        let mut n = 0;
+        files::execute(b"cat /tmp/test", |chunk| {
+            data[n..n + chunk.len()].copy_from_slice(chunk);
+            n += chunk.len();
+        })
+        .unwrap();
+        assert_eq!(&data, b"abcdefghijk");
+        files::execute(b"rm test", |_| {}).unwrap();
+        assert_eq!(
+            files::execute(b"cat test", |_| {}),
+            Err(dcpu32_user::ENOENT)
+        );
         asm!("brk #0", "nop");
     }
     loop {
@@ -83,7 +98,7 @@ extern "C" fn console_main() -> ! {
                 request::READ_MORE
             };
             let (_, r) = ipc(1, 2, req);
-            let n = r[1] as usize;
+            let n = request::read_count(r[1]).unwrap();
             assert!(r[0] == 0 && (1..=8).contains(&n) && used + n <= line.len());
             let bytes = (u64::from(r[2]) | (u64::from(r[3]) << 32)).to_le_bytes();
             line[used..used + n].copy_from_slice(&bytes[..n]);
@@ -124,12 +139,12 @@ extern "C" fn console_main() -> ! {
             b"uptime" => write(&clock((ticks() - start) / frequency())),
             b"help" => {
                 write(b"uname uptime help usb");
-                write(b"\necho TEXT");
+                write(b"\necho TEXT ls cat rm\nput NAME TEXT");
             }
             b"usb" => write(b"\x12USB status above"),
             b"echo" => (),
             _ if command.starts_with(b"echo ") => write(&command[5..]),
-            _ => write(b"unknown command"),
+            _ => files::run(command),
         }
         write(b"\n");
     }
@@ -214,7 +229,6 @@ impl Screen {
     }
 }
 
-static mut SERVER: Server = Server::new();
 static mut TERMINAL: TerminalConnection = TerminalConnection::new();
 static mut FRAME: [u8; 512] = [0; 512];
 static mut MOUNT: ArchiveMount =
@@ -223,7 +237,7 @@ static mut MOUNT: ArchiveMount =
 
 #[no_mangle]
 extern "C" fn posix_main(devices: u8) -> ! {
-    let server = unsafe { &mut *(&raw mut SERVER) };
+    let server = unsafe { &mut *(&raw mut files::SERVER) };
     server
         .mount_devices(unsafe { &mut *(&raw mut MOUNT) })
         .unwrap();

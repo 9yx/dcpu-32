@@ -63,8 +63,10 @@ at 0x40500000. PID 1 uses the existing POSIX protocol over synchronous IPC.
 PID 2 runs [Server::request](../../user/src/server.rs) with the boot descriptors
 from [ArchiveMount](../../user/src/ninep/mount.rs). Its local
 [TerminalConnection](../../user/src/ninep/terminal.rs) carries terminal data
-through the 9P client and server. Only the boot terminal is connected. There
-is no filesystem backing for other paths, heap, general shell,
+through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
+connects the same POSIX service to an ArchiveMount with tmpfs. A local
+9P session dispatches requests to BootExports with NoDisk and a fixed
+RAM buffer. There is no persistent storage, heap, general shell,
 preemption or address-space isolation. Both tasks are trusted.
 
 Volume buttons cycle through four built-ins. A short power press runs the
@@ -124,6 +126,10 @@ was received. From this directory on Linux with usbfs access, run
 python3 -B usb_debug.py --follow
 python3 -B usb_debug.py --key down --key power
 python3 -B usb_debug.py run "echo hello"
+python3 -B usb_debug.py run "put note hello"
+python3 -B usb_debug.py run ls
+python3 -B usb_debug.py run "cat /tmp/note"
+python3 -B usb_debug.py run "rm note"
 python3 -B usb_debug.py shell
 python3 -B usb_debug.py status
 python3 -B usb_debug.py regs
@@ -135,7 +141,10 @@ python3 -B test_usb_debug.py
 
 Use `run` for one command or `shell` for a prompt. Type `exit` or press
 Ctrl-D to leave the host prompt. The tablet accepts `uname`, `uptime`,
-`help`, `usb` and `echo TEXT`. Each line fits one display row, up to 20
+`help`, `usb`, `echo TEXT`, `ls`, `put NAME TEXT`, `cat NAME` and `rm NAME`.
+Files live in /tmp and disappear on restart. Use a single filename without
+spaces or its absolute /tmp path. The put command replaces the file.
+Each line fits one display row, up to 20
 printable ASCII characters. The host submits indexed bytes followed by a
 newline. Disconnecting or pairing again discards unfinished input.
 [PID 1](../../user/arm64/console.rs) reads the line via POSIX and 9P
