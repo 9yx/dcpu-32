@@ -1,5 +1,6 @@
 ar
 asa
+awk
 basename
 bc
 cal

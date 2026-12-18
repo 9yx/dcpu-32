@@ -248,6 +248,7 @@ dependencies = [
  "dcpu32-guest",
  "dcpu32-user",
  "dcpu32-win-user",
+ "libm",
  "miniz_oxide",
  "num-bigint",
  "vello_cpu",

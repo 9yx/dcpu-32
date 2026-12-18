@@ -111,17 +111,23 @@ pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Result<T, u32> {
-    if file == b"-" {
-        return read(0);
-    }
+#[cfg(target_arch = "aarch64")]
+pub fn check_tablet_path(file: &[u8]) -> Result<(), u32> {
     // A console command must reach EOF without consuming the event stream
     // or opening an endless device. Keep streamed inputs within the two file trees.
-    #[cfg(target_arch = "aarch64")]
     if file.strip_prefix(b"/tmp/").or_else(|| file.strip_prefix(b"/data/"))
         .is_none_or(|name| name.split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b".."))) {
         return Err(dcpu32_user::EACCES);
     }
+    Ok(())
+}
+
+pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Result<T, u32> {
+    if file == b"-" {
+        return read(0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    check_tablet_path(file)?;
     #[cfg(target_arch = "aarch64")]
     let fd = open(file, O_RDONLY | dcpu32_user::O_NONBLOCK | dcpu32_user::O_NOFOLLOW)?;
     #[cfg(target_arch = "dcpu32")]

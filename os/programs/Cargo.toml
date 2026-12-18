@@ -21,6 +21,9 @@ dcpu32-gdi = { path = "../gdi", optional = true }
 dcpu32-win-user = { path = "../win-user", optional = true }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["libm", "u8_pipeline"], optional = true }
 
+[target.'cfg(not(target_arch = "dcpu32"))'.dependencies]
+libm = { version = "0.2.16", default-features = false }
+
 [[bin]]
 name = "vello-demo"
 required-features = ["vello-cpu"]

@@ -31,6 +31,8 @@ pub mod gpu;
 pub mod listing;
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 pub mod m4;
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
+pub mod awk;
 pub mod priority;
 pub mod shell;
 pub mod sort;

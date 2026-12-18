@@ -49,7 +49,7 @@ guest_packages = {
     "dcpu32-gdi": {"dcpu32-ne-resources"},
     "dcpu32-win-user": {"dcpu32-gdi", "dcpu32-gpi", "dcpu32-ne-resources"},
     "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi", "dcpu32-gpi", "dcpu32-collation", "libm", "hmac", "sha2"},
-    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-collation", "dcpu32-gpi", "dcpu32-gdi", "dcpu32-win-user", "miniz_oxide", "num-bigint", "vello_cpu"},
+    "dcpu32-programs": {"libm", "dcpu32-guest", "dcpu32-user", "dcpu32-collation", "dcpu32-gpi", "dcpu32-gdi", "dcpu32-win-user", "miniz_oxide", "num-bigint", "vello_cpu"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
 }
 check(root / "os", guest_packages, "--all-features")
@@ -57,5 +57,5 @@ check(root / "os", {
     **guest_packages,
     "dcpu32-gpi": guest_packages["dcpu32-gpi"] - {"skrifa"},
     "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-collation", "libm", "hmac", "sha2"},
-    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-collation"},
+    "dcpu32-programs": {"libm", "dcpu32-guest", "dcpu32-user", "dcpu32-collation"},
 })

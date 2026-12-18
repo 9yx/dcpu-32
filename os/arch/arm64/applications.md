@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 116 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 117 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -154,7 +154,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 116 ported commands.
+The diagnostic is included in `apps` in addition to the 117 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -230,6 +230,23 @@ Use `ipcs` to list them and `ipcrm` to remove them. System V shared
 memory is unavailable. The test creates a private queue and semaphore set,
 removes them by ID, and checks that repeated removal fails.
 
+## AWK
+
+Run `sh -c echo 10 5 | awk '{print $1 + $2}'` for inline source with spaces,
+or use `awk -F: -f /tmp/sum.awk /tmp/data` from the monitor. The
+[Rust interpreter](../../programs/src/awk/mod.rs) uses the guest ERE engine
+and libm. Its [POSIX adapter](../../programs/src/awk/main.rs) reads records
+through the shared line reader and runs command input through the guest shell.
+Only run trusted scripts. The [same test script](../../tests/awk.sh) exercises
+the original One True Awk build on DCPU-32 and the Rust implementation on ARM64.
+
+The tablet supports UTF-8 line input, BEGIN and END, patterns, scalar and array
+assignments, loops, arithmetic, print, a subset of printf, file output, and
+`getline var` from a file or command. It does not implement the entire AWK
+language. User functions, range patterns, custom record separators, sub/gsub
+and output pipes are unavailable. Source files are limited to 32 KiB apiece,
+with 2048 tokens per program, 4096 fields per record and 2048 keys per array.
+
 ## Macro processing
 
 The tablet builds [m4 in Rust](../../programs/src/m4/main.rs). The DCPU-32
@@ -244,9 +261,9 @@ to 64 KiB, with up to 64 nested calls. A 128 KiB expansion budget charges
 shell's 32-bit integer expressions. The `-s` option emits initial file
 directives only. Tracing and regular expression extensions are unavailable.
 
-## Separate executables (116)
+## Separate executables (117)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
+ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
@@ -256,6 +273,6 @@ gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
 bpfprof
 
-## Text, archives, language and build tools (3)
+## Text, archives, language and build tools (2)
 
-awk lex yacc
+lex yacc

@@ -26,6 +26,7 @@ pub fn run(line: &[u8], env: &Environment, command: Command) -> Option<i32> {
         b"tr"
             | b"bc"
             | b"m4"
+            | b"awk"
             | b"tee"
             | b"wc"
             | b"cat"

@@ -1,11 +1,9 @@
 //! POSIX basic and extended regular expressions.
 
 mod bracket;
-#[cfg(any(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")), test))]
 mod matcher;
 
 pub use bracket::Bracket;
-#[cfg(any(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")), test))]
 pub use matcher::{CaptureError, CaptureMatcher, CaptureRegex, CompileError, MatchOptions, Matcher, Regex};
 
 /// Largest count accepted inside a POSIX interval.

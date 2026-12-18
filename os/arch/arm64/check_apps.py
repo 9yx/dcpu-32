@@ -33,6 +33,34 @@ def replace(fd, name, unchanged):
     assert after[2] == before[2] and after[3] > before[3]
 
 
+def check_awk(run):
+    # Reuse the DCPU-32 shell script. USB lines are limited to 96 bytes.
+    script = (Path(__file__).resolve().parents[2] / "tests/awk.sh").read_text()
+    for path in ("data", "utf8", "sum.awk"):
+        script = script.replace("/" + path, "/tmp/" + path)
+    try:
+        run(r"sh -c printf 'alpha:5\nbeta:7\nalpha:11\n' >/tmp/data", "")
+        run("put /tmp/utf8 xЖz", "OK")
+        run('put /tmp/sum.awk $1 ~ pattern { total[$1] += $2 } END { print total["alpha"] }', "OK")
+        for line in script.splitlines():
+            while line:
+                piece, line = line[:42], line[42:]
+                fmt = "%s" if line else r"%s\n"
+                run(f"sh -c printf '{fmt}' {quote(piece)} >>/tmp/checks", "")
+                run("status", "0")
+        run("sh /tmp/checks", "math 4.47\n126\n16\n3\nhello\npipe\n3 Ж\nawk-ok")
+        run("status", "0")
+        run("sh -c echo 10 5 | awk '{print $1 + $2}'", "15")
+        run("sh -c echo 1 2 3 | awk '{for(i=1;i<=NF;i++) t+=$i} END{print t}'", "6")
+        run("sh -c awk 'BEGIN{print 1/0}'", "awk: division by zero")
+        run("status", "2")
+        run("awk -F: -v pattern=^a -f /tmp/sum.awk < /tmp/data", "16")
+        run("status", "0")
+    finally:
+        run("rm -f /tmp/data /tmp/utf8 /tmp/sum.awk /tmp/message /tmp/checks")
+    run("ls", "(empty)")
+
+
 def check_m4(run):
     # Same input as the two DCPU-32 boot profiles, with tablet namespace paths.
     macros = (Path(__file__).resolve().parents[2] / "tests/m4.in").read_text()
@@ -92,6 +120,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_awk(run)
     check_m4(run)
     if accounts:
         check_accounts(run)
