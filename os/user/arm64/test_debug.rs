@@ -4,6 +4,8 @@ mod process_ram;
 mod adreno;
 #[path = "../../arch/arm64/gpucc.rs"]
 mod gpucc;
+#[path = "../../arch/arm64/rpm.rs"]
+mod rpm;
 mod touch;
 mod browser;
 #[path = "../../arch/arm64/controls.rs"]

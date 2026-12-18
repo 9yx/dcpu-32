@@ -548,6 +548,10 @@ pub fn rpm_reply(out: &mut [u8; LINE_BYTES], words: Option<[u32; 4]>) -> usize {
     hex_reply(out, b"RTX=00000000 LEN=00000000 RX=00000000 LEN=00000000\n", words)
 }
 
+pub fn rpm_headers(out: &mut [u8; LINE_BYTES], words: [u32; 8]) -> usize {
+    hex_reply(out, b"HA=00000000 B=00000000 C=00000000 D=00000000 E=00000000 F=00000000 G=00000000 H=00000000\n", words)
+}
+
 fn hex_reply<const N: usize>(out: &mut [u8; LINE_BYTES], template: &[u8], words: [u32; N]) -> usize {
     out[..template.len()].copy_from_slice(template);
     for (field, word) in out[..template.len()].split_mut(|b| *b == b'=').skip(1).zip(words) {

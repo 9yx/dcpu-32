@@ -175,8 +175,11 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H'), status @ ..] => {
                 write(match *prefix {
+                    b'H' => b"\r> rpmhdr\n",
+                    b'L' => b"\r> gpulink\n",
+                    b'V' => b"\r> gpuvote\n",
                     b'R' => b"\r> gpurpm\n",
                     b'P' => b"\r> gpuset\n",
                     b'C' => b"\r> gpucc \n",
@@ -679,7 +682,38 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if &line[..n] == b":gpurpm\n" {
+                        if &line[..n] == b":rpmhdr\n" {
+                            let (a,b,c,d,e,f,g,h): (u32,u32,u32,u32,u32,u32,u32,u32);
+                            unsafe {
+                                asm!("svc #17", out("x0") a, out("x1") b, out("x2") c, out("x3") d,
+                                    out("x4") e, out("x5") f, out("x6") g, out("x7") h);
+                            }
+                            len = debug::rpm_headers(&mut input, [a,b,c,d,e,f,g,h]);
+                        } else if matches!(&line[..n], b":gpulink\n" | b":gpuvote\n") {
+                            let status: u64;
+                            if &line[..n] == b":gpuvote\n" {
+                                input[0] = b'V';
+                                unsafe { asm!("svc #16", out("x0") status) };
+                            } else {
+                                input[0] = b'L';
+                                unsafe { asm!("svc #15", out("x0") status) };
+                            }
+                            let reply: &[u8] = match status {
+                                1 => b"RPM channel open\n",
+                                2 => b"RPM S3 floor 64 accepted\n",
+                                3 => b"RPM bad cursors\n",
+                                4 => b"RPM busy\n",
+                                5 => b"RPM timeout\n",
+                                6 => b"RPM protocol error\n",
+                                7 => b"RPM request rejected\n",
+                                8 => b"RPM stale reply\n",
+                                9 => b"RPM stopped\n",
+                                10 => b"RPM open channel first\n",
+                                _ => b"RPM unavailable\n",
+                            };
+                            len = 1 + reply.len();
+                            input[1..len].copy_from_slice(reply);
+                        } else if &line[..n] == b":gpurpm\n" {
                             let (ok, tx, tx_len, rx, rx_len): (u64, u32, u32, u32, u32);
                             unsafe {
                                 asm!("svc #14", out("x0") ok, out("x1") tx, out("x2") tx_len,

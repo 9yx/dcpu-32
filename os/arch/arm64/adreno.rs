@@ -1,6 +1,9 @@
 //! Passive identification only. A matching FDT is not a GPU power or DMA grant.
 pub(crate) const GPUCC_PAGE: usize = 0x0599_1000;
 pub(crate) const RPM_TOC_PAGE: usize = 0x045f_6000;
+pub(crate) const RPM_FIFO: usize = 0x045f_0000;
+pub(crate) const APCS: usize = 0x0f11_1000;
+pub(crate) const RPM_LINK: u32 = 1 << 30;
 pub(crate) const RPM_READY: u32 = 1 << 29;
 pub(crate) const GPUCC_READY: u32 = 1 << 28;
 const CLOCKS: u16 = 1 << 13;
@@ -13,6 +16,11 @@ const GPU_CLOCK_NAMES: &[u8] =
 #[derive(Default)]
 pub struct Resources<'a> {
     flags: u16,
+    link_flags: u16,
+    mbox: Option<&'a [u8]>,
+    apcs: Option<&'a [u8]>,
+    parent: Option<&'a [u8]>,
+    level: Option<&'a [u8]>,
     rpm_reg: Option<&'a [u8]>,
     rpm_compat: Option<&'a [u8]>,
     rpm_handle: Option<&'a [u8]>,
@@ -48,6 +56,9 @@ impl<'a> Resources<'a> {
     pub fn property(&mut self, parent: &[u8], node: &[u8], name: &[u8], value: &'a [u8]) {
         // Resolve after traversal. Overlay application can renumber phandles.
         let slot = match (parent, node, name) {
+            (b"soc", b"rpm-glink", b"mboxes") => Some(&mut self.mbox),
+            (b"soc", b"mailbox@0f111000", b"phandle") => Some(&mut self.apcs),
+            (b"soc", b"qcom,gdsc@599106c", b"parent-supply") => Some(&mut self.parent),
             (b"soc", b"memory@045f0000", b"reg") => Some(&mut self.rpm_reg),
             (b"soc", b"memory@045f0000", b"compatible") => Some(&mut self.rpm_compat),
             (b"soc", b"memory@045f0000", b"phandle") => Some(&mut self.rpm_handle),
@@ -137,6 +148,48 @@ impl<'a> Resources<'a> {
         self.flags |= flag;
     }
 
+    pub fn rpm_property(&mut self, path: &[&[u8]], name: &[u8], value: &'a [u8]) {
+        let bit = match (path, name, value) {
+            ([b"mailbox@0f111000"], b"reg", b"\x0f\x11\x10\x00\x00\x00\x10\x00") => 0,
+            ([b"mailbox@0f111000"], b"compatible", b"qcom,bengal-apcs-hmss-global\0") => 1,
+            ([b"mailbox@0f111000"], b"#mbox-cells", b"\0\0\0\x01") => 2,
+            ([b"qcom,rpm-smd"], b"rpm-channel-name", b"rpm_requests\0") => 3,
+            ([b"qcom,rpm-smd", b"rpm-regulator-smpa3"], b"qcom,resource-name", b"rwcx\0") => 4,
+            ([b"qcom,rpm-smd", b"rpm-regulator-smpa3"], b"qcom,resource-id", b"\0\0\0\0") => 5,
+            ([b"qcom,rpm-smd", b"rpm-regulator-smpa3", b"regulator-s3-level"], b"phandle", _) => {
+                self.level = Some(value);
+                6
+            }
+            (
+                [b"qcom,rpm-smd", b"rpm-regulator-smpa3", b"regulator-s3-floor-level"],
+                b"qcom,use-voltage-floor-level",
+                b"",
+            ) => 7,
+            (
+                [b"qcom,rpm-smd", b"rpm-regulator-smpa3", b"regulator-s3-floor-level"],
+                b"regulator-name",
+                b"pm6125_s3_floor_level\0",
+            ) => 8,
+            ([b"qcom,rpm-smd", b"rpm-regulator-smpa3"], b"status", b"okay\0" | b"ok\0") => 9,
+            (
+                [b"qcom,rpm-smd", b"rpm-regulator-smpa3", b"regulator-s3-floor-level"],
+                b"qcom,set",
+                b"\0\0\0\x03",
+            ) => 10,
+            (
+                [b"mailbox@0f111000" | b"rpm-glink" | b"qcom,rpm-smd"]
+                | [b"qcom,rpm-smd", b"rpm-regulator-smpa3", b"regulator-s3-level" | b"regulator-s3-floor-level"],
+                b"status",
+                state,
+            ) if !matches!(state, b"ok\0" | b"okay\0") => 15,
+            _ => return,
+        };
+        if self.link_flags & (1 << bit) != 0 {
+            self.link_flags |= 1 << 15;
+        }
+        self.link_flags |= 1 << bit;
+    }
+
     pub fn board_flags(&self) -> u32 {
         let bits = self.bits();
         let enabled = |s: Option<&[u8]>| matches!(s, Some(b"ok\0" | b"okay\0"));
@@ -160,6 +213,16 @@ impl<'a> Resources<'a> {
                 && self.rpm_link == self.rpm_handle
             {
                 flags |= RPM_READY;
+                if self.link_flags == 0x7ff
+                    && handle(self.level).is_some()
+                    && self.level == self.parent
+                    && handle(self.apcs).is_some()
+                    && self.mbox.is_some_and(|m| {
+                        m.len() == 8 && Some(&m[..4]) == self.apcs && m[4..] == [0; 4]
+                    })
+                {
+                    flags |= RPM_LINK;
+                }
             }
         }
         flags

@@ -5,6 +5,8 @@ use core::{arch::asm, ptr};
 mod adreno;
 #[path = "gpucc.rs"]
 mod gpucc;
+#[path = "rpm.rs"]
+mod rpm;
 #[path = "display.rs"]
 mod display;
 #[path = "process_ram.rs"]
@@ -104,6 +106,9 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     gpu.property(path[1], path[2], name, value);
                 } else if depth == 4 && path[1] == b"soc" && path[2] == adreno::IOMMU {
                     gpu.property(path[2], path[3], name, value);
+                }
+                if (3..=5).contains(&depth) && path[1] == b"soc" {
+                    gpu.rpm_property(&path[2..depth], name, value);
                 }
                 let reserved = depth >= 2 && path[1] == b"reserved-memory";
                 if depth == 1 && name == b"compatible" {
@@ -385,6 +390,50 @@ pub unsafe fn rpm_queues() -> Option<[u32; 4]> {
     gpucc::rpm_queues(&words)
 }
 
+static mut LINK: Option<rpm::Link> = None;
+
+// Only GLINK headers are retained, never request or response payloads.
+static mut RPM_HEADERS: [u32; 8] = [0; 8];
+
+pub unsafe fn rpm_headers() -> [u32; 8] { RPM_HEADERS }
+
+struct RpmPipe;
+impl rpm::Pipe for RpmPipe {
+    fn read(&mut self, offset: usize) -> u32 {
+        unsafe { ptr::read_volatile((adreno::RPM_FIFO + offset) as *const u32) }
+    }
+    fn write(&mut self, offset: usize, word: u32) {
+        unsafe { ptr::write_volatile((adreno::RPM_FIFO + offset) as *mut u32, word) }
+    }
+    fn kick(&mut self) {
+        unsafe {
+            asm!("dsb sy", options(nostack));
+            ptr::write_volatile((adreno::APCS + 8) as *mut u32, 1);
+            asm!("dsb sy", options(nostack));
+        }
+    }
+    fn micros(&mut self) -> u64 { super::micros() }
+    fn header(&mut self, first: u32, second: u32) {
+        unsafe {
+            let mut headers = RPM_HEADERS;
+            headers.rotate_left(2);
+            headers[6] = first;
+            headers[7] = second;
+            RPM_HEADERS = headers;
+        }
+    }
+}
+
+// Only root 1 can enter this synchronous monitor call. Never accept queue
+// offsets from the peer, and recheck the read-only directory before use.
+pub unsafe fn rpm_request(vote: bool) -> u64 {
+    let Some(mut link) = LINK else { return 0 };
+    if rpm_queues() != Some(rpm::QUEUES) { return 0; }
+    let status = link.run(&mut RpmPipe, vote);
+    LINK = Some(link);
+    status
+}
+
 struct Controller;
 
 impl gpucc::Registers for Controller {
@@ -438,6 +487,9 @@ pub unsafe fn init(dtb: usize) -> u32 {
     }
     CAN_RESET = devices & 4 != 0;
     memory::enable(devices);
+    if devices & adreno::RPM_LINK != 0 {
+        LINK = Some(rpm::Link::Cold);
+    }
     RPM_MAPPED = devices & adreno::RPM_READY != 0;
     GPUCC_MAPPED = devices & adreno::GPUCC_READY != 0;
     READY = true;

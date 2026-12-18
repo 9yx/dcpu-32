@@ -243,9 +243,38 @@ It performs no GPU register transactions during boot.
   and reports TX and RX offsets and lengths in hexadecimal. The command
   leaves FIFO cursors untouched. No voltage vote is sent.
 
-The paired commands do not power up CX/GX or change PLL rates. CX requires
-a parent supply vote on the shared PM6125 S3 rail before clearing collapse.
-Keep the graphics core and its DMA disabled until power is confirmed.
+### PM6125 S3 request
+
+The [RPM transport](rpm.rs) is the sole APPS GLINK client in this
+experimental boot. The kernel checks the RPM queue layout and the
+Bengal APCS mailbox link, the CX parent and the S3 resource before
+enabling the two commands below. Neither command runs during startup.
+
+1. `python3 -B usb_debug.py run gpulink` negotiates version 1 without
+   intents and opens `rpm_requests` in both directions. It does not
+   reset either ring or request power.
+2. `python3 -B usb_debug.py run gpuvote` requests the active-set S3 floor
+   on `rwcx` resource zero. The [regulator driver](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/regulator/rpm-smd-regulator.c)
+   distinguishes `vfl` from the ordinary `vlvl` key. The only allowed
+   [level](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/include/dt-bindings/regulator/qcom%2Crpm-smd-regulator.h)
+   is LOW_SVS (64). This is a shared rail. Do not use this standalone
+   client alongside another APPS floor voter.
+
+For diagnosis, `python3 -B usb_debug.py run rpmhdr` returns the last four
+received [GLINK](https://github.com/torvalds/linux/blob/master/drivers/rpmsg/qcom_glink_native.c)
+header pairs, oldest first. Each pair holds command and channel/version
+in the low and high halves of the first word, followed by the parameter.
+For OPEN, only its low 16 bits encode the channel name length. The
+diagnostic does not include message bodies or advance the RX ring.
+
+The [RPM reply](https://github.com/torvalds/linux/blob/master/drivers/soc/qcom/smd-rpm.c)
+must match the negotiated remote channel and the request ID. A successful
+response confirms acceptance only. It does not measure the S3 voltage
+or establish that CX or GX is powered. Repeating the commands returns
+the cached result for this boot. The code never sends a release or a
+sleep-set vote. A timeout leaves the request outcome unknown and blocks
+further transactions until reboot. No PLL, GPU core or DMA access is
+enabled by either command.
 
 For the optional offline test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
