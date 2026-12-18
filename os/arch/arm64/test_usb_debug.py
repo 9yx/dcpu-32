@@ -84,6 +84,21 @@ class HostTest(unittest.TestCase):
             self.assertEqual([x.args for x in send.call_args_list],
                              [(10, 0x58, ch, i) for i, ch in enumerate("echo Ёж\n".encode())])
 
+    def test_button_prompt_before_usb_echo_does_not_repeat_command(self):
+        with patch.object(client, "status", return_value=(0, 1, bytes(8), 0)), \
+             patch.object(client, "receive", return_value=bytes(4)), \
+             patch.object(client, "send") as send, patch.object(client, "drain") as drain, \
+             patch("builtins.print"):
+            reply = b"\r> rm a  \nOK\n\r> files \r> uname "
+            drain.side_effect = lambda fd, cursor, buf: buf.extend(b"\r> files " * 2 + reply)
+            self.assertEqual(client.run_line(10, "rm a"), "OK")
+            self.assertEqual(send.call_count, len(b"rm a\n"))
+            for bad in (b"\r> files \n" + reply, b"\r> other " + reply,
+                        reply + b"\r> file", reply + b"\r> echo x\nbad\n\r> files "):
+                drain.side_effect = lambda fd, cursor, buf: buf.extend(bad)
+                with self.assertRaisesRegex(ValueError, "interleaved"):
+                    client.run_line(10, "rm a")
+
     def test_follow_cursor_and_filter_controls(self):
         def fake(fd, cmd):
             self.assertEqual((cmd.type, cmd.request, cmd.length), (192, 81, 64))

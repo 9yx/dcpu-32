@@ -2,6 +2,7 @@
 import argparse
 
 import hmac
+import re
 import struct
 import subprocess
 from contextlib import contextmanager
@@ -17,6 +18,8 @@ DESCRIPTORS = bytes.fromhex("12 01 00 02 00 00 00 40 09 12 01 00 02 01 00 00 00 
                             "09 02 12 00 01 01 00 80 32 09 04 00 00 00 ff 00 00 00")
 OUT = Path(__file__).resolve().parents[3] / "target/arm64"
 KEYS = ("up", "down", "power")
+# console_main redraws these six-byte menu entries without a newline.
+MENU = rb"\r> (?:uname |uptime|gpi   |files |data  |help  |usb   )"
 
 
 class Control(ctypes.Structure):
@@ -155,8 +158,10 @@ def run_line(fd, text):
         drain(fd, cursor, output)
     # Omit the tablet's command echo and its separate button menu prompt.
     echo, _, reply = output.partition(b"\n")
-    body, prompt, _ = reply.rpartition(b"\n\r> ")
-    if echo != b"\r> " + encoded.ljust(6) or not prompt:
+    body, prompt, tail = reply.partition(b"\n\r> ")
+    expected = b"\r> " + encoded.ljust(6)
+    if (not echo.endswith(expected) or not re.fullmatch(rb"(?:" + MENU + rb")*", echo[:-len(expected)])
+            or not prompt or not re.fullmatch(rb"(?:" + MENU + rb")+", b"\r> " + tail)):
         raise ValueError("Incomplete or interleaved console reply")
     message = "".join(c for c in body.decode("utf-8", "replace") if c.isprintable() or c in "\r\n\t")
     print(message, flush=True)
