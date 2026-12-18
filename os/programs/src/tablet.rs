@@ -25,6 +25,7 @@ pub fn run(line: &[u8], env: &Environment, command: Command) -> Option<i32> {
         line.split(|&b| b == b' ').next()?,
         b"tr"
             | b"bc"
+            | b"m4"
             | b"tee"
             | b"wc"
             | b"cat"

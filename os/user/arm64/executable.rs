@@ -18,14 +18,16 @@ pub struct Image<'a> {
     pub text_len: usize,
 }
 pub fn valid_name(name: &[u8]) -> bool {
-    (1..=16).contains(&name.len()) && name.iter().all(u8::is_ascii_lowercase)
+    name.len() <= 16
+        && name.first().is_some_and(u8::is_ascii_lowercase)
+        && name.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 pub fn library_name(name: &[u8]) -> bool {
     name.len() <= 16
         && name
             .strip_prefix(b"lib")
             .and_then(|s| s.strip_suffix(b".so"))
-            .is_some_and(valid_name)
+            .is_some_and(|stem| !stem.is_empty() && stem.iter().all(u8::is_ascii_lowercase))
 }
 pub fn parse(bytes: &[u8]) -> Option<Image<'_>> {
     if !(4097..=LIMIT).contains(&bytes.len()) || bytes.len() % BLOCK != 0 {

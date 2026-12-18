@@ -1,5 +1,7 @@
 """Exercise guest utilities through a paired tablet with an empty /tmp."""
 import argparse
+from pathlib import Path
+from shlex import quote
 from time import monotonic
 from apps import COMMANDS, upload
 
@@ -29,6 +31,30 @@ def replace(fd, name, unchanged):
     assert run_line(fd, "uptime") >= start
     after = status(fd)
     assert after[2] == before[2] and after[3] > before[3]
+
+
+def check_m4(run):
+    # Same input as the two DCPU-32 boot profiles, with tablet namespace paths.
+    macros = (Path(__file__).resolve().parents[2] / "tests/m4.in").read_text()
+    try:
+        run("sh -c echo included >/tmp/part", "")
+        run("sh -c echo VALUE >/tmp/value", "")
+        for line in macros.replace("/part", "/tmp/part").splitlines():
+            run(f"sh -c echo {quote(line)} >>/tmp/macros", "")
+            run("status", "0")
+        run("m4 /tmp/macros",
+            "[alpha:beta]\ntemporary\n[1:2]\n35\nincluded\nfirst\ndeferred\nchild\n0")
+        run("status", "0")
+        run("m4 -DVALUE=one /tmp/value -UVALUE /tmp/value -D VALUE=two /tmp/value",
+            "one\nVALUE\ntwo")
+        run("m4 -s /tmp/value", '#line 1 "/tmp/value"\nVALUE')
+        run("m4 -- /tmp/value", "VALUE")
+        run("m4 - < /tmp/value", "VALUE")
+        run("sh -c echo 'm4exit(7)' | m4", "")
+        run("status", "7")
+    finally:
+        run("rm -f /tmp/macros /tmp/value /tmp/part")
+    run("ls", "(empty)")
 
 
 def check_accounts(run):
@@ -66,6 +92,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_m4(run)
     if accounts:
         check_accounts(run)
     run("sh -c tput -T vt510 clear | wc -c", "7")

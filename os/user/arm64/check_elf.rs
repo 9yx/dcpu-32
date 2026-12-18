@@ -1,6 +1,13 @@
 //! Exercise the guest parser on each actual output and damaged copies.
 mod executable;
 fn main() {
+    for name in ["m4", "gpi-spooler", "sh"] {
+        assert!(executable::valid_name(name.as_bytes()));
+    }
+    for name in ["", "-x", "4", "../m4", "m4.new", "M4", "m4\0", "abcdefghijklmnopq"] {
+        assert!(!executable::valid_name(name.as_bytes()));
+    }
+    assert!(!executable::library_name(b"libm4.so"));
     let dir = std::env::args_os().nth(1).unwrap();
     let mut count = 0;
     for name in std::env::args().skip(2) {

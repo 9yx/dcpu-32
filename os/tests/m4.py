@@ -16,22 +16,7 @@ m4 - < /value
 if printf 'm4exit(7)\n' | m4; then exit 90; else test "$?" -eq 7; fi
 echo m4-ok
 """
-macros = br"""define(`show',`[$1:$2]')dnl
-show(`alpha',`beta')
-pushdef(`show',`temporary')dnl
-show
-popdef(`show')dnl
-show(1,2)
-eval((3+4)*5)
-include(`/part')dnl
-divert(1)dnl
-deferred
-divert(0)dnl
-first
-undivert(1)dnl
-syscmd(`echo child')dnl
-sysval
-"""
+macros = Path(__file__).with_suffix(".in").read_bytes()
 expected = (
     b"$ sh /checks\n[alpha:beta]\ntemporary\n[1:2]\n35\nincluded\nfirst\ndeferred\nchild\n0\n"
     b'one\nVALUE\ntwo\n#line 1 "/value"\nVALUE\nVALUE\nVALUE\nm4-ok\n$ exit\nconsole: stopped\n'

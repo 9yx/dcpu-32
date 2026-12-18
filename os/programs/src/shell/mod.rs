@@ -1,4 +1,11 @@
 mod arithmetic;
+
+/// Evaluate integer expressions without inheriting or modifying shell variables.
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
+pub(crate) fn integer_expression(text: &[u8]) -> Result<i32, syntax::Error> {
+    let mut empty = variables::Bindings::Read(variables::View::EMPTY);
+    arithmetic::evaluate(text, &mut empty, parameters::UnsetPolicy::Wordexp, None)
+}
 mod ifs;
 mod parameters;
 #[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]

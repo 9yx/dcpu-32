@@ -1,0 +1,15 @@
+define(`show',`[$1:$2]')dnl
+show(`alpha',`beta')
+pushdef(`show',`temporary')dnl
+show
+popdef(`show')dnl
+show(1,2)
+eval((3+4)*5)
+include(`/part')dnl
+divert(1)dnl
+deferred
+divert(0)dnl
+first
+undivert(1)dnl
+syscmd(`echo child')dnl
+sysval

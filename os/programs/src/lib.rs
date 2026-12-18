@@ -29,6 +29,8 @@ pub mod hgc;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpu;
 pub mod listing;
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
+pub mod m4;
 pub mod priority;
 pub mod shell;
 pub mod sort;

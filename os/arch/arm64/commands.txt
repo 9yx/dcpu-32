@@ -49,6 +49,7 @@ localedef
 logger
 logname
 ls
+m4
 make
 man
 mesg
