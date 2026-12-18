@@ -125,6 +125,9 @@ extern "C" fn console_main() -> ! {
         );
         assert_eq!(run(b"grep -q abc < /tmp/test"), Some(0));
         assert_eq!(run(b"grep -q abc < /tmp/missing"), Some(126));
+        assert_eq!(run(b"pmcpl set double-click 379"), Some(0));
+        assert_eq!(run(b"pmcpl get double-click"), Some(0));
+        assert_eq!(run(b"pmcpl set double-click 500"), Some(0));
         assert_eq!(run(b"dltest"), Some(0));
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest slots"), Some(0));

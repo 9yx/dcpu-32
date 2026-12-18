@@ -1,9 +1,9 @@
 //! Presentation Manager queue records carried by the graphics 9P export.
 
 pub mod pointer;
+pub use super::pm_desktop::{SEND_PATH, QUERY_SYS_VALUE, SET_SYS_VALUE, DESKTOP_ALARM, SEND_RESULT_BYTES};
 
 pub const PATH: &[u8] = b"/dev/pmqueue";
-pub const SEND_PATH: &[u8] = b"/dev/pmsend";
 pub const CLIPBOARD_PATH: &[u8] = b"/dev/pmclipboard";
 pub const PEEK: u32 = 0;
 pub const GET: u32 = 1;
@@ -61,10 +61,7 @@ pub const QUERY_CLIPBOARD_OWNER: u32 = 48;
 pub const SET_CLIPBOARD_OWNER: u32 = 49;
 pub const QUERY_CLIPBOARD_VIEWER: u32 = 50;
 pub const SET_CLIPBOARD_VIEWER: u32 = 51;
-pub const QUERY_SYS_VALUE: u32 = 52;
-pub const SET_SYS_VALUE: u32 = 53;
 pub const SV_INSERTMODE: i16 = 59;
-pub const DESKTOP_ALARM: u32 = 54;
 pub const QUERY_SYS_COLOR: u32 = 55;
 pub const SET_SYS_COLORS: u32 = 56;
 pub const SYS_COLORS_SNAPSHOT: u32 = 57;
@@ -269,7 +266,6 @@ pub const CLASS_NAME_BYTES: usize = crate::session_windows::PM_CLASS_BYTES;
 pub const CHILD_IDS_BYTES: usize = 4 + 8 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
-pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
 
 pub fn scroll_window(

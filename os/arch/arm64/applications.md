@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 123 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 124 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -154,7 +154,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 123 ported commands.
+The diagnostic is included in `apps` in addition to the 124 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -288,6 +288,24 @@ to 64 KiB, with up to 64 nested calls. A 128 KiB expansion budget charges
 shell's 32-bit integer expressions. The `-s` option emits initial file
 directives only. Tracing and regular expression extensions are unavailable.
 
+## PM desktop settings
+
+The console control panel requires a monitor with the PM desktop service.
+Run `pmcpl list`, `pmcpl set double-click 379` and `pmcpl get double-click`.
+The tablet serves PMWIN desktop records on `/dev/pmsend` through POSIX
+and 9P. A setting is shared by clients and resets on reboot.
+
+| Setting | Range | Default |
+| --- | --- | --- |
+| `swap` | 0 or 1 | 0 |
+| `double-click` | 1–10000 ms | 500 |
+| `blink` | 0–10000 ms | 500 |
+
+These values are available to PM clients. The existing single-tap GPI
+browser has no mouse or blinking text cursor and does not use them.
+`pmcpl bell` reports that no speaker is available. The PMWIN control panel
+window and the rest of the window service are pending.
+
 ## File Manager
 
 The ARM64 console runs one action per invocation of `pmfile DIR`. The PMWIN
@@ -332,13 +350,13 @@ storage before restarting. An existing output is never replaced. Failed
 inputs remain under the reported `.printing-*` name (`.failed-*` with
 `--desktop-once`). Without either flag the spooler polls continuously.
 
-## Separate executables (123)
+## Separate executables (124)
 
-ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmexec pmfile pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
+ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmcpl pmexec pmfile pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
 
-## Desktop (2)
+## Desktop (1)
 
-pmcpl pmshell
+pmshell
 
 ## Shell, processes, IPC and scheduling (1)
 

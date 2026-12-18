@@ -15,7 +15,7 @@ COMMANDS = (HERE / "commands.txt").read_text().split()
 LIBRARIES = ["libtable.so", "libcrc.so", "libtls.so"]
 COMMANDS.extend(["dltest", "proctest", "execprobe"])
 ARTIFACTS = LIBRARIES + COMMANDS
-FIXTURES = "env xargs execprobe proctest dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
+FIXTURES = "pmcpl env xargs execprobe proctest dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
 def package(image, key, generation, name):
@@ -77,7 +77,7 @@ def build(root, names):
                         "-L", f"dependency={root}/user/release/deps",
                         "-L", f"dependency={release}/deps", "--crate-name", "app_" + name.replace("-", "_"),
                         scripts / (name + ".rs") if name in ("dltest", "proctest", "execprobe") else
-                        HERE / f"../../programs/src/pm_apps/{name}.rs" if name in ("pmexec", "pmfile", "pmspool") else
+                        HERE / f"../../programs/src/pm_apps/{name}.rs" if name in ("pmcpl", "pmexec", "pmfile", "pmspool") else
                         HERE / f"../../programs/src/generators/{name}_main.rs" if name in ("lex", "yacc") else
                         HERE / f"../../programs/src/{name}/main.rs" if name in ("awk", "m4") else
                         HERE / f"../../programs/src/bin/{name}.rs", "-o", output], check=True)

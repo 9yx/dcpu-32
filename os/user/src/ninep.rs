@@ -172,6 +172,7 @@ pub(crate) const USER_KEYBOARD_RDEV: u32 = 5;
 pub(crate) const USER_CAPTURE_RDEV: u32 = 7;
 pub(crate) const USER_CARET_BLINK_RDEV: u32 = 6;
 pub(crate) const PM_QUEUE_RDEV: u32 = 8;
+pub mod pm_desktop;
 #[cfg(feature = "graphics")]
 pub mod pm_queue;
 #[cfg(feature = "graphics")]

@@ -52,6 +52,14 @@ pub(crate) fn write_cancel_flag(initial: u32, written: usize) -> u32 {
 // The tablet has one caller, no pthread cancellation and no vector grants.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
+    // A device write is one record, even when it exceeds the inline message.
+    if bytes.len() > INLINE && bytes.len() <= dcpu32_os_abi::IO_BUFFER_MAX {
+        match crate::transport::write_block(fd, bytes) {
+            Ok(n) if n > bytes.len() => return Err(EIO),
+            Err(crate::ENOTSUP) => (), // Inline-only streams, including FIFOs.
+            result => return result,
+        }
+    }
     write_with(fd, bytes, 0, call_deferred)
 }
 

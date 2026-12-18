@@ -46,6 +46,28 @@ def write_lines(run, name, script):
                 break
 
 
+def check_pmcpl(run):
+    run("sh -c pmcpl list | wc -l", "3")
+    run("status", "0")
+    original = dict(line.split("=") for line in run("pmcpl list").splitlines())
+    assert set(original) == {"swap", "double-click", "blink"}
+    for key, candidate, invalid in (("swap", 1, 2), ("double-click", 379, 0), ("blink", 0, 10001)):
+        old = int(original[key])
+        value = candidate if old != candidate else (0 if key == "swap" else 500)
+        try:
+            run(f"pmcpl set {key} {value}", "")
+            run("status", "0")
+            run(f"pmcpl set {key} {invalid}", f"pmcpl: {key}: invalid value")
+            run("status", "2")
+            run(f"pmcpl get {key}", f"{key}={value}")
+        finally:
+            run(f"pmcpl set {key} {old}", "")
+            run("status", "0")
+    assert dict(line.split("=") for line in run("pmcpl").splitlines()) == original
+    run("pmcpl bell", "pmcpl: bell: speaker unavailable")
+    run("status", "1")
+
+
 def check_pmfile(run):
     def action(args, expected="", status="0"):
         run("pmfile /tmp/f " + args, expected)
@@ -277,6 +299,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_pmcpl(run)
     check_pmfile(run)
     check_spooler(run)
     check_generators(run)
@@ -284,6 +307,10 @@ def check(fd, accounts=False):
     check_m4(run)
     if accounts:
         check_accounts(run)
+    check_console(run)
+
+
+def check_console(run):
     run("sh -c tput -T vt510 clear | wc -c", "7")
     run("sh -c tput -T tablet reset | wc -c", "12")
     run("tput -T missing clear", "tput: missing: unknown terminal type")

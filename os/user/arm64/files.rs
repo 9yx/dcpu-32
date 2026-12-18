@@ -108,7 +108,7 @@ pub static mut SERVER: Server =
 pub fn devices(frame: &mut [u8], n: usize) -> Result<usize, u32> {
     use dcpu32_user::{ninep::StandardDevices, SharedRam};
     static mut DEV: Session<StandardDevices> =
-        Session::new(StandardDevices::EMPTY.with_sysmem(SharedRam::allocate), 512)
+        Session::new(StandardDevices::EMPTY.with_pm_settings().with_sysmem(SharedRam::allocate), 512)
             .with_local_page_grants();
     let mut reply = [0; 512];
     let len = unsafe { (&mut *(&raw mut DEV)).handle_for_process(&frame[..n], &mut reply, 1) }

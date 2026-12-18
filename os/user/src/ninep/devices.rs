@@ -18,6 +18,8 @@ pub enum DeviceNode {
     Console,
     Entropy,
     Sysname,
+    PmSend,
+    PmCall(u8),
     Pty(PtyNode),
     SysmemControl,
     SysmemLease(u32),
@@ -49,6 +51,7 @@ impl DeviceNode {
             Self::TypedRam => b"ram",
             Self::SysmemBuffer(_) | Self::SysmemLease(_) => unreachable!(),
             Self::Sysname => b"sysname",
+            Self::PmSend | Self::PmCall(_) => b"pmsend",
             Self::Null => b"null",
             Self::Entropy => b"urandom",
             Self::Tty => terminal_member(TerminalDevice::Controlling),
@@ -60,6 +63,7 @@ impl DeviceNode {
         let (kind, path) = match self {
             Self::Root => (0x80, 1),
             Self::Null => (0, 7),
+            Self::PmSend | Self::PmCall(_) => (0, 53),
             Self::Tty => (0, 8),
             Self::Console => (0, 9),
             Self::Entropy => (0, 0x1_0000),
@@ -77,7 +81,7 @@ impl DeviceNode {
     pub(super) fn stat(self) -> Stat {
         let mode = match self {
             Self::Root => S_IFDIR | 0o755,
-            Self::Sysname | Self::Null | Self::Tty => S_IFCHR | 0o666,
+            Self::PmSend | Self::PmCall(_) | Self::Sysname | Self::Null | Self::Tty => S_IFCHR | 0o666,
             Self::Console => S_IFCHR | 0o200,
             Self::Entropy => S_IFCHR | 0o444,
             Self::SysmemControl | Self::SysmemLease(_) => S_IFCHR | 0o666,
@@ -89,6 +93,7 @@ impl DeviceNode {
         };
         let mut stat = Stat::device(0, self.qid().path, mode);
         stat.st_rdev = match self {
+            Self::PmSend | Self::PmCall(_) => super::PM_QUEUE_RDEV,
             Self::Tty => TTY_RDEV,
             Self::Console => CONSOLE_RDEV,
             Self::Null => NULL_RDEV,
@@ -107,7 +112,7 @@ impl DeviceNode {
             Self::TypedRam if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             Self::TypedRam if matches!(flags, O_RDONLY | O_WRONLY | O_RDWR) => Ok(()),
             Self::TypedRam => Err(EACCES),
-            Self::SysmemControl | Self::SysmemLease(_) | Self::SysmemBuffer(_) => Err(EACCES),
+            Self::PmSend | Self::PmCall(_) | Self::SysmemControl | Self::SysmemLease(_) | Self::SysmemBuffer(_) => Err(EACCES),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             Self::Entropy if flags & (O_ACCMODE | crate::O_TRUNC) != O_RDONLY => Err(EACCES),
             Self::Console if flags & O_ACCMODE != O_WRONLY => Err(EACCES),
@@ -124,6 +129,7 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 
 pub struct StandardDevices {
     pub(super) video_buffers: Option<VideoBuffers>,
+    desktop: Option<super::pm_desktop::Desktop>,
     typed_ram: Option<TypedRam>,
     entropy: Option<EntropySource>,
     ptys: Option<&'static mut PtyExport>,
@@ -150,7 +156,7 @@ impl TypedRam {
 }
 
 impl StandardDevices {
-    pub const EMPTY: Self = Self { video_buffers: None, typed_ram: None, entropy: None, ptys: None, console_mode: 0o200,
+    pub const EMPTY: Self = Self { desktop: None, video_buffers: None, typed_ram: None, entropy: None, ptys: None, console_mode: 0o200,
         console_ctime: Timespec::new(0, 0), clock: || Err(crate::ENOSYS) };
 
     pub const fn with_entropy(entropy: EntropySource) -> Self {
@@ -159,6 +165,11 @@ impl StandardDevices {
 
     pub(super) const fn entropy_source(mut self, entropy: EntropySource) -> Self {
         self.entropy = Some(entropy);
+        self
+    }
+
+    pub const fn with_pm_settings(mut self) -> Self {
+        self.desktop = Some(super::pm_desktop::Desktop::new());
         self
     }
 
@@ -198,6 +209,7 @@ impl StandardDevices {
         let sysmem = self.video_buffers.as_ref().map(|_| [DeviceNode::SysmemControl, DeviceNode::SysmemBuffers]);
         DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten())
             .chain(core::iter::once(DeviceNode::Sysname))
+            .chain(self.desktop.as_ref().map(|_| DeviceNode::PmSend))
             .chain(self.typed_ram.as_ref().map(|_| DeviceNode::TypedMemory))
     }
 }
@@ -309,6 +321,11 @@ impl Tree for StandardDevices {
 
     fn stat_open(&self, node: DeviceNode, io: DeviceNode) -> Result<Stat, u32> {
         match (node, io) {
+            (DeviceNode::PmSend, DeviceNode::PmCall(slot)) => {
+                let mut stat = node.stat();
+                stat.st_size = self.desktop.as_ref().ok_or(ENOENT)?.pending(slot);
+                Ok(stat)
+            }
             (DeviceNode::Pty(node), DeviceNode::Pty(io)) => self.ptys.as_ref().unwrap().stat_open(node, io),
             _ => self.getattr(node),
         }
@@ -345,6 +362,10 @@ impl Tree for StandardDevices {
 
     fn open_io(&mut self, node: DeviceNode, flags: u32, process: u32) -> Result<DeviceNode, u32> {
         match node {
+            DeviceNode::PmSend if flags == O_RDWR => {
+                if process == 0 { return Err(EPERM); }
+                return self.desktop.as_mut().ok_or(ENOENT)?.open().map(DeviceNode::PmCall);
+            }
             DeviceNode::SysmemControl if flags == O_RDWR => {
                 return self.sysmem()?.open_control(process, 0).map(DeviceNode::SysmemLease);
             }
@@ -364,6 +385,7 @@ impl Tree for StandardDevices {
     fn close(&mut self, node: DeviceNode) {
         match node {
             DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().close(node),
+            DeviceNode::PmCall(slot) => self.desktop.as_mut().unwrap().close(slot),
             DeviceNode::SysmemLease(id) => self.video_buffers.as_mut().unwrap().close(id, true),
             DeviceNode::SysmemBuffer(id) => self.video_buffers.as_mut().unwrap().close(id, false),
             _ => (),
@@ -414,6 +436,8 @@ impl Tree for StandardDevices {
 
     fn read(&mut self, node: DeviceNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
+            DeviceNode::PmCall(slot) => self.desktop.as_mut().ok_or(ENOENT)?.read(slot, offset, output),
+            DeviceNode::PmSend => Err(EACCES),
             DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().read(node, offset, output),
             DeviceNode::SysmemBuffer(id) => self.sysmem()?.read(id, offset, output),
             DeviceNode::SysmemLease(id) => self.sysmem()?.info(id, offset, output),
@@ -439,6 +463,8 @@ impl Tree for StandardDevices {
 
     fn write(&mut self, node: DeviceNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
+            DeviceNode::PmCall(slot) => self.desktop.as_mut().ok_or(ENOENT)?.write(slot, offset, input),
+            DeviceNode::PmSend => Err(EACCES),
             DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().write(node, offset, input),
             DeviceNode::SysmemBuffer(id) => self.sysmem()?.write(id, offset, input),
             DeviceNode::SysmemLease(id) => {
