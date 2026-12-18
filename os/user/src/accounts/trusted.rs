@@ -38,6 +38,8 @@ impl TrustedAccounts {
     /// Open account databases without following links and require root ownership.
     pub fn open() -> Result<Self, u32> {
         let root = File::open(AT_FDCWD, b"/", O_SEARCH | O_DIRECTORY, S_IFDIR)?;
+        #[cfg(target_arch = "aarch64")]
+        let root = File::open(root.0, b"data", O_SEARCH | O_DIRECTORY, S_IFDIR)?;
         let etc = File::open(root.0, b"etc", O_SEARCH | O_DIRECTORY, S_IFDIR)?;
         let passwd = File::open(etc.0, b"passwd", O_RDONLY | O_NONBLOCK, S_IFREG)?;
         let group = File::open(etc.0, b"group", O_RDONLY | O_NONBLOCK, S_IFREG)?;

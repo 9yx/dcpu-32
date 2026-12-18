@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "dcpu32")]
 #[path = "newgrp/password.rs"]
 mod password;
 
@@ -73,6 +74,10 @@ fn change_group(
         let listed = account.zip(group.as_ref())
             .is_some_and(|(user, group)| group.members().any(|member| member == user.name));
         if uid != 0 && !listed && !account.is_some_and(|user| user.gid == gid) && !previous.contains(&gid) && old != gid {
+            // The USB monitor cannot collect a password on a private TTY.
+            #[cfg(target_arch = "aarch64")]
+            return Err(EPERM);
+            #[cfg(target_arch = "dcpu32")]
             password::authorize(group.as_ref().ok_or(EPERM)?.password)?;
         }
         let count = supplementary(previous, old, gid, &mut groups);

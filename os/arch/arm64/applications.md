@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 112 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 113 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -70,11 +70,20 @@ The console login record for `logname` lives at `/data/etc/console-login`.
 The regular file must belong to UID 0 and disallow writes by group and
 others. Without a configured record the command reports no login name.
 
+Account lookups on ARM64 use /data/etc/passwd and /data/etc/group.
+For newgrp, each path component must be owned by UID 0 and disallow writes
+by group and others. Links are rejected. Requests requiring a group password
+are denied. Supply shell input via a pipe, for example
+`sh -c echo id -g | newgrp demo`. If the change fails, the shell runs with
+the old group and its exit code can still be zero. Check the diagnostic and
+the resulting group. With /data/etc absent, `check_apps.py --accounts`
+creates and removes a temporary database to test both outcomes.
+
 ## Shared libraries
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 111 commands still link statically. Install the monitor supporting
+The other 112 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -137,7 +146,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 112 ported commands.
+The diagnostic is included in `apps` in addition to the 113 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -203,9 +212,9 @@ Use `ipcs` to list them and `ipcrm` to remove them. System V shared
 memory is unavailable. The test creates a private queue and semaphore set,
 removes them by ID, and checks that repeated removal fails.
 
-## Separate executables (112)
+## Separate executables (113)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo more msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
@@ -215,9 +224,9 @@ gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
 bpfprof timeout
 
-## Terminal, accounts and system information (2)
+## Terminal, accounts and system information (1)
 
-newgrp tput
+tput
 
 ## Text, archives, language and build tools (4)
 

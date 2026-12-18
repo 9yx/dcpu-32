@@ -57,6 +57,7 @@ mkfifo
 more
 msgfmt
 mv
+newgrp
 ngettext
 nice
 nl

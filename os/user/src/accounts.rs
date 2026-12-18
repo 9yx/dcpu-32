@@ -18,10 +18,14 @@ pub use group::{getgrgid, getgrnam};
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) use group::{group_at, lookup_group};
 
-#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+#[cfg(target_arch = "dcpu32")]
 pub(crate) const PASSWD: &[u8] = b"/etc/passwd";
-#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub(crate) const PASSWD: &[u8] = b"/data/etc/passwd";
+#[cfg(target_arch = "dcpu32")]
 pub(crate) const GROUP: &[u8] = b"/etc/group";
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub(crate) const GROUP: &[u8] = b"/data/etc/group";
 const NAME: u8 = 0;
 const PASSWORD: u8 = 1;
 const UID: u8 = 2;

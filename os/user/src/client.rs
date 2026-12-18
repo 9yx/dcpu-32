@@ -702,7 +702,7 @@ pub fn seteuid(uid: u32) -> Result<(), u32> {
     call([SETEUID, uid, 0, 0]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setgid(gid: u32) -> Result<(), u32> {
     call([SETGID, gid, 0, 0]).map(|_| ())
 }
@@ -727,7 +727,7 @@ pub(crate) unsafe fn getgroups_into(groups: *mut u32, capacity: usize) -> Result
     if count > limit { Err(EIO) } else { Ok(count) }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setgroups(groups: &[u32]) -> Result<(), u32> {
     if groups.len() > crate::NGROUPS_MAX {
         return Err(crate::EINVAL);

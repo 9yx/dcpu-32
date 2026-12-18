@@ -30,7 +30,33 @@ def replace(fd, name, unchanged):
     assert after[2] == before[2] and after[3] > before[3]
 
 
-def check(fd):
+def check_accounts(run):
+    # Never provision or clean up an existing account directory.
+    run("mkdir -m 700 /data/etc", "")
+    run("status", "0")
+    try:
+        for name, line in (("passwd", "tester:x:0:0:Test:/tmp:/bin/sh"),
+                           ("group", "demo:x:42:tester"),
+                           ("console-login", "tester")):
+            run(f"sh -c umask 077; echo {line} >/data/etc/{name}", "")
+            run("status", "0")
+        run("logname", "tester")
+        message = run("sh -c echo greeting | write tester")
+        assert message.startswith("Message from tester (tty)") and message.endswith("greeting\nEOT")
+        run("status", "0")
+        run("sh -c echo id -g | newgrp demo", "42")
+        run("sh -c echo id -gn | newgrp demo", "demo")
+        run("id -g", "0")
+        run("chmod 622 /data/etc/group", "")
+        run("status", "0")
+        run("sh -c echo id -g | newgrp demo", "newgrp: demo: cannot change group\n0")
+    finally:
+        run("rm -f /data/etc/group /data/etc/passwd /data/etc/console-login")
+        run("rmdir /data/etc", "")
+        run("status", "0")
+
+
+def check(fd, accounts=False):
     def run(command, expected=None):
         value = run_line(fd, command).strip()
         if expected is not None and value != expected:
@@ -39,6 +65,8 @@ def check(fd):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    if accounts:
+        check_accounts(run)
     run("sh -c exit 17", "")
     run("status", "17")
     run('sh -c x="two words"; echo "$x" | wc -c', "10")
@@ -191,6 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
     parser.add_argument("--replace-table", action="store_true", help="Replace libtable.so without rebuilding its consumers")
+    parser.add_argument("--accounts", action="store_true", help="Test newgrp and write with temporary files. Requires absent /data/etc")
     args = parser.parse_args()
     with connect() as device:
         if args.replace_grep:
@@ -201,4 +230,4 @@ if __name__ == "__main__":
             app = run_line(device, "app-id cksum")
             replace(device, "libtable.so", "libcrc.so")
             assert run_line(device, "app-id cksum") == app
-        check(device)
+        check(device, args.accounts)
