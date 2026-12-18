@@ -134,6 +134,24 @@ in this test. Expect `fork exec waitpid OK`, mask FE, slot at least 2,
 RC zero and exit status zero. On failure the first missing bit starting
 at bit 1 identifies the failing CPU unless the slot check failed.
 
+### Switching one POSIX process between CPUs
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe migrtest` with
+signed `proctest` and `execprobe` installed. This starts one direct child.
+After publication, [trap return](main.rs) hands it to CPU 1. After each
+SVC 0 the boot CPU handles the request and runs the normal scheduler.
+Only when that same child is selected does the next CPU resume it.
+The [handoff policy](entry_policy.rs) stops after CPU 7, on a failed
+slice, slot reuse, exec replacement, republication or result collection.
+CPU 0 alone owns scheduling and IPC. There is no concurrent user execution.
+
+The reply shows CPU mask M (FE), number of returns N (7), final PC,
+ESR E (56000000), TLS pointer TP and diagnostic R (zero). Code 12 means
+TLS changed across a continuation and 13 means a return PC outside
+application text or misaligned. Other codes follow `apptest`. A preflight
+failure leaves the selected frame on CPU 0. An accepted slice is never
+replayed. Check the process exit status as well as the mask and count.
+
 ### POSIX process handoff
 
 With the signed `proctest` and `execprobe` installed, run

@@ -85,7 +85,7 @@ unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
         return Err(11);
     }
     #[cfg(feature = "tb128fu")]
-    if parent == 0 { monitor::bind_child(slot); }
+    monitor::forked(parent, slot);
     FRAMES[slot] = FRAMES[parent as usize];
     TP[slot] = TP[parent as usize];
     Ok(slot as u32)
@@ -146,6 +146,8 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     tablet::memory::activate(if slot == 1 { OWNER } else { slot });
     // Only the scheduler's committed exec reply replaces the saved PC.
     if slot >= 2 && context.pc == exec::TRAMPOLINE && frame.pc != u64::from(context.pc) {
+        #[cfg(feature = "tb128fu")]
+        monitor::replaced(slot);
         *frame = Frame {
             x: [0; 31],
             pc: context.pc as u64,
@@ -190,6 +192,22 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
 
 #[no_mangle]
 unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
+    let next = trap_once(saved, esr);
+    #[cfg(feature = "tb128fu")]
+    {
+        let mut next = next;
+        // The scheduler and its mutable borrow are finished before each
+        // handoff. A returned exception is handled once, on the boot CPU.
+        while let Some(slice) = monitor::resume(CURRENT.unwrap().root as usize, next) {
+            next = trap_once(&slice.frame, slice.esr);
+        }
+        return next;
+    }
+    #[cfg(not(feature = "tb128fu"))]
+    next
+}
+
+unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
     #[cfg(feature = "tb128fu")]
     if let Some(frame) = monitor::handle(CURRENT.unwrap().root as u32, saved, esr) {
         return frame;

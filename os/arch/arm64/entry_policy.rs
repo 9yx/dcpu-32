@@ -18,9 +18,9 @@ mod tests {
 
     #[test]
     fn board_calls_require_both_role_and_boot_code() {
-        for op in 0..=49 {
+        for op in 0..=50 {
             for root in [0, 1, 2, u32::MAX] {
-                let allowed = (root == 0 && (25..=48).contains(&op))
+                let allowed = (root == 0 && (25..=49).contains(&op))
                     || (root == 1 && (12..=24).contains(&op));
                 for pc in [0x40500000, 0x407fffff] {
                     assert_eq!(board_call(root, pc, op).map(|call| call as u64), allowed.then_some(op));
@@ -32,4 +32,75 @@ mod tests {
             }
         }
     }
+}
+
+/// Binds a console request to one direct child, then to that image only.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Handoff {
+    Idle,
+    Armed(BoardCall),
+    Bound(usize, BoardCall),
+    Ready(usize, BoardCall, u32),
+}
+
+impl Handoff {
+    pub fn forked(self, parent: u32, slot: usize) -> Self {
+        match self {
+            Self::Armed(mode) if parent == 0 => Self::Bound(slot, mode),
+            Self::Bound(id, _) if id == slot => Self::Idle,
+            _ => self.replaced(slot),
+        }
+    }
+
+    pub fn replaced(self, slot: usize) -> Self {
+        match self {
+            Self::Ready(id, ..) if id == slot => Self::Idle,
+            _ => self,
+        }
+    }
+
+    pub fn published(self, slot: usize) -> Self {
+        match self {
+            Self::Bound(id, mode) if id == slot => Self::Ready(slot, mode, 0),
+            _ => self.replaced(slot),
+        }
+    }
+
+    pub fn selected(self, slot: usize) -> Option<(BoardCall, u32)> {
+        match self {
+            Self::Ready(id, mode, completed) if id == slot => Some((mode, completed)),
+            _ => None,
+        }
+    }
+
+    pub fn returned(self, success: bool) -> Self {
+        match self {
+            Self::Ready(id, BoardCall::ArmMigration, n) if success && n < 6 =>
+                Self::Ready(id, BoardCall::ArmMigration, n + 1),
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[test]
+fn handoff_follows_one_image_across_service_calls() {
+    use Handoff::*;
+    let mode = BoardCall::ArmMigration;
+    let request = Armed(mode);
+    assert_eq!(request.forked(2, 3), request);
+    let bound = request.forked(0, 2);
+    assert_eq!(bound.selected(2), None);
+    assert_eq!(bound.forked(0, 2), Idle);
+    let mut run = bound.replaced(2).published(2);
+    for n in 0..7 {
+        assert_eq!(run.selected(1), None);
+        assert_eq!(run.forked(2, 3).selected(2), Some((mode, n)));
+        assert_eq!(run.forked(0, 2), Idle);
+        assert_eq!(run.replaced(2), Idle);
+        assert_eq!(run.published(2), Idle);
+        assert_eq!(run.returned(false), Idle);
+        run = run.returned(true);
+    }
+    assert_eq!(run, Idle);
+    assert_eq!(Ready(2, BoardCall::ArmAppTest, 0).returned(true), Idle);
 }

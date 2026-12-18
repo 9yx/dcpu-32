@@ -56,4 +56,5 @@ calls! {
     El0Test = 46 => 0,
     ArmChildTest = 47 => 0,
     ArmAppTest = 48 => 0,
+    ArmMigration = 49 => 0,
 }
