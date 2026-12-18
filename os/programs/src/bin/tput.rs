@@ -6,6 +6,10 @@ use dcpu32_user::curses::terminfo::Terminal;
 
 dcpu32_programs::entry!(run; allocator);
 
+#[cfg(target_arch = "dcpu32")]
+const DEFAULT_TERM: &[u8] = b"vt510";
+#[cfg(target_arch = "aarch64")]
+const DEFAULT_TERM: &[u8] = b"tablet";
 const NAME: &[u8] = b"tput";
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -13,7 +17,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut kind = start.environment()
         .find_map(|value| value.strip_prefix(b"TERM="))
         .filter(|value| !value.is_empty())
-        .unwrap_or(b"vt510");
+        .unwrap_or(DEFAULT_TERM);
     while let Some(option) = args.next_if(|arg| arg.len() > 1 && arg.starts_with(b"-")) {
         if option == b"--" {
             break;
@@ -29,6 +33,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.peek().is_none() {
         return usage();
     }
+    #[cfg(target_arch = "aarch64")]
+    let terminal = Terminal::open(kind);
+    #[cfg(target_arch = "dcpu32")]
     let terminal = Terminal::open(kind, 1, |key| {
         start.environment().find_map(|entry| {
             let split = entry.iter().position(|&byte| byte == b'=')?;

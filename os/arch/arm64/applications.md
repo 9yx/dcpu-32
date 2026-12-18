@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 113 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 114 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -83,7 +83,7 @@ creates and removes a temporary database to test both outcomes.
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 112 commands still link statically. Install the monitor supporting
+The other 113 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -146,7 +146,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 113 ported commands.
+The diagnostic is included in `apps` in addition to the 114 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -188,6 +188,11 @@ accepts `write` for the configured login using an inherited terminal output
 descriptor. There is no PTY routing. SCCS checks blocked SIGINT at cancellation
 points. A blocking read or validator wait can delay cancellation.
 
+The default `tablet` terminal uses carriage return for `tput init` and
+scrolls 12 lines for `tput clear` and `tput reset`. This preserves status
+rows and the GPI panel. Use `-T vt510` for escape sequences intended for
+another terminal. The tablet supports built-in descriptions only.
+
 ## Console limits
 
 Use `put /tmp/in abc`, then `tr a-z A-Z < /tmp/in` for file input.
@@ -212,9 +217,9 @@ Use `ipcs` to list them and `ipcrm` to remove them. System V shared
 memory is unavailable. The test creates a private queue and semaphore set,
 removes them by ID, and checks that repeated removal fails.
 
-## Separate executables (113)
+## Separate executables (114)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
@@ -223,10 +228,6 @@ gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 ## Shell, processes, IPC and scheduling (2)
 
 bpfprof timeout
-
-## Terminal, accounts and system information (1)
-
-tput
 
 ## Text, archives, language and build tools (4)
 

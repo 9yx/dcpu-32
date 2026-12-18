@@ -93,6 +93,7 @@ tee
 test
 time
 touch
+tput
 tr
 true
 tsort

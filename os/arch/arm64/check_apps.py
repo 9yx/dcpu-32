@@ -67,6 +67,10 @@ def check(fd, accounts=False):
     run("ls", "(empty)")
     if accounts:
         check_accounts(run)
+    run("sh -c tput -T vt510 clear | wc -c", "7")
+    run("sh -c tput -T tablet reset | wc -c", "12")
+    run("tput -T missing clear", "tput: missing: unknown terminal type")
+    run("status", "3")
     run("sh -c exit 17", "")
     run("status", "17")
     run('sh -c x="two words"; echo "$x" | wc -c', "10")
