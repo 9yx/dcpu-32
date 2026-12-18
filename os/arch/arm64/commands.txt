@@ -92,6 +92,7 @@ tail
 tee
 test
 time
+timeout
 touch
 tput
 tr

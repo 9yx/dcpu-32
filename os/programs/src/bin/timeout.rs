@@ -139,6 +139,7 @@ fn watch_signals(selected: i32) -> SigSet {
     mask
 }
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn child_notification(_: i32) {}
 
 fn supervise<'a>(
@@ -148,7 +149,12 @@ fn supervise<'a>(
 ) -> Result<i32, u32> {
     let watched = watch_signals(options.signal);
     let mask = sigprocmask(SIG_BLOCK, Some(watched | signal_bit(SIGTTIN).unwrap() | signal_bit(SIGTTOU).unwrap()))?;
-    let previous_child = sigaction(SIGCHLD, Some(SigAction::handler(child_notification, 0, 0)))?;
+    #[cfg(target_arch = "dcpu32")]
+    let notification = SigAction::handler(child_notification, 0, 0);
+    // Blocked SIGCHLD is queued for sigwaitinfo even with default disposition.
+    #[cfg(target_arch = "aarch64")]
+    let notification = SigAction::DEFAULT;
+    let previous_child = sigaction(SIGCHLD, Some(notification))?;
     let group = if options.foreground {
         None
     } else {

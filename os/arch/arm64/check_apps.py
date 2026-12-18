@@ -1,5 +1,6 @@
 """Exercise guest utilities through a paired tablet with an empty /tmp."""
 import argparse
+from time import monotonic
 from apps import COMMANDS, upload
 
 from usb_debug import OUT, connect, run_line, status
@@ -71,6 +72,22 @@ def check(fd, accounts=False):
     run("sh -c tput -T tablet reset | wc -c", "12")
     run("tput -T missing clear", "tput: missing: unknown terminal type")
     run("status", "3")
+    run("proctest timer", "")
+    run("status", "0")
+    run("timeout 2 true", "")
+    run("status", "0")
+    run("timeout 0 false", "")
+    run("status", "1")
+    run("timeout 1 missing-utility", "timeout: missing-utility: not found")
+    run("status", "127")
+    # Include USB latency in the margin, but catch a full four-second sleep.
+    for options, code, minimum in (("", 124, .2), ("-f ", 124, .2),
+                                   ("-p ", 143, .2), ("-k .4 -s STOP ", 124, .6)):
+        start = monotonic()
+        run(f"timeout {options}.2 sleep 4", "")
+        elapsed = monotonic() - start
+        assert minimum <= elapsed < 4, (options, elapsed)
+        run("status", str(code))
     # Hold eight children at once, hit EAGAIN, then reuse every slot.
     run("proctest slots", "")
     run("status", "0")
@@ -192,7 +209,9 @@ def check(fd, accounts=False):
         assert run("id -u").isdigit()
         assert "декабрь" in run("cal 12 2026")
         assert run("stty -g").startswith("dcpu32-v5:")
-        run("sleep .01")
+        start = monotonic()
+        run("sleep 1.1", "")
+        assert monotonic() - start >= 1.1
         run("status", "0")
         run("put calc 41+1", "OK")
         try:

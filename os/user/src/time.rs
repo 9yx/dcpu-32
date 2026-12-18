@@ -4,7 +4,7 @@ use crate::select::Timeval;
 use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM, ESRCH};
 use dcpu32_os_abi::{
     ALARM, CLOCK_LAST_REALTIME_CHANGE_US, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US,
-    CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    CLOCK_SET_REALTIME_US,
     CPU_CLOCK_THREAD, PROCESS_CPU_CLOCK,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
@@ -267,26 +267,7 @@ pub fn clock_nanosleep(
     // The trap checks cancellation for valid requests, including zero sleep.
     let (mode, micros) = sleep_parameters(clock, flags, request)
         .inspect_err(|_| crate::pthread::cancellation::pthread_testcancel())?;
-    let reply = crate::transport::invoke(
-        CLOCK_SLEEP_US, mode, [micros as u32, (micros >> 32) as u32, 0, 0],
-    );
-    if reply.status == 0 {
-        return Ok(());
-    }
-    let error = errno(reply.words[0]);
-    if error == EINTR && flags == 0 {
-        if let Some(output) = remaining {
-            let left = words_to_micros(reply.words[1], reply.words[2]);
-            let fraction = request.tv_nsec % 1000;
-            *output = if left != 0 && fraction != 0 {
-                let whole = from_micros(left - 1);
-                Timespec::new(whole.tv_sec, whole.tv_nsec + fraction)
-            } else {
-                from_micros(left)
-            };
-        }
-    }
-    crate::pthread::cancellation::checkpoint(Err(error))
+    crate::pthread::cancellation::checkpoint(sleep_call::sleep_call(mode, micros, request, remaining))
 }
 
 fn sleep_parameters(clock: i32, flags: u32, request: Timespec) -> Result<(u32, u64), u32> {
@@ -313,16 +294,10 @@ fn sleep_parameters(clock: i32, flags: u32, request: Timespec) -> Result<(u32, u
     Ok((mode, micros))
 }
 
-pub(crate) fn to_micros(time: Timespec, round_up: bool) -> Result<u64, u32> {
-    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
-        return Err(EINVAL);
-    }
-    let nanos = time.tv_nsec as u32;
-    let subsecond = if round_up { nanos.div_ceil(1000) } else { nanos / 1000 };
-    (time.tv_sec as u64).checked_mul(1_000_000)
-        .and_then(|seconds| seconds.checked_add(u64::from(subsecond)))
-        .ok_or(EOVERFLOW)
-}
+#[path = "sleep_call.rs"]
+mod sleep_call;
+pub(crate) use sleep_call::{to_micros, from_micros};
+use sleep_call::{errno, words_to_micros};
 
 /// Convert an absolute synchronization deadline to the kernel clock range.
 pub(crate) fn absolute_micros(deadline: Timespec) -> Result<u64, u32> {
@@ -331,16 +306,4 @@ pub(crate) fn absolute_micros(deadline: Timespec) -> Result<u64, u32> {
         Err(EOVERFLOW) => Ok(u64::MAX),
         result => result,
     }
-}
-
-fn errno(value: u32) -> u32 {
-    if value == 0 { EIO } else { value }
-}
-
-fn words_to_micros(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | (u64::from(hi) << 32)
-}
-
-pub(crate) fn from_micros(value: u64) -> Timespec {
-    Timespec::new((value / 1_000_000) as i64, ((value % 1_000_000) * 1000) as i32)
 }

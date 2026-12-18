@@ -497,6 +497,12 @@ impl Kernel {
         self.tasks[CLIENT].frame.regs[A] = start;
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub fn in_application_group(&self) -> bool {
+        let group = self.tasks[self.current].membership.group;
+        group != self.tasks[CLIENT].membership.group && group != self.tasks[SERVER].membership.group
+    }
+
     pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
         if self.tasks[self.current].runnable() && !self.eligible(self.current) {self.rotate();}
         while self.eligible(self.current) {

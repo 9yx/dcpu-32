@@ -230,13 +230,13 @@ pub fn sigwait(set: SigSet) -> Result<i32, u32> {
 }
 
 /// Accept a blocked signal and return its cause and sender information.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn sigwaitinfo(set: SigSet) -> Result<SigInfo, u32> {
     wait_info(set, 0, 0)
 }
 
 /// Accept a blocked signal with a relative monotonic timeout.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigInfo, u32> {
     match crate::time::to_micros(timeout, true) {
         Ok(duration) => wait_info(set, duration, 1),
@@ -246,12 +246,15 @@ pub fn sigtimedwait(set: SigSet, timeout: crate::time::Timespec) -> Result<SigIn
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn wait_info(set: SigSet, duration: u64, mode: u32) -> Result<SigInfo, u32> {
     let reply = invoke(dcpu32_os_abi::signal::SIGWAIT_INFO, set,
         [duration as u32, (duration >> 32) as u32, mode, 0]);
     let [number, code, pid, uid] = reply.words;
     if reply.status != 0 {
+        #[cfg(target_arch = "aarch64")]
+        return Err(number);
+        #[cfg(target_arch = "dcpu32")]
         return crate::pthread::cancellation::checkpoint(Err(number));
     }
     let code = code as i32;
@@ -281,7 +284,7 @@ pub fn kill(pid: i32, signal: i32) -> Result<(), u32> {
 }
 
 /// Signal the other processes in the caller's process group.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn kill_group_others(signal: i32) -> Result<(), u32> {
     trap(dcpu32_os_abi::signal::KILL_GROUP_OTHERS, 0, [signal as u32, 0, 0, 0]).map(|_| ())
 }

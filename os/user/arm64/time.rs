@@ -1,6 +1,6 @@
 //! The POSIX service samples the RTC. Only the architectural counter is read here.
 pub use crate::stat::Timespec;
-use crate::{EINVAL, EOVERFLOW, EPERM};
+use crate::{EINVAL, EPERM};
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
 fn counter() -> (u64, u64) {
@@ -41,23 +41,12 @@ pub fn last_realtime_change(
 ) -> Result<Option<(crate::select::Timeval, crate::select::Timeval)>, u32> {
     Ok(None)
 }
-pub fn nanosleep(request: Timespec, _: Option<&mut Timespec>) -> Result<(), u32> {
-    if request.tv_sec < 0 || !(0..1_000_000_000).contains(&request.tv_nsec) {
-        return Err(EINVAL);
-    }
-    // A longer busy wait would monopolize the synchronous tablet console.
-    if request.tv_sec > 1 || (request.tv_sec == 1 && request.tv_nsec > 0) {
-        return Err(crate::EOPNOTSUPP);
-    }
-    let (start, hz) = counter();
-    let duration = (request.tv_sec as u64)
-        .checked_mul(hz)
-        .and_then(|n| n.checked_add((request.tv_nsec as u64 * hz).div_ceil(1_000_000_000)))
-        .ok_or(EOVERFLOW)?;
-    while counter().0.wrapping_sub(start) < duration {
-        core::hint::spin_loop()
-    }
-    Ok(())
+#[path = "../src/sleep_call.rs"]
+mod sleep_call;
+pub(crate) use sleep_call::to_micros;
+
+pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<(), u32> {
+    sleep_call::sleep_call(0, to_micros(request, true)?, request, remaining)
 }
 
 #[path="../src/usage.rs"]

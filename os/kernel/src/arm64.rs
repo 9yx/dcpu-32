@@ -105,7 +105,12 @@ unsafe fn transfer(op: scheduler::BufferOperation<'_>) -> Result<(), u32> {
 
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
 unsafe fn select(kernel: &mut Kernel) -> *const Frame {
-    let selected = kernel.selected(|_, _, _| Err(14));
+    let mut selected = kernel.selected(|_, _, _| Err(14));
+    while selected.is_null() && kernel.has_deadlines() {
+        core::hint::spin_loop();
+        kernel.sample_clock(micros());
+        selected = kernel.select_after_idle(|_, _, _| Err(14));
+    }
     kernel.release_retired(|_| {});
     let context = *selected.as_ref().unwrap();
     CURRENT = Some(context);
@@ -230,7 +235,10 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
         }
         (1, 0, 2 | 3 | 5 | 7 | 8 | 9)
         | (0, 0, 1 | 6)
-        | (2.., 0, 0 | 1 | 6 | 14 | 16 | 19..=22 | 59 | 64..=68 | 70) => (),
+        | (2.., 0, 0 | 1 | 6 | 14 | 16 | 19..=22 | 34 | 49 | 59 | 64..=68 | 70) => (),
+        // Applications can start their own job, never move a trusted task.
+        (2.., 0, 15) if saved.x[0] == 0 && saved.x[1] == 0 => (),
+        (2.., 0, 26 | 106) if saved.x[0] == 0 && kernel.in_application_group() => (),
         (2.., 0, 26) if saved.x[1] == 0 || (saved.x[0] as i32) > 2 => (),
         (2.., 0, _) => {
             // Unsupported system calls and signals aimed at the console
@@ -238,7 +246,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
             let f = &mut FRAMES[context.root as usize];
             *f = *saved;
             f.x[8] = u32::MAX as u64;
-            f.x[1] = if saved.x[8] == 26 { 1 } else { 38 };
+            f.x[1] = if matches!(saved.x[8], 15 | 26 | 106) { 1 } else { 38 };
             return f;
         }
         _ => fault(),

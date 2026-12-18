@@ -7,6 +7,9 @@ dcpu32_programs::entry!(run; allocator);
 static mut MARK: u32 = 41;
 fn run(start: &Startup<'_>) -> i32 {
     let mode = start.operands().next();
+    if mode == Some(b"timer") {
+        return timer().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"slots") {
         return capacity().err().unwrap_or(0) as i32;
     }
@@ -164,6 +167,31 @@ fn ipc_objects() -> Result<(), u32> {
         let _ = sem::remove(s);
     }
     result
+}
+
+fn timer() -> Result<(), u32> {
+    use os::signal::*;
+    use os::time::{Timespec, nanosleep};
+    if kill_group_others(0) != Err(os::EPERM) {
+        return Err(os::EIO);
+    }
+    os::setpgid(0, 0)?;
+    let mask = signal_bit(SIGCHLD).unwrap();
+    sigprocmask(SIG_BLOCK, Some(mask))?;
+    nanosleep(Timespec::new(0, 1_000_000), None)?;
+    let child = os::fork()?;
+    if child == 0 {
+        let _ = nanosleep(Timespec::new(2, 0), None);
+        os::exit(1);
+    }
+    let expired = matches!(sigtimedwait(mask, Timespec::new(0, 10_000_000)), Err(os::EAGAIN));
+    kill_group_others(SIGKILL)?;
+    let info = sigtimedwait(mask, Timespec::new(1, 0));
+    let (_, status) = os::waitpid(child, 0)?;
+    if !expired || status != SIGKILL || info?.si_pid != child {
+        return Err(os::EIO);
+    }
+    Ok(())
 }
 
 // Keep every child live until fork reports exhaustion. The last writer
