@@ -357,6 +357,20 @@ def check_accounts(run):
         run("status", "0")
 
 
+def check_core_probe(fd, command):
+    before = status(fd)
+    reply = run_line(fd, command).split()
+    if reply != [f"{i}={0xfe if i == 0 else 0:08X}" for i in range(8)]:
+        raise AssertionError((command, reply))
+    states = run_line(fd, "cores").split()
+    if states != [f"{i}={int(i != 0):08X}" for i in range(8)]:
+        raise AssertionError(("cores", states))
+    after = status(fd)
+    if before[2] != after[2] or before[3] >= after[3]:
+        raise AssertionError((before, after))
+    print(command, *reply, "secondaries offline")
+
+
 def check_handoff(fd):
     """Run two rotations on the boot cluster, starting at the current CPU."""
     before = status(fd)
@@ -583,6 +597,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test"], help="Only check the selected cold handoff phase on CPUs 1–7")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
@@ -590,6 +605,9 @@ if __name__ == "__main__":
     parser.add_argument("--accounts", action="store_true", help="Test newgrp and write with temporary files. Requires absent /data/etc")
     args = parser.parse_args()
     with connect() as device:
+        if args.core_probe:
+            check_core_probe(device, args.core_probe)
+            raise SystemExit(0)
         if args.cpuprobe:
             check_handoff(device)
             raise SystemExit(0)

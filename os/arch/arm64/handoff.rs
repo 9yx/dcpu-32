@@ -11,6 +11,16 @@ pub static ROUND_ACTIVE: AtomicU32 = AtomicU32::new(0);
 extern "C" { pub fn round_enter(frame: *mut Frame) -> u64; }
 
 global_asm!(r#"
+    .section .fixture, "ax"
+    .global slice_client
+slice_client:
+    add x19, x19, #1
+    str x19, [sp]
+    msr tpidr_el0, x19
+    svc #6
+    .global slice_end
+slice_end:
+    brk #0
     .text
     .balign 16
     .global round_enter
@@ -95,7 +105,8 @@ unsafe fn failed(cpu: usize, stage: u32) -> ! {
 unsafe extern "C" fn slice_worker(cpu: usize) {
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
-    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && ROUND_ACTIVE.load(Ordering::Acquire) == 1 {
+    let mode = ROUND_ACTIVE.load(Ordering::Acquire);
+    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE) {
         STAGE.store(1, Ordering::Release);
         let mail = (&raw mut MAIL).cast::<Slice>();
         // Mail and the secondary stack remain identity mapped throughout.
@@ -103,7 +114,20 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         asm!("msr cntkctl_el1, {}", "msr tpidr_el0, {}", "isb",
              in(reg) 2u64, in(reg) (*mail).tp);
         STAGE.store(2, Ordering::Release);
-        (*mail).esr = round_enter(&raw mut (*mail).frame);
+        if mode == ENTER {
+            (*mail).esr = round_enter(&raw mut (*mail).frame);
+        } else {
+            // Validate the EL0 text translation without executing user code.
+            let (control, read, write): (u64, u64, u64);
+            asm!("mrs {control}, sctlr_el1",
+                 "at s1e0r, {pc}", "isb", "mrs {read}, par_el1",
+                 "at s1e0w, {pc}", "isb", "mrs {write}, par_el1",
+                 pc = in(reg) (*mail).frame.pc, control = out(reg) control,
+                 read = out(reg) read, write = out(reg) write);
+            (*mail).frame.x[0] = control;
+            (*mail).frame.x[1] = read;
+            (*mail).frame.x[2] = write;
+        }
         asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
              out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
         STAGE.store(3, Ordering::Release);
@@ -115,11 +139,18 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
 /// Failure before CPU_ON leaves the original context untouched. Once a CPU
 /// accepts it, never replay the slice or reuse a possibly live stack.
 pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64) -> Option<Slice> {
+    dispatch(cpu, frame, tp, ttbr, ENTER)
+}
+
+const ENTER: u32 = 1;
+const TRANSLATE: u32 = 2;
+
+unsafe fn dispatch(cpu: usize, frame: Frame, tp: u64, ttbr: u64, mode: u32) -> Option<Slice> {
     extern "C" { fn slice_secondary(); }
     if !(1..8).contains(&cpu) || psci::affinity(cpu) != 1 { return None; }
     (&raw mut MAIL).cast::<Slice>().write(Slice { frame, tp, ttbr, esr: 0, far: 0 });
     STAGE.store(0, Ordering::Relaxed);
-    ROUND_ACTIVE.store(1, Ordering::Release);
+    ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let rc = psci::call(0xc4000003, psci::BOARD.affinity(cpu),
         slice_secondary as *const () as u64, cpu as u64);
@@ -138,4 +169,27 @@ pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64) -> Option<Slice>
     let slice = (&raw const MAIL).cast::<Slice>().read();
     if slice.ttbr != ttbr { failed(cpu, 4); }
     Some(slice)
+}
+
+/// sp must map the aligned scratch word seen by CPU 0 at marker.
+pub unsafe fn probe(cpu: usize, ttbr: u64, sp: usize, marker: *mut u64, enter: bool) -> u32 {
+    extern "C" { fn slice_client(); fn slice_end(); }
+    let pc = slice_client as *const () as u64;
+    let mut frame = Frame { x: [0; 31], sp: sp as u64, pc, pstate: 0x3c0 };
+    frame.x[19] = cpu as u64;
+    marker.write_volatile(0);
+    let mode = if enter { ENTER } else { TRANSLATE };
+    let Some(result) = dispatch(cpu, frame, 0, ttbr, mode) else { return 1; };
+    let x = result.frame.x;
+    if !enter {
+        if x[0] & 1 == 0 { return 2; }
+        if x[1] & 0x0000_ffff_ffff_f001 != pc & !0xfff { return 3; }
+        if x[2] & 1 == 0 { return 4; }
+    } else {
+        if result.esr != 0x56000006 { return (result.esr as u32).max(5); }
+        if result.frame.pc != slice_end as *const () as u64 { return 6; }
+        if x[19] != cpu as u64 + 1 || result.tp != x[19] { return 7; }
+        if marker.read_volatile() != result.tp { return 8; }
+    }
+    0
 }

@@ -21,6 +21,7 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
         CoreStates => words(out, crate::psci::states(CPUS)),
+        MmuTest | El0Test => words(out, probe_cores(op == El0Test)),
         CoreTest => words(out, crate::psci::probe(CPUS)),
         ArmProcess => out[0] = crate::monitor::arm_process(CPUS) as u64,
         ProcessResult => words(out, crate::monitor::process_result()),
@@ -409,4 +410,26 @@ unsafe fn gpucc_prepare() -> u64 {
         return 0;
     }
     gpucc::prepare(&mut Controller) as u64
+}
+
+unsafe fn probe_cores(enter: bool) -> [u32; 8] {
+    #[repr(align(16))]
+    struct Scratch(u64);
+    #[link_section = ".snapshot"]
+    static mut SCRATCH: Scratch = Scratch(0);
+    let mut result = [u32::MAX; 8];
+    result[0] = 0;
+    if CPUS != 8 { return result; }
+    let ttbr: u64;
+    asm!("mrs {}, ttbr0_el1", out(reg) ttbr);
+    let marker = &raw mut SCRATCH.0;
+    for cpu in 1..8 {
+        for phase in 0..=usize::from(enter) {
+            let rc = crate::handoff::probe(cpu, ttbr, marker as usize, marker, phase == 1);
+            result[cpu] = rc;
+            if rc != 0 { return result; }
+        }
+        result[0] |= 1 << cpu;
+    }
+    result
 }

@@ -52,4 +52,6 @@ calls! {
     SmpTest = 42 => 0,
     ArmProcess = 43 => 0,
     ProcessResult = 44 => 0,
+    MmuTest = 45 => 0,
+    El0Test = 46 => 0,
 }

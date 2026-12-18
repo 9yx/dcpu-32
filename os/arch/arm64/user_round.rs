@@ -24,15 +24,6 @@ static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"
     .section .fixture, "ax"
-    .global slice_client
-slice_client:
-    add x19, x19, #1
-    str x19, [sp]
-    msr tpidr_el0, x19
-    svc #6
-    .global slice_end
-slice_end:
-    brk #0
     .global round_client
 round_client:
     mov x0, #0
@@ -130,18 +121,13 @@ pub unsafe fn check(count: usize) -> bool {
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.
-    extern "C" { fn slice_client(); fn slice_end(); }
     for cpu in 1..count {
         prepare(cpu, cpu);
-        let mut f = BLANK;
-        f.pc = slice_client as *const () as u64;
-        f.sp = (STACK + MARKER * 8) as u64;
-        f.x[19] = cpu as u64;
         let ttbr = (&raw const TREES[cpu] as u64) | ((cpu as u64) << 48);
-        let Some(result) = super::handoff::run(cpu, f, 0, ttbr) else { return false; };
-        if result.esr != 0x56000006 || result.frame.pc != slice_end as *const () as u64
-            || result.frame.x[19] != cpu as u64 + 1 || result.tp != result.frame.x[19]
-            || STACKS[cpu].0[MARKER] != result.tp { return false; }
+        for enter in [false, true] {
+            if super::handoff::probe(cpu, ttbr, STACK + MARKER * 8,
+                &raw mut STACKS[cpu].0[MARKER], enter) != 0 { return false; }
+        }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);

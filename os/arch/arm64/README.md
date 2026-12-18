@@ -103,6 +103,23 @@ matches a serial calculation. Codes 1–5 indicate failed admission, incomplete
 startup, shutdown timeout, incomplete work or a checksum mismatch. The QEMU
 IRQ check simulates a failed last launch on 4 and 8 CPUs before two full runs.
 
+### Isolating a cold CPU handoff
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe mmutest` first.
+Each secondary starts alone under the boot console's TTBR0, checks SCTLR.M,
+translates the fixed fixture as an EL0 read, checks that EL0 writes are
+denied, and powers off. Then use `--core-probe el0test`. It repeats the
+translation check before each fresh CPU launch into the same four instructions
+used by the QEMU IRQ test. The console supplies neither code nor addresses.
+
+The USB commands `mmutest` and `el0test` report the pass mask in field 0
+(expected FE), then results for CPUs 1 through 7. Zero means success and
+FFFFFFFF means skipped. The first failure stops the sequence. Codes 1–4
+mean launch refused, MMU disabled, wrong read translation or unexpected
+write permission. An unexpected exception returns ESR (minimum 5). Codes
+6–8 indicate wrong return PC, register/TLS mismatch or missing stack write.
+These probes use the console mapping and do not run a POSIX child.
+
 ### POSIX process handoff
 
 With the signed `proctest` and `execprobe` installed, run
