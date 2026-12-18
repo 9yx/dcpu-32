@@ -6,18 +6,3 @@ license = "MIT"
 
 [dependencies]
 dcpu32-os-abi = { path = "../abi" }
-
-[features]
-arm64-virt = []
-tb128fu = ["arm64-virt"]
-
-[[bin]]
-name = "arm64-virt"
-path = "src/arm64/main.rs"
-required-features = ["arm64-virt"]
-test = false
-bench = false
-
-[[bin]]
-name = "microkernel"
-path = "src/dcpu32/main.rs"

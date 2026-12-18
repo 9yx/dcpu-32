@@ -158,7 +158,7 @@ In the original build `0f3f472`, the server returned eight bytes per message. Fo
 
 ### Reading through a verified buffer
 
-With a buffer of 4096 bytes, the library sends one request per block, and the kernel copies the reply into an explicitly specified range of client memory. For a file of 8 MiB, this is an estimated 2048 data requests and one EOF request. Each data reply incurs one additional kernel entry for the copy. [Client read path](../os/user/src/client.rs) · [Buffer page verification](../os/kernel/src/dcpu32/memory.rs)
+With a buffer of 4096 bytes, the library sends one request per block, and the kernel copies the reply into an explicitly specified range of client memory. For a file of 8 MiB, this is an estimated 2048 data requests and one EOF request. Each data reply incurs one additional kernel entry for the copy. [Client read path](../os/user/src/client.rs) · [Buffer page verification](../os/arch/dcpu32/memory.rs)
 
 A repeated run with the same parameters on the same host returned 1 048 576 line feeds and status 0. The whole run took 1,507 s (5,309 MiB/s), 26,9 times faster than the baseline run. The emulator executed 126 700 563 steps. Both times were obtained in single runs.
 

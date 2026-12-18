@@ -9,7 +9,7 @@ const _: () = assert!(WIDTH * HEIGHT * 4 <= SIZE);
 mod cyrillic;
 pub use cyrillic::Decoder;
 pub const FONT: &[u8; 256 * 14] =
-    &cyrillic::extend(*include_bytes!("../../../crates/hgc/assets/mda9.f14"));
+    &cyrillic::extend(*include_bytes!("../../../../crates/hgc/assets/mda9.f14"));
 
 // Only the visible area of the validated splash reservation is readable.
 // The terminal owns the single core for the duration of this iteration.

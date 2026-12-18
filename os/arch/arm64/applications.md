@@ -24,7 +24,7 @@ The [build tool](apps.py) compiles the original Rust sources listed in
 trailer binding the command name and build timestamp to its contents.
 Use the paired host and a clock newer than the installed build.
 The USB receiver accepts ordered 2048-byte blocks only in a paired session.
-[PID 1](../../user/arm64/loader.rs) checks the HMAC before writing a temporary
+[PID 1](../../user/arm64/apps/loader.rs) checks the HMAC before writing a temporary
 file, syncs it through POSIX, reads it back and verifies it again. The old
 version moves to `/data/previous/NAME` before the new file takes its place in
 `/data/bin/NAME`. A missing primary falls back to the previous copy. An
@@ -32,15 +32,15 @@ interrupted write can leave a `.new` file which blocks replacement until cleaned
 The two renames are separate operations. This is a lab deployment mechanism
 with a shared key, without crash consistency guarantees for the whole volume.
 
-Each invocation reads the executable via POSIX and 9P. The [ELF reader](../../user/arm64/executable.rs)
+Each invocation reads the executable via POSIX and 9P. The [ELF reader](../../user/arm64/apps/executable.rs)
 accepts a fixed two-segment AArch64 layout. The [linker script](../../user/arm64/apps.ld)
 places the entry at 0x42001000 and writable data at 0x42200000. The
-[kernel](memory.rs) publishes code from a non-executable staging area at
+[kernel](tb128fu/memory.rs) publishes code from a non-executable staging area at
 0x42400000, synchronizes caches and enables read-only EL0 execution.
 ## Processes
 
 The console forks a command and waits for it. PID 2 serves POSIX calls and
-9P file access. The [ARM64 adapter](../../kernel/src/arm64/main.rs) uses the common
+9P file access. The [ARM64 adapter](main.rs) uses the common
 scheduler for fork, exit, child status, signals and exec. Child writes to the
 stack, ELF data, staging area and TLS are private. Duplicated descriptors
 share the open file offset. The server handles exit notifications, deferred
@@ -48,8 +48,8 @@ pipe reads and close-on-exec.
 
 The board needs unreserved RAM from 0x42000000 through 0x44ffffff.
 The two boot tasks have separate slots. Three applications fit in the
-base region. The [board adapter](tb128fu.rs) enables six additional
-[12 MiB banks](process_ram.rs) only when the boot FDT reports the entire
+base region. The [board adapter](tb128fu/mod.rs) enables six additional
+[12 MiB banks](tb128fu/process_ram.rs) only when the boot FDT reports the entire
 range 0x56000000 through 0x5a7fffff as RAM and neither static reservations,
 the header reservation list nor the FDT itself overlap it. The physical
 banks skip firmware regions and use the same virtual layout.
@@ -115,7 +115,7 @@ stops execution with status 126 before the kernel publishes code.
 
 Follow the [Rust export](../../programs/src/bin/cksum/libcrc.rs),
 [linker script](../../user/arm64/dynamic.ld), [ELF64 reader](../../user/src/dynamic/elf64.rs)
-and [loader](../../user/arm64/loader.rs). An ET_EXEC or ET_DYN may specify
+and [loader](../../user/arm64/apps/loader.rs). An ET_EXEC or ET_DYN may specify
 multiple DT_NEEDED entries. The loader resolves imports in breadth-first order,
 starting at the executable. It checks each library's DT_SONAME against the
 requested filename and loads each distinct library once, including cycles.

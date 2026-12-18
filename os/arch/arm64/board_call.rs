@@ -1,0 +1,44 @@
+//! TB128FU register ABI. Each operation has one immediate and one authorized boot role.
+macro_rules! calls {
+    ($($name:ident = $id:literal => $root:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr(u16)]
+        pub enum BoardCall {
+            $($name = $id,)+
+        }
+
+        impl BoardCall {
+            pub(crate) fn decode(root: u32, op: u64) -> Option<Self> {
+                match (root, op) {
+                    $(($root, $id) => Some(Self::$name),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+calls! {
+    ClockSnapshot = 12 => 1,
+    Prepare = 13 => 1,
+    RpmQueues = 14 => 1,
+    Link = 15 => 1,
+    Vote = 16 => 1,
+    RpmHeaders = 17 => 1,
+    Cx = 18 => 1,
+    Gx = 19 => 1,
+    ClockTree = 20 => 1,
+    ClockStart = 21 => 1,
+    Sample = 22 => 1,
+    Smmu = 23 => 1,
+    Bank = 24 => 1,
+    Stage = 25 => 0,
+    Bind = 26 => 0,
+    Route = 27 => 0,
+    Start = 28 => 0,
+    Snapshot = 29 => 0,
+    Zap = 30 => 0,
+    Fault = 31 => 0,
+    Write = 32 => 0,
+    Fill = 33 => 0,
+}

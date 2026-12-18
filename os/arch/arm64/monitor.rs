@@ -43,10 +43,12 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         HANDLER = *saved;
         return Some(&raw const HANDLER);
     }
-    if svc && entry_policy::board_call(root, saved.pc, op) {
-        HANDLER = *saved;
-        tablet::board_call(op, &mut *(&raw mut HANDLER.x));
-        return Some(&raw const HANDLER);
+    if svc {
+        if let Some(call) = entry_policy::board_call(root, saved.pc, op) {
+            HANDLER = *saved;
+            tablet::board_call(call, &mut *(&raw mut HANDLER.x));
+            return Some(&raw const HANDLER);
+        }
     }
     if root == 1 && svc && op == 3 {
         HANDLER = *saved;

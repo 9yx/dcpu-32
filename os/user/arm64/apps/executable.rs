@@ -1,9 +1,9 @@
 //! Signed AArch64 ELF contract. One RX and one RW segment per image.
-#[path = "../src/dynamic/elf64.rs"]
+#[path = "../../src/dynamic/elf64.rs"]
 mod elf64;
 pub const SPLIT: usize = 0x180000;
 const BASE: usize = 0x42000000;
-#[path = "../../arch/arm64/exec_layout.rs"]
+#[path = "../../../arch/arm64/exec_layout.rs"]
 pub mod layout;
 pub use layout::LIMIT;
 pub const BLOCK: usize = 2048;

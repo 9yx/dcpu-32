@@ -1,4 +1,5 @@
 //! Exercise the guest parser on each actual output and damaged copies.
+#[path = "apps/executable.rs"]
 mod executable;
 fn main() {
     for name in ["m4", "gpi-spooler", "sh"] {

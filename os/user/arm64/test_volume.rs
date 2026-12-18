@@ -1,3 +1,4 @@
+#[path = "storage/volume.rs"]
 mod volume;
 use dcpu32_user::{block::BlockDevice, exfat, EINVAL, EIO};
 use volume::{Pages, Volume};

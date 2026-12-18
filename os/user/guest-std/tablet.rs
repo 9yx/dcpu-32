@@ -7,7 +7,7 @@ use dcpu32_user::{
 use request::ipc;
 
 #[allow(dead_code)]
-#[path = "../arm64/files.rs"]
+#[path = "../arm64/storage/files.rs"]
 mod files;
 
 core::arch::global_asm!(

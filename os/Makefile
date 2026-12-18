@@ -15,7 +15,7 @@ arm64:
 	$(MAKE) -C arch/arm64 build
 
 kernel-check:
-	RUST_MIN_STACK=16777216 cargo test --locked -p dcpu32-microkernel -- --test-threads=2
+	RUST_MIN_STACK=16777216 cargo test --locked -p dcpu32-microkernel -p dcpu32-arm64 -p dcpu32-supervisor -- --test-threads=2
 
 arm64-check: kernel-check
 	$(MAKE) -C arch/arm64 check

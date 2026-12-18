@@ -1,7 +1,6 @@
 //! ARM64 EL0 image handoff. The POSIX service staged both buffers.
 use super::{client_sp, scheduler};
-#[path = "../../../arch/arm64/exec_layout.rs"]
-pub(crate) mod layout;
+use dcpu32_arm64::exec_layout as layout;
 
 pub(super) const TRAMPOLINE: u32 = 0x4050000c;
 const HEADER: u32 = dcpu32_os_abi::EXEC_ARG_HEADER_BYTES as u32;

@@ -7,25 +7,22 @@ mod exec;
 use dcpu32_microkernel::scheduler;
 
 #[cfg(not(feature = "tb128fu"))]
-#[path = "../../../arch/arm64/virt.rs"]
 mod virt;
 #[cfg(not(feature = "tb128fu"))]
 use virt::{check_virt, finish};
 use core::arch::global_asm;
 #[cfg(feature = "tb128fu")]
-#[path = "../../../arch/arm64/entry_policy.rs"]
-mod entry_policy;
+use dcpu32_arm64::entry_policy;
 #[cfg(feature = "tb128fu")]
-#[path = "../../../arch/arm64/monitor.rs"]
 mod monitor;
 #[cfg(feature = "tb128fu")]
-#[path = "../../../arch/arm64/tb128fu.rs"]
+#[path = "tb128fu/mod.rs"]
 mod tablet;
 
 use scheduler::{Context, Kernel};
 
-global_asm!(include_str!("../../../arch/arm64/entry.S"));
-const _: &str = include_str!("../../../arch/arm64/virt.ld");
+global_asm!(include_str!("entry.S"));
+const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]
 #[used]
@@ -242,7 +239,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     if esr & 0xffff != 0 {
         fault();
     }
-    use dcpu32_microkernel::paired::{admit, Admission};
+    use dcpu32_arm64::paired::{admit, Admission};
     match admit(context.root as u32, saved.x[8], saved.x[0], saved.x[1], kernel.in_application_group()) {
         Admission::Dispatch => (),
         Admission::InvalidBootCall => fault(),

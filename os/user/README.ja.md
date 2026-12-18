@@ -1403,7 +1403,7 @@ exFATでは、同じ`fid`上で`Tgetpages`が繰り返されても、その領�
 
 `mlock()` と `munlock()` は、バイト範囲と交差するすべてのページに適用されます。`mlockall(MCL_CURRENT)` は現在のマッピングをロックし、`MCL_FUTURE` は新しいマッピングのロックを有効にします。`munlockall()` は両方の設定を削除します。呼び出しは [<sys/mman.h>](include/sys/mman.h) と Rust モジュール `dcpu32_user::vm` から利用できます。`sysconf()` は両方のバリアントのサポートを報告します。
 
-ゲストの利用可能なページはすでに RAM にあります。マイクロカーネルは各仮想マッピングのロックを保存します。同じ物理ページの 2 つのマッピングは独立したロック状態を持ちます。`fork()` と `exec()` はクリーンなロック状態で開始します。`msync(MS_INVALIDATE)` はロックされたページと交差する場合に `EBUSY` を返します。ホールのある範囲の場合、`mlock()` と `munlock()` は `ENOMEM` を返し、ファイルの終わりを超えたページをロックしようとすると、`mlock()` は `EAGAIN` を返します。[マイクロカーネルアカウンティング](../kernel/src/dcpu32/memory/anonymous/locks.rs) · [ゲストチェック](tests/memory-lock.c)
+ゲストの利用可能なページはすでに RAM にあります。マイクロカーネルは各仮想マッピングのロックを保存します。同じ物理ページの 2 つのマッピングは独立したロック状態を持ちます。`fork()` と `exec()` はクリーンなロック状態で開始します。`msync(MS_INVALIDATE)` はロックされたページと交差する場合に `EBUSY` を返します。ホールのある範囲の場合、`mlock()` と `munlock()` は `ENOMEM` を返し、ファイルの終わりを超えたページをロックしようとすると、`mlock()` は `EAGAIN` を返します。[マイクロカーネルアカウンティング](../arch/dcpu32/memory/anonymous/locks.rs) · [ゲストチェック](tests/memory-lock.c)
 
 <a id="именованная-общая-память-posix"></a>
 
@@ -1575,7 +1575,7 @@ DCPU-32拡張`resource::adjust_priority`は`renice`をサポートする。UID0�
 
 `comm`は、最後に成功した`exec`の`argv[0]`から最大32バイトを格納する。`fork`は名前を継承し、イメージから起動する場合は入力ELFファイルの名前が使用される。スナップショットには、プロセス、グループ、セッション識別子、実効および実UIDとGID、状態、制御端末フラグ、nice、ライフタイム、CPU時間が含まれる。POSIXサービスは呼び出しを確認する際に資格情報を渡す。`exec`ではカーネルがプロセスイメージとともにそれらを公開する。バッファは最初の書き込み前にチェックされる。[エントリABI](../abi/src/process.rs) · [スナップショット規則](../kernel/src/scheduler/process.rs) · [psユーティリティ](../programs/src/bin/ps.rs)
 
-`dcpu32_user::process::snapshot_with_memory(&mut rows)` はさらに `virtual_kib` を埋める。KiB 単位のサイズには、`PROT_NONE` を持つページを含む、マップされたすべてのユーザーページが含まれる。終了後にアドレス空間を持たないプロセスの場合、サイズはゼロである。通常の `snapshot` はページテーブルウォークを省略する。[カーネル会計](../kernel/src/dcpu32/memory.rs) · [ゲストテスト](src/bin/vm-probe.rs)
+`dcpu32_user::process::snapshot_with_memory(&mut rows)` はさらに `virtual_kib` を埋める。KiB 単位のサイズには、`PROT_NONE` を持つページを含む、マップされたすべてのユーザーページが含まれる。終了後にアドレス空間を持たないプロセスの場合、サイズはゼロである。通常の `snapshot` はページテーブルウォークを省略する。[カーネル会計](../arch/dcpu32/memory.rs) · [ゲストテスト](src/bin/vm-probe.rs)
 
 `dcpu32_user::process::snapshot_with_start_time(&mut rows)` は Unix エポックからのマイクロ秒単位で `started_realtime_us` を返す。カーネルは初期タスクの起動時と `fork` 時にこの時刻を記録する。その後の `exec` とシステムクロック調整はタイムスタンプを保持する。開始時刻の形式はページテーブルウォークを省略する。
 

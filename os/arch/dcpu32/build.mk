@@ -55,10 +55,10 @@ image: boot-direct-binaries image-tool
 
 .PHONY: boot-direct-binaries boot-9p-binaries image-tool shell-programs test-binaries emulator-sdl
 boot-direct-binaries:
-	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin init --bin posix-server
+	$(GUEST) build $(FLAGS) -p dcpu32-supervisor -p dcpu32-user --bin microkernel --bin init --bin posix-server
 
 boot-9p-binaries:
-	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin posix-server-9p --bin archive-server
+	$(GUEST) build $(FLAGS) -p dcpu32-supervisor -p dcpu32-user --bin microkernel --bin posix-server-9p --bin archive-server
 
 image-tool:
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
@@ -507,7 +507,7 @@ shell-check: shell-image emulator test-binaries
 
 .PHONY: tcp-check dynamic-loader-check
 tcp-check: emulator
-	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin init --bin posix-server --bin posix-server-9p --bin archive-server
+	$(GUEST) build $(FLAGS) -p dcpu32-supervisor -p dcpu32-user --bin microkernel --bin init --bin posix-server --bin posix-server-9p --bin archive-server
 	$(GUEST) build $(FLAGS) -p dcpu32-net --example tcp-echo
 	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-ipc-probe --example network-posix-probe --example network-accept-probe --example network-connect-probe --example network-stream-probe --example network-udp-probe --example network-dns-probe --example network-tcp6-probe
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image

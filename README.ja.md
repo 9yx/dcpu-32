@@ -201,7 +201,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [GDI フォントディレクトリ](os/user/src/ninep/font_session.rs) | `/dev/gdifontctl` と `/dev/gdifonts` を介した共有 NE フォント登録 · [ゲスト起動とシナリオ](os/gdi.ja.md) |
 | [os](os/README.ja.md) | マイクロカーネル、POSIX サービス、9P サーバおよび [ゲストプログラムの起動](os/README.ja.md#как-запускается-новая-программа) |
 | [procfs 内のファイルディスクリプタと exe](os/user/src/filesystem/proc_links.rs) | `/proc/self/fd` を介した保持中のファイルの再オープン。[ゲスト検証](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`。|
-| [9P 経由の cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [スケジューラ](os/kernel/src/scheduler/cgroup.rs) / [ページアカウンティング](os/kernel/src/dcpu32/memory/frames.rs) | `/sys/fs/cgroup` 内の CPU および RAM コントローラ。[2 プロセス検証](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
+| [9P 経由の cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [スケジューラ](os/kernel/src/scheduler/cgroup.rs) / [ページアカウンティング](os/arch/dcpu32/memory/frames.rs) | `/sys/fs/cgroup` 内の CPU および RAM コントローラ。[2 プロセス検証](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [io_uring](os/user/src/io_uring) / [POSIX サービスキュー](os/user/src/server/io_uring.rs) | sysmem を介した非同期 I/O で、スレッドとプロセス間で共有される。[ゲスト検証](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`。|
 | [cgroups v2 コントローラ](os/kernel/src/scheduler/cgroup.rs) / [9P サービス](os/user/src/ninep/boot/cgroup.rs) | `/sys/fs/cgroup` を介したプロセスグループの CPU とメモリの制限。[ゲスト例](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [os/rootfs](os/rootfs/etc) | `/etc` ゲストシェルの標準ディスクのファイル · [初回起動](os/README.ja.md#первый-запуск) |

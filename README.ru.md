@@ -4,6 +4,17 @@
 
 ARM64 — основная платформа [операционной системы DCPU-32](os/README.ru.md). Команда `make -C os arm64-check` проверяет общее микроядро и запускает его в QEMU. [Планшет Lenovo TB128FU](os/arch/arm64/README.md) и виртуальная машина DCPU-32 используют один планировщик и общую реализацию IPC на Rust.
 
+## Карта проекта
+
+| Задача | Куда идти |
+|---|---|
+| Начать с ARM64 | [Загрузка и исключения](os/arch/arm64/main.rs) · [QEMU](os/arch/arm64/virt.rs) · [Плата Lenovo](os/arch/arm64/tb128fu/) |
+| Изменить правила микроядра | [Планировщик и IPC](os/kernel/src/) · [ABI](os/abi/src/) |
+| Проследить открытие файла | [От приложения до UFS](os/architecture.ru.md) · [POSIX и 9P](os/user/src/) · [Хранилище](os/user/arm64/storage/) |
+| Изменить интерфейс или приложение | [Консоль](os/user/arm64/console.rs) · [Терминал](os/user/arm64/terminal/) · [Программы](os/programs/) · [Загрузчик](os/user/arm64/apps/) |
+| Работать с графикой | [GPI](os/gpi/) · [Драйверы Khaje и Adreno](os/drivers/khaje/src/) |
+| Развивать виртуальную машину | [Эмулятор](crates/) · [CLI](src/main.rs) · [Порт ОС](os/arch/dcpu32/) · [Инструменты](tools/) |
+
 ## Виртуальная машина DCPU-32
 
 DCPU-32 — однопроцессорная 32-битная виртуальная машина для прикладных программ и Unix-подобного микроядра. Репозиторий содержит эмулятор, ассемблер, SDK для приложений на Rust, спецификацию процессора и виртуальной платы, статический ELF32-загрузчик и независимую исполняемую модель на Lean 4. Слова инструкций имеют длину 4 байта, указатели адресуют байты. Сохранены характерные для DCPU имена регистров и псевдокоманд. Программам требуется машинный код DCPU-32.
@@ -165,7 +176,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.ru.md) |
 | [os](os/README.ru.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.ru.md#как-запускается-новая-программа) |
 | [Дескрипторы и exe в procfs](os/user/src/filesystem/proc_links.rs) | Повторное открытие удерживаемого файла через `/proc/self/fd`. [Гостевая проверка](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`. |
-| [cgroups v2 через 9P](os/user/src/ninep/boot/cgroup.rs) / [планировщик](os/kernel/src/scheduler/cgroup.rs) / [учёт страниц](os/kernel/src/dcpu32/memory/frames.rs) | Контроллеры CPU и RAM в `/sys/fs/cgroup`. [Проверка двух процессов](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
+| [cgroups v2 через 9P](os/user/src/ninep/boot/cgroup.rs) / [планировщик](os/kernel/src/scheduler/cgroup.rs) / [учёт страниц](os/arch/dcpu32/memory/frames.rs) | Контроллеры CPU и RAM в `/sys/fs/cgroup`. [Проверка двух процессов](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
 | [io_uring](os/user/src/io_uring) / [очереди POSIX-службы](os/user/src/server/io_uring.rs) | Асинхронный ввод-вывод через sysmem, общий для потоков и процессов. [Гостевая проверка](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
 | [Контроллеры cgroups v2](os/kernel/src/scheduler/cgroup.rs) / [служба 9P](os/user/src/ninep/boot/cgroup.rs) | Ограничить CPU и память группы процессов через `/sys/fs/cgroup`. [Гостевой пример](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
 | [os/rootfs](os/rootfs/etc) | Файлы `/etc` штатного диска гостевой оболочки · [первый запуск](os/README.ru.md#первый-запуск) |

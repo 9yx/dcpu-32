@@ -164,6 +164,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dcpu32-arm64"
+version = "0.1.0"
+dependencies = [
+ "dcpu32-khaje",
+ "dcpu32-microkernel",
+ "dcpu32-os-abi",
+]
+
+[[package]]
 name = "dcpu32-collation"
 version = "0.1.0"
 dependencies = [
@@ -211,6 +220,10 @@ name = "dcpu32-hgc"
 version = "0.1.0"
 
 [[package]]
+name = "dcpu32-khaje"
+version = "0.1.0"
+
+[[package]]
 name = "dcpu32-microkernel"
 version = "0.1.0"
 dependencies = [
@@ -252,6 +265,14 @@ dependencies = [
  "miniz_oxide",
  "num-bigint",
  "vello_cpu",
+]
+
+[[package]]
+name = "dcpu32-supervisor"
+version = "0.1.0"
+dependencies = [
+ "dcpu32-microkernel",
+ "dcpu32-os-abi",
 ]
 
 [[package]]

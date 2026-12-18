@@ -1,0 +1,24 @@
+[package]
+name = "dcpu32-arm64"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dcpu32-microkernel = { path = "../../kernel" }
+dcpu32-os-abi = { path = "../../abi" }
+dcpu32-khaje = { path = "../../drivers/khaje", optional = true }
+
+[lib]
+path = "lib.rs"
+
+[features]
+arm64-virt = []
+tb128fu = ["arm64-virt", "dep:dcpu32-khaje"]
+
+[[bin]]
+name = "arm64-virt"
+path = "main.rs"
+required-features = ["arm64-virt"]
+test = false
+bench = false

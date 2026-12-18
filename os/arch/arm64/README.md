@@ -14,7 +14,7 @@ make -C os arm64-check
 The check boots `target/arm64/Image` and expects
 `ARM64 EL0 IPC 41 -> 42 OK` on the PL011 UART and a successful semihosting exit.
 
-Follow [_start and the two EL0 tasks](entry.S), [the EL1 adapter](../../kernel/src/arm64/main.rs)
+Follow [_start and the two EL0 tasks](entry.S), [the EL1 adapter](main.rs)
 and [Kernel::syscall_trap](../../kernel/src/scheduler.rs). The client sends 41 to
 PID 2. The server receives it and replies with 42. The client also checks that
 its saved x19 survived the context switch. The adapter keeps full integer frames
@@ -57,7 +57,7 @@ Keep vendor images and device captures out of Git.
 Run `make -C os/arch/arm64 check-tablet` with the same toolchain and dtc.
 The separate `target/arm64/tablet/Image` uses the same EL0 IPC exchange.
 [Startup](entry.S) requires load address 0x40080000 and EL1 or EL2.
-The [tablet adapter](tb128fu.rs) checks the loader's FDT for Khaje 518,
+The [tablet adapter](tb128fu/mod.rs) checks the loader's FDT for Khaje 518,
 the Himax 1200×2000 coordinate range, RAM and the 15 MiB continuous splash
 reservation at 0x5c000000. It assumes the loader kept the panel active with
 packed 32-bit pixels and a 4800-byte stride. It extends the
@@ -67,14 +67,14 @@ at 0x40500000. PID 1 uses the existing POSIX protocol over synchronous IPC.
 PID 2 runs [Server::request](../../user/src/server.rs) with the boot descriptors
 from [ArchiveMount](../../user/src/ninep/mount.rs). Its local
 [TerminalConnection](../../user/src/ninep/terminal.rs) carries terminal data
-through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
+through the 9P client and server. [The file adapter](../../user/arm64/storage/files.rs)
 connects the same POSIX service to an ArchiveMount with tmpfs. A local
 9P session dispatches requests to BootTrees with a fixed RAM buffer for
 /tmp and an optional [UFS volume](#persistent-storage) at /data. The
 [non-interactive shell](applications.md#shell-and-recipes) runs from /data/bin.
 Scheduling remains cooperative and the two trusted tasks share memory.
 
-After FDT validation the [tablet memory map](memory.rs) enables the MMU
+After FDT validation the [tablet memory map](tb128fu/memory.rs) enables the MMU
 and caches on one core. EL0 shares a single identity mapping with separate
 privileged kernel pages. Code and working buffers use write-back RAM.
 The splash framebuffer and dedicated DWC3 DMA page at 0x40800000 stay
@@ -83,7 +83,7 @@ uncached, as do the three UFS DMA pages at 0x40801000. Peripheral registers use 
 Volume buttons cycle through seven built-ins. A short power press runs the
 selection. Release all keys between presses. UP measures elapsed time.
 RTC, if available, shows the raw hardware clock modulo one day. The
-[PM6125 adapter](pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
+[PM6125 adapter](tb128fu/pm6125.rs) uses SPMI observer reads for buttons and RTC, following the
 [Linux v5 arbiter layout](https://github.com/torvalds/linux/blob/v6.12/drivers/spmi/spmi-pmic-arb.c).
 The adapter checks the board mapping before using the captured APIDs.
 Input is polled on one core during a blocking terminal read. This is a
@@ -144,18 +144,18 @@ short text files. Use `ls /data` for the whole directory. After a reboot,
 repeat the checksum before changing the file. The temporary directory
 stays separate and is cleared by reboot.
 
-[UFSHCI](../../user/arm64/ufs.rs) uses the idle firmware-initialized
+[UFSHCI](../../user/arm64/storage/ufs.rs) uses the idle firmware-initialized
 controller, LUN 0, one synchronous transfer slot and 4096-byte pages.
 `ufs` reads controller registers. `ufspt` verifies both GPT copies and
 reports the start and length of userdata in hexadecimal pages. The driver
 requires the measured capacity and partition bounds of this specific unit.
 It refuses writes outside that range. A timeout disables transfers until
-reboot. [The volume adapter](../../user/arm64/volume.rs) translates
+reboot. [The volume adapter](../../user/arm64/storage/volume.rs) translates
 512-byte sectors with read-modify-write and issues SYNCHRONIZE CACHE on flush.
 Run `make check-volume` here to check the boundary blocks and remount a
 formatted in-memory volume.
 
-[PID 2](../../user/arm64/files.rs) mounts the existing Rust exFAT filesystem
+[PID 2](../../user/arm64/storage/files.rs) mounts the existing Rust exFAT filesystem
 through ExfatExport and PlacedTree. If verification or mounting fails, the
 RAM session stays available. Normal images never format storage. The separate
 installer built with `make monitor CONSOLE_FLAGS="--cfg provision"` disables
@@ -177,13 +177,13 @@ and press power to return to the console. An empty directory starts on
 `Close`. USB commands stay available. A `put` or `rm` command returns focus
 to the start of the list. The preview uses the same POSIX reads as `cat`.
 
-[The panel](../../user/arm64/panel.rs) lists /tmp or /data with the same POSIX
+[The panel](../../user/arm64/terminal/panel.rs) lists /tmp or /data with the same POSIX
 directory reader as `ls`. PID 1 uses the existing GPI presentation space,
 device rectangle fills and Hercules image font on a 540×300 indexed surface.
 GPI uses [Vello CPU](../../gpi/src/coverage.rs) for coverage. On first
 use PID 1 [opens and maps](../../user/arm64/requests.rs) a single XRGB8888
 collection through POSIX, `/dev/sysmem` and `/dev/sysmem-buffers/ID`.
-PID 2 [hosts StandardDevices](../../user/arm64/files.rs) over local 9P.
+PID 2 [hosts StandardDevices](../../user/arm64/storage/files.rs) over local 9P.
 The mapping pins 651264 bytes from the 1 MiB heap for the rest of the boot.
 The two trusted tasks share the identity map. Only a whole, page-aligned,
 writable grant from PID 2 is accepted. This is a RAM collection, independent
@@ -209,7 +209,7 @@ without preemption. The panel is a console view without a window manager.
 
 ## Adreno 610 diagnostics
 
-Run `python3 -B usb_debug.py run gpu`. The [board probe](adreno.rs) reports
+Run `python3 -B usb_debug.py run gpu`. The [board probe](tb128fu/adreno.rs) reports
 properties from the loader FDT. In `GPU FDT 7FFF CPU GPI`, bits 0–3 match
 the chip ID, register range, compatible string and status, bits 4–5 GPUCC,
 6–8 the SMMU, 9–10 the ZAP name and PAS ID, and 11–12 the no-map reservation
@@ -249,7 +249,7 @@ It performs no GPU register transactions during boot.
 
 ### PM6125 S3 request
 
-The [RPM transport](rpm.rs) is the sole APPS GLINK client in this
+The [RPM transport](../../drivers/khaje/src/rpm.rs) is the sole APPS GLINK client in this
 experimental boot. The kernel checks the RPM queue layout and the
 Bengal APCS mailbox link, the CX parent and the S3 resource before
 enabling the two commands below. Neither command runs during startup.
@@ -369,7 +369,7 @@ Avoid overwriting any inherited context.
 With the signed app installed, `python3 -B usb_debug.py run gpumap`
 reads the ELF through the console loader, verifies its authentication
 tag and the pinned SQE digest, then copies the code to a persistent
-EL1 buffer for this boot. The [stage-1 image](gpu_memory.rs) has three
+EL1 buffer for this boot. The [stage-1 image](../../drivers/khaje/src/gpu_memory.rs) has three
 private table pages. Only the eight read-only SQE pages at 0x10001000
 allow instruction fetch, following the [KGSL microcode flag](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/gpu/msm/kgsl_iommu.c).
 It also maps a read-only command page at 0x1000a000 and one writable result page at
@@ -399,7 +399,7 @@ no addresses, register values or packet contents from USB.
    fault, and verified CB0. It writes S2CR0 before enabling SMR0 with
    mask 1 and ID 0. Check `gpusmmu` for S0 and S1 both zero. SID 2 stays
    outside the match. Use `gpubank` for routed status.
-3. `gpustart` programs the [A610 command processor](adreno_cp.rs)
+3. `gpustart` programs the [A610 command processor](../../drivers/khaje/src/adreno_cp.rs)
    and submits only the nine words of CP_ME_INIT. RC 1 requires R and W
    both 9, idle status and no observed CP or SMMU fault. Repeats only
    recheck completion. On failure, `gpufault` reports CB0 FSR, the low
@@ -465,7 +465,7 @@ SRAM, reads it back and waits for the algorithm overlay request and
 reload acknowledgement. Keep the resulting image local.
 The Khaje WEST register layout follows the
 [Khaje pin controller](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/spes-r-oss/drivers/pinctrl/qcom/pinctrl-khaje.c).
-The [SPI adapter](himax.rs) runs in PID 2. A validated single contact enters
+The [SPI adapter](tb128fu/himax.rs) runs in PID 2. A validated single contact enters
 the same terminal read as button events via POSIX and 9P. PID 1 maps the
 physical coordinates into the doubled GPI surface. In the console a tap
 opens the browser. Tap a file, then Back to return, or Close to exit.
@@ -564,7 +564,7 @@ kernel grants, pthread cancellation and vector I/O. See also the separate
 
 The [host tool](usb_debug.py) checks the complete device and configuration
 descriptors. The test ID 1209:0001 is shared and only intended for the lab.
-The [control protocol](../../user/arm64/debug.rs) returns the latest 1024
+The [control protocol](../../user/arm64/terminal/debug.rs) returns the latest 1024
 terminal bytes by cursor and accepts up, down and power as short key events.
 The paired host can also install authenticated ELF files as described in the [application guide](applications.md).
 The host answers a challenge with a truncated HMAC-SHA256 using
@@ -590,8 +590,8 @@ Capture works while the console waits for input or the client is stopped.
 The USB monitor must still be responsive.
 
 After host authentication, request 0x5a reads the visible 1200×2000
-[framebuffer](display.rs) once and returns the dimensions, frame number
-and run count. The [monitor](../../user/arm64/debug.rs) keeps up to
+[framebuffer](tb128fu/display.rs) once and returns the dimensions, frame number
+and run count. The [monitor](../../user/arm64/terminal/debug.rs) keeps up to
 131072 RGB runs of 1–255 pixels in 512 KiB. A more complex frame fails
 explicitly. Request 0x5b returns numbered pages of 14 runs from that
 snapshot. A new capture, pairing or disconnect invalidates the previous
@@ -626,7 +626,7 @@ to 2 and uses [Gen2 reboot reason bits](https://github.com/torvalds/linux/blob/v
 Only an authenticated bootloader request writes this byte. The adapter
 checks EE0 ownership and reads it back before requesting a PSCI reset.
 
-The [DWC3 adapter](dwc3.rs) runs inside the trusted EL0 terminal service.
+The [DWC3 adapter](tb128fu/dwc3.rs) runs inside the trusted EL0 terminal service.
 It polls EP0 while waiting for input. Its register and TRB layout follows
 [Linux DWC3](https://github.com/torvalds/linux/tree/v6.12/drivers/usb/dwc3).
 It assumes the loader left a powered, clocked, halted device controller

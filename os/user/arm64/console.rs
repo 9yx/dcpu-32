@@ -3,26 +3,38 @@
 use core::arch::{asm, global_asm};
 use dcpu32_user::console_requests as request;
 
+#[macro_use]
+mod board;
+#[path = "terminal/browser.rs"]
 mod browser;
-#[path = "../../arch/arm64/controls.rs"]
+#[path = "../../arch/arm64/tb128fu/controls.rs"]
 mod controls;
+#[path = "terminal/debug.rs"]
 mod debug;
-#[path = "../../arch/arm64/display.rs"]
+#[path = "../../arch/arm64/tb128fu/display.rs"]
 mod display;
-#[path = "../../arch/arm64/dwc3.rs"]
+#[path = "../../arch/arm64/tb128fu/dwc3.rs"]
 mod dwc3;
+#[path = "apps/executable.rs"]
 mod executable;
+#[path = "storage/files.rs"]
 mod files;
-#[path = "../../arch/arm64/himax.rs"]
+#[path = "../../arch/arm64/tb128fu/himax.rs"]
 mod himax;
+#[path = "terminal/input.rs"]
 mod input;
+#[path = "apps/loader.rs"]
 mod loader;
 mod posix;
+#[path = "terminal/panel.rs"]
 mod panel;
-#[path = "../../arch/arm64/pm6125.rs"]
+#[path = "../../arch/arm64/tb128fu/pm6125.rs"]
 mod pm6125;
+#[path = "terminal/touch.rs"]
 mod touch;
+#[path = "storage/ufs.rs"]
 mod ufs;
+#[path = "storage/volume.rs"]
 mod volume;
 use controls::clock;
 use debug::Action;
@@ -30,6 +42,7 @@ use debug::Action;
 use pm6125::Pmic;
 use pm6125::{frequency, ticks};
 #[cfg(scripted_keys)]
+#[path = "terminal/scripted.rs"]
 mod scripted;
 #[cfg(scripted_keys)]
 use scripted::Pmic;
@@ -326,23 +339,14 @@ extern "C" fn console_main() -> ! {
                 }
             }
             b"gpuroute" | b"gpustart" | b"gpucp" | b"gpufault" | b"gpuwrite" | b"gpufill" => {
-                let (rc, ctrl, rp, wp, st, irq, cp, fault): (u32,u32,u32,u32,u32,u32,u32,u32);
-                macro_rules! report {
-                    ($svc:literal) => {
-                        asm!($svc, out("x0") rc, out("x1") ctrl, out("x2") rp, out("x3") wp,
-                            out("x4") st, out("x5") irq, out("x6") cp, out("x7") fault)
-                    };
-                }
-                unsafe {
-                    match command {
-                        b"gpuroute" => report!("svc #27"),
-                        b"gpustart" => report!("svc #28"),
-                        b"gpufault" => report!("svc #31"),
-                        b"gpuwrite" => report!("svc #32"),
-                        b"gpufill" => report!("svc #33"),
-                        _ => report!("svc #29"),
-                    }
-                }
+                let [rc, ctrl, rp, wp, st, irq, cp, fault] = match command {
+                    b"gpuroute" => board_call!(Route),
+                    b"gpustart" => board_call!(Start),
+                    b"gpufault" => board_call!(Fault),
+                    b"gpuwrite" => board_call!(Write),
+                    b"gpufill" => board_call!(Fill),
+                    _ => board_call!(Snapshot),
+                };
                 last_status = u64::from(rc != 1);
                 let mut out = [0; debug::LINE_BYTES];
                 let template: &[u8] = if command == b"gpufault" {
@@ -356,8 +360,7 @@ extern "C" fn console_main() -> ! {
                 write(&out[..len]);
             }
             b"gpubind" => {
-                let rc: u64;
-                unsafe { asm!("svc #26", out("x0") rc) };
+                let rc = board_call!(Bind)[0];
                 last_status = u64::from(rc != 1);
                 match rc {
                     1 => write(b"CB0 enabled streams disconnected"),

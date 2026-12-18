@@ -122,44 +122,18 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
                     };
                     if matches!(&line[..n], b":gpusmmu\n" | b":gpubank\n") {
                         let bank = &line[..n] == b":gpubank\n";
-                        let (ok, a, b, c, d, e, f, g): (u64, u32, u32, u32, u32, u32, u32, u32);
-                        unsafe {
-                            macro_rules! report {
-                                ($svc:literal) => {
-                                    asm!($svc, out("x0") ok, out("x1") a, out("x2") b, out("x3") c,
-                                        out("x4") d, out("x5") e, out("x6") f, out("x7") g)
-                                };
-                            }
-                            if bank { report!("svc #24"); } else { report!("svc #23"); }
-                        }
+                        let [ok, a, b, c, d, e, f, g] = if bank { board_call!(Bank) } else { board_call!(Smmu) };
                         len = debug::smmu_reply(&mut input, bank, (ok == 1).then_some([a,b,c,d,e,f,g]));
                     } else if &line[..n] == b":gpuread\n" {
-                        let (ok, status, a, b): (u64, u32, u32, u32);
-                        unsafe {
-                            asm!("svc #22", out("x0") ok, out("x1") status, out("x2") a, out("x3") b);
-                        }
+                        let [ok, status, a, b, ..] = board_call!(Sample);
                         len = debug::gpu_sample(&mut input, (ok == 1).then_some([status, a, b]));
                     } else if matches!(&line[..n], b":gpuclk\n" | b":gputree\n") {
                         let start = &line[..n] == b":gpuclk\n";
-                        let (rc, a, b, c, d, e, f): (u32, u32, u32, u32, u32, u32, u32);
-                        unsafe {
-                            if start {
-                                asm!("svc #21", out("x0") rc, out("x1") a, out("x2") b, out("x3") c,
-                                    out("x4") d, out("x5") e, out("x6") f);
-                            } else {
-                                asm!("svc #20", out("x0") rc, out("x1") a, out("x2") b, out("x3") c,
-                                    out("x4") d, out("x5") e, out("x6") f);
-                            }
-                        }
+                        let [rc, a, b, c, d, e, f, _] = if start { board_call!(ClockStart) } else { board_call!(ClockTree) };
                         len = debug::clock_reply(&mut input, start, [rc, a,b,c,d,e,f]);
                     } else if matches!(&line[..n], b":gpucx\n" | b":gpugx\n") {
-                        let status: u64;
                         let gx = line[4] == b'g';
-                        if gx {
-                            unsafe { asm!("svc #19", out("x0") status) };
-                        } else {
-                            unsafe { asm!("svc #18", out("x0") status) };
-                        }
+                        let [status, ..] = if gx { board_call!(Gx) } else { board_call!(Cx) };
                         input[0] = if gx { b'Y' } else { b'X' };
                         let reply: &[u8] = match status {
                             1 if gx => b"GX power on\n",
@@ -173,21 +147,11 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
                         len = 1 + reply.len();
                         input[1..len].copy_from_slice(reply);
                     } else if &line[..n] == b":rpmhdr\n" {
-                        let (a,b,c,d,e,f,g,h): (u32,u32,u32,u32,u32,u32,u32,u32);
-                        unsafe {
-                            asm!("svc #17", out("x0") a, out("x1") b, out("x2") c, out("x3") d,
-                                out("x4") e, out("x5") f, out("x6") g, out("x7") h);
-                        }
-                        len = debug::rpm_headers(&mut input, [a,b,c,d,e,f,g,h]);
+                        len = debug::rpm_headers(&mut input, board_call!(RpmHeaders));
                     } else if matches!(&line[..n], b":gpulink\n" | b":gpuvote\n") {
-                        let status: u64;
-                        if &line[..n] == b":gpuvote\n" {
-                            input[0] = b'V';
-                            unsafe { asm!("svc #16", out("x0") status) };
-                        } else {
-                            input[0] = b'L';
-                            unsafe { asm!("svc #15", out("x0") status) };
-                        }
+                        let vote = &line[..n] == b":gpuvote\n";
+                        input[0] = if vote { b'V' } else { b'L' };
+                        let [status, ..] = if vote { board_call!(Vote) } else { board_call!(Link) };
                         let reply: &[u8] = match status {
                             1 => b"RPM channel open\n",
                             2 => b"RPM S3 floor 64 accepted\n",
@@ -204,15 +168,10 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
                         len = 1 + reply.len();
                         input[1..len].copy_from_slice(reply);
                     } else if &line[..n] == b":gpurpm\n" {
-                        let (ok, tx, tx_len, rx, rx_len): (u64, u32, u32, u32, u32);
-                        unsafe {
-                            asm!("svc #14", out("x0") ok, out("x1") tx, out("x2") tx_len,
-                                out("x3") rx, out("x4") rx_len);
-                        }
+                        let [ok, tx, tx_len, rx, rx_len, ..] = board_call!(RpmQueues);
                         len = debug::rpm_reply(&mut input, (ok == 1).then_some([tx, tx_len, rx, rx_len]));
                     } else if &line[..n] == b":gpuset\n" {
-                        let status: u64;
-                        unsafe { asm!("svc #13", out("x0") status) };
+                        let status = board_call!(Prepare)[0];
                         let reply: &[u8] = match status {
                             1 => b"PGPUCC timings ready\n",
                             2 => b"PGPUCC state refused\n",
@@ -223,12 +182,7 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
                         len = reply.len();
                         input[..len].copy_from_slice(reply);
                     } else if &line[..n] == b":gpucc\n" {
-                        let (ok, cx, hw, gx, ahb, gfx, cfg, gmu): (u64, u32, u32, u32, u32, u32, u32, u32);
-                        unsafe {
-                            asm!("svc #12", out("x0") ok, out("x1") cx, out("x2") hw,
-                                out("x3") gx, out("x4") ahb, out("x5") gfx,
-                                out("x6") cfg, out("x7") gmu);
-                        }
+                        let [ok, cx, hw, gx, ahb, gfx, cfg, gmu] = board_call!(ClockSnapshot);
                         len = debug::gpucc_reply(&mut input, (ok == 1).then_some([cx, hw, gx, ahb, gfx, cfg, gmu]));
                     } else if &line[..n] == b":gpu\n" {
                         input[..22].copy_from_slice(b"GGPU FDT 0000 CPU GPI\n");

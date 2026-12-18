@@ -1,0 +1,13 @@
+[package]
+name = "dcpu32-supervisor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+dcpu32-microkernel = { path = "../../kernel" }
+dcpu32-os-abi = { path = "../../abi" }
+
+[[bin]]
+name = "microkernel"
+path = "main.rs"

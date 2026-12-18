@@ -201,7 +201,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [GDI 字体目录](os/user/src/ninep/font_session.rs) | 通过 `/dev/gdifontctl` 和 `/dev/gdifonts` 共享的 NE 字体注册 · [客户机启动和场景](os/gdi.zh-Hans.md) |
 | [os](os/README.zh-Hans.md) | 微内核、POSIX 服务、9P 服务器和[客户机程序启动](os/README.zh-Hans.md#как-запускается-новая-программа) |
 | [procfs 中的文件描述符和 exe](os/user/src/filesystem/proc_links.rs) | 通过 `/proc/self/fd` 重新打开已持有的文件。[客户机验证](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`。|
-| [通过 9P 的 cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [调度器](os/kernel/src/scheduler/cgroup.rs) / [页面记账](os/kernel/src/dcpu32/memory/frames.rs) | `/sys/fs/cgroup` 中的 CPU 和 RAM 控制器。[双进程验证](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
+| [通过 9P 的 cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [调度器](os/kernel/src/scheduler/cgroup.rs) / [页面记账](os/arch/dcpu32/memory/frames.rs) | `/sys/fs/cgroup` 中的 CPU 和 RAM 控制器。[双进程验证](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [io_uring](os/user/src/io_uring) / [POSIX 服务队列](os/user/src/server/io_uring.rs) | 通过 sysmem 进行异步 I/O，由线程和进程共享。[客户机验证](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`。|
 | [cgroups v2 控制器](os/kernel/src/scheduler/cgroup.rs) / [9P 服务](os/user/src/ninep/boot/cgroup.rs) | 通过 `/sys/fs/cgroup` 限制进程组的 CPU 和内存。[客户机示例](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [os/rootfs](os/rootfs/etc) | `/etc` 客户机 shell 标准磁盘的文件 · [首次启动](os/README.zh-Hans.md#первый-запуск) |

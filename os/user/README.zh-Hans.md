@@ -1403,7 +1403,7 @@ exFAT 文件服务器在持久卷上支持可读写的`MAP_SHARED`。第一个�
 
 `mlock()`和`munlock()`适用于与字节范围相交的所有页。`mlockall(MCL_CURRENT)`锁定当前映射，`MCL_FUTURE`启用对新映射的锁定。`munlockall()`移除这两个设置。这些调用可从[<sys/mman.h>](include/sys/mman.h)和 Rust 模块`dcpu32_user::vm`使用。`sysconf()`报告对两种变体的支持。
 
-客户机的可用页已在 RAM 中。微内核为每个虚拟映射存储一个锁。同一物理页的两个映射具有独立的锁状态。`fork()`和`exec()`以干净的锁状态开始。`msync(MS_INVALIDATE)`在与锁定页相交时返回`EBUSY`。对于带空洞的范围，`mlock()`和`munlock()`返回`ENOMEM`，当尝试锁定超出文件末尾的页时，`mlock()`返回`EAGAIN`。[微内核记账](../kernel/src/dcpu32/memory/anonymous/locks.rs) · [客户机检查](tests/memory-lock.c)
+客户机的可用页已在 RAM 中。微内核为每个虚拟映射存储一个锁。同一物理页的两个映射具有独立的锁状态。`fork()`和`exec()`以干净的锁状态开始。`msync(MS_INVALIDATE)`在与锁定页相交时返回`EBUSY`。对于带空洞的范围，`mlock()`和`munlock()`返回`ENOMEM`，当尝试锁定超出文件末尾的页时，`mlock()`返回`EAGAIN`。[微内核记账](../arch/dcpu32/memory/anonymous/locks.rs) · [客户机检查](tests/memory-lock.c)
 
 <a id="именованная-общая-память-posix"></a>
 
@@ -1575,7 +1575,7 @@ DCPU-32 扩展 `resource::adjust_priority` 支持 `renice`。它接受显式标�
 
 `comm` 从最后一次成功 `exec` 的 `argv[0]` 中最多存储 32 字节。`fork` 继承该名称，从映像启动时使用输入 ELF 文件的名称。快照包含进程、组和会话标识符，实际和有效 UID 与 GID，状态，控制终端标志，nice 值，生存时间和 CPU 时间。POSIX 服务在确认调用时传递凭据。在 `exec` 上，内核将它们与进程映像一起发布。在首次写入之前检查缓冲区。[入口 ABI](../abi/src/process.rs) · [快照规则](../kernel/src/scheduler/process.rs) · [ps 实用程序](../programs/src/bin/ps.rs)
 
-`dcpu32_user::process::snapshot_with_memory(&mut rows)` 还会填充 `virtual_kib`。以 KiB 为单位的大小包括所有已映射的用户页，包括带有 `PROT_NONE` 的页。对于终止后没有地址空间的进程，大小为零。普通的 `snapshot` 跳过页表遍历。[内核记账](../kernel/src/dcpu32/memory.rs) · [客户机测试](src/bin/vm-probe.rs)
+`dcpu32_user::process::snapshot_with_memory(&mut rows)` 还会填充 `virtual_kib`。以 KiB 为单位的大小包括所有已映射的用户页，包括带有 `PROT_NONE` 的页。对于终止后没有地址空间的进程，大小为零。普通的 `snapshot` 跳过页表遍历。[内核记账](../arch/dcpu32/memory.rs) · [客户机测试](src/bin/vm-probe.rs)
 
 `dcpu32_user::process::snapshot_with_start_time(&mut rows)` 返回自 Unix 纪元起的微秒数 `started_realtime_us`。内核在启动初始任务时以及发生 `fork` 时记录该时间。后续的 `exec` 和系统时钟调整会保留该时间戳。启动时间格式跳过页表遍历。
 

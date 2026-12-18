@@ -23,6 +23,9 @@ def check(workspace, expected, *features):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", *features],
         cwd=workspace))
+    for package in metadata["packages"]:
+        if package["name"] == "dcpu32-microkernel" and [t["kind"] for t in package["targets"]] != [["lib"]]:
+            raise SystemExit("Keep CPU entry points and build scripts outside the shared microkernel")
     names = {p["id"]: p["name"] for p in metadata["packages"]}
     members = set(metadata["workspace_members"])
     actual = {names[node["id"]]: {names[d] for d in node["dependencies"]}
@@ -42,6 +45,9 @@ guest_packages = {
     "dcpu32-collation": {"databake", "icu_collator", "icu_collections", "icu_locale_core", "icu_normalizer", "icu_provider", "zerovec"},
     "dcpu32-os-abi": set(),
     "dcpu32-net": {"dcpu32-os-abi", "dcpu32-user", "smoltcp"},
+    "dcpu32-arm64": {"dcpu32-microkernel", "dcpu32-os-abi", "dcpu32-khaje"},
+    "dcpu32-supervisor": {"dcpu32-microkernel", "dcpu32-os-abi"},
+    "dcpu32-khaje": set(),
     "dcpu32-microkernel": {"dcpu32-os-abi"},
     "dcpu32-ne-resources": set(),
     "dcpu32-pmgre": set(),
@@ -55,6 +61,7 @@ guest_packages = {
 check(root / "os", guest_packages, "--all-features")
 check(root / "os", {
     **guest_packages,
+    "dcpu32-arm64": guest_packages["dcpu32-arm64"] - {"dcpu32-khaje"},
     "dcpu32-gpi": guest_packages["dcpu32-gpi"] - {"skrifa"},
     "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-collation", "libm", "hmac", "sha2"},
     "dcpu32-programs": {"libm", "dcpu32-guest", "dcpu32-user", "dcpu32-collation"},

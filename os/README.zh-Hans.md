@@ -67,7 +67,7 @@ target/release/dcpu32 run target/os/shell-9p.bin 18446744073709551615 --ram-mib 
 | [image/](image/src/main.rs) | 在主机上准备启动映像。该工具使用共享 ELF 加载器，并将内核、页表、栈和初始任务描述符放入 RAM。|
 | [abi/](abi/src/lib.rs) | 启动块格式以及内核、映像和用户服务器的共享常量。|
 | [arch/dcpu32/](arch/dcpu32/entry.s) | 复位后的第一条指令、陷阱入口及其返回。这里切换硬件寄存器，包括页表根。|
-| [kernel/](kernel/src/scheduler.rs) | 任务状态、调度、消息传递和唤醒条件。[Rust 入口点](kernel/src/dcpu32/main.rs) 将这些规则连接到处理器代码。|
+| [kernel/](kernel/src/scheduler.rs) | 任务状态、调度、消息传递和唤醒条件。[Rust 入口点](arch/dcpu32/main.rs) 将这些规则连接到处理器代码。|
 | [user/](user/src/lib.rs) | 客户端函数、请求格式、终端规程和文件读取。[Rust 和 C 的接口](user/README.zh-Hans.md) 描述了头文件、静态库和磁盘挂载。可运行进程位于 [bin/](user/src/bin)。|
 | [user/src/filesystem.rs](user/src/filesystem.rs) | 文件命名空间。归档根由 [archive.rs](user/src/archive.rs) 提供，`/tmp` 中的更改由 [tmpfs.rs](user/src/tmpfs.rs) 执行。|
 | [user/src/ninep/](user/src/ninep.rs) | 9P2000.L 帧、会话状态和归档导出。主机测试直接调用处理程序。|
@@ -173,7 +173,7 @@ POSIX服务向文件服务器发送9P请求。[进程导出](user/src/ninep/boot
 
 ## 应用程序如何启动另一个程序
 
-[客户机示例](user/src/bin/exec-probe.rs)使用文件名、参数和环境调用`execve`。[POSIX服务器](user/src/server.rs)找到文件并检查执行权限。[内核加载器](kernel/src/dcpu32/exec.rs)验证ELF并组装启动块。[调度器](kernel/src/scheduler.rs)在服务器成功响应后切换地址空间，[新程序](user/src/bin/exec-target.rs)读取启动块。`make -C os check`为DCPU-32构建两个程序并在模拟器上运行此场景。
+[客户机示例](user/src/bin/exec-probe.rs)使用文件名、参数和环境调用`execve`。[POSIX服务器](user/src/server.rs)找到文件并检查执行权限。[内核加载器](arch/dcpu32/exec.rs)验证ELF并组装启动块。[调度器](kernel/src/scheduler.rs)在服务器成功响应后切换地址空间，[新程序](user/src/bin/exec-target.rs)读取启动块。`make -C os check`为DCPU-32构建两个程序并在模拟器上运行此场景。
 
 <a id="как-процессы-передают-данные-через-канал"></a>
 
@@ -189,7 +189,7 @@ POSIX服务向文件服务器发送9P请求。[进程导出](user/src/ninep/boot
 
 ## 进程如何在定时器上等待
 
-[示例](user/src/bin/clock-probe.rs)通过[库](user/src/time.rs)调用`nanosleep`。[板级驱动](kernel/src/dcpu32/interrupts.rs)读取微秒计数器，[调度器](kernel/src/scheduler/clock.rs)将进程从执行中移除，直到指定的截止时间。如果没有剩余要运行的内容，内核在`WFI`中等待中断。定时器在最近的截止时间唤醒它。捕获的信号可以提前将睡眠进程移至就绪状态。`make -C os check`在模拟器中使用两种文件配置文件检查此场景。[Rust和C接口](user/README.zh-Hans.md#часы-posix-и-ожидание)
+[示例](user/src/bin/clock-probe.rs)通过[库](user/src/time.rs)调用`nanosleep`。[板级驱动](arch/dcpu32/interrupts.rs)读取微秒计数器，[调度器](kernel/src/scheduler/clock.rs)将进程从执行中移除，直到指定的截止时间。如果没有剩余要运行的内容，内核在`WFI`中等待中断。定时器在最近的截止时间唤醒它。捕获的信号可以提前将睡眠进程移至就绪状态。`make -C os check`在模拟器中使用两种文件配置文件检查此场景。[Rust和C接口](user/README.zh-Hans.md#часы-posix-и-ожидание)
 
 <a id="abi-загрузочного-образа"></a>
 
@@ -293,9 +293,9 @@ POSIX服务向文件服务器发送9P请求。[进程导出](user/src/ninep/boot
 
 对于同步异常，输入适配器传递 `CAUSE`、`BADADDR` 和保存的 PC。发生页错误时，内存适配器检查映射，包括带有 `PROT_NONE` 的页。调度器将异常类型传递给当前进程现有的信号投递机制。[内核入口](arch/dcpu32/entry.s) · [异常原因](../docs/isa.zh-Hans.md#6-точный-шаг-и-вход-в-ядро)
 
-匿名私有页从共享 RAM 池分配，并属于进程页表。`[0x40000000, 0x60000000)` 范围在冷启动和 `exec` 时都为其保留。内核在修改表之前检查权限和页存在性，更新转换并使代码缓存失效。在 `fork` 时子进程获得映射的副本，`exec` 将进程切换到新的表根。在退出或确认 `exec` 时，调度器从任务上下文中移除对旧根的引用。当最后一个引用消失时，内存适配器将动态页返回池中。加载出错时，内核释放不完整映像的页。[ABI 契约](abi/src/vm.rs) · [用户页适配器](kernel/src/dcpu32/memory/anonymous.rs)
+匿名私有页从共享 RAM 池分配，并属于进程页表。`[0x40000000, 0x60000000)` 范围在冷启动和 `exec` 时都为其保留。内核在修改表之前检查权限和页存在性，更新转换并使代码缓存失效。在 `fork` 时子进程获得映射的副本，`exec` 将进程切换到新的表根。在退出或确认 `exec` 时，调度器从任务上下文中移除对旧根的引用。当最后一个引用消失时，内存适配器将动态页返回池中。加载出错时，内核释放不完整映像的页。[ABI 契约](abi/src/vm.rs) · [用户页适配器](arch/dcpu32/memory/anonymous.rs)
 
-从 IPC 返回时，成功时寄存器 EX 为零，内核错误时为 `0xffffffff`。内核按到达顺序发出请求，并接受针对当前或延迟请求客户机的回复。PID 与槽位代号一起检查。9 操作在请求之前发出累积的退出事件。当服务器终止时，内核以错误唤醒所有等待的客户机。当客户机已终止且通知已发出时，接收操作返回错误。在成功回复中，服务器传递其错误码和结果。短消息在寄存器中携带数据。对于大回复，缓冲区长度传递给服务器，而其地址保留在内核中。一次性传输使用一个复制授权。向量授权复制连续块，最多 4 KiB，在首次写入前验证整个下一块，并保持到请求完成。从通道的延迟读取使用写入权限进入调用进程的缓冲区列表。[向量 IPC 权限](kernel/src/scheduler/vectors.rs) · [页验证与复制](kernel/src/dcpu32/memory.rs)
+从 IPC 返回时，成功时寄存器 EX 为零，内核错误时为 `0xffffffff`。内核按到达顺序发出请求，并接受针对当前或延迟请求客户机的回复。PID 与槽位代号一起检查。9 操作在请求之前发出累积的退出事件。当服务器终止时，内核以错误唤醒所有等待的客户机。当客户机已终止且通知已发出时，接收操作返回错误。在成功回复中，服务器传递其错误码和结果。短消息在寄存器中携带数据。对于大回复，缓冲区长度传递给服务器，而其地址保留在内核中。一次性传输使用一个复制授权。向量授权复制连续块，最多 4 KiB，在首次写入前验证整个下一块，并保持到请求完成。从通道的延迟读取使用写入权限进入调用进程的缓冲区列表。[向量 IPC 权限](kernel/src/scheduler/vectors.rs) · [页验证与复制](arch/dcpu32/memory.rs)
 
 <a id="ввод-вывод-и-очереди"></a>
 

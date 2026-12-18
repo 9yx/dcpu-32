@@ -6,7 +6,7 @@ QEMU ?= qemu-system-aarch64
 FEATURE := arm64-virt
 .PHONY: build check tablet check-tablet
 build:
-	cargo rustc --manifest-path ../../kernel/Cargo.toml --locked --release --target $(TARGET) --target-dir $(OUT) --features $(FEATURE) --bin arm64-virt -- -C link-arg=-T$(CURDIR)/virt.ld
+	cargo rustc --manifest-path Cargo.toml --locked --release --target $(TARGET) --target-dir $(OUT) --features $(FEATURE) --bin arm64-virt -- -C link-arg=-T$(CURDIR)/virt.ld
 	$(OBJCOPY) -I elf64-little -O binary $(OUT)/$(TARGET)/release/arm64-virt $(OUT)/Image
 
 check: build
@@ -17,6 +17,7 @@ tablet: console
 	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=tb128fu OUT=$(OUT)/tablet
 
 check-tablet: tablet
+	cargo test --locked --manifest-path ../../Cargo.toml -p dcpu32-khaje
 	rustc --test --edition 2021 ../../user/arm64/test_debug.rs -o $(OUT)/test-controls
 	$(OUT)/test-controls
 	$(MAKE) tablet OUT=$(OUT)/scripted CONSOLE_FLAGS="--cfg scripted_keys"

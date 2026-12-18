@@ -1,29 +1,13 @@
 //! Early TB128FU console. Use only a matching, loader-reserved splash surface.
 use core::{arch::asm, ptr};
 
-#[path = "tb128fu/services.rs"]
 mod services;
 pub(super) use services::dispatch as board_call;
-#[path = "tb128fu/fdt.rs"]
 mod fdt;
 
-#[path = "adreno.rs"]
 mod adreno;
-#[path = "gpucc.rs"]
-mod gpucc;
-#[path = "pm4.rs"]
-mod pm4;
-#[path = "gpu_memory.rs"]
-mod gpu_memory;
-#[path = "adreno_cp.rs"]
-mod adreno_cp;
-#[path = "rpm.rs"]
-mod rpm;
-#[path = "display.rs"]
 mod display;
-#[path = "process_ram.rs"]
 mod process_ram;
-#[path = "memory.rs"]
 pub(crate) mod memory;
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
 pub use memory::publish;

@@ -50,7 +50,7 @@ fn prepare<'a>(mdt: &'a [u8], zap: &'a [u8], sqe: &'a [u8]) -> Option<Payloads<'
     })
 }
 
-#[path = "../../arch/arm64/pm4.rs"]
+#[path = "../../drivers/khaje/src/pm4.rs"]
 mod pm4;
 use pm4::INIT;
 

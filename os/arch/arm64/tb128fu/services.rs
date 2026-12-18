@@ -1,6 +1,8 @@
 //! Privileged board operations. The caller supplies only an authorized opcode.
 //! Each reply overwrites exactly the words defined by that operation.
-use super::{adreno, adreno_cp, gpu_memory, gpucc, memory, rpm, CAN_RESET};
+use dcpu32_arm64::board_call::BoardCall::{self, *};
+use super::{adreno, memory, CAN_RESET};
+use dcpu32_khaje::{adreno_cp, gpu_memory, gpucc, rpm};
 use core::{arch::asm, ptr};
 
 fn words(dst: &mut [u64], values: impl IntoIterator<Item = u32>) {
@@ -16,27 +18,26 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
     }
 }
 
-pub(crate) unsafe fn dispatch(op: u64, out: &mut [u64; 31]) {
+pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
-        12 => optional(out, gpucc_snapshot()),
-        13 => out[0] = gpucc_prepare(),
-        14 => optional(out, rpm_queues()),
-        15 | 16 => out[0] = rpm_request(op == 16),
-        17 => words(out, rpm_headers()),
-        18 | 19 => out[0] = gpu_power(op == 19),
-        20 | 21 => {
-            let (status, data) = gpu_clocks(op == 21);
+        ClockSnapshot => optional(out, gpucc_snapshot()),
+        Prepare => out[0] = gpucc_prepare(),
+        RpmQueues => optional(out, rpm_queues()),
+        Link | Vote => out[0] = rpm_request(op == Vote),
+        RpmHeaders => words(out, rpm_headers()),
+        Cx | Gx => out[0] = gpu_power(op == Gx),
+        ClockTree | ClockStart => {
+            let (status, data) = gpu_clocks(op == ClockStart);
             out[0] = status;
             words(&mut out[1..], data);
         }
-        22 => optional(out, gpu_sample()),
-        23 => optional(out, gpu_smmu()),
-        24 => optional(out, gpu_bank()),
-        25 => out[0] = gpu_stage() as u64,
-        26 => out[0] = gpu_bind(),
-        30 => words(out, gpu_zap()),
-        27..=29 | 31..=33 => words(out, gpu_cp(op)),
-        _ => unreachable!(),
+        Sample => optional(out, gpu_sample()),
+        Smmu => optional(out, gpu_smmu()),
+        Bank => optional(out, gpu_bank()),
+        Stage => out[0] = gpu_stage() as u64,
+        Bind => out[0] = gpu_bind(),
+        Zap => words(out, gpu_zap()),
+        Route | Start | Snapshot | Fault | Write | Fill => words(out, gpu_cp(op)),
     }
 }
 
@@ -214,7 +215,7 @@ impl adreno_cp::Core for CommandProcessor {
     }
     fn page_matches(&mut self, filled: bool) -> bool {
         unsafe {
-            let p = &raw const GPU_ARENA.result as *const u32;
+            let p = (&raw const GPU_ARENA).byte_add(gpu_memory::Arena::RESULT_OFFSET).cast::<u32>();
             let ctr: u64;
             asm!("dsb sy", "mrs {}, ctr_el0", out(reg) ctr);
             for i in (0..1024).step_by(1 << ((ctr >> 16) & 15)) {
@@ -228,7 +229,7 @@ impl adreno_cp::Core for CommandProcessor {
         // Dedicated page, cleaned before routing and never written by the CPU
         // afterwards. Drop the stale CPU line before observing DMA.
         unsafe {
-            let p = &raw const GPU_ARENA.result as *const u32;
+            let p = (&raw const GPU_ARENA).byte_add(gpu_memory::Arena::RESULT_OFFSET).cast::<u32>();
             asm!("dsb sy", "dc ivac, {}", "dsb sy", in(reg) p, options(nostack));
             core::array::from_fn(|i| ptr::read_volatile(p.add(i)))
         }
@@ -240,11 +241,11 @@ impl adreno_cp::Core for CommandProcessor {
     }
 }
 
-unsafe fn gpu_cp(op: u64) -> [u32; 8] {
+unsafe fn gpu_cp(op: BoardCall) -> [u32; 8] {
     if !STAGED || !(&*(&raw const POWER)).smmu_clocks(&mut Controller) {
         return [0; 8];
     }
-    if op == 31 {
+    if op == Fault {
         use gpu_memory::Context;
         if BINDING != gpu_memory::Binding::Routed { return [0; 8]; }
         let mut io = ContextBank;
@@ -259,22 +260,22 @@ unsafe fn gpu_cp(op: u64) -> [u32; 8] {
     let mut cp = CommandProcessor;
     let mut report = [0; 8];
     report[0] = match op {
-        27 if binding.route(&mut ContextBank, pa) => 1,
-        28 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
+        Route if binding.route(&mut ContextBank, pa) => 1,
+        Start if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
             (&mut *(&raw mut ENGINE)).start(&mut cp),
-        29 => 1,
-        33 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
+        Snapshot => 1,
+        Fill if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
             (&mut *(&raw mut ENGINE)).fill(&mut cp),
-        32 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
+        Write if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
             (&mut *(&raw mut ENGINE)).probe(&mut cp, ZAP_RESULT == Some([1, 0, 0])),
         _ => 0,
     };
     report[1..].copy_from_slice(&adreno_cp::snapshot(&mut cp));
-    if op == 33 {
-        let p = &raw const GPU_ARENA.result as *const u32;
+    if op == Fill {
+        let p = (&raw const GPU_ARENA).byte_add(gpu_memory::Arena::RESULT_OFFSET).cast::<u32>();
         report[1] = ptr::read_volatile(p.add(267));
     }
-    if op == 32 { report[1] = adreno_cp::Core::result(&mut cp)[1]; }
+    if op == Write { report[1] = adreno_cp::Core::result(&mut cp)[1]; }
     report
 }
 
@@ -301,7 +302,7 @@ unsafe fn scm(function: u64, info: u64, arg0: u64, a: u64, b: u64) -> [u32; 2] {
 
 unsafe fn gpu_zap() -> [u32; 3] {
     if let Some(result) = ZAP_RESULT { return result; }
-    if !CAN_RESET || ENGINE != adreno_cp::Engine::Initialized || gpu_cp(28)[0] != 1 {
+    if !CAN_RESET || ENGINE != adreno_cp::Engine::Initialized || gpu_cp(Start)[0] != 1 {
         return [0; 3];
     }
     let mdt = &raw mut MDT.0 as *mut u8;

@@ -73,10 +73,11 @@ pub struct Arena {
     tables: [[u64; 512]; 3],
     code: [u8; 8 * PAGE],
     ring: [u32; 1024],
-    pub(super) result: [u8; PAGE],
+    result: [u8; PAGE],
 }
 
 impl Arena {
+    pub const RESULT_OFFSET: usize = core::mem::offset_of!(Self, result);
     pub const fn empty() -> Self {
         Self {
             tables: [[0; 512]; 3],

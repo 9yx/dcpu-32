@@ -158,8 +158,7 @@ impl Loader {
         segment.copy_from_slice(&image.text[zap..zap + 2096]);
         buf.copy_within(mdt..mdt + 6860, 0);
         buf[8192..8192 + 2096].copy_from_slice(&segment);
-        let (step, status, reply): (u32, u32, u32);
-        unsafe { core::arch::asm!("svc #30", out("x0") step, out("x1") status, out("x2") reply) };
+        let [step, status, reply, ..] = board_call!(Zap);
         Ok([step, status, reply])
     }
 
@@ -168,8 +167,7 @@ impl Loader {
         let image = read(b"/data/bin/adrenofw", b"adrenofw", buf)?;
         let offset = request::adreno_object(image.text, "a630_sqe.fw").ok_or(os::EINVAL)? + 4;
         buf.copy_within(offset..offset + 32260, 0);
-        let ready: u64;
-        unsafe { core::arch::asm!("svc #25", out("x0") ready) };
+        let ready = board_call!(Stage)[0];
         Ok(ready == 1)
     }
 
