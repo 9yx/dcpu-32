@@ -18,9 +18,9 @@ mod tests {
 
     #[test]
     fn board_calls_require_both_role_and_boot_code() {
-        for op in 0..=50 {
+        for op in 0..=51 {
             for root in [0, 1, 2, u32::MAX] {
-                let allowed = (root == 0 && (25..=49).contains(&op))
+                let allowed = (root == 0 && (25..=50).contains(&op))
                     || (root == 1 && (12..=24).contains(&op));
                 for pc in [0x40500000, 0x407fffff] {
                     assert_eq!(board_call(root, pc, op).map(|call| call as u64), allowed.then_some(op));
@@ -41,12 +41,15 @@ pub enum Handoff {
     Armed(BoardCall),
     Bound(usize, BoardCall),
     Ready(usize, BoardCall, u32),
+    Pair(usize, usize),
 }
 
 impl Handoff {
     pub fn forked(self, parent: u32, slot: usize) -> Self {
         match self {
             Self::Armed(mode) if parent == 0 => Self::Bound(slot, mode),
+            Self::Ready(id, BoardCall::ArmPairTest, _) if id == parent as usize && id != slot =>
+                Self::Pair(id, slot),
             Self::Bound(id, _) if id == slot => Self::Idle,
             _ => self.replaced(slot),
         }
@@ -54,6 +57,7 @@ impl Handoff {
 
     pub fn replaced(self, slot: usize) -> Self {
         match self {
+            Self::Pair(a, b) if a == slot || b == slot => Self::Idle,
             Self::Ready(id, ..) if id == slot => Self::Idle,
             _ => self,
         }
@@ -68,6 +72,7 @@ impl Handoff {
 
     pub fn selected(self, slot: usize) -> Option<(BoardCall, u32)> {
         match self {
+            Self::Ready(_, BoardCall::ArmPairTest, _) => None,
             Self::Ready(id, mode, completed) if id == slot => Some((mode, completed)),
             _ => None,
         }
@@ -103,4 +108,20 @@ fn handoff_follows_one_image_across_service_calls() {
     }
     assert_eq!(run, Idle);
     assert_eq!(Ready(2, BoardCall::ArmAppTest, 0).returned(true), Idle);
+}
+
+#[test]
+fn pair_requires_the_published_child_to_fork() {
+    use Handoff::*;
+    let bound = Armed(BoardCall::ArmPairTest).forked(0, 2);
+    assert_eq!(bound.forked(2, 3), bound);
+    let ready = bound.published(2);
+    assert_eq!(ready.selected(2), None);
+    assert_eq!(ready.forked(4, 3), ready);
+    let pair = ready.forked(2, 3);
+    assert_eq!(pair, Pair(2, 3));
+    for slot in [2, 3] {
+        assert_eq!(pair.replaced(slot), Idle);
+        assert_eq!(pair.forked(4, slot), Idle);
+    }
 }

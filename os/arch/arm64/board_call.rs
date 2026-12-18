@@ -57,4 +57,5 @@ calls! {
     ArmChildTest = 47 => 0,
     ArmAppTest = 48 => 0,
     ArmMigration = 49 => 0,
+    ArmPairTest = 50 => 0,
 }

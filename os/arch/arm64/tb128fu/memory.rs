@@ -247,17 +247,16 @@ pub fn child_stack(sp: u64) -> bool {
     sp & 15 == 0 && (top - MB as u64..top).contains(&sp)
 }
 
-pub unsafe fn check_entry(cpu: usize, slot: usize, ttbr: u64, sp: u64) -> u32 {
-    if !published_child(slot, ttbr) { return 10; }
-    if !child_stack(sp) { return 11; }
+pub unsafe fn entry_mapping(slot: usize, ttbr: u64, sp: u64) -> Result<crate::handoff::Mapping, u32> {
+    if !published_child(slot, ttbr) { return Err(10); }
+    if !child_stack(sp) { return Err(11); }
     let (base, _, offset) = regions()[1];
     let entry = (CODE + PAGE, physical(slot, CODE, PAGE));
     let stack = (sp as usize, physical(slot, base, offset) + (sp as usize - base));
-    crate::handoff::translate(cpu, ttbr, entry, stack)
+    Ok(crate::handoff::Mapping { text: entry, stack })
 }
 
 pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
-    use crate::handoff::{translate, probe};
     if !published_child(slot, ttbr) {
         return [0, slot as u32, 10];
     }
@@ -265,12 +264,26 @@ pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
     let scratch = (STAGING, text.1 + (STAGING - CODE));
     let mut mask = 0;
     for cpu in 1..8 {
-        let mut rc = translate(cpu, ttbr, text, scratch);
-        if rc == 0 {
-            rc = probe(cpu, ttbr, STAGING, STAGING as *mut u64);
-        }
+        let mapping = crate::handoff::Mapping { text, stack: scratch };
+        let rc = crate::handoff::probe(cpu, ttbr, mapping, STAGING as *mut u64);
         if rc != 0 { return [mask, slot as u32, rc]; }
         mask |= 1 << cpu;
     }
     [mask, slot as u32, 0]
+}
+
+// Both fork images exist and CPU 0 has selected the child. Keep the two
+// saved POSIX frames untouched while running the bounded EL0 rendezvous.
+pub unsafe fn probe_pair(parent: usize, child: usize) -> u32 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    #[link_section = ".snapshot"]
+    static FLAGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let slots = [parent, child];
+    if child != ACTIVE || parent == child || !slots.iter().all(|&id|
+        (2..PROCESS_END).contains(&id) && PUBLISHED[id]) { return 1; }
+    let roots = slots.map(|id| process_tables::ttbr(&raw const ROOTS[id - 2] as usize, id as u8));
+    let markers = slots.map(|id| (process_ram::bank(id) + (STAGING - CODE)) as *mut u64);
+    let cpus = [1, 5];
+    for flag in &FLAGS { flag.store(0, Ordering::Release); }
+    crate::handoff::pair(cpus, roots, STAGING, FLAGS.as_ptr() as usize, markers)
 }

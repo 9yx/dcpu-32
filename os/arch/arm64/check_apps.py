@@ -360,7 +360,15 @@ def check_accounts(run):
 def check_core_probe(fd, command):
     before = status(fd)
     reply = run_line(fd, command).strip()
-    if command == "migrtest":
+    if command == "pairtest":
+        match = re.fullmatch(
+            r"fork exec waitpid OK\nPARENT=([0-9A-F]{8})\nCHILD=([0-9A-F]{8})\nRC=00000000", reply)
+        if not match or run_line(fd, "status").strip() != "0":
+            raise AssertionError((command, reply))
+        parent, child = (int(word, 16) for word in match.groups())
+        if min(parent, child) < 2 or parent == child:
+            raise AssertionError((command, reply))
+    elif command == "migrtest":
         match = re.fullmatch(
             r"fork exec waitpid OK\nM=000000FE N=00000007\nPC=([0-9A-F]{8}) E=56000000"
             r"\nTP=([0-9A-F]{8}) R=00000000", reply)
@@ -623,7 +631,8 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
@@ -631,6 +640,20 @@ if __name__ == "__main__":
     parser.add_argument("--accounts", action="store_true", help="Test newgrp and write with temporary files. Requires absent /data/etc")
     args = parser.parse_args()
     with connect() as device:
+        if args.mixed_cores:
+            for command in ("mmutest", "el0test", "childtest", "migrtest"):
+                check_core_probe(device, command)
+            previous = None
+            for i in range(20):
+                check_core_probe(device, "pairtest")
+                check_core_probe(device, "migrtest")
+                if i % 5 == 0:
+                    cpu = check_core_probe(device, "apptest")
+                    if previous is not None and cpu != 4 + (previous + 1) % 4:
+                        raise AssertionError((previous, cpu))
+                    previous = cpu
+            check_handoff(device)
+            raise SystemExit(0)
         if args.core_probe:
             check_core_probe(device, args.core_probe)
             raise SystemExit(0)

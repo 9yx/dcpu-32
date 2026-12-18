@@ -124,14 +124,26 @@ pub unsafe fn check(count: usize) -> bool {
     for cpu in 1..count {
         prepare(cpu, cpu);
         let ttbr = (&raw const TREES[cpu] as u64) | ((cpu as u64) << 48);
-        use super::handoff::{fixture, translate, probe};
+        use super::handoff::{fixture, translate, probe, Mapping};
         let sp = STACK + MARKER * 8;
         let marker = &raw mut STACKS[cpu].0[MARKER];
         marker.write_volatile(0x1234);
-        if translate(cpu, ttbr, fixture(), (sp, marker as usize + PAGE)) != 9
-            || translate(cpu, ttbr, fixture(), (sp, marker as usize)) != 0
-            || probe(cpu, ttbr, sp, marker) != 0
+        let good = Mapping { text: fixture(), stack: (sp, marker as usize) };
+        let bad = Mapping { stack: (sp, marker as usize + PAGE), ..good };
+        if probe(cpu, ttbr, bad, marker) != 9
+            || translate(cpu, ttbr, good.text, good.stack) != 0
+            || probe(cpu, ttbr, good, marker) != 0
             || marker.read_volatile() != 0x1234 { return false; }
+    }
+    if count >= 4 {
+        let cpus = [1, count - 1];
+        let roots = cpus.map(|i| (&raw const TREES[i] as u64) | ((i as u64) << 48));
+        let markers = cpus.map(|i| &raw mut STACKS[i].0[MARKER]);
+        let sp = STACK + MARKER * 8;
+        for flag in &ARRIVED.0[..2] { flag.store(0, Ordering::Release); }
+        if super::handoff::pair(cpus, [roots[0]; 2], sp, SHARED, markers) != 1
+            || super::handoff::pair(cpus, roots, sp, SHARED, markers) != 0
+            || markers.iter().any(|p| p.read_volatile() != 0x1234) { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);

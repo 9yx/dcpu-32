@@ -109,7 +109,7 @@ Run `python3 -B os/arch/arm64/check_apps.py --core-probe mmutest` first.
 Each secondary starts alone under the boot console's TTBR0, checks SCTLR.M,
 translates the fixed fixture as an EL0 read, checks that EL0 writes are
 denied, and powers off. Then use `--core-probe el0test`. It repeats the
-translation check before each fresh CPU launch into the same four instructions
+translation check on the same CPU launch before executing the four instructions
 used by the QEMU IRQ test. The console supplies neither code nor addresses.
 
 The USB commands `mmutest` and `el0test` report the pass mask in field 0
@@ -133,6 +133,32 @@ and restores before resuming the child. Only CPU 0 runs the application
 in this test. Expect `fork exec waitpid OK`, mask FE, slot at least 2,
 RC zero and exit status zero. On failure the first missing bit starting
 at bit 1 identifies the failing CPU unless the slot check failed.
+
+### Concurrent EL0 check after fork
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe pairtest` with
+signed `proctest` and `execprobe` installed. The [monitor](monitor.rs)
+waits for the published process to fork and for its child to be selected.
+The [adapter](tb128fu/memory.rs) checks the private staging translations
+and starts a bounded [EL0 routine](handoff.rs) on CPUs 1 and 5 under the
+parent and child page tables respectively. Both store their CPU number
+at the same virtual address, signal arrival and wait for the other CPU.
+Success requires two SVC 7 returns, distinct private values in physical
+memory, matching TLS markers and both CPUs offline. CPU 0 restores the
+two staging words before resuming the original process frames. The
+application itself continues under the serial scheduler.
+
+PARENT and CHILD are distinct root slots, not PIDs. Expect RC zero,
+`fork exec waitpid OK` and status zero. RC 1–5 indicate invalid roots,
+launch failure, rendezvous failure, private data mismatch or TLS mismatch.
+Codes above 10 are translation errors plus 10. The IRQ test also checks
+that duplicate roots are rejected and both initial words are restored.
+
+Run `python3 -B os/arch/arm64/check_apps.py --mixed-cores` for the
+regression sequence. It alternates 20 paired runs with serial migrations
+and checks both clusters. Each secondary uses its own aligned mailbox.
+Translation checks run on the same activation as the corresponding EL0
+slice. A failed check prevents entry into EL0.
 
 ### Switching one POSIX process between CPUs
 
@@ -163,7 +189,7 @@ kernel fault. The second cluster remains excluded from this command.
 The separate `python3 -B os/arch/arm64/check_apps.py --core-probe apptest`
 runs one diagnostic launch on CPU 4 through 7 in rotation. First it
 checks the published entry page and the current private stack translation
-on the selected CPU. The next launch resumes the original loader frame
+on the selected CPU. That same launch resumes the original loader frame
 and runs the signed application to its first synchronous exception.
 The console checks that the saved PC lies in application text, the
 exception is SVC 0 and TP matches the loader's TLS address. RC 11 means

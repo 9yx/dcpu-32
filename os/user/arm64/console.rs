@@ -274,9 +274,10 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" => {
+            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" => {
                 let armed = match command {
                     b"childtest" => board_call!(ArmChildTest),
+                    b"pairtest" => board_call!(ArmPairTest),
                     b"migrtest" => board_call!(ArmMigration),
                     b"apptest" => board_call!(ArmAppTest),
                     _ => board_call!(ArmProcess),
@@ -288,7 +289,10 @@ extern "C" fn console_main() -> ! {
                     let result = apps.run(b"proctest", &env);
                     let words = board_call!(ProcessResult);
                     let mut out = [0; debug::LINE_BYTES];
-                    let (template, ok) = if command == b"migrtest" {
+                    let (template, ok) = if command == b"pairtest" {
+                        (b"PARENT=00000000\nCHILD=00000000\nRC=00000000".as_slice(),
+                         words[0] >= 2 && words[1] >= 2 && words[0] != words[1] && words[2] == 0)
+                    } else if command == b"migrtest" {
                         (b"M=00000000 N=00000000\nPC=00000000 E=00000000\nTP=00000000 R=00000000".as_slice(),
                          words[0] == 0xfe && words[1] == 7 && words[3] == 0x56000000
                          && words[4] as usize == loader::tls_address() && words[5] == 0)

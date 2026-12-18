@@ -63,6 +63,14 @@ pub unsafe fn process_result() -> [u32; 6] {
 
 pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::Slice> {
     let request = REQUEST;
+    if let Handoff::Pair(parent, child) = request {
+        if slot == child {
+            REQUEST = Handoff::Idle;
+            let rc = tablet::memory::probe_pair(parent, child);
+            RESULT = [parent as u32, child as u32, rc, 0, 0, 0];
+        }
+        return None;
+    }
     let (mode, completed) = request.selected(slot)?;
     REQUEST = Handoff::Idle;
     let frame = *next;
@@ -77,16 +85,20 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
     let repeat = mode == BoardCall::ArmMigration;
     let app = mode == BoardCall::ArmAppTest;
     let cpu = if repeat { completed as usize + 1 } else if app { NEXT_APP } else { NEXT_CPU };
-    if app || repeat {
-        let rc = tablet::memory::check_entry(cpu, slot, ttbr, frame.sp);
-        RESULT[5] = if rc == 0 { 1 } else { rc };
-        if rc != 0 { return None; }
-        if repeat && completed != 0 && tp != u64::from(RESULT[4]) {
-            RESULT[5] = 12;
-            return None;
-        }
+    if repeat && completed != 0 && tp != u64::from(RESULT[4]) {
+        RESULT[5] = 12;
+        return None;
     }
-    let slice = crate::handoff::run(cpu, frame, tp, ttbr)?;
+    let mapping = if app || repeat {
+        match tablet::memory::entry_mapping(slot, ttbr, frame.sp) {
+            Ok(mapping) => Some(mapping),
+            Err(rc) => { RESULT[5] = rc; return None; }
+        }
+    } else { None };
+    let slice = match crate::handoff::run(cpu, frame, tp, ttbr, mapping) {
+        Ok(slice) => slice,
+        Err(rc) => { RESULT[5] = rc; return None; }
+    };
     let pc = slice.frame.pc;
     let rc = if (app || repeat) && !tablet::memory::child_stack(slice.frame.sp) { 11 }
         else if repeat && completed != 0 && slice.tp != tp { 12 }
