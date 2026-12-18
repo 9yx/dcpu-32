@@ -7,7 +7,10 @@ pub trait Engine {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error { Unavailable, Busy, Transfer, Timeout, Invalid }
+#[repr(u32)]
+pub enum Error {
+    Unavailable = 1, Busy, Transfer, Timeout, Invalid, AddressNack, PinsUnavailable,
+}
 
 pub trait RegisterRead {
     fn register(&mut self, addr: u8, reg: u8, len: u32) -> Result<u16, Error>;
@@ -71,17 +74,81 @@ pub fn gauge(io: &mut impl RegisterRead) -> Result<Gauge, Error> {
     Ok(Gauge { percent, millivolts, milliamps })
 }
 
-/// BQ25890 REG0B charge phase. Other chips on this bus are not interchangeable.
-pub fn phase(io: &mut impl RegisterRead) -> Result<u16, Error> {
-    if (io.register(0x6a, 0x14, 1)? >> 3) & 7 != 3 { return Err(Error::Invalid); }
-    Ok((io.register(0x6a, 0x0b, 1)? >> 3) & 3)
+/// Preserve both the last successful read and the exact failure stage.
+/// Status fields are interpreted only for a recognized part.
+#[derive(Clone, Copy)]
+pub enum Charger { Bq, Sgm }
+
+impl Charger {
+    pub fn probe(self, io: &mut impl RegisterRead) -> [u32; 3] {
+        let (addr, id_reg, status_reg) = match self {
+            Self::Bq => (0x6a, 0x14, 0x0b),
+            Self::Sgm => (0x6b, 0x0b, 8),
+        };
+        let id = match io.register(addr, id_reg, 1) {
+            Ok(id) => u32::from(id),
+            Err(e) => return [e as u32, u32::MAX, u32::MAX],
+        };
+        let known = match self {
+            // TI BQ25898C REG14 PN=001 uses the same REG0B CHRG_STAT bits.
+            Self::Bq => matches!((id >> 3) & 7, 1 | 3 | 7)
+                || ((id >> 3) & 7 == 0 && matches!(id & 3, 1 | 2)),
+            Self::Sgm => (id >> 3) & 15 <= 1,
+        };
+        if !known { return [Error::Invalid as u32, id, u32::MAX]; }
+        match io.register(addr, status_reg, 1) {
+            Ok(status) => [0, id, u32::from(status)],
+            Err(e) => [e as u32, id, u32::MAX],
+        }
+    }
 }
 
-/// SGM41513 family. Only try this after a NACK on the BQ25890 address.
-pub fn sgm_phase(io: &mut impl RegisterRead) -> Result<u16, Error> {
-    let id = io.register(0x6b, 0x0b, 1)?;
-    if (id >> 3) & 15 > 1 { return Err(Error::Invalid); }
-    Ok((io.register(0x6b, 8, 1)? >> 3) & 3)
+pub fn charger(io: &mut impl RegisterRead, alternate: bool) -> [u32; 6] {
+    let a = Charger::Bq.probe(io);
+    let b = if alternate && a == [Error::AddressNack as u32, u32::MAX, u32::MAX] {
+        Charger::Sgm.probe(io)
+    } else { [u32::MAX; 3] };
+    [a[0], a[1], a[2], b[0], b[1], b[2]]
+}
+
+pub fn phase(report: [u32; 6]) -> Option<u32> {
+    report.chunks_exact(3).find(|r| r[0] == 0).map(|r| (r[2] >> 3) & 3)
+}
+
+#[test]
+fn lenovo_bq_status_uses_reg0b() {
+    struct Lenovo;
+    impl RegisterRead for Lenovo {
+        fn register(&mut self, a: u8, r: u8, n: u32) -> Result<u16, Error> {
+            match (a, r, n) {
+                (0x6a, 0x14, 1) => Ok(0x0c),
+                (0x6a, 0x0b, 1) => Ok(0x1c),
+                _ => panic!(),
+            }
+        }
+    }
+    let report = charger(&mut Lenovo, true);
+    assert_eq!(report, [0, 0x0c, 0x1c, u32::MAX, u32::MAX, u32::MAX]);
+    assert_eq!(phase(report), Some(3));
+}
+
+#[test]
+fn alternate_requires_address_nack_before_id() {
+    struct Alternate(bool);
+    impl RegisterRead for Alternate {
+        fn register(&mut self, a: u8, r: u8, _: u32) -> Result<u16, Error> {
+            match (a, r) {
+                (0x6a, 0x14) if self.0 => Ok(24),
+                (0x6a, _) => Err(Error::AddressNack),
+                (0x6b, 0x0b) => Ok(8),
+                (0x6b, 8) => Ok(24),
+                _ => panic!(),
+            }
+        }
+    }
+    assert_eq!(phase(charger(&mut Alternate(false), true)), Some(3));
+    assert_eq!(phase(charger(&mut Alternate(false), false)), None);
+    assert_eq!(phase(charger(&mut Alternate(true), true)), None);
 }
 
 #[cfg(test)]
@@ -144,7 +211,7 @@ mod tests {
         assert_eq!(gauge(&mut bus), Err(Error::Transfer));
         bus.wrong_chip = true;
         bus.irq = 1;
-        assert_eq!(phase(&mut bus), Err(Error::Invalid));
+        assert_eq!(Charger::Bq.probe(&mut bus), [5, 0, u32::MAX]);
         assert_eq!(bus.reg, 0x14);
         bus.irq = 0;
         assert_eq!(gauge(&mut bus), Err(Error::Timeout));
@@ -155,9 +222,9 @@ mod tests {
     fn combined_reads_preserve_signed_current() {
         let mut bus = Bus { irq: 1, ..Bus::default() };
         assert_eq!(gauge(&mut bus), Ok(Gauge { percent: 87, millivolts: 4010, milliamps: -100 }));
-        assert_eq!(phase(&mut bus), Ok(2));
-        assert_eq!(sgm_phase(&mut bus), Ok(3));
+        assert_eq!(phase(charger(&mut bus, true)), Some(2));
+        assert_eq!(Charger::Sgm.probe(&mut bus), [0, 8, 24]);
         bus.wrong_chip = true;
-        assert_eq!(sgm_phase(&mut bus), Err(Error::Invalid));
+        assert_eq!(Charger::Sgm.probe(&mut bus), [5, 0x78, u32::MAX]);
     }
 }

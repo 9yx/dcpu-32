@@ -48,8 +48,11 @@ pub unsafe fn init(dtb: usize) -> u32 {
     if super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) != Some(8) {
         halt();
     }
+    let cpus = dcpu32_arm64::topology::detect(
+        core::slice::from_raw_parts(dtb as *const u8, size), crate::psci::BOARD,
+    ).filter(|&n| n == 8).unwrap_or(0);
     memory::enable(devices, sensors);
-    services::init(devices, sensors);
+    services::init(devices, sensors, cpus);
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);

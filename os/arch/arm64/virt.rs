@@ -16,6 +16,15 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         let Some(count) = super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) else {
             fault()
         };
+        for _ in 0..2 {
+            let ids = crate::psci::probe(count);
+            let states = crate::psci::states(count);
+            for cpu in 0..count {
+                if ids[cpu] != ids[0] || ids[cpu] >> 24 != 0x41 || states[cpu] != (cpu != 0) as u32 {
+                    fault();
+                }
+            }
+        }
         let mut line = *b"GICv3 timer x3 CPU=0 PSCI OK\n";
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }

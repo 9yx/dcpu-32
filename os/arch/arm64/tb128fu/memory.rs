@@ -43,6 +43,7 @@ impl Tables {
 extern "C" {
     static text_end: u8;
     static user_end: u8;
+    static cpu_mail_start: u8;
     static shared_start: u8;
     static monitor_sp: u8;
     static kernel_sp: u8;
@@ -64,7 +65,9 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     map(0x40760000, 0x40800000, RAM | USER | RO | XN);
     map(0x40800000, 0x40804000, UNCACHED | USER);
     map(0x40804000, end, RAM | USER | XN);
-    map(end, shared, RAM | XN);
+    let mail = &raw const cpu_mail_start as usize;
+    map(end, mail, RAM | XN);
+    map(mail, shared, UNCACHED);
     map(shared, stacks, RAM | USER | XN);
     map(stacks, &raw const kernel_sp as usize, RAM | XN);
     map(

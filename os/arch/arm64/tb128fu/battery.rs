@@ -71,6 +71,19 @@ impl Buses {
         out
     }
 
+    pub unsafe fn charger_diagnostic(self, route: Routing) -> [u32; 8] {
+        let mut out = [u32::MAX; 8];
+        if self.0[1] & !32 != 31 || !route.admitted(1) { return out; }
+        if Registers(CHARGER).read(0x40) & 0x1001 != 0 {
+            out[0] = battery::Error::Busy as u32;
+        } else if let Some(pins) = Pins::acquire(1) {
+            out[..6].copy_from_slice(&battery::charger(&mut Bus(pins), self.1 == 3));
+        } else {
+            out[0] = battery::Error::PinsUnavailable as u32;
+        }
+        out
+    }
+
     /// Requires exclusive access and the exact mappings selected at boot.
     pub unsafe fn sample(self, routing: Option<Routing>) -> [u32; 4] {
         let mut result = [u32::MAX; 4];
@@ -98,11 +111,9 @@ fn collect(io: &mut impl RegisterRead, base: usize, alternate: bool, result: &mu
             result[2] = g.milliamps as u32;
         }
     } else {
-        let phase = match battery::phase(io) {
-            Err(battery::Error::Transfer) if alternate => battery::sgm_phase(io),
-            other => other,
-        };
-        if let Ok(value) = phase { result[3] = value.into(); }
+        if let Some(value) = battery::phase(battery::charger(io, alternate)) {
+            result[3] = value;
+        }
     }
 }
 

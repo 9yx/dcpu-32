@@ -81,6 +81,9 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        assert_eq!(board_call!(CoreStates), [u32::MAX; 8]);
+        assert_eq!(board_call!(CoreTest), [u32::MAX; 8]);
+        assert_eq!(board_call!(ChargerDiagnostic), [u32::MAX; 8]);
         assert_eq!(board_call!(HealthDiagnostic), [u32::MAX; 8]);
         assert_eq!(board_call!(BusDiagnostic), [u32::MAX; 8]);
         assert_eq!(&board_call!(BatteryPins)[..4], &[u32::MAX; 4]);
@@ -271,6 +274,15 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"cores" | b"coretest" | b"chgdiag" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = match command {
+                    b"chgdiag" => debug::charger_reply(&mut out, board_call!(ChargerDiagnostic)),
+                    b"cores" => debug::core_reply(&mut out, board_call!(CoreStates)),
+                    _ => debug::core_reply(&mut out, board_call!(CoreTest)),
+                };
+                write(&out[..len]);
+            }
             b"busdiag" | b"powerdiag" => {
                 let (template, words) = if command == b"busdiag" {
                     (b"FW=00000000 CK=00000000 ST=00000000 IO=00000000\nFW=00000000 CK=00000000 ST=00000000 IO=00000000".as_slice(), board_call!(BusDiagnostic))
@@ -292,9 +304,9 @@ extern "C" fn console_main() -> ! {
                 write(&out[..len]);
             }
             b"health" => {
-                let [temp, little, big, ..] = board_call!(Health);
+                let [temp, little, big, mode_a, mode_b, ..] = board_call!(Health);
                 let mut out = [0; 72];
-                let len = debug::health_reply(&mut out, temp as i32, [little, big]);
+                let len = debug::health_reply(&mut out, temp as i32, [little, big], [mode_a, mode_b]);
                 write(&out[..len]);
             }
             b"sysmem" => write(panel::status()),

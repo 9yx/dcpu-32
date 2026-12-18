@@ -608,6 +608,37 @@ impl core::fmt::Write for Buffer<'_> {
     }
 }
 
+pub fn core_reply(out: &mut [u8; LINE_BYTES], words: [u32; 8]) -> usize {
+    hex_reply(out, b"0=00000000 1=00000000\n2=00000000 3=00000000\n4=00000000 5=00000000\n6=00000000 7=00000000", words)
+}
+
+pub fn charger_reply(out: &mut [u8; LINE_BYTES], words: [u32; 8]) -> usize {
+    use core::fmt::Write;
+    let mut buf = Buffer(out, 0);
+    for (addr, fields) in ["6A", "\n6B"].into_iter().zip(words.chunks_exact(3)) {
+        buf.write_str(addr).unwrap();
+        for (label, &value) in ["=", " ID=", " ST="].into_iter().zip(fields) {
+            buf.write_str(label).unwrap();
+            if value <= 255 { write!(buf, "{value:02X}").unwrap(); }
+            else { buf.write_str("--").unwrap(); }
+        }
+    }
+    buf.1
+}
+
+#[test]
+fn diagnostics_fit_tablet_history() {
+    let mut out = [0; LINE_BYTES];
+    let n = core_reply(&mut out, [0x51af8014; 8]);
+    assert_eq!(out[..n].split(|&c| c == b'\n').map(|l| l.len()).collect::<Vec<_>>(), [21; 4]);
+    assert!(out[..n].ends_with(b"7=51AF8014"));
+    let n = charger_reply(&mut out, [0, 0x4c, 0x1e, u32::MAX, u32::MAX, u32::MAX, 0, 0]);
+    assert_eq!(&out[..n], b"6A=00 ID=4C ST=1E\n6B=-- ID=-- ST=--");
+    let mut out = [0; 72];
+    let n = health_reply(&mut out, 376, [1516800, 2208000], [0; 2]);
+    assert!(out[..n].split(|&c| c == b'\n').all(|line| line.len() <= 23));
+}
+
 pub fn battery_reply(out: &mut [u8; 72], soc: u32, mv: u32, ma: i32, phase: u32) -> usize {
     use core::fmt::Write;
     let mut buf = Buffer(out, 0);
@@ -631,7 +662,7 @@ fn battery_states_are_independent() {
     assert_eq!(&out[..n], b"Battery n/a\nCharging");
 }
 
-pub fn health_reply(out: &mut [u8; 72], temp: i32, khz: [u32; 2]) -> usize {
+pub fn health_reply(out: &mut [u8; 72], temp: i32, khz: [u32; 2], modes: [u32; 2]) -> usize {
     use core::fmt::Write;
     let mut buf = Buffer(out, 0);
     if temp == i32::MIN {
@@ -641,9 +672,11 @@ pub fn health_reply(out: &mut [u8; 72], temp: i32, khz: [u32; 2]) -> usize {
         let sign = if temp < 0 { "-" } else { "" };
         write!(buf, "TSENS {sign}{}.{} C", abs / 10, abs % 10).unwrap();
     }
-    buf.write_str("\nCPU request kHz").unwrap();
-    for rate in khz {
-        if rate == 0 { buf.write_str(" n/a").unwrap(); }
+    buf.write_str("\nreq kHz").unwrap();
+    for (rate, mode) in khz.into_iter().zip(modes) {
+        if rate == 0 {
+            buf.write_str(match mode { 1 => " off", 2 => " alt", _ => " n/a" }).unwrap();
+        }
         else { write!(buf, " {rate}").unwrap(); }
     }
     buf.1
@@ -652,8 +685,10 @@ pub fn health_reply(out: &mut [u8; 72], temp: i32, khz: [u32; 2]) -> usize {
 #[test]
 fn health_units_and_missing_values() {
     let mut out = [0; 72];
-    let n = health_reply(&mut out, -1, [0, 1920000]);
-    assert_eq!(&out[..n], b"TSENS -0.1 C\nCPU request kHz n/a 1920000");
-    let n = health_reply(&mut out, i32::MIN, [0; 2]);
-    assert_eq!(&out[..n], b"TSENS n/a\nCPU request kHz n/a n/a");
+    let n = health_reply(&mut out, -1, [0, 1920000], [0; 2]);
+    assert_eq!(&out[..n], b"TSENS -0.1 C\nreq kHz n/a 1920000");
+    let n = health_reply(&mut out, i32::MIN, [0; 2], [1, 2]);
+    assert_eq!(&out[..n], b"TSENS n/a\nreq kHz off alt");
+    let n = health_reply(&mut out, i32::MIN, [0; 2], [0; 2]);
+    assert_eq!(&out[..n], b"TSENS n/a\nreq kHz n/a n/a");
 }

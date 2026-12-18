@@ -1,5 +1,5 @@
 //! Fixed Khaje MMIO pages. Admit each controller only after matching all resources.
-use dcpu32_khaje::health::{hottest, requested_khz};
+use dcpu32_khaje::health::{hottest, requested_khz, MissingRate};
 
 const TSENS: usize = 0x4410000;
 const CPU: [usize; 2] = [0xf521000, 0xf523000];
@@ -58,16 +58,20 @@ impl Resources {
     }
 
     /// Requires the pages selected by this exact snapshot to be mapped at EL1.
-    pub unsafe fn sample(self) -> [u32; 3] {
+    pub unsafe fn sample(self) -> [u32; 5] {
         let read = |addr| core::ptr::read_volatile(addr as *const u32);
         let temp = if self.thermal & !8 == 3 {
             hottest(read(TSENS + 4), |offset| read(TSENS + 4096 + offset))
         } else { None };
-        let [a, b] = CPU.map(|base| {
-            if self.frequency & !8 == 7 {
-                requested_khz(|offset| read(base + offset)).unwrap_or(0)
-            } else { 0 }
+        let [(a, mode_a), (b, mode_b)] = CPU.map(|base| {
+            if self.frequency & !8 != 7 { return (0, 0); }
+            match requested_khz(|offset| read(base + offset)) {
+                Ok(rate) => (rate, 0),
+                Err(MissingRate::Invalid) => (0, 0),
+                Err(MissingRate::Disabled) => (0, 1),
+                Err(MissingRate::Alternate) => (0, 2),
+            }
         });
-        [temp.unwrap_or(i32::MIN) as u32, a, b]
+        [temp.unwrap_or(i32::MIN) as u32, a, b, mode_a, mode_b]
     }
 }

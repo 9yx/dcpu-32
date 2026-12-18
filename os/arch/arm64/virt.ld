@@ -14,6 +14,9 @@ SECTIONS {
         bss_start = .;
         *(.bss .bss.*)
         . = ALIGN(4096);
+        cpu_mail_start = .;
+        *(.cpu_mail)
+        . = ALIGN(4096);
         shared_start = .;
         *(.snapshot)
         . = ALIGN(4096);

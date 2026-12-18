@@ -25,11 +25,14 @@ python3 -B os/arch/arm64/usb_debug.py run battery
 python3 -B os/arch/arm64/usb_debug.py run powerdiag
 python3 -B os/arch/arm64/usb_debug.py run busdiag
 python3 -B os/arch/arm64/usb_debug.py run battfifo
+python3 -B os/arch/arm64/usb_debug.py run chgdiag
+python3 -B os/arch/arm64/usb_debug.py run cores
 ```
 
 [Health](../../drivers/khaje/src/health.rs) reports the hottest valid TSENS
-channel in Celsius and the two requested CPU rates in kHz. Alternate clock
-sources and unavailable channels display `n/a`. EL1 maps these pages read-only.
+channel in Celsius and the two requested CPU rates in kHz. `off` means the frequency controller
+is disabled, `alt` means its alternate clock rate is unknown, and `n/a`
+means no valid sample. EL1 maps these pages read-only.
 The optional `battfifo` diagnostic needs idle, clocked, firmware-configured
 GENI I²C FIFO engines. It queries BQ27541 and checks the BQ25890 part number
 before reading its charge phase. It does not configure charge limits or OTG.
@@ -48,6 +51,29 @@ through [open-drain I²C](../../drivers/khaje/src/i2c.rs) on the validated
 busy sequencers, waits for both lines to rise, and restores mux and latch
 state when the probe exits. If the BQ25890 address does not acknowledge,
 the adapter checks for a DTB-declared SGM41513 at 0x6b before reading its phase. No GPIO numbers or device addresses come from USB.
+
+### Charger and CPU diagnostics
+
+`chgdiag` returns a result, part register and status register for each
+DTB-authorized address. All fields are hexadecimal. `--` means no
+sample. A successful read has result 0. Results 1 through 7 indicate an
+unavailable controller, busy bus, transfer failure, timeout, unrecognized
+part, address NACK or unavailable pins respectively. Only an initial write
+address NACK at 0x6a permits the fallback to 0x6b. The register selector byte
+selects a read. No charge settings are written. The observed REG14 values
+0x0c and 0x4c match the [BQ25898C](https://www.ti.com/lit/ds/symlink/bq25898c.pdf)
+part field (001). The driver reads REG0B bits 4:3 for the charging phase.
+
+`cores` queries [PSCI](psci.rs) AFFINITY_INFO at level zero. Values 0, 1
+and 2 mean on, off and pending. CPU frequency controller enable bits are
+independent of these states. For an explicit wake-up test use
+`python3 -B os/arch/arm64/usb_debug.py run coretest`. The client checks
+CPU 0, starts one offline secondary at a time, verifies the returned
+affinity and waits for CPU_OFF. The results are MIDR values on success.
+The loop stops at the first failure. FFFFFFFF means untested or unsupported.
+The test requires the validated eight-core board topology. Secondary code
+uses a dedicated EL1 mailbox and has no access to the scheduler through
+this interface. The QEMU IRQ test repeats this cycle twice.
 
 ## QEMU virt IPC check
 

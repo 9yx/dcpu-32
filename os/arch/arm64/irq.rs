@@ -4,10 +4,7 @@ use core::{arch::{asm, global_asm}, ptr::{read_volatile, write_volatile}};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dcpu32_arm64::topology::{self, Board};
 
-#[cfg(feature = "tb128fu")]
-const BOARD: Board = Board::Lenovo;
-#[cfg(not(feature = "tb128fu"))]
-const BOARD: Board = Board::Virt;
+use crate::psci::{self, BOARD};
 
 #[repr(align(64))]
 struct ResultSlot(AtomicU64);
@@ -128,27 +125,12 @@ unsafe fn timer_test(cpu: usize) -> bool {
     ok
 }
 
-unsafe fn psci(function: u64, target: u64, entry: u64, context: u64) -> i64 {
-    let rc;
-    macro_rules! invoke {
-        ($op:literal) => {
-            asm!($op, inlateout("x0") function => rc, in("x1") target,
-                 in("x2") entry, in("x3") context, clobber_abi("C"))
-        }
-    }
-    match BOARD {
-        Board::Virt => invoke!("hvc #0"),
-        Board::Lenovo => invoke!("smc #0"),
-    }
-    rc
-}
-
 #[no_mangle]
 unsafe extern "C" fn secondary_main(cpu: usize) {
     let result = if timer_test(cpu) { 1 } else { 2 };
     RESULTS[cpu].0.store(result, Ordering::Release);
     asm!("dsb sy", "sev");
-    psci(0x84000002, 0, 0, 0);
+    psci::call(0x84000002, 0, 0, 0);
 }
 
 pub unsafe fn run(data: &[u8]) -> Option<usize> {
@@ -163,7 +145,7 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
     if !wait(|| read(dist, 0) >> 31 == 0) { return None; }
     asm!("dsb sy");
     for cpu in 1..count {
-        if psci(0xc4000003, BOARD.affinity(cpu), secondary as *const () as u64, cpu as u64) != 0 {
+        if psci::call(0xc4000003, BOARD.affinity(cpu), secondary as *const () as u64, cpu as u64) != 0 {
             return None;
         }
     }
@@ -171,7 +153,7 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
     for cpu in 1..count {
         if !wait(|| RESULTS[cpu].0.load(Ordering::Acquire) != 0)
             || RESULTS[cpu].0.load(Ordering::Acquire) != 1
-            || !wait(|| psci(0xc4000004, BOARD.affinity(cpu), 0, 0) == 1) {
+            || !wait(|| psci::affinity(cpu) == 1) {
             return None;
         }
     }

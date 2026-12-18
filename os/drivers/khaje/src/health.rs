@@ -14,15 +14,20 @@ pub fn hottest(control: u32, mut tm: impl FnMut(usize) -> u32) -> Option<i32> {
     }).max()
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MissingRate { Invalid, Disabled, Alternate }
+
 /// Requested frequency, not an instantaneous measurement. Only the XO-derived
 /// LUT entries have a known parent rate on this board.
-pub fn requested_khz(mut read: impl FnMut(usize) -> u32) -> Option<u32> {
-    if read(0) & 1 == 0 { return None; }
+pub fn requested_khz(mut read: impl FnMut(usize) -> u32) -> Result<u32, MissingRate> {
+    if read(0) & 1 == 0 { return Err(MissingRate::Disabled); }
     let index = read(0x920);
-    if index >= 12 { return None; }
+    if index >= 12 { return Err(MissingRate::Invalid); }
     let entry = read(0x110 + index as usize * 32);
     let multiplier = entry & 0xff;
-    (entry >> 30 != 0 && multiplier != 0).then_some(multiplier * 19_200)
+    if multiplier == 0 { return Err(MissingRate::Invalid); }
+    if entry >> 30 == 0 { return Err(MissingRate::Alternate); }
+    Ok(multiplier * 19_200)
 }
 
 #[test]
@@ -47,10 +52,15 @@ fn temperature_checks_format_valid_enable_and_sign() {
 
 #[test]
 fn performance_index_is_bounded_before_lut_access() {
+    use MissingRate::*;
+    assert_eq!(requested_khz(|reg| { assert_eq!(reg, 0); 2 }), Err(Disabled));
+    assert_eq!(requested_khz(|reg| match reg {
+        0 => 3, 0x920 => 0, 0x110 => 0x0007000f, _ => panic!()
+    }), Err(Alternate));
     for index in [12, u32::MAX] {
-        assert_eq!(requested_khz(|reg| match reg { 0 => 1, 0x920 => index, _ => panic!() }), None);
+        assert_eq!(requested_khz(|reg| match reg { 0 => 1, 0x920 => index, _ => panic!() }), Err(Invalid));
     }
-    for (entry, expected) in [(0, None), (64, None), (0x40000064, Some(1_920_000))] {
+    for (entry, expected) in [(0, Err(Invalid)), (64, Err(Alternate)), (0x40000064, Ok(1_920_000))] {
         assert_eq!(requested_khz(|reg| match reg {
             0 => 1, 0x920 => 11, 0x270 => entry, _ => panic!()
         }), expected);

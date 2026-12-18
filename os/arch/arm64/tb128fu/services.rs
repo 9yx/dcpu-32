@@ -20,6 +20,12 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
+        CoreStates => words(out, crate::psci::states(CPUS)),
+        CoreTest => words(out, crate::psci::probe(CPUS)),
+        ChargerDiagnostic => {
+            let sensors = SENSORS.unwrap();
+            words(out, sensors.buses.charger_diagnostic(sensors.routing));
+        }
         Battery => words(out, SENSORS.unwrap().buses.sample(None)),
         BatteryPins => {
             let sensors = SENSORS.unwrap();
@@ -52,7 +58,9 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     }
 }
 
-pub(super) unsafe fn init(devices: u32, sensors: super::health::Resources) {
+static mut CPUS: usize = 0;
+pub(super) unsafe fn init(devices: u32, sensors: super::health::Resources, cpus: usize) {
+    CPUS = cpus;
     SENSORS = Some(sensors);
     if devices & adreno::RPM_LINK != 0 {
         LINK = Some(rpm::Link::Cold);

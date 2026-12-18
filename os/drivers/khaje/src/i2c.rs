@@ -56,7 +56,10 @@ impl<T: Lines> Bus<T> {
     }
 
     fn transfer(&mut self, addr: u8, reg: u8, len: u32) -> Result<u16, Error> {
-        self.send(addr << 1)?;
+        self.send(addr << 1).map_err(|error| match error {
+            Error::Transfer => Error::AddressNack,
+            other => other,
+        })?;
         self.send(reg)?;
         self.start()?;
         self.send((addr << 1) | 1)?;
@@ -133,7 +136,7 @@ mod tests {
     #[test]
     fn releases_lines_after_nack_and_bounds_stretch() {
         let mut bus = Bus(Pins::default());
-        assert_eq!(bus.register(0x55, 8, 2), Err(Error::Transfer));
+        assert_eq!(bus.register(0x55, 8, 2), Err(Error::AddressNack));
         assert!(!bus.0.low && !bus.0.clock);
         bus.0.stuck = true;
         assert_eq!(bus.register(0x55, 8, 2), Err(Error::Timeout));

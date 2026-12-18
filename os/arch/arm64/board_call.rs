@@ -46,4 +46,7 @@ calls! {
     BatteryPins = 36 => 0,
     BusDiagnostic = 37 => 0,
     HealthDiagnostic = 38 => 0,
+    CoreStates = 39 => 0,
+    CoreTest = 40 => 0,
+    ChargerDiagnostic = 41 => 0,
 }
