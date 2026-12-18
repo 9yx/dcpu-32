@@ -175,8 +175,9 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y' | b'K' | b'J' | b'B' | b'U'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y' | b'K' | b'J' | b'B' | b'U' | b'N'), status @ ..] => {
                 write(match *prefix {
+                    b'N' => b"\r> gpubank\n",
                     b'U' => b"\r> gpusmmu\n",
                     b'K' => b"\r> gpuclk\n",
                     b'J' => b"\r> gputree\n",
@@ -311,6 +312,28 @@ extern "C" fn console_main() -> ! {
                     b"OK"
                 } else {
                     b"invalid locale"
+                });
+            }
+            b"gpubind" => {
+                let rc: u64;
+                unsafe { asm!("svc #26", out("x0") rc) };
+                last_status = u64::from(rc != 1);
+                match rc {
+                    1 => write(b"CB0 enabled streams disconnected"),
+                    0 => write(b"GPU tables required"),
+                    _ => {
+                        write(b"CB0 refused ");
+                        write(&[b'0' + (rc / 10) as u8, b'0' + (rc % 10) as u8]);
+                    }
+                }
+            }
+            b"gpumap" => {
+                let result = apps.gpu_stage();
+                last_status = u64::from(result != Ok(true));
+                write(match result {
+                    Ok(true) => b"GPU tables staged 10 pages offline",
+                    Ok(false) => b"GPU context unavailable",
+                    Err(_) => b"GPU firmware unavailable",
                 });
             }
             b"install-app" => {
@@ -688,13 +711,19 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if &line[..n] == b":gpusmmu\n" {
+                        if matches!(&line[..n], b":gpusmmu\n" | b":gpubank\n") {
+                            let bank = &line[..n] == b":gpubank\n";
                             let (ok, a, b, c, d, e, f, g): (u64, u32, u32, u32, u32, u32, u32, u32);
                             unsafe {
-                                asm!("svc #23", out("x0") ok, out("x1") a, out("x2") b, out("x3") c,
-                                    out("x4") d, out("x5") e, out("x6") f, out("x7") g);
+                                macro_rules! report {
+                                    ($svc:literal) => {
+                                        asm!($svc, out("x0") ok, out("x1") a, out("x2") b, out("x3") c,
+                                            out("x4") d, out("x5") e, out("x6") f, out("x7") g)
+                                    };
+                                }
+                                if bank { report!("svc #24"); } else { report!("svc #23"); }
                             }
-                            len = debug::smmu_reply(&mut input, (ok == 1).then_some([a,b,c,d,e,f,g]));
+                            len = debug::smmu_reply(&mut input, bank, (ok == 1).then_some([a,b,c,d,e,f,g]));
                         } else if &line[..n] == b":gpuread\n" {
                             let (ok, status, a, b): (u64, u32, u32, u32);
                             unsafe {

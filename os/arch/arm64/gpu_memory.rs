@@ -1,0 +1,266 @@
+//! A610 private, three-level stage-1 image. No device addresses from clients.
+const PAGE: usize = 4096;
+const SQE_BYTES: usize = 32260;
+const TABLE: u64 = 3;
+// MAIR index 0 must be Normal NC. Inner shareable, AF, nG, user,
+// XN for instruction fetch (SQE is read as data by the command processor).
+const LEAF: u64 = (3 << 53) | (1 << 11) | (1 << 10) | (3 << 8) | (1 << 6) | 3;
+const RO: u64 = 1 << 7;
+pub const SQE: usize = 0x1000_1000;
+pub const RING: usize = SQE + 9 * PAGE;
+pub const RESULT: usize = RING + 2 * PAGE;
+
+// Each object starts on its own page. Only the last ten pages are GPU-visible.
+#[repr(C, align(4096))]
+pub struct Arena {
+    tables: [[u64; 512]; 3],
+    code: [u8; 8 * PAGE],
+    ring: [u32; 1024],
+    result: [u8; PAGE],
+}
+
+impl Arena {
+    pub const fn empty() -> Self {
+        Self {
+            tables: [[0; 512]; 3],
+            code: [0; 8 * PAGE],
+            ring: [0; 1024],
+            result: [0; PAGE],
+        }
+    }
+
+    pub fn prepare(&mut self, pa: usize, code: &[u8]) -> bool {
+        if pa % PAGE != 0 || pa > u32::MAX as usize - size_of::<Self>()
+            || code.len() != SQE_BYTES || !code.starts_with(&0x016ee197u32.to_le_bytes())
+        {
+            return false;
+        }
+        self.tables.fill([0; 512]);
+        self.code.fill(0);
+        self.code[..SQE_BYTES].copy_from_slice(code);
+        self.ring.fill(0);
+        self.ring[..super::pm4::INIT.len()].copy_from_slice(&super::pm4::INIT);
+        self.result.fill(0);
+        self.tables[0][SQE >> 30] = (pa + PAGE) as u64 | TABLE;
+        self.tables[1][(SQE >> 21) & 511] = (pa + 2 * PAGE) as u64 | TABLE;
+        for i in 0..10 {
+            let addr = match i {
+                8 => RING,
+                9 => RESULT,
+                _ => SQE + i * PAGE,
+            };
+            let flags = LEAF | if i == 9 { 0 } else { RO };
+            self.tables[2][(addr >> 12) & 511] = (pa + (3 + i) * PAGE) as u64 | flags;
+        }
+        self.valid(pa, code)
+    }
+
+    // Check the whole tree including holes before handing it to a walker.
+    pub fn valid(&self, pa: usize, code: &[u8]) -> bool {
+        for (level, table) in self.tables.iter().enumerate() {
+            for (index, &entry) in table.iter().enumerate() {
+                let expected = match (level, index) {
+                    (0, 0) => (pa + PAGE) as u64 | TABLE,
+                    (1, 128) => (pa + 2 * PAGE) as u64 | TABLE,
+                    (2, 1..=8) => (pa + core::mem::offset_of!(Self, code)
+                        + (index - 1) * PAGE) as u64 | LEAF | RO,
+                    (2, 10) => (pa + core::mem::offset_of!(Self, ring)) as u64 | LEAF | RO,
+                    (2, 12) => (pa + core::mem::offset_of!(Self, result)) as u64 | LEAF,
+                    _ => 0,
+                };
+                if entry != expected { return false; }
+            }
+        }
+        self.code[..SQE_BYTES] == *code
+            && self.code[SQE_BYTES..].iter().all(|&v| v == 0)
+            && self.ring[..9] == super::pm4::INIT
+            && self.ring[9..].iter().all(|&v| v == 0)
+            && self.result.iter().all(|&v| v == 0)
+    }
+}
+
+// Lenovo's SMMU has 4 KiB pages and its context banks start at +0x8000.
+// Firmware may own a bank even when no user SID matches it.
+pub fn bank(mut read: impl FnMut(usize) -> u32) -> Option<[u32; 7]> {
+    let report = super::gpucc::smmu_snapshot(&mut read);
+    if report[..3] != [0x4c017e04, 0x20000005, 0x5511] || report[3] & 9 != 0 {
+        return None;
+    }
+    let mut flags = 0;
+    for i in 0..4 {
+        if read(0x800 + i * 4) >> 31 != 0 {
+            flags |= 1 << i;
+            if read(0xc00 + i * 4) & 0x300ff == 0 {
+                flags |= 1 << 8;
+            }
+        }
+    }
+    if report[4] != 0 || report[5..] != [0xff000000; 2] { flags |= 1 << 9; }
+    Some([flags, read(0x1000), read(0x1800), read(0x8000),
+          read(0x8004), read(0x8030), read(0x8058)])
+}
+
+// Only GR1 bank zero and CB0 are writable. No global, stream or secure writes.
+// CB_FSR[10:9] reports the translation format even without a fault.
+// On this SMMU it changes to 0x400 when CBA2R.VA64 is selected.
+pub const FSR_FORMAT: u32 = 3 << 9;
+
+pub trait Context {
+    fn read(&mut self, offset: usize) -> u32;
+    fn write(&mut self, offset: usize, value: u32);
+    fn root(&mut self, set: Option<u64>) -> u64;
+    fn wait(&mut self);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Binding { Cold, Stopped, Bound }
+
+impl Binding {
+    pub fn bind(&mut self, io: &mut impl Context, pa: u64) -> u64 {
+        // Never reclaim a live bank.
+        if *self == Self::Stopped || pa == 0 || pa & !0xfffff000 != 0 {
+            return 2;
+        }
+        let Some([0, cb, va, s, _, _, fs]) = bank(|r| io.read(r)) else { return 2 };
+        if fs & !FSR_FORMAT != 0 { return 2; }
+        const CONTROL: usize = 0x8000;
+        const ENABLE: u32 = 0x1027; // S1 ASIDPNE, fault reporting, AFE/TRE, M
+        // An isolated AArch64 context needs translation and fault recording.
+        // Do not infer either from the short-descriptor AFE/TRE bits.
+        const REQUIRED: u32 = 0x21;
+        const SETTINGS: [(usize, u32, u32); 5] = [
+            (0x1800, 1, 1),                 // AArch64 context
+            (0x1000, 0x1f300, 0x3f3ff),     // stage 1 only
+            (0x8010, 0x38010, 0x3801f),     // upstream SEP, AS, 32-bit PA
+            (0x8030, 0x803019, 0xc0ffbf),   // TTBR1 disabled, NC, 4 KiB, 39-bit VA
+            (0x8038, 0x44, 0xff),           // AttrIdx 0: Normal NC
+        ];
+        if *self == Self::Bound {
+            return if s & REQUIRED == REQUIRED && io.root(None) == pa
+                && SETTINGS.iter().all(|&(r,v,m)| io.read(r) & m == v) { 1 } else { 9 };
+        }
+        // The disabled bank has UNKNOWN reset fields (SCTLR high bits
+        // differed across boots). Check ownership and M, not a reset dump.
+        // CBAR type 0 is unconfigured on this stage-1-only implementation.
+        if cb != 0 || va != 0 || s & 1 != 0 || io.read(0x87f4) & 1 != 0 {
+            return 3;
+        }
+        // A failed readback leaves the bank disconnected until reboot.
+        *self = Self::Stopped;
+        for (i, (reg, value, mask)) in SETTINGS.into_iter().enumerate() {
+            io.write(reg, value);
+            if io.read(reg) & mask != value { return 4 + i as u64; }
+        }
+        if io.root(Some(pa)) != pa { return 9; }
+        io.write(0x8610, 0); // invalidate ASID 0 in CB0
+        io.write(0x87f0, 0);
+        if !(0..1000).any(|_| { io.wait(); io.read(0x87f4) & 1 == 0 }) {
+            return 10;
+        }
+        if !matches!(bank(|r| io.read(r)), Some([0, _, _, s, _, _, fs]) if s & 1 == 0 && fs & !FSR_FORMAT == 0) {
+            return 11;
+        }
+        io.write(CONTROL, ENABLE);
+        let control = io.read(CONTROL);
+        let failure = if control & 1 == 0 { 12 }
+            else if control & REQUIRED != REQUIRED { 13 }
+            else if io.read(0x8058) & !FSR_FORMAT != 0 { 14 }
+            else if io.read(0x48) != 0 { 15 }
+            else if io.root(None) != pa { 16 }
+            else { 0 };
+        if failure != 0 {
+            io.write(CONTROL, 0);
+            return if io.read(CONTROL) & 1 == 0 { failure } else { 17 };
+        }
+        *self = Self::Bound;
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_permissions_and_guard_pages() {
+        let pa = 0x41000000;
+        let mut code = vec![0x55; SQE_BYTES];
+        code[..4].copy_from_slice(&0x016ee197u32.to_le_bytes());
+        let mut a = Arena::empty();
+        assert_eq!(size_of::<Arena>(), 13 * PAGE);
+        assert!(!a.prepare(pa + 1, &code));
+        assert!(!a.prepare(pa, &code[1..]));
+        assert!(a.prepare(pa, &code));
+        for (page, mask) in [(0, 3), (1, RO), (8, RO), (9, 3), (10, RO), (11, 3),
+                             (12, RO), (13, 3), (511, 1)] {
+            a.tables[2][page] ^= mask;
+            assert!(!a.valid(pa, &code));
+            a.tables[2][page] ^= mask;
+        }
+        a.tables[0][1] = a.tables[0][0];
+        assert!(!a.valid(pa, &code));
+    }
+
+    struct Mock {
+        regs: [u32; 0x9000 / 4],
+        writes: Vec<usize>,
+        reject: usize,
+    }
+    impl Context for Mock {
+        fn read(&mut self, r: usize) -> u32 { self.regs[r / 4] }
+        fn write(&mut self, r: usize, value: u32) {
+            assert!(matches!(r, 0x1800 | 0x1000 | 0x8010 | 0x8030 | 0x8038 |
+                0x8020 | 0x8610 | 0x87f0 | 0x8000));
+            self.writes.push(r);
+            if r != self.reject {
+                self.regs[r / 4] = if r == 0x8000 { value & !6 } else { value };
+                if r == 0x87f0 && self.reject == 0x87f4 { self.regs[0x87f4 / 4] = 1; }
+                if r == 0x1800 { self.regs[0x8058 / 4] = 0x400; }
+            }
+        }
+        fn root(&mut self, set: Option<u64>) -> u64 {
+            if let Some(value) = set { self.write(0x8020, value as u32); }
+            self.read(0x8020) as u64
+        }
+        fn wait(&mut self) {}
+    }
+
+    #[test]
+    fn bind_only_disconnected_cb0_after_verified_readbacks() {
+        for reject in [0x1800, 0x1000, 0x8010, 0x8030, 0x8038, 0x8020, 0x87f4, 0x8000, 0] {
+            let mut io = Mock { regs: [0; 0x9000 / 4], writes: vec![], reject };
+            io.regs[8..11].copy_from_slice(&[0x4c017e04, 0x20000005, 0x5511]);
+            io.regs[0x8000 / 4] = 0x20104;
+            io.regs[0x8030 / 4] = 0x20006605;
+            let mut state = Binding::Cold;
+            io.regs[0x800 / 4] = 0x80000002;
+            assert_eq!(state.bind(&mut io, 0x41000000), 2);
+            assert!(io.writes.is_empty());
+            io.regs[0x800 / 4] = 0;
+            io.regs[0x8000 / 4] |= 1;
+            assert_eq!(state.bind(&mut io, 0x41000000), 3);
+            assert!(io.writes.is_empty());
+            io.regs[0x8000 / 4] = 0x60104;
+
+            assert_eq!(state.bind(&mut io, 0x41000000) == 1, reject == 0);
+            assert_eq!(io.read(0x8000) & 1 != 0, reject == 0);
+            let n = io.writes.len();
+            assert_eq!(state.bind(&mut io, 0x41000000) == 1, reject == 0);
+            assert_eq!(io.writes.len(), n);
+            io.regs[0x8058 / 4] = 0x402;
+            assert_ne!(state.bind(&mut io, 0x41000000), 1);
+            assert_eq!(io.writes.len(), n);
+        }
+    }
+
+    #[test]
+    fn bank_in_use_despite_unmatched_user_sids() {
+        let mut regs = [0u32; 0x9000 / 4];
+        regs[8..11].copy_from_slice(&[0x4c017e04, 0x20000005, 0x5511]);
+        regs[0x800 / 4] = 0x80000002;
+        assert_eq!(bank(|a| regs[a / 4]).unwrap()[0], 0x101);
+        regs[0xc00 / 4] = 2;
+        assert_eq!(bank(|a| regs[a / 4]).unwrap()[0], 1);
+        regs[9] |= 1 << 31;
+        assert!(bank(|a| { assert!(a < PAGE); regs[a / 4] }).is_none());
+    }
+}

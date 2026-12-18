@@ -5,6 +5,10 @@ use core::{arch::asm, ptr};
 mod adreno;
 #[path = "gpucc.rs"]
 mod gpucc;
+#[path = "pm4.rs"]
+mod pm4;
+#[path = "gpu_memory.rs"]
+mod gpu_memory;
 #[path = "rpm.rs"]
 mod rpm;
 #[path = "display.rs"]
@@ -462,6 +466,70 @@ pub unsafe fn gpu_smmu() -> Option<[u32; 7]> {
     Some(gpucc::smmu_snapshot(|offset| {
         ptr::read_volatile((adreno::SMMU + offset) as *const u32)
     }))
+}
+
+pub unsafe fn gpu_bank() -> Option<[u32; 7]> {
+    if !(&*(&raw const POWER)).smmu_clocks(&mut Controller) {
+        return None;
+    }
+    gpu_memory::bank(|offset| ptr::read_volatile((adreno::SMMU + offset) as *const u32))
+}
+
+// A dedicated, EL1-only identity-mapped BSS allocation. Never use a process
+// page as a long-lived GPU buffer. No translation or stream is enabled here.
+static mut GPU_ARENA: gpu_memory::Arena = gpu_memory::Arena::empty();
+static mut STAGED: bool = false;
+
+pub unsafe fn gpu_stage() -> bool {
+    if !memory::publish(false) || !matches!(LINK, Some(rpm::Link::Accepted)) {
+        return false;
+    }
+    let Some([flags, _, _, control, _, _, fault]) = gpu_bank() else { return false };
+    if flags & 0x300 != 0 || control & 1 != 0 || fault & !gpu_memory::FSR_FORMAT != 0 { return false; }
+    let code = core::slice::from_raw_parts(0x42400000 as *const u8, 32260);
+    let pa = &raw const GPU_ARENA as usize;
+    if !STAGED {
+        if !(&mut *(&raw mut GPU_ARENA)).prepare(pa, code) { return false; }
+        let ctr: u64;
+        asm!("mrs {}, ctr_el0", out(reg) ctr);
+        for address in (pa..pa + size_of::<gpu_memory::Arena>()).step_by(4 << ((ctr >> 16) & 15)) {
+            asm!("dc cvac, {}", in(reg) address);
+        }
+        asm!("dsb sy");
+        STAGED = true;
+    }
+    (&*(&raw const GPU_ARENA)).valid(pa, code)
+}
+
+static mut BINDING: gpu_memory::Binding = gpu_memory::Binding::Cold;
+
+struct ContextBank;
+impl gpu_memory::Context for ContextBank {
+    fn read(&mut self, offset: usize) -> u32 {
+        unsafe { ptr::read_volatile((adreno::SMMU + offset) as *const u32) }
+    }
+    fn write(&mut self, offset: usize, value: u32) {
+        unsafe {
+            ptr::write_volatile((adreno::SMMU + offset) as *mut u32, value);
+            asm!("dsb sy", options(nostack));
+        }
+    }
+    fn root(&mut self, set: Option<u64>) -> u64 {
+        let reg = (adreno::SMMU + 0x8020) as *mut u64;
+        unsafe {
+            if let Some(value) = set {
+                ptr::write_volatile(reg, value);
+                asm!("dsb sy", options(nostack));
+            }
+            ptr::read_volatile(reg)
+        }
+    }
+    fn wait(&mut self) { gpucc::Registers::delay_us(&mut Controller, 1); }
+}
+
+pub unsafe fn gpu_bind() -> u64 {
+    if !STAGED || !(&*(&raw const POWER)).smmu_clocks(&mut Controller) { return 0; }
+    (&mut *(&raw mut BINDING)).bind(&mut ContextBank, &raw const GPU_ARENA as u64)
 }
 
 pub unsafe fn gpu_sample() -> Option<[u32; 3]> {

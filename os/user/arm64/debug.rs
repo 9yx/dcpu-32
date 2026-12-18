@@ -529,11 +529,14 @@ fn pairing_and_permissions() {
 }
 
 // Keep the command echo out of the USB response, as for the FDT probe.
-pub fn smmu_reply(out: &mut [u8; LINE_BYTES], words: Option<[u32; 7]>) -> usize {
+pub fn smmu_reply(out: &mut [u8; LINE_BYTES], bank: bool, words: Option<[u32; 7]>) -> usize {
     if let Some(words) = words {
+        if bank {
+            return hex_reply(out, b"NF=00000000 CB=00000000 VA=00000000 S=00000000 A=00000000 T=00000000 FS=00000000\n", words);
+        }
         return hex_reply(out, b"UI0=00000000 I1=00000000 I2=00000000 CR=00000000 FS=00000000 S0=00000000 S1=00000000\n", words);
     }
-    let msg = b"USMMU clocks unavailable\n";
+    let msg: &[u8] = if bank { b"NGPU bank unavailable\n" } else { b"USMMU clocks unavailable\n" };
     out[..msg.len()].copy_from_slice(msg);
     msg.len()
 }

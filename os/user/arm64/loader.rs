@@ -148,6 +148,16 @@ impl Loader {
         }
         Ok(unsafe { core::slice::from_raw_parts_mut(STAGING as *mut u8, LIMIT) })
     }
+    pub fn gpu_stage(&mut self) -> Result<bool, u32> {
+        let buf = self.buffer()?;
+        let image = read(b"/data/bin/adrenofw", b"adrenofw", buf)?;
+        let offset = request::adreno_sqe(image.text).ok_or(os::EINVAL)?;
+        buf.copy_within(offset..offset + 32260, 0);
+        let ready: u64;
+        unsafe { core::arch::asm!("svc #25", out("x0") ready) };
+        Ok(ready == 1)
+    }
+
     pub fn list(&self) {
         let Ok(fd) = os::open(BIN, os::O_RDONLY | os::O_DIRECTORY) else {
             super::write(b"USB rescue");

@@ -352,6 +352,35 @@ ZAP segment and SQE file. Keep that binary private. It builds a page-aligned
 image with a [CP_ME_INIT packet](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/adreno/a6xx_gpu.c)
 in process memory, checks its contents and exits. The buffers disappear
 on exit. ZAP authentication, SQE execution and ring submission remain pending.
+
+After `gpuclk`, use `python3 -B usb_debug.py run gpubank` to inspect
+[the Adreno context bank](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c).
+F bits 0–3 identify valid stream entries. Bit 8 means a translating
+entry references bank zero. Bit 9 indicates a global fault or a user
+route already present. CB, VA, S, A, T and FS are CBAR0, CBA2R0,
+SCTLR, ACTLR, TCR and FSR. Bits 10–9 of CB_FSR report the translation
+format. A value of 0x400 alone does not indicate a fault.
+Avoid overwriting any inherited context.
+
+With the signed app installed, `python3 -B usb_debug.py run gpumap`
+reads the ELF through the console loader, verifies its authentication
+tag and the pinned SQE digest, then copies the code to a persistent
+EL1 buffer for this boot. The [stage-1 image](gpu_memory.rs) has three
+private table pages. It describes eight read-only SQE pages at 0x10001000,
+a read-only command page at 0x1000a000 and one writable result page at
+0x1000c000. Holes separate the ranges. A repeat checks the existing image.
+This step leaves the tables offline. No TTBR or stream entry is changed.
+
+Use `python3 -B usb_debug.py run gpubind` to configure the disconnected
+bank after `gpumap`. Only GR1 and CB0 are mapped writable at EL1 for
+this step. It requires disabled translation, unassigned CBAR and CBA2R,
+idle TLB synchronization, no valid SMR and no fault. The [context setup](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu.c)
+uses a 39-bit input, 32-bit physical output and 4 KiB pages. It checks
+the configuration and root address, invalidates ASID 0 and waits for
+TLB synchronization before enabling translation. Repeat `gpubind` for
+readback. Reboot after a failed write or sync. No stream is connected
+to CB0, so register readback cannot establish that GPU DMA works.
+
 The reference differs from ROW. Secure firmware must authenticate ZAP.
 Operating frequency selection, SMMU mappings, command submission and a
 Vello GPU backend are still outstanding.

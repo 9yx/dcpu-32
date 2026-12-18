@@ -50,8 +50,9 @@ fn prepare<'a>(mdt: &'a [u8], zap: &'a [u8], sqe: &'a [u8]) -> Option<Payloads<'
     })
 }
 
-// A6xx CP_ME_INIT type 7, opcode 0x48, eight words with odd parity.
-const INIT: [u32; 9] = [0x70c80008, 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0];
+#[path = "../../arch/arm64/pm4.rs"]
+mod pm4;
+use pm4::INIT;
 
 #[repr(C, align(4096))]
 struct Staging {

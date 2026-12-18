@@ -166,6 +166,18 @@ pub fn write_block(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
         &mut [],
     )
 }
+// Match only the pinned ZUI15 SQE object inside the authenticated RX segment.
+pub fn adreno_sqe(text: &[u8]) -> Option<usize> {
+    use sha2::{Digest, Sha256};
+    const DIGEST: [u8; 32] = [
+        0x57,0xee,0xce,0x0d,0x80,0x32,0xb0,0xab,0x24,0x67,0xd8,0x56,0xc3,0x04,0xce,0x22,
+        0xf5,0x02,0xae,0x8d,0x4b,0x2f,0x81,0x69,0xb9,0xd1,0xca,0x89,0x0c,0xeb,0x46,0x3c,
+    ];
+    let offset = text.windows(8).position(|w| w == [0,0,0,0,0x97,0xe1,0x6e,1])?;
+    let object = text.get(offset..offset + 32264)?;
+    (Sha256::digest(object)[..] == DIGEST).then_some(offset + 4)
+}
+
 pub fn authentic(key: &[u8; 32], image: &[u8], tag: &[u8]) -> bool {
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
