@@ -1,8 +1,10 @@
-//! Khaje GPUCC. Only program idle timing fields, never a rail or PLL.
+//! Khaje GPUCC. Idle timings and explicit, ordered power requests.
 //! Offsets are relative to the 0x5991000 page, not the controller base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum Register {
+    Reset = 0x008,
+    Clamp = 0x508,
     Cx = 0x06c,
     CxStatus = 0x540,
     Gx = 0x00c,
@@ -14,6 +16,7 @@ pub enum Register {
 use Register::*;
 
 pub trait Registers {
+    fn delay_us(&mut self, us: u64);
     fn read(&mut self, reg: Register) -> u32;
     fn write(&mut self, reg: Register, value: u32);
 }
@@ -30,6 +33,7 @@ pub enum ResultCode {
     Refused,
     Restored,
     RestoreFailed,
+    Timeout,
 }
 
 const POWER_ON: u32 = 1 << 31;
@@ -78,6 +82,94 @@ pub fn prepare(io: &mut impl Registers) -> ResultCode {
     }
 }
 
+fn powered(io: &mut impl Registers, status: Register, timeout: usize) -> bool {
+    for _ in 0..timeout {
+        io.delay_us(1);
+        if io.read(status) & POWER_ON != 0 {
+            io.delay_us(2);
+            return io.read(status) & POWER_ON != 0;
+        }
+    }
+    false
+}
+
+// One attempt per domain per boot, even after an uncertain transition.
+#[derive(Default)]
+pub struct Power {
+    cx: bool,
+    gx: bool,
+    stopped: bool,
+}
+
+impl Power {
+    pub const fn new() -> Self {
+        Self { cx: false, gx: false, stopped: false }
+    }
+
+    pub fn enable(&mut self, io: &mut impl Registers, gx: bool) -> ResultCode {
+        use ResultCode::*;
+        if self.stopped || (gx && !self.cx) {
+            return Refused;
+        }
+        if !self.cx {
+            let result = prepare(io);
+            if result != Ready {
+                return result;
+            }
+            self.stopped = true;
+            if !update(io, Cx, 1, 0) || !powered(io, CxStatus, 500) {
+                // Khaje CX is shared. Only check our collapse request on disable.
+                let restored = update(io, Cx, 1, 1);
+                io.delay_us(101);
+                return if restored { Timeout } else { RestoreFailed };
+            }
+            self.cx = true;
+            self.stopped = false;
+        }
+        let [cx, hw, control, _, gfx, _, gmu] = snapshot(io);
+        if cx & 7 != 0 || hw & POWER_ON == 0 {
+            self.stopped = true;
+            return Refused;
+        }
+        if !gx {
+            return Ready;
+        }
+        if self.gx {
+            return if control & (POWER_ON | 7) == POWER_ON { Ready } else { Refused };
+        }
+        if control & (POWER_ON | 7) != 1
+            || [gfx, gmu].iter().any(|v| v & (CLOCK_OFF | 1) != CLOCK_OFF)
+            || io.read(Reset) & 1 != 0 || io.read(Clamp) & 1 == 0 {
+            return Refused;
+        }
+        self.stopped = true;
+        let asserted = update(io, Reset, 1, 1);
+        io.delay_us(1);
+        if !update(io, Reset, 1, 0) {
+            return RestoreFailed;
+        }
+        if !asserted {
+            return Refused;
+        }
+        if update(io, Clamp, 1, 0) && update(io, Gx, 1, 0) && powered(io, Gx, 100)
+            && io.read(CxStatus) & POWER_ON != 0 {
+            self.gx = true;
+            self.stopped = false;
+            return Ready;
+        }
+        if !update(io, Gx, 1, 1) {
+            return RestoreFailed;
+        }
+        for _ in 0..100 {
+            io.delay_us(1);
+            if io.read(Gx) & POWER_ON == 0 {
+                return if update(io, Clamp, 1, 1) { Timeout } else { RestoreFailed };
+            }
+        }
+        RestoreFailed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,20 +179,68 @@ mod tests {
 
     #[derive(Default)]
     struct Bank {
+        reset: u32,
+        clamp: u32,
+        ack: u8,
+        elapsed: u64,
         words: [u32; 7],
         writes: Vec<Register>,
         reject: Vec<usize>,
     }
 
     impl Registers for Bank {
+        fn delay_us(&mut self, us: u64) {
+            self.elapsed += us;
+            for (reg, status, bit) in [(0, 1, 1), (2, 2, 2)] {
+                if self.words[reg] & 1 == 0 && self.ack & bit != 0 {
+                    self.words[status] |= POWER_ON;
+                }
+            }
+        }
         fn read(&mut self, reg: Register) -> u32 {
+            if reg == Reset { return self.reset; }
+            if reg == Clamp { return self.clamp; }
             self.words[ORDER.iter().position(|&r| r == reg).unwrap()]
         }
         fn write(&mut self, reg: Register, value: u32) {
             self.writes.push(reg);
             if !self.reject.contains(&self.writes.len()) {
+                if reg == Reset { self.reset = value; return; }
+                if reg == Clamp { self.clamp = value; return; }
                 self.words[ORDER.iter().position(|&r| r == reg).unwrap()] = value;
             }
+        }
+    }
+
+    #[test]
+    fn ordered_power_and_read_only_rechecks() {
+        let mut io = Bank { words: BOOT, ack: 3, clamp: 0x11, ..Bank::default() };
+        let mut power = Power::new();
+        assert_eq!(power.enable(&mut io, true), ResultCode::Refused);
+        assert!(io.writes.is_empty());
+        for gx in [false, false, true, true] {
+            assert_eq!(power.enable(&mut io, gx), ResultCode::Ready);
+        }
+        assert_eq!(io.writes, [Cx, Gmu, Cx, Reset, Reset, Clamp, Gx]);
+        assert_eq!((io.clamp, io.reset), (0x10, 0));
+        io.words[1] &= !POWER_ON;
+        assert_eq!(power.enable(&mut io, true), ResultCode::Refused);
+    }
+
+    #[test]
+    fn timeout_restores_collapse_and_blocks_replay() {
+        for ack in [0,1] {
+            let mut io = Bank { words: BOOT, ack, clamp: 1, ..Bank::default() };
+            let mut power = Power::new();
+            if ack == 1 { assert_eq!(power.enable(&mut io, false), ResultCode::Ready); }
+            assert_eq!(power.enable(&mut io, ack == 1), ResultCode::Timeout);
+            assert_eq!(io.words[2 * ack as usize] & 1, 1);
+            assert_eq!(io.clamp, 1);
+            if ack == 0 { assert_eq!(io.writes, [Cx,Gmu,Cx,Cx]); }
+            let count = io.writes.len();
+            assert_eq!(power.enable(&mut io, false), ResultCode::Refused);
+            assert_eq!(power.enable(&mut io, true), ResultCode::Refused);
+            assert_eq!(io.writes.len(), count);
         }
     }
 

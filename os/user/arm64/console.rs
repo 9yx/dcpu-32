@@ -175,8 +175,10 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y'), status @ ..] => {
                 write(match *prefix {
+                    b'X' => b"\r> gpucx \n",
+                    b'Y' => b"\r> gpugx \n",
                     b'H' => b"\r> rpmhdr\n",
                     b'L' => b"\r> gpulink\n",
                     b'V' => b"\r> gpuvote\n",
@@ -682,7 +684,27 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if &line[..n] == b":rpmhdr\n" {
+                        if matches!(&line[..n], b":gpucx\n" | b":gpugx\n") {
+                            let status: u64;
+                            let gx = line[4] == b'g';
+                            if gx {
+                                unsafe { asm!("svc #19", out("x0") status) };
+                            } else {
+                                unsafe { asm!("svc #18", out("x0") status) };
+                            }
+                            input[0] = if gx { b'Y' } else { b'X' };
+                            let reply: &[u8] = match status {
+                                1 if gx => b"GX power on\n",
+                                1 => b"CX power on\n",
+                                2 => b"GPU state refused\n",
+                                3 => b"GPU timings restored\n",
+                                4 => b"GPU restore failed\n",
+                                5 => b"GPU power timeout\n",
+                                _ => b"GPU needs RPM vote\n",
+                            };
+                            len = 1 + reply.len();
+                            input[1..len].copy_from_slice(reply);
+                        } else if &line[..n] == b":rpmhdr\n" {
                             let (a,b,c,d,e,f,g,h): (u32,u32,u32,u32,u32,u32,u32,u32);
                             unsafe {
                                 asm!("svc #17", out("x0") a, out("x1") b, out("x2") c, out("x3") d,

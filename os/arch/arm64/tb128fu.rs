@@ -434,9 +434,23 @@ pub unsafe fn rpm_request(vote: bool) -> u64 {
     status
 }
 
+static mut POWER: gpucc::Power = gpucc::Power::new();
+
+pub unsafe fn gpu_power(gx: bool) -> u64 {
+    if !GPUCC_MAPPED || !matches!(LINK, Some(rpm::Link::Accepted)) {
+        return 0;
+    }
+    (&mut *(&raw mut POWER)).enable(&mut Controller, gx) as u64
+}
+
 struct Controller;
 
 impl gpucc::Registers for Controller {
+    fn delay_us(&mut self, us: u64) {
+        let start = super::micros();
+        while super::micros().wrapping_sub(start) <= us { core::hint::spin_loop(); }
+    }
+
     fn read(&mut self, reg: gpucc::Register) -> u32 {
         unsafe { ptr::read_volatile((adreno::GPUCC_PAGE + reg as usize) as *const u32) }
     }

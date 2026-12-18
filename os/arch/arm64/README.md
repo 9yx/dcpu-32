@@ -276,6 +276,25 @@ sleep-set vote. A timeout leaves the request outcome unknown and blocks
 further transactions until reboot. No PLL, GPU core or DMA access is
 enabled by either command.
 
+### Adreno power domains
+
+After a successful `gpuvote`, use the following USB commands in order.
+The monitor never runs these transitions at startup.
+
+1. `python3 -B usb_debug.py run gpucx` prepares idle timings and requests
+   CX power. It polls the separate HW register for up to 500 iterations.
+   Check `gpucc` for HW bit 31 set and CX bit 0 clear.
+2. `python3 -B usb_debug.py run gpugx` requires confirmed CX, idle clocks
+   and a clamped GX domain. It pulses the GX block reset, releases the
+   clamp and requests GX power. Check `gpucc` for GX bit 31 set and
+   bit 0 clear. The GX poll limit is 100 iterations.
+
+Each poll waits at least one microsecond. A successful repeat checks
+status without another reset. The requests stay active until reboot.
+On a power timeout the monitor attempts to withdraw the affected request
+and blocks retries. Reboot after a timeout or restore failure. These
+commands leave PLLs, graphics clocks, core registers and DMA untouched.
+
 For the optional offline test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
 [ZUI 15 reference](https://github.com/lenovo-sm6225-devs/lenovo_tb128fu_dump/tree/901ef08a03c8399b7ba909eb2a31e68fd66eb512/vendor/firmware)

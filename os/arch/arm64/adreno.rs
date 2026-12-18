@@ -29,6 +29,11 @@ pub struct Resources<'a> {
     cc_status: Option<&'a [u8]>,
     cx: Option<&'a [u8]>,
     gx: Option<&'a [u8]>,
+    gx_parent: Option<&'a [u8]>,
+    reset: Option<&'a [u8]>,
+    reset_ref: Option<&'a [u8]>,
+    clamp: Option<&'a [u8]>,
+    clamp_ref: Option<&'a [u8]>,
     cx_wait: Option<&'a [u8]>,
     cx_status: Option<&'a [u8]>,
     gx_status: Option<&'a [u8]>,
@@ -56,6 +61,11 @@ impl<'a> Resources<'a> {
     pub fn property(&mut self, parent: &[u8], node: &[u8], name: &[u8], value: &'a [u8]) {
         // Resolve after traversal. Overlay application can renumber phandles.
         let slot = match (parent, node, name) {
+            (b"soc", b"qcom,gdsc@599100c", b"parent-supply") => Some(&mut self.gx_parent),
+            (b"soc", b"qcom,gdsc@599100c", b"sw-reset") => Some(&mut self.reset_ref),
+            (b"soc", b"qcom,gdsc@599100c", b"domain-addr") => Some(&mut self.clamp_ref),
+            (b"soc", b"syscon@5991008", b"phandle") => Some(&mut self.reset),
+            (b"soc", b"syscon@5991508", b"phandle") => Some(&mut self.clamp),
             (b"soc", b"rpm-glink", b"mboxes") => Some(&mut self.mbox),
             (b"soc", b"mailbox@0f111000", b"phandle") => Some(&mut self.apcs),
             (b"soc", b"qcom,gdsc@599106c", b"parent-supply") => Some(&mut self.parent),
@@ -182,6 +192,11 @@ impl<'a> Resources<'a> {
                 b"status",
                 state,
             ) if !matches!(state, b"ok\0" | b"okay\0") => 15,
+            ([b"syscon@5991008"], b"reg", b"\x05\x99\x10\x08\0\0\0\x04") => 11,
+            ([b"syscon@5991508"], b"reg", b"\x05\x99\x15\x08\0\0\0\x04") => 12,
+            ([b"qcom,gdsc@599106c"], b"qcom,gds-timeout", b"\0\0\x01\xf4") => 13,
+            ([b"syscon@5991008" | b"syscon@5991508" | b"syscon@5991540"], b"status", state)
+                if !matches!(state, b"ok\0" | b"okay\0") => 15,
             _ => return,
         };
         if self.link_flags & (1 << bit) != 0 {
@@ -213,7 +228,11 @@ impl<'a> Resources<'a> {
                 && self.rpm_link == self.rpm_handle
             {
                 flags |= RPM_READY;
-                if self.link_flags == 0x7ff
+                if self.link_flags == 0x3fff
+                    && self.level == self.gx_parent
+                    && handle(self.reset).is_some() && self.reset == self.reset_ref
+                    && handle(self.clamp).is_some() && self.clamp == self.clamp_ref
+                    && self.reset != self.clamp && self.reset != self.hw_ctrl && self.clamp != self.hw_ctrl
                     && handle(self.level).is_some()
                     && self.level == self.parent
                     && handle(self.apcs).is_some()
