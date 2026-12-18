@@ -1,6 +1,7 @@
 """Exercise guest utilities through a paired tablet with an empty /tmp."""
 import argparse
 import base64
+import re
 from pathlib import Path
 from shlex import quote
 from time import monotonic
@@ -44,6 +45,33 @@ def write_lines(run, name, script):
             run("status", "0")
             if not line:
                 break
+
+
+def check_bpfprof(run):
+    # The command and its profile share the console. Use a private test file
+    # with a trailing newline to keep the child's output on separate lines.
+    path = "/tmp/profile-input"
+    run("sh -c echo sample > " + path, "")
+    try:
+        for copies in (1, 2, 1):
+            report = run("bpfprof -- cat" + (" " + path) * copies)
+            run("status", "0")
+            assert report.startswith("sample\n" * copies), report
+            assert re.search(r"elapsed_us \d+ +user_us \d+ +system_us \d+", report), report
+            assert re.search(r"bpfprof: PID [1-9]\d*, guest POSIX requests", report), report
+            counts = {name: int(n) for n, name in re.findall(
+                r"^(\d+) (\w+) \(\d+\)$", report, re.MULTILINE)}
+            assert counts["EXEC_BEGIN"] == counts["STARTUP_IDS_MATCH"] == 1, counts
+            assert counts["READ"] == 2 * copies, counts
+            assert counts["WRITE"] == counts["CLOSE"] == copies, counts
+    finally:
+        run("rm -f " + path, "")
+    for command, code in (("false", "1"), ("missing-profile-command", "127"),
+                          ("--cpu true", "2"), ("-p 1", "2")):
+        report = run("bpfprof " + command)
+        run("status", code)
+        if code == "2":
+            assert "CPU sampling unavailable" in report, report
 
 
 def check_pmshell(run):
@@ -330,6 +358,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_bpfprof(run)
     check_pmshell(run)
     check_pmcpl(run)
     check_pmfile(run)

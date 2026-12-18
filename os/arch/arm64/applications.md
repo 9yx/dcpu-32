@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 125 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+All 126 distinct shell and desktop commands in the OS Makefile build as individual AArch64 ELF files. This list excludes probes and demos. Some commands support a subset of the original modes, as described below.
 
 ## Install or replace one program
 
@@ -154,7 +154,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 125 ported commands.
+The diagnostic is included in `apps` in addition to the 126 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -363,10 +363,19 @@ handle it. Programs can ignore SIGTERM. The console collects exited orphans
 before the next external command. Graphical window activation and WM_CLOSE
 still require a PMWIN desktop session.
 
-## Separate executables (125)
+## Profiling POSIX requests
 
-ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmcpl pmexec pmfile pmshell pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
+Run `bpfprof echo hello` to see the child's output, elapsed and CPU
+times in microseconds, and counts sorted by frequency. `bpfprof -- cat FILE`
+also accepts a command with arguments. The profiler attaches the same eBPF
+counter as on DCPU-32 in the child before exec. The POSIX service validates
+and executes the program. The parent reads its map after waitpid and returns
+the command's exit status. Counts include the launch and startup requests.
+The ARM64 client sends inline IPC data without truncating pointers.
 
-## Shell, processes, IPC and scheduling (1)
+CPU sampling and attachment to existing processes (`--cpu` and `-p`)
+require a separate sample stream and return status 2 on ARM64.
 
-bpfprof
+## Separate executables (126)
+
+ar asa awk basename bc bpfprof cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmcpl pmexec pmfile pmshell pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat

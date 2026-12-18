@@ -3,6 +3,7 @@ asa
 awk
 basename
 bc
+bpfprof
 cal
 cat
 chgrp

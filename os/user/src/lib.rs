@@ -113,6 +113,8 @@ pub mod cpu_profile;
 #[path = "cpu_profile/wire.rs"]
 mod cpu_profile_wire;
 mod ebpf_vm;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub mod request_profile;
 pub mod process;
 pub mod linux_process;
 #[cfg(target_arch = "dcpu32")]
