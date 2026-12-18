@@ -17,6 +17,9 @@ SECTIONS {
         cpu_mail_start = .;
         *(.cpu_mail)
         . = ALIGN(4096);
+        batch_stacks = .;
+        . += 7 * 4096;
+        . = ALIGN(4096);
         shared_start = .;
         *(.snapshot)
         . = ALIGN(4096);

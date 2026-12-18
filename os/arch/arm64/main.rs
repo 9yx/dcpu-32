@@ -25,6 +25,8 @@ use scheduler::{Context, Kernel};
 mod irq;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod psci;
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+mod smp;
 #[cfg(feature = "irq-test")]
 extern "C" { fn local_irq(); }
 #[cfg(feature = "irq-test")]

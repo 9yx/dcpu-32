@@ -274,6 +274,11 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"smptest" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));
+                write(&out[..len]);
+            }
             b"cores" | b"coretest" | b"chgdiag" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = match command {

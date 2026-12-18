@@ -22,6 +22,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
         CoreStates => words(out, crate::psci::states(CPUS)),
         CoreTest => words(out, crate::psci::probe(CPUS)),
+        SmpTest => words(out, crate::smp::test(CPUS)),
         ChargerDiagnostic => {
             let sensors = SENSORS.unwrap();
             words(out, sensors.buses.charger_diagnostic(sensors.routing));

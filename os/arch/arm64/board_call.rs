@@ -49,4 +49,5 @@ calls! {
     CoreStates = 39 => 0,
     CoreTest = 40 => 0,
     ChargerDiagnostic = 41 => 0,
+    SmpTest = 42 => 0,
 }

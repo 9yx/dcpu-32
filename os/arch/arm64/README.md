@@ -75,6 +75,21 @@ The test requires the validated eight-core board topology. Secondary code
 uses a dedicated EL1 mailbox and has no access to the scheduler through
 this interface. The QEMU IRQ test repeats this cycle twice.
 
+### Parallel CPU batch
+
+Run `python3 -B os/arch/arm64/usb_debug.py run smptest`. The [coordinator](smp.rs)
+starts all admitted secondary CPUs with private EL1 stacks. CPU 0 participates.
+Each CPU runs its [share of 32 integer jobs](batch.rs) and waits for every
+other CPU at the midpoint before finishing. This checks concurrent participation,
+not throughput. IRQs stay masked on the workers. Normal process scheduling
+and IPC remain on CPU 0. No user address or executable is accepted.
+
+`CPU` is the completed CPU mask (FF on this tablet), `SUM` is the combined
+checksum and `RC` is zero only after all secondaries power off and the sum
+matches a serial calculation. Codes 1–5 indicate failed admission, incomplete
+startup, shutdown timeout, incomplete work or a checksum mismatch. The QEMU
+IRQ check simulates a failed last launch on 4 and 8 CPUs before two full runs.
+
 ## QEMU virt IPC check
 
 Install Rust with the `aarch64-unknown-none-softfloat` target, Cargo, GNU
