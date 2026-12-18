@@ -529,6 +529,21 @@ fn pairing_and_permissions() {
 }
 
 // Keep the command echo out of the USB response, as for the FDT probe.
+pub fn clock_reply(out: &mut [u8; LINE_BYTES], start: bool, words: [u32; 7]) -> usize {
+    let n = hex_reply(out, b"JRC=00000000 BUS=00000000 GXO=00000000 XO=00000000 SRC=00000000 M=00000000 G=00000000\n", words);
+    if start { out[0] = b'K'; }
+    n
+}
+
+pub fn gpu_sample(out: &mut [u8; LINE_BYTES], words: Option<[u32; 3]>) -> usize {
+    if let Some(words) = words {
+        return hex_reply(out, b"BRBBM=00000000 T0=00000000 T1=00000000\n", words);
+    }
+    let msg = b"BGPU clocks required\n";
+    out[..msg.len()].copy_from_slice(msg);
+    msg.len()
+}
+
 pub fn gpucc_reply(out: &mut [u8; LINE_BYTES], words: Option<[u32; 7]>) -> usize {
     let Some(words) = words else {
         let msg = b"CGPUCC unavailable\n";

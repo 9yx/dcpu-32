@@ -443,7 +443,40 @@ pub unsafe fn gpu_power(gx: bool) -> u64 {
     (&mut *(&raw mut POWER)).enable(&mut Controller, gx) as u64
 }
 
+pub unsafe fn gpu_clocks(start: bool) -> (u64, [u32; 6]) {
+    if !matches!(LINK, Some(rpm::Link::Accepted)) {
+        return (0, [0; 6]);
+    }
+    let status = if start {
+        (&mut *(&raw mut POWER)).start_clocks(&mut Controller) as u64
+    } else {
+        1
+    };
+    (status, gpucc::clock_snapshot(&mut Controller))
+}
+
+pub unsafe fn gpu_sample() -> Option<[u32; 3]> {
+    if !(&*(&raw const POWER)).can_sample(&mut Controller) {
+        return None;
+    }
+    // A6xx XML register offsets count 32-bit words. Only sample counter low.
+    let base = adreno::GPU_BASE as *const u32;
+    let status = ptr::read_volatile(base.add(0x210));
+    let before = ptr::read_volatile(base.add(0x980));
+    gpucc::Registers::delay_us(&mut Controller, 100);
+    let after = ptr::read_volatile(base.add(0x980));
+    Some([status, before, after])
+}
+
 struct Controller;
+
+fn clock_address(reg: gpucc::Register) -> usize {
+    if reg == gpucc::Register::CfgAhb {
+        adreno::GCC_GPU_PAGE + 4
+    } else {
+        adreno::GPUCC_PAGE + reg as usize
+    }
+}
 
 impl gpucc::Registers for Controller {
     fn delay_us(&mut self, us: u64) {
@@ -452,12 +485,12 @@ impl gpucc::Registers for Controller {
     }
 
     fn read(&mut self, reg: gpucc::Register) -> u32 {
-        unsafe { ptr::read_volatile((adreno::GPUCC_PAGE + reg as usize) as *const u32) }
+        unsafe { ptr::read_volatile(clock_address(reg) as *const u32) }
     }
 
     fn write(&mut self, reg: gpucc::Register, value: u32) {
         unsafe {
-            ptr::write_volatile((adreno::GPUCC_PAGE + reg as usize) as *mut u32, value);
+            ptr::write_volatile(clock_address(reg) as *mut u32, value);
             asm!("dsb sy", options(nostack));
         }
     }

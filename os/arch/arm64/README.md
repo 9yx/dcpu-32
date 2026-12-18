@@ -295,6 +295,26 @@ On a power timeout the monitor attempts to withdraw the affected request
 and blocks retries. Reboot after a timeout or restore failure. These
 commands leave PLLs, graphics clocks, core registers and DMA untouched.
 
+### XO bring-up and core readback
+
+After `gpugx`, use the paired monitor in this order.
+
+1. `python3 -B usb_debug.py run gputree` reads the [GCC configuration
+   bus](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/clk/qcom/gcc-khaje.c)
+   branch, GX XO, CXO, GMU source and GMU/GFX command registers.
+   The GFX source is CFG in `gpucc`.
+2. `python3 -B usb_debug.py run gpuclk` requests the configuration bus,
+   GX XO, CXO, GMU and GFX branches only with both muxes on XO. Check
+   RC=00000001 and verify bit 0 set and bit 31 clear for each branch
+   using `gputree` and `gpucc`. RC 0 indicates missing RPM approval,
+   2 a refused state, 4 a failed restore and 5 a failed start. Reboot
+   after a failed start or restore. No PLL or mux is programmed.
+3. `python3 -B usb_debug.py run gpuread` rechecks the domains and clocks
+   before reading [A6xx registers](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/registers/adreno/a6xx.xml)
+   from two read-only EL1 pages. RBBM is RBBM_STATUS. T0 and T1 sample
+   the low word of CP_ALWAYS_ON_COUNTER at least 100 microseconds apart.
+   An advancing counter demonstrates register access, not command execution.
+
 For the optional offline test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
 [ZUI 15 reference](https://github.com/lenovo-sm6225-devs/lenovo_tb128fu_dump/tree/901ef08a03c8399b7ba909eb2a31e68fd66eb512/vendor/firmware)

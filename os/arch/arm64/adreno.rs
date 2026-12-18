@@ -1,4 +1,6 @@
 //! Passive identification only. A matching FDT is not a GPU power or DMA grant.
+pub(crate) const GPU_BASE: usize = 0x0590_0000;
+pub(crate) const GCC_GPU_PAGE: usize = 0x0143_6000;
 pub(crate) const GPUCC_PAGE: usize = 0x0599_1000;
 pub(crate) const RPM_TOC_PAGE: usize = 0x045f_6000;
 pub(crate) const RPM_FIFO: usize = 0x045f_0000;
@@ -16,7 +18,7 @@ const GPU_CLOCK_NAMES: &[u8] =
 #[derive(Default)]
 pub struct Resources<'a> {
     flags: u16,
-    link_flags: u16,
+    link_flags: u32,
     mbox: Option<&'a [u8]>,
     apcs: Option<&'a [u8]>,
     parent: Option<&'a [u8]>,
@@ -192,6 +194,10 @@ impl<'a> Resources<'a> {
                 b"status",
                 state,
             ) if !matches!(state, b"ok\0" | b"okay\0") => 15,
+            ([b"clock-controller@1400000"], b"reg", b"\x01\x40\0\0\0\x1f\0\0") => 16,
+            ([b"clock-controller@1400000"], b"compatible", b"qcom,khaje-gcc\0syscon\0") => 17,
+            ([b"clock-controller@1400000"], b"status", state)
+                if !matches!(state, b"ok\0" | b"okay\0") => 15,
             ([b"syscon@5991008"], b"reg", b"\x05\x99\x10\x08\0\0\0\x04") => 11,
             ([b"syscon@5991508"], b"reg", b"\x05\x99\x15\x08\0\0\0\x04") => 12,
             ([b"qcom,gdsc@599106c"], b"qcom,gds-timeout", b"\0\0\x01\xf4") => 13,
@@ -228,7 +234,7 @@ impl<'a> Resources<'a> {
                 && self.rpm_link == self.rpm_handle
             {
                 flags |= RPM_READY;
-                if self.link_flags == 0x3fff
+                if self.link_flags == 0x33fff
                     && self.level == self.gx_parent
                     && handle(self.reset).is_some() && self.reset == self.reset_ref
                     && handle(self.clamp).is_some() && self.clamp == self.clamp_ref

@@ -175,8 +175,11 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y' | b'K' | b'J' | b'B'), status @ ..] => {
                 write(match *prefix {
+                    b'K' => b"\r> gpuclk\n",
+                    b'J' => b"\r> gputree\n",
+                    b'B' => b"\r> gpuread\n",
                     b'X' => b"\r> gpucx \n",
                     b'Y' => b"\r> gpugx \n",
                     b'H' => b"\r> rpmhdr\n",
@@ -684,7 +687,26 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if matches!(&line[..n], b":gpucx\n" | b":gpugx\n") {
+                        if &line[..n] == b":gpuread\n" {
+                            let (ok, status, a, b): (u64, u32, u32, u32);
+                            unsafe {
+                                asm!("svc #22", out("x0") ok, out("x1") status, out("x2") a, out("x3") b);
+                            }
+                            len = debug::gpu_sample(&mut input, (ok == 1).then_some([status, a, b]));
+                        } else if matches!(&line[..n], b":gpuclk\n" | b":gputree\n") {
+                            let start = &line[..n] == b":gpuclk\n";
+                            let (rc, a, b, c, d, e, f): (u32, u32, u32, u32, u32, u32, u32);
+                            unsafe {
+                                if start {
+                                    asm!("svc #21", out("x0") rc, out("x1") a, out("x2") b, out("x3") c,
+                                        out("x4") d, out("x5") e, out("x6") f);
+                                } else {
+                                    asm!("svc #20", out("x0") rc, out("x1") a, out("x2") b, out("x3") c,
+                                        out("x4") d, out("x5") e, out("x6") f);
+                                }
+                            }
+                            len = debug::clock_reply(&mut input, start, [rc, a,b,c,d,e,f]);
+                        } else if matches!(&line[..n], b":gpucx\n" | b":gpugx\n") {
                             let status: u64;
                             let gx = line[4] == b'g';
                             if gx {

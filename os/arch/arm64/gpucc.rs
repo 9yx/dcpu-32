@@ -3,6 +3,13 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum Register {
+    Cxo = 0x09c,
+    GxXo = 0x060,
+    GmuSource = 0x124,
+    GfxCmd = 0x01c,
+    GmuCmd = 0x120,
+    // This branch belongs to the separate GCC page.
+    CfgAhb = 0x36004,
     Reset = 0x008,
     Clamp = 0x508,
     Cx = 0x06c,
@@ -19,6 +26,12 @@ pub trait Registers {
     fn delay_us(&mut self, us: u64);
     fn read(&mut self, reg: Register) -> u32;
     fn write(&mut self, reg: Register, value: u32);
+}
+
+const BRANCHES: [Register; 5] = [CfgAhb, GxXo, Cxo, Gmu, Gfx];
+
+pub fn clock_snapshot(io: &mut impl Registers) -> [u32; 6] {
+    [CfgAhb, GxXo, Cxo, GmuSource, GmuCmd, GfxCmd].map(|reg| io.read(reg))
 }
 
 const ORDER: [Register; 7] = [Cx, CxStatus, Gx, Ahb, Gfx, Source, Gmu];
@@ -98,12 +111,71 @@ fn powered(io: &mut impl Registers, status: Register, timeout: usize) -> bool {
 pub struct Power {
     cx: bool,
     gx: bool,
+    clocks: bool,
     stopped: bool,
 }
 
 impl Power {
     pub const fn new() -> Self {
-        Self { cx: false, gx: false, stopped: false }
+        Self { cx: false, gx: false, clocks: false, stopped: false }
+    }
+
+    fn xo_ready(&self, io: &mut impl Registers) -> bool {
+        self.gx && !self.stopped
+            && io.read(CxStatus) & POWER_ON != 0
+            && io.read(Cx) & 7 == 0
+            && io.read(Gx) & (POWER_ON | 7) == POWER_ON
+            && io.read(Ahb) & (CLOCK_OFF | 1) == 1
+            && io.read(Reset) & 1 == 0 && io.read(Clamp) & 1 == 0
+            && [GmuCmd, GfxCmd].iter().all(|&r| io.read(r) & 1 == 0)
+            && [Source, GmuSource].iter().all(|&r| io.read(r) <= 1)
+    }
+
+    pub fn can_sample(&self, io: &mut impl Registers) -> bool {
+        self.clocks && self.xo_ready(io)
+            && BRANCHES.iter().all(|&reg| io.read(reg) & (CLOCK_OFF | 1) == 1)
+    }
+
+    // Only the reset XO mux setting. Do not select or retune either PLL.
+    pub fn start_clocks(&mut self, io: &mut impl Registers) -> ResultCode {
+        use ResultCode::*;
+        if self.clocks {
+            return if self.can_sample(io) { Ready } else { Refused };
+        }
+        if !self.xo_ready(io) || [Gmu, Gfx].iter().any(|&r| io.read(r) & 1 != 0) {
+            return Refused;
+        }
+        let mut changed = 0;
+        for (i, reg) in BRANCHES.into_iter().enumerate() {
+            if io.read(reg) & 1 == 0 {
+                changed |= 1 << i;
+                if !update(io, reg, 1, 1) {
+                    break;
+                }
+            }
+            io.delay_us(10);
+            if !(0..200).any(|_| {
+                io.delay_us(1);
+                io.read(reg) & (CLOCK_OFF | 1) == 1
+            }) {
+                break;
+            }
+        }
+        self.clocks = true;
+        if self.can_sample(io) {
+            return Ready;
+        }
+        self.clocks = false;
+        self.stopped = true;
+        for (i, reg) in BRANCHES.into_iter().enumerate().rev() {
+            if changed & (1 << i) != 0 {
+                if !update(io, reg, 1, 0) {
+                    return RestoreFailed;
+                }
+                io.delay_us(10);
+            }
+        }
+        Timeout
     }
 
     pub fn enable(&mut self, io: &mut impl Registers, gx: bool) -> ResultCode {
@@ -179,6 +251,7 @@ mod tests {
 
     #[derive(Default)]
     struct Bank {
+        extra: [u32; 6],
         reset: u32,
         clamp: u32,
         ack: u8,
@@ -188,9 +261,16 @@ mod tests {
         reject: Vec<usize>,
     }
 
+    const EXTRA: [Register; 6] = [CfgAhb, GxXo, Cxo, GmuSource, GmuCmd, GfxCmd];
+
     impl Registers for Bank {
         fn delay_us(&mut self, us: u64) {
             self.elapsed += us;
+            for i in [4, 6] {
+                if self.words[i] & 1 != 0 && self.ack & 4 != 0 {
+                    self.words[i] &= !CLOCK_OFF;
+                }
+            }
             for (reg, status, bit) in [(0, 1, 1), (2, 2, 2)] {
                 if self.words[reg] & 1 == 0 && self.ack & bit != 0 {
                     self.words[status] |= POWER_ON;
@@ -198,6 +278,7 @@ mod tests {
             }
         }
         fn read(&mut self, reg: Register) -> u32 {
+            if let Some(i) = EXTRA.iter().position(|&r| r == reg) { return self.extra[i]; }
             if reg == Reset { return self.reset; }
             if reg == Clamp { return self.clamp; }
             self.words[ORDER.iter().position(|&r| r == reg).unwrap()]
@@ -205,11 +286,53 @@ mod tests {
         fn write(&mut self, reg: Register, value: u32) {
             self.writes.push(reg);
             if !self.reject.contains(&self.writes.len()) {
+                if let Some(i) = EXTRA.iter().position(|&r| r == reg) {
+                    self.extra[i] = value;
+                    return;
+                }
                 if reg == Reset { self.reset = value; return; }
                 if reg == Clamp { self.clamp = value; return; }
                 self.words[ORDER.iter().position(|&r| r == reg).unwrap()] = value;
             }
         }
+    }
+
+    #[test]
+    fn clocks_require_owned_gx_and_xo_and_recheck_before_reads() {
+        let mut io = Bank { words: BOOT, ack: 7, clamp: 1, ..Bank::default() };
+        let mut power = Power::new();
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Refused);
+        assert!(io.writes.is_empty());
+        power.enable(&mut io, false);
+        power.enable(&mut io, true);
+        io.words[3] = 1;
+        io.writes.clear();
+        io.extra[3] = 0x505;
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Refused);
+        assert!(io.writes.is_empty());
+        io.extra[3] = 0;
+        assert!(!power.can_sample(&mut io));
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Ready);
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Ready);
+        assert_eq!(io.writes, BRANCHES);
+        assert!(power.can_sample(&mut io));
+        io.words[4] |= CLOCK_OFF;
+        assert!(!power.can_sample(&mut io));
+    }
+
+    #[test]
+    fn clock_failure_preserves_firmware_gates_and_prevents_replay() {
+        let mut io = Bank { words: BOOT, ack: 3, clamp: 1, ..Bank::default() };
+        let mut power = Power::new();
+        power.enable(&mut io, false);
+        power.enable(&mut io, true);
+        io.words[3] = 1;
+        io.extra[0] = 1;
+        io.writes.clear();
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Timeout);
+        assert_eq!(power.start_clocks(&mut io), ResultCode::Refused);
+        assert_eq!(io.writes, [GxXo, Cxo, Gmu, Gmu, Cxo, GxXo]);
+        assert!(!power.can_sample(&mut io));
     }
 
     #[test]
