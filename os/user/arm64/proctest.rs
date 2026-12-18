@@ -10,6 +10,14 @@ fn run(start: &Startup<'_>) -> i32 {
     if mode == Some(b"timer") {
         return timer().err().unwrap_or(0) as i32;
     }
+    if mode == Some(b"orphan") {
+        // Leave an exited child for the console to adopt and reap.
+        return match os::fork() {
+            Ok(0) => os::exit(0),
+            Ok(_) => 0,
+            Err(error) => error as i32,
+        };
+    }
     if mode == Some(b"slots") {
         return capacity().err().unwrap_or(0) as i32;
     }

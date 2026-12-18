@@ -277,6 +277,15 @@ impl Loader {
         if !executable::valid_name(name) {
             return None;
         }
+        // PID 1 has no foreground child between commands. Reclaim exited
+        // orphans without waiting for any jobs still running in the background.
+        loop {
+            match os::waitpid(-1, os::WNOHANG) {
+                Ok((pid, _)) if pid > 0 => continue,
+                Err(os::EINTR) => continue,
+                _ => break,
+            }
+        }
         let buf = self.buffer().ok()?;
         let image = match Self::load(buf, name) {
             Ok(image) => image,

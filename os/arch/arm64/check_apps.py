@@ -46,6 +46,37 @@ def write_lines(run, name, script):
                 break
 
 
+def check_pmshell(run):
+    run("pmshell list", "")
+    run("pmshell run echo foreground", "foreground")
+    run("pmshell run false", "")
+    run("status", "1")
+    for target, code in (("1", "1"), ("0", "2"), ("-1", "2"), ("2147483648", "2")):
+        run("pmshell close " + target)
+        run("status", code)
+    pid = run("pmshell start sleep 15")
+    assert pid.isdecimal() and int(pid) > 2, pid
+    try:
+        for action, stopped in (("stop", True), ("resume", False), ("stop", True)):
+            run(f"pmshell {action} {pid}", "")
+            run("status", "0")
+            job = run("pmshell list").split()
+            assert len(job) == 3 and job[0] == pid and job[2] == "sleep", job
+            assert (job[1] == "T") == stopped, job
+    finally:
+        run("pmshell close " + pid, "")
+    run("status", "0")
+    run("sleep .2", "")
+    run("pmshell list", "")
+    # An unrelated shell can leave an orphan to exit on its own.
+    orphan = run("sh -c sleep .2 & echo $!")
+    assert orphan.isdecimal(), orphan
+    run("sleep .5", "")
+    assert "<defunct>" not in run("ps -el")
+    run("proctest slots", "")
+    run("status", "0")
+
+
 def check_pmcpl(run):
     run("sh -c pmcpl list | wc -l", "3")
     run("status", "0")
@@ -299,6 +330,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_pmshell(run)
     check_pmcpl(run)
     check_pmfile(run)
     check_spooler(run)

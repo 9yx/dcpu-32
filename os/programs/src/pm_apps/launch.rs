@@ -1,13 +1,17 @@
-//! Foreground launch for the tablet console. Preserve argv and child status.
+//! Program launch for the tablet console. Preserve argv and child status.
 use alloc::vec::Vec;
 use dcpu32_programs::startup::Startup;
 use dcpu32_user::{spawn::posix_spawnp, waitpid, EINTR, EINVAL};
 
-pub fn run(start: &Startup<'_>, argv: &[&[u8]]) -> Result<i32, u32> {
+pub fn spawn(start: &Startup<'_>, argv: &[&[u8]]) -> Result<i32, u32> {
     let file = *argv.first().filter(|s| !s.is_empty()).ok_or(EINVAL)?;
     let env: Vec<_> = start.environment().collect();
     let path = env.iter().find_map(|s| s.strip_prefix(b"PATH="));
-    let child = posix_spawnp(file, path, None, None, argv, &env)?;
+    posix_spawnp(file, path, None, None, argv, &env)
+}
+
+pub fn run(start: &Startup<'_>, argv: &[&[u8]]) -> Result<i32, u32> {
+    let child = spawn(start, argv)?;
     loop {
         match waitpid(child, 0) {
             Err(EINTR) => continue,

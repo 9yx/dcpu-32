@@ -75,6 +75,7 @@ pax
 pmcpl
 pmexec
 pmfile
+pmshell
 pmspool
 pr
 printf
