@@ -46,6 +46,48 @@ def write_lines(run, name, script):
                 break
 
 
+def check_pmfile(run):
+    def action(args, expected="", status="0"):
+        run("pmfile /tmp/f " + args, expected)
+        run("status", status)
+
+    run("pmfile /data/bin open echo launched", "launched")
+    run("status", "0")
+    run("pmfile /tmp mkdir f", "")
+    run("status", "0")
+    try:
+        action("mkdir src")
+        run("sh -c echo original >/tmp/f/src/a", "")
+        action("open src", "a")
+        run("pmfile /tmp/f/src up", "src/")
+        action("copy src dst --confirm")
+        action("list", "dst/\nsrc/")
+        run("cmp /tmp/f/src/a /tmp/f/dst/a", "")
+        run("status", "0")
+        action("move dst moved --confirm")
+        action("list", "moved/\nsrc/")
+        action("delete moved --confirm", None, "1")
+        run("sh -c echo keep >/tmp/f/b", "")
+        run("sh -c echo data >/tmp/f/a", "")
+        for unconfirmed in ("copy a b", "move a b", "delete a"):
+            action(unconfirmed, None, "2")
+        run("cat /tmp/f/b", "keep")
+        run("cat /tmp/f/a", "data")
+        run("ln -s b /tmp/f/link", "")
+        run("status", "0")
+        action("copy a link --confirm", None, "1")
+        action("delete link --confirm")
+        run("cat /tmp/f/b", "keep")
+        action("delete ../f/b --confirm", None, "1")
+        action("copy a b --confirm")
+        run("cat /tmp/f/b", "data")
+        action("delete a --confirm")
+        action("list", "b\nmoved/\nsrc/")
+    finally:
+        run("rm -rf /tmp/f", "")
+        run("status", "0")
+
+
 def check_spooler(run):
     fixtures = Path(__file__).resolve().parents[2] / "gpi/tests/fixtures"
 
@@ -235,6 +277,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_pmfile(run)
     check_spooler(run)
     check_generators(run)
     check_awk(run)

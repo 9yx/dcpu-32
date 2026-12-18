@@ -73,6 +73,7 @@ patch
 pathchk
 pax
 pmexec
+pmfile
 pmspool
 pr
 printf

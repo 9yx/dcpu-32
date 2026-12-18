@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 122 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 123 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -154,7 +154,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 122 ported commands.
+The diagnostic is included in `apps` in addition to the 123 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -288,6 +288,22 @@ to 64 KiB, with up to 64 nested calls. A 128 KiB expansion budget charges
 shell's 32-bit integer expressions. The `-s` option emits initial file
 directives only. Tracing and regular expression extensions are unavailable.
 
+## File Manager
+
+The ARM64 console runs one action per invocation of `pmfile DIR`. The PMWIN
+window is pending. With no action, it lists the directory in name order.
+Directory names end in `/`. Select an entry by its name without the slash.
+
+- `pmfile /tmp mkdir work` creates a folder. Use `pmfile /tmp open work`
+  to list its contents and `pmfile /tmp/work up` to list its parent.
+- `pmfile /data/bin open echo hello` launches a program and waits for its
+  exit status. Use the actual directory `/data/bin` when browsing programs.
+- `pmfile /tmp copy work backup --confirm` recursively copies the selected
+  entry. `pmfile /tmp move backup saved --confirm` renames the copy.
+  These actions can replace existing files. Relative targets resolve in DIR.
+- `pmfile /tmp delete saved --confirm` removes a file, symbolic link or
+  empty directory. It refuses to delete a nonempty directory.
+
 ## Program Starter and Print Queue
 
 The tablet currently provides console interfaces for `pmexec` and `pmspool`.
@@ -316,13 +332,13 @@ storage before restarting. An existing output is never replaced. Failed
 inputs remain under the reported `.printing-*` name (`.failed-*` with
 `--desktop-once`). Without either flag the spooler polls continuously.
 
-## Separate executables (122)
+## Separate executables (123)
 
-ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmexec pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
+ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext gpi-spooler grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pmexec pmfile pmspool pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
 
-## Desktop (3)
+## Desktop (2)
 
-pmcpl pmfile pmshell
+pmcpl pmshell
 
 ## Shell, processes, IPC and scheduling (1)
 
