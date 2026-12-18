@@ -110,7 +110,7 @@ check-irq:
 		for cpu in $$(seq 0 $$((n - 1))); do \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 3; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
-			expected=3; if test "$$cpu" = 0; then expected=7; fi; \
+			expected=4; if test "$$cpu" = 0; then expected=7; fi; \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 		done; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \

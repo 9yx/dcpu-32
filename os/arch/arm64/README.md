@@ -10,7 +10,8 @@ GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other
 CPUs with private stacks. Each CPU takes three EL1 timer interrupts. The
 secondaries call CPU_OFF before the normal IPC test. The test counts IRQs in
 QEMU traces for 1, 4 and 8 CPUs. Each CPU also runs three [cooperative EL0 rounds](user_round.rs) and
-issues one SVC per round. CPU 0 then takes four more SVCs for the IPC test.
+issues one SVC per round. Each secondary also issues one SVC in an
+individual handoff test. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. The guest checks the resume PC, stack, registers and thread
@@ -101,6 +102,31 @@ checksum and `RC` is zero only after all secondaries power off and the sum
 matches a serial calculation. Codes 1–5 indicate failed admission, incomplete
 startup, shutdown timeout, incomplete work or a checksum mismatch. The QEMU
 IRQ check simulates a failed last launch on 4 and 8 CPUs before two full runs.
+
+### POSIX process handoff
+
+With the signed `proctest` and `execprobe` installed, run
+`python3 -B os/arch/arm64/usb_debug.py run cpuprobe`, then run `status`.
+For two rotations run `python3 -B os/arch/arm64/check_apps.py --cpuprobe`.
+Each invocation selects one secondary in order from 1 through 3.
+CPU 4 completed one handoff, but the next attempt on CPU 5 ended in a
+kernel fault. The second cluster remains excluded from this command
+pending diagnosis. The EL1 batch still uses both clusters. The
+[monitor](monitor.rs) binds the request to the console's direct child.
+After successful code publication the [handoff](handoff.rs) resumes that
+child with the same TTBR0, registers, stack and TLS until its first synchronous
+exception. CPU 0 waits for CPU_OFF, then handles the exception through the
+ordinary trap path. The POSIX service stays on CPU 0.
+
+The report shows the CPU number, saved PC and ESR in hex. CPU zero means
+no handoff. A normal syscall returns ESR 56000000. Check both the report
+and the application exit status. The command is diagnostic only. There is
+no timer preemption. If the secondary accepts the frame and fails to
+return it or power off within two seconds, the kernel displays the CPU
+and last stage for five seconds and requests a normal PSCI reset. Stages
+0–4 indicate waiting for entry, enabling translation, running EL0,
+waiting for power-off or an unexpected TTBR0. A power cycle may still
+be required if firmware does not reset or a different fault occurs.
 
 ## QEMU virt IPC check
 

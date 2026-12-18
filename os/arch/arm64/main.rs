@@ -28,6 +28,8 @@ mod user_round;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod psci;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+mod handoff;
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod mmu;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod smp;
@@ -36,7 +38,7 @@ extern "C" { fn local_irq(); }
 #[cfg(feature = "irq-test")]
 global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq);
 #[cfg(not(feature = "irq-test"))]
-global_asm!(include_str!("entry.S"), round = const 0, irq_handler = sym fault);
+global_asm!(include_str!("entry.S"), round = const cfg!(feature = "tb128fu") as usize, irq_handler = sym fault);
 const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]
@@ -82,6 +84,8 @@ unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
     if slot >= SLOTS {
         return Err(11);
     }
+    #[cfg(feature = "tb128fu")]
+    if parent == 0 { monitor::bind_child(slot); }
     FRAMES[slot] = FRAMES[parent as usize];
     TP[slot] = TP[parent as usize];
     Ok(slot as u32)

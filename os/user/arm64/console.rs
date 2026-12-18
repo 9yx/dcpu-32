@@ -274,6 +274,19 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"cpuprobe" => {
+                if board_call!(ArmProcess)[0] == 0 {
+                    last_status = 1;
+                    write(b"CPU unavailable");
+                } else {
+                    let result = apps.run(b"proctest", &env);
+                    let words = board_call!(ProcessResult);
+                    let mut out = [0; debug::LINE_BYTES];
+                    let len = debug::hex_reply(&mut out, b"CPU=00000000\nPC=00000000\nESR=00000000", words);
+                    write(&out[..len]);
+                    last_status = u64::from(result != Some(0) || words[0] == 0 || words[2] != 0x56000000);
+                }
+            }
             b"smptest" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));

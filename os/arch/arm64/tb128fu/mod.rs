@@ -74,6 +74,20 @@ pub fn fault() -> ! {
     }
     halt()
 }
+// The probe runs before the first syscall, while the monitor is blocked.
+// Do not replay an accepted slice or resume with a possibly live worker.
+pub unsafe fn handoff_fault(cpu: usize, stage: u32) -> ! {
+    let mut line = *b"CPU 0 STAGE 0 RESET";
+    line[4] += cpu as u8;
+    line[12] += stage as u8;
+    draw(1, 0, &line);
+    let start = crate::micros();
+    while crate::micros().wrapping_sub(start) < 5_000_000 { core::hint::spin_loop(); }
+    // Normal reset, without changing the bootloader reason or slot.
+    crate::psci::call(0x84000009, 0, 0, 0);
+    fault()
+}
+
 pub fn ipc_ok() {
     draw(1, 0, b"EL0 IPC 41 -> 42 OK");
 }

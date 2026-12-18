@@ -50,4 +50,6 @@ calls! {
     CoreTest = 40 => 0,
     ChargerDiagnostic = 41 => 0,
     SmpTest = 42 => 0,
+    ArmProcess = 43 => 0,
+    ProcessResult = 44 => 0,
 }

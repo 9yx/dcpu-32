@@ -4,10 +4,9 @@
 use super::{Frame, KERNEL};
 use crate::mmu::{self, Tables, PAGE, RAM, USER, RO, XN, PXN, UXN};
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use super::handoff::{ROUND_ACTIVE, round_enter};
 
-#[no_mangle]
-static ROUND_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static TLS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 #[repr(C, align(4096))]
 struct Barrier([AtomicU64; 8]);
@@ -24,50 +23,16 @@ const BLANK: Frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
 static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"
-    .text
-    .balign 16
-    .global round_enter
-round_enter:
-    sub sp, sp, #128
-    stp x0, x18, [sp]
-    stp x19, x20, [sp, #16]
-    stp x21, x22, [sp, #32]
-    stp x23, x24, [sp, #48]
-    stp x25, x26, [sp, #64]
-    stp x27, x28, [sp, #80]
-    stp x29, x30, [sp, #96]
-    mrs x1, vbar_el1
-    str x1, [sp, #112]
-    adr x1, vectors
-    msr vbar_el1, x1
-    isb
-    b restore
-
-    .global round_return
-round_return:
-    // x0 points at the frame saved by sync_el0. x1 is ESR_EL1.
-    ldr x2, [sp, #272]
-    mov x3, #17
-1:  ldp x4, x5, [x0], #16
-    stp x4, x5, [x2], #16
-    subs x3, x3, #1
-    b.ne 1b
-    add sp, sp, #272
-    mov x0, x1
-    ldr x1, [sp, #112]
-    msr vbar_el1, x1
-    isb
-    ldp x1, x18, [sp]
-    ldp x19, x20, [sp, #16]
-    ldp x21, x22, [sp, #32]
-    ldp x23, x24, [sp, #48]
-    ldp x25, x26, [sp, #64]
-    ldp x27, x28, [sp, #80]
-    ldp x29, x30, [sp, #96]
-    add sp, sp, #128
-    ret
-
     .section .fixture, "ax"
+    .global slice_client
+slice_client:
+    add x19, x19, #1
+    str x19, [sp]
+    msr tpidr_el0, x19
+    svc #6
+    .global slice_end
+slice_end:
+    brk #0
     .global round_client
 round_client:
     mov x0, #0
@@ -128,7 +93,6 @@ unsafe fn prepare(cpu: usize, root: usize) {
 }
 
 pub unsafe fn enter(cpu: usize) -> bool {
-    extern "C" { fn round_enter(frame: *mut Frame) -> u64; }
     let original: u64;
     let tp: u64;
     asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) original,
@@ -165,6 +129,20 @@ pub unsafe fn check(count: usize) -> bool {
     extern "C" { fn round_client(); }
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
+    // Exercise the same cold handoff used after publication on Lenovo.
+    extern "C" { fn slice_client(); fn slice_end(); }
+    for cpu in 1..count {
+        prepare(cpu, cpu);
+        let mut f = BLANK;
+        f.pc = slice_client as *const () as u64;
+        f.sp = (STACK + MARKER * 8) as u64;
+        f.x[19] = cpu as u64;
+        let ttbr = (&raw const TREES[cpu] as u64) | ((cpu as u64) << 48);
+        let Some(result) = super::handoff::run(cpu, f, 0, ttbr) else { return false; };
+        if result.esr != 0x56000006 || result.frame.pc != slice_end as *const () as u64
+            || result.frame.x[19] != cpu as u64 + 1 || result.tp != result.frame.x[19]
+            || STACKS[cpu].0[MARKER] != result.tp { return false; }
+    }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);
     let mut saved = [BLANK; 8];

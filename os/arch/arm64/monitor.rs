@@ -34,6 +34,41 @@ unsafe fn stepping(enable: bool) {
     asm!("msr mdscr_el1, {}", "isb",in(reg)m);
 }
 
+// Only the boot console may arm one direct child. Reading the result
+// cancels the request even if lookup, fork or loading failed.
+static mut NEXT_CPU: usize = 1;
+static mut ARMED: Option<usize> = None;
+static mut RESULT: [u32; 3] = [0; 3];
+
+pub unsafe fn arm_process(count: usize) -> bool {
+    RESULT = [0; 3];
+    ARMED = (count == 8).then_some(0);
+    count == 8
+}
+
+pub unsafe fn bind_child(slot: usize) {
+    if ARMED == Some(0) { ARMED = Some(slot); }
+}
+
+pub unsafe fn process_result() -> [u32; 3] {
+    ARMED = None;
+    RESULT
+}
+
+unsafe fn migrate(frame: Frame) -> Option<*const Frame> {
+    ARMED = None;
+    let (ttbr, tp): (u64, u64);
+    asm!("mrs {}, ttbr0_el1", "mrs {}, tpidr_el0", out(reg) ttbr, out(reg) tp);
+    let cpu = NEXT_CPU;
+    let slice = crate::handoff::run(cpu, frame, tp, ttbr)?;
+    // A cold EL0 handoff on the second cluster faulted on TB128FU.
+    // Keep diagnostics on the three secondary siblings of the boot CPU.
+    NEXT_CPU = cpu % 3 + 1;
+    RESULT = [cpu as u32, slice.frame.pc as u32, slice.esr as u32];
+    asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) slice.tp, in(reg) slice.far);
+    Some(crate::trap(&slice.frame, slice.esr))
+}
+
 pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame> {
     let class = esr >> 26;
     let svc = class == 0x15;
@@ -58,6 +93,9 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
     if root != 1 && svc && op == 8 && entry_policy::boot_code(saved.pc) {
         HANDLER = *saved;
         HANDLER.x[0] = tablet::publish(saved.x[0] == 1) as u64;
+        if root >= 2 && ARMED == Some(root as usize) && saved.x[0] == 1 && HANDLER.x[0] == 1 {
+            if let Some(next) = migrate(HANDLER) { return Some(next); }
+        }
         return Some(&raw const HANDLER);
     }
     if root != 0 {

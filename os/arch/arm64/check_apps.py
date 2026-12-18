@@ -357,6 +357,26 @@ def check_accounts(run):
         run("status", "0")
 
 
+def check_handoff(fd):
+    """Run two rotations on the boot cluster, starting at the current CPU."""
+    before = status(fd)
+    seen = []
+    for _ in range(6):
+        reply = run_line(fd, "cpuprobe").strip()
+        match = re.fullmatch(r"fork exec waitpid OK\nCPU=([0-9A-F]{8})\nPC=([0-9A-F]{8})\nESR=56000000", reply)
+        assert match, reply
+        cpu, pc = (int(word, 16) for word in match.groups())
+        assert 1 <= cpu <= 3 and 0x42001004 <= pc <= 0x42200000 and pc % 4 == 0
+        assert not seen or cpu == seen[-1] % 3 + 1
+        seen.append(cpu)
+        assert run_line(fd, "status").strip() == "0"
+        states = run_line(fd, "cores").split()
+        assert states == [f"{i}={int(i != 0):08X}" for i in range(8)]
+    after = status(fd)
+    assert before[2] == after[2] and before[3] < after[3]
+    print("POSIX handoff verified", seen)
+
+
 def check(fd, accounts=False):
     def run(command, expected=None):
         value = run_line(fd, command).strip()
@@ -563,12 +583,16 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")
     parser.add_argument("--replace-table", action="store_true", help="Replace libtable.so without rebuilding its consumers")
     parser.add_argument("--accounts", action="store_true", help="Test newgrp and write with temporary files. Requires absent /data/etc")
     args = parser.parse_args()
     with connect() as device:
+        if args.cpuprobe:
+            check_handoff(device)
+            raise SystemExit(0)
         if args.replace_grep:
             replace(device, "grep", "wc")
         if args.replace_lib:
