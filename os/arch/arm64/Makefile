@@ -100,3 +100,25 @@ check-volume:
 	cargo build --manifest-path ../../Cargo.toml --locked --target-dir $(OUT)/host -p dcpu32-user --features exfat --lib
 	rustc -C panic=abort --edition 2021 ../../user/arm64/test_volume.rs --extern dcpu32_user=$(OUT)/host/debug/libdcpu32_user.rlib -L dependency=$(OUT)/host/debug/deps -o $(OUT)/test-volume
 	$(OUT)/test-volume
+
+.PHONY: check-irq
+check-irq:
+	$(MAKE) build FEATURE=irq-test OUT=$(OUT)/irq
+	@set -e; for n in 1 4 8; do \
+		log=$(OUT)/irq/uart-$$n.log; \
+		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
+		for cpu in $$(seq 0 $$((n - 1))); do test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 3; done; \
+		grep -Fx "GICv3 timer x3 CPU=$$n PSCI OK" $$log; \
+		grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $$log; \
+	done
+
+.PHONY: check-resources
+BOARD_DTB ?= ../../../local-hardware/ZUI-15-reference/from-boot/candidate-17.dtb
+check-resources:
+	mkdir -p $(OUT)
+	rustc --edition 2021 --crate-name dcpu32_khaje --crate-type lib ../../drivers/khaje/src/lib.rs -o $(OUT)/libdcpu32_khaje.rlib
+	rustc --edition 2021 --extern dcpu32_khaje=$(OUT)/libdcpu32_khaje.rlib check_resources.rs -o $(OUT)/check-resources
+	# The loader fills the empty RAM range. Use the same RAM window as check_tablet.py.
+	cp "$(BOARD_DTB)" $(OUT)/resources.dtb
+	fdtput -t x $(OUT)/resources.dtb /memory reg 0 40000000 0 20000000
+	$(OUT)/check-resources $(OUT)/resources.dtb

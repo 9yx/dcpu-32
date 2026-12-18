@@ -5,7 +5,7 @@
 # Use the locally provisioned SDK when present. Keep the emulator toolchain
 # and the host environment independent of the ARM cross compiler.
 ARM_TOOLS := $(abspath ../target/arm64/tools)
-ARM_GOALS := arm64 arm64-check tablet tablet-check
+ARM_GOALS := irq-check arm64 arm64-check tablet tablet-check
 ifneq ($(wildcard $(ARM_TOOLS)/rust/lib/rustlib/aarch64-unknown-none-softfloat/lib/libcore-*.rlib),)
 $(ARM_GOALS): export PATH := $(ARM_TOOLS)/rust/bin:$(ARM_TOOLS)/qemu/bin:$(ARM_TOOLS)/dtc/usr/bin:$(PATH)
 $(ARM_GOALS): export LD_LIBRARY_PATH := $(ARM_TOOLS)/qemu/lib/x86_64-linux-gnu$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
@@ -29,3 +29,7 @@ tablet-check: kernel-check
 dcpu32: image
 
 include arch/dcpu32/build.mk
+
+.PHONY: irq-check
+irq-check:
+	$(MAKE) -C arch/arm64 check-irq

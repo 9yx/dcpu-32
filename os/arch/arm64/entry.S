@@ -61,8 +61,15 @@ enter_el1:
     b restore
 
 .balign 2048
+.global vectors
 vectors:
-.rept 8
+.rept 5
+    b fault
+    .balign 128
+.endr
+    b {irq_handler}
+    .balign 128
+.rept 2
     b fault
     .balign 128
 .endr

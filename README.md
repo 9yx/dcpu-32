@@ -9,6 +9,7 @@ ARM64 is the primary target of the [DCPU-32 operating system](os/README.md). Run
 | Task | Start here |
 |---|---|
 | Boot ARM64 | [Entry and traps](os/arch/arm64/main.rs) · [QEMU](os/arch/arm64/virt.rs) · [Lenovo board](os/arch/arm64/tb128fu/) |
+| Test drivers | [IRQ and CPU startup](os/arch/arm64/irq.rs) · [Temperature and frequencies](os/drivers/khaje/src/health.rs) · [Battery](os/drivers/khaje/src/battery.rs) · [Checks](os/arch/arm64/README.md#interrupt-and-sensor-checks) |
 | Change microkernel rules | [Scheduling and IPC](os/kernel/src/) · [ABI](os/abi/src/) |
 | Trace a file open | [Application to UFS](os/architecture.md) · [POSIX and 9P](os/user/src/) · [Storage](os/user/arm64/storage/) |
 | Change the UI or an application | [Console](os/user/arm64/console.rs) · [Terminal](os/user/arm64/terminal/) · [Programs](os/programs/) · [Loader](os/user/arm64/apps/) |

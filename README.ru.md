@@ -9,6 +9,7 @@ ARM64 — основная платформа [операционной сист
 | Задача | Куда идти |
 |---|---|
 | Начать с ARM64 | [Загрузка и исключения](os/arch/arm64/main.rs) · [QEMU](os/arch/arm64/virt.rs) · [Плата Lenovo](os/arch/arm64/tb128fu/) |
+| Проверить драйверы | [IRQ и запуск ядер](os/arch/arm64/irq.rs) · [Температура и частоты](os/drivers/khaje/src/health.rs) · [Аккумулятор](os/drivers/khaje/src/battery.rs) · [Проверки](os/arch/arm64/README.md#interrupt-and-sensor-checks) |
 | Изменить правила микроядра | [Планировщик и IPC](os/kernel/src/) · [ABI](os/abi/src/) |
 | Проследить открытие файла | [От приложения до UFS](os/architecture.ru.md) · [POSIX и 9P](os/user/src/) · [Хранилище](os/user/arm64/storage/) |
 | Изменить интерфейс или приложение | [Консоль](os/user/arm64/console.rs) · [Терминал](os/user/arm64/terminal/) · [Программы](os/programs/) · [Загрузчик](os/user/arm64/apps/) |

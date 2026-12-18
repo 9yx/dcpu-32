@@ -8,3 +8,5 @@ pub mod gpu_memory;
 pub mod gpucc;
 pub mod pm4;
 pub mod rpm;
+pub mod health;
+pub mod battery;

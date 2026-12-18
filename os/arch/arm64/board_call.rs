@@ -41,4 +41,6 @@ calls! {
     Fault = 31 => 0,
     Write = 32 => 0,
     Fill = 33 => 0,
+    Health = 34 => 0,
+    Battery = 35 => 0,
 }

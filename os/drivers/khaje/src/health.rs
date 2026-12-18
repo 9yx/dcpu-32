@@ -1,0 +1,51 @@
+//! Read-only TSENS v2 and CPUfreq HW telemetry. The port exposes no writes.
+//! See Linux drivers/thermal/qcom/tsens-v2.c and drivers/cpufreq/qcom-cpufreq-hw.c.
+
+/// Hottest valid enabled channel in tenths of a degree Celsius.
+pub fn hottest(control: u32, mut tm: impl FnMut(usize) -> u32) -> Option<i32> {
+    if control & 3 != 1 || tm(0xe4) & 1 == 0 { return None; }
+    (0..16).filter_map(|i| {
+        if control & (8 << i) == 0 { return None; }
+        let status = tm(0xa0 + i * 4);
+        if status & (1 << 21) == 0 { return None; }
+        Some(((status << 20) as i32) >> 20)
+    }).max()
+}
+
+/// Requested frequency, not an instantaneous measurement. Only the XO-derived
+/// LUT entries have a known parent rate on this board.
+pub fn requested_khz(mut read: impl FnMut(usize) -> u32) -> Option<u32> {
+    if read(0) & 1 == 0 { return None; }
+    let index = read(0x920);
+    if index >= 12 { return None; }
+    let entry = read(0x110 + index as usize * 32);
+    let multiplier = entry & 0xff;
+    (entry >> 30 != 0 && multiplier != 0).then_some(multiplier * 19_200)
+}
+
+#[test]
+fn temperature_checks_ready_valid_enable_and_sign() {
+    assert_eq!(hottest(0, |_| panic!()), None);
+    assert_eq!(hottest(9, |reg| { assert_eq!(reg, 0xe4); 0 }), None);
+    assert_eq!(hottest(1 | 8 | 16 | (8 << 15), |reg| match reg {
+        0xe4 => 1,
+        0xa0 => (1 << 21) | 0xff0,
+        0xa4 => 500,
+        0xdc => (1 << 21) | 0xfff,
+        _ => panic!(),
+    }), Some(-1));
+    assert_eq!(hottest(9, |_| 1), None);
+    assert_eq!(hottest(9, |_| (1 << 21) | 305), Some(305));
+}
+
+#[test]
+fn performance_index_is_bounded_before_lut_access() {
+    for index in [12, u32::MAX] {
+        assert_eq!(requested_khz(|reg| match reg { 0 => 1, 0x920 => index, _ => panic!() }), None);
+    }
+    for (entry, expected) in [(0, None), (64, None), (0x40000064, Some(1_920_000))] {
+        assert_eq!(requested_khz(|reg| match reg {
+            0 => 1, 0x920 => 11, 0x270 => entry, _ => panic!()
+        }), expected);
+    }
+}

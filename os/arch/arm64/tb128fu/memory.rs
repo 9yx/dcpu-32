@@ -16,8 +16,8 @@ const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 const AF: u64 = 1 << 10;
 
 #[repr(align(4096))]
-struct Tables([[u64; 512]; 40]);
-static mut TABLES: Tables = Tables([[0; 512]; 40]);
+struct Tables([[u64; 512]; 43]);
+static mut TABLES: Tables = Tables([[0; 512]; 43]);
 
 impl Tables {
     fn map(&mut self, next: &mut usize, start: usize, end: usize, attr: u64) {
@@ -48,7 +48,7 @@ extern "C" {
     static kernel_sp: u8;
 }
 
-pub unsafe fn enable(devices: u32) {
+pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     let tables = &mut *(&raw mut TABLES);
     let mut next = 1;
     let mut map = |a, b, attr| tables.map(&mut next, a, b, attr);
@@ -100,6 +100,8 @@ pub unsafe fn enable(devices: u32) {
             port(0x500000 + gpio * PAGE);
         }
     }
+    sensors.buses.pages(|addr| map(addr, addr + PAGE, DEVICE));
+    sensors.pages(|addr| map(addr, addr + PAGE, DEVICE | RO));
     if devices & super::adreno::RPM_LINK != 0 {
         for page in [0, 2, 15] {
             let base = super::adreno::GPU_BASE + page * PAGE;

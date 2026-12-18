@@ -81,6 +81,8 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        assert_eq!(&board_call!(Battery)[..4], &[u32::MAX; 4]);
+        assert_eq!(&board_call!(Health)[..3], &[i32::MIN as u32, 0, 0]);
         let fd = dcpu32_user::open_mode(
             b"/tmp/block",
             dcpu32_user::O_RDWR | dcpu32_user::O_CREAT,
@@ -266,6 +268,18 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"battery" => {
+                let [soc, mv, ma, phase, ..] = board_call!(Battery);
+                let mut out = [0; 72];
+                let len = debug::battery_reply(&mut out, soc, mv, ma as i32, phase);
+                write(&out[..len]);
+            }
+            b"health" => {
+                let [temp, little, big, ..] = board_call!(Health);
+                let mut out = [0; 72];
+                let len = debug::health_reply(&mut out, temp as i32, [little, big]);
+                write(&out[..len]);
+            }
             b"sysmem" => write(panel::status()),
             b"uname" => write(b"DCPU-32 aarch64"),
             b"uptime" => write(&clock((ticks() - start) / frequency())),

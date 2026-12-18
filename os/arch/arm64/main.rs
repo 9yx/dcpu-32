@@ -21,7 +21,14 @@ mod tablet;
 
 use scheduler::{Context, Kernel};
 
-global_asm!(include_str!("entry.S"));
+#[cfg(feature = "irq-test")]
+mod irq;
+#[cfg(feature = "irq-test")]
+extern "C" { fn local_irq(); }
+#[cfg(feature = "irq-test")]
+global_asm!(include_str!("entry.S"), irq_handler = sym local_irq);
+#[cfg(not(feature = "irq-test"))]
+global_asm!(include_str!("entry.S"), irq_handler = sym fault);
 const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]

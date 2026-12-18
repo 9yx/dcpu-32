@@ -84,7 +84,14 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
                     display::draw(5, 7, &clock(u64::from(t) % 86400));
                 }
             }
-            if let Some((x, y)) = sensor.as_mut().and_then(himax::Sensor::poll) {
+            if let Some(event) = sensor.as_mut().and_then(himax::Sensor::poll) {
+                use super::touch::Event;
+                let Event::Tap((x, y)) = event else {
+                    input[0] = if event == Event::Up { b'u' } else { b'd' };
+                    input[1] = 10;
+                    len = 2;
+                    break;
+                };
                 input[..6].copy_from_slice(&[
                     b't',
                     32 + (x / 64) as u8,

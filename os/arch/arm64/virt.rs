@@ -11,6 +11,15 @@ pub(super) unsafe fn check_virt(dtb: usize) {
     if u32::from_be(header.read()) != 0xd00d_feed || !(40..=0x4800_0000 - dtb).contains(&size) {
         fault();
     }
+    #[cfg(feature = "irq-test")]
+    {
+        let Some(count) = super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) else {
+            fault()
+        };
+        let mut line = *b"GICv3 timer x3 CPU=0 PSCI OK\n";
+        line[19] = b'0' + count as u8;
+        for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
+    }
 }
 
 pub(super) fn finish(ok: bool) -> ! {

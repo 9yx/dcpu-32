@@ -2,6 +2,37 @@
 
 [System architecture](../../architecture.md) · [Русский](../../architecture.ru.md)
 
+## Interrupt and sensor checks
+
+From the repository root, `make -C os irq-check` builds an isolated image under
+`target/arm64/irq`. The [topology reader](topology.rs) checks PSCI, CPU affinities,
+GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other
+CPUs with private stacks. Each CPU takes three EL1 timer interrupts. The
+secondaries call CPU_OFF before the normal IPC test. The test counts IRQs in
+QEMU traces for 1, 4 and 8 CPUs. This exercises CPU startup and shutdown.
+The scheduler still runs on one CPU. Ordinary builds omit `irq-test`.
+
+The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
+normal tablet image. A failed early boot can stop before USB is available.
+Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local
+`BOARD_DTB` to check the reference tree and corrupted variants offline.
+
+After loading an ordinary tablet build, the authenticated USB console accepts
+
+```sh
+python3 -B os/arch/arm64/usb_debug.py run health
+python3 -B os/arch/arm64/usb_debug.py run battery
+```
+
+[Health](../../drivers/khaje/src/health.rs) reports the hottest valid TSENS
+channel in Celsius and the two requested CPU rates in kHz. Alternate clock
+sources and unavailable channels display `n/a`. EL1 maps these pages read-only.
+[Battery](../../drivers/khaje/src/battery.rs) needs idle, clocked, firmware-configured
+GENI I²C FIFO engines. It queries BQ27541 and checks the BQ25890 part number
+before reading its charge phase. It does not configure charge limits or OTG.
+The [board adapter](tb128fu/battery.rs) limits these transfers to two buses.
+These commands are diagnostics. They do not implement thermal or charge control.
+
 ## QEMU virt IPC check
 
 Install Rust with the `aarch64-unknown-none-softfloat` target, Cargo, GNU
@@ -465,8 +496,10 @@ SRAM, reads it back and waits for the algorithm overlay request and
 reload acknowledgement. Keep the resulting image local.
 The Khaje WEST register layout follows the
 [Khaje pin controller](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/spes-r-oss/drivers/pinctrl/qcom/pinctrl-khaje.c).
-The [SPI adapter](tb128fu/himax.rs) runs in PID 2. A validated single contact enters
-the same terminal read as button events via POSIX and 9P. PID 1 maps the
+The [SPI adapter](tb128fu/himax.rs) runs in PID 2. The [contact decoder](../../user/arm64/terminal/touch.rs)
+checks ten slots. A single contact generates a tap on release. Sliding two
+fingers vertically by 96 physical pixels steps through the selection. A second
+finger cancels the tap. Both use the same POSIX and 9P input as the buttons. PID 1 maps the
 physical coordinates into the doubled GPI surface. In the console a tap
 opens the browser. Tap a file, then Back to return, or Close to exit.
 Volume and power remain usable.

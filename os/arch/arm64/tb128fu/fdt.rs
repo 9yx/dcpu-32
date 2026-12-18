@@ -12,7 +12,8 @@ fn block(data: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
 
 // Check fixed board resources. Never use an address
 // from an arbitrary property as a pointer. All FDT cells are big endian.
-pub(super) fn matches(data: &[u8]) -> Option<u32> {
+pub(super) fn matches(data: &[u8]) -> Option<(u32, super::health::Resources)> {
+    let mut sensors = super::health::Resources::NONE;
     if word(data, 0)? != 0xd00dfeed || word(data, 4)? != data.len() || word(data, 20)? != 17 {
         return None;
     }
@@ -63,6 +64,12 @@ pub(super) fn matches(data: &[u8]) -> Option<u32> {
                 let name = &names[..names.iter().position(|&b| b == 0)?];
                 let value = tokens.get(8..8 + len)?;
                 tokens = tokens.get((11 + len) & !3..)?;
+                if matches!(depth, 3 | 4) && path[1] == b"soc" {
+                    sensors.buses.property(&path[2..depth], name, value);
+                }
+                if depth == 3 && path[1] == b"soc" {
+                    sensors.property(path[2], name, value);
+                }
                 if depth == 2 && path[1] == b"chosen" && name == b"bootargs" {
                     for (bit, panel_name) in [
                         (1, b"qcom,mdss_dsi_hx83102p_boe_2k_video".as_slice()),
@@ -350,14 +357,15 @@ pub(super) fn matches(data: &[u8]) -> Option<u32> {
                     | (((touch == 255) as u8) << 3)
                     | (spmi == 7) as u8
                     | (((usb == (63 | 128 | 256)) as u8) << 1);
-                return Some(
+                return Some((
                     u32::from(devices)
                         | gpu.board_flags()
                         | (u32::from(ufs == 15) << 24)
                         | (u32::from(app_ram && !conflict) << 25)
                         | (if extra_ram && !extra_conflict { process_ram::EXTENDED } else { 0 })
                         | (u32::from(process_ram && !process_conflict && !conflict) << 26),
-                );
+                    sensors,
+                ));
             }
             _ => return None,
         }

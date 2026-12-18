@@ -20,6 +20,8 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
+        Battery => words(out, SENSORS.buses.sample()),
+        Health => words(out, SENSORS.sample()),
         ClockSnapshot => optional(out, gpucc_snapshot()),
         Prepare => out[0] = gpucc_prepare(),
         RpmQueues => optional(out, rpm_queues()),
@@ -41,7 +43,8 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     }
 }
 
-pub(super) unsafe fn init(devices: u32) {
+pub(super) unsafe fn init(devices: u32, sensors: super::health::Resources) {
+    SENSORS = sensors;
     if devices & adreno::RPM_LINK != 0 {
         LINK = Some(rpm::Link::Cold);
     }
@@ -49,6 +52,7 @@ pub(super) unsafe fn init(devices: u32) {
     GPUCC_MAPPED = devices & adreno::GPUCC_READY != 0;
 }
 
+static mut SENSORS: super::health::Resources = super::health::Resources::NONE;
 static mut GPUCC_MAPPED: bool = false;
 static mut RPM_MAPPED: bool = false;
 

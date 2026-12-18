@@ -2,6 +2,8 @@
 use core::{arch::asm, ptr};
 
 mod services;
+mod health;
+mod battery;
 pub(super) use services::dispatch as board_call;
 mod fdt;
 
@@ -27,7 +29,7 @@ pub unsafe fn init(dtb: usize) -> u32 {
     {
         halt();
     }
-    let Some(mut devices) = fdt::matches(core::slice::from_raw_parts(dtb as *const u8, size)) else {
+    let Some((mut devices, sensors)) = fdt::matches(core::slice::from_raw_parts(dtb as *const u8, size)) else {
         halt()
     };
     if dtb < 0x42800000 && dtb + size > 0x42000000 {
@@ -41,8 +43,12 @@ pub unsafe fn init(dtb: usize) -> u32 {
         devices &= !adreno::RPM_LINK;
     }
     CAN_RESET = devices & 4 != 0;
-    memory::enable(devices);
-    services::init(devices);
+    #[cfg(feature = "irq-test")]
+    if super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) != Some(8) {
+        halt();
+    }
+    memory::enable(devices, sensors);
+    services::init(devices, sensors);
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);

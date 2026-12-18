@@ -14,6 +14,7 @@ path = "lib.rs"
 
 [features]
 arm64-virt = []
+irq-test = ["arm64-virt"]
 tb128fu = ["arm64-virt", "dep:dcpu32-khaje"]
 
 [[bin]]

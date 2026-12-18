@@ -1,5 +1,5 @@
 //! TB128FU Khaje WEST TLMM. SPI mode 3, software clock, no reset or flash.
-use super::{pm6125::ticks, touch::Contacts};
+use super::{pm6125::ticks, touch::{Contacts, Event}};
 use core::ptr;
 
 const MISO: usize = 0;
@@ -247,7 +247,7 @@ impl Sensor {
     fn ready(&self) -> bool {
         self.id == 0x83102e00
     }
-    pub fn poll(&mut self) -> Option<(u16, u16)> {
+    pub fn poll(&mut self) -> Option<Event> {
         if self.stage != 0 || !self.ready() {
             return None;
         }

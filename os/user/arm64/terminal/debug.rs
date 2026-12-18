@@ -597,3 +597,63 @@ fn gpucc_console_response() {
     let len = gpucc_reply(&mut out, None);
     assert_eq!(&out[..len], b"CGPUCC unavailable\n");
 }
+
+struct Buffer<'a>(&'a mut [u8], usize);
+impl core::fmt::Write for Buffer<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.1 + s.len();
+        self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.1 = end;
+        Ok(())
+    }
+}
+
+pub fn battery_reply(out: &mut [u8; 72], soc: u32, mv: u32, ma: i32, phase: u32) -> usize {
+    use core::fmt::Write;
+    let mut buf = Buffer(out, 0);
+    if soc <= 100 {
+        write!(buf, "{soc}% {mv} mV {ma} mA").unwrap();
+    } else {
+        buf.write_str("Battery n/a").unwrap();
+    }
+    buf.write_str(match phase {
+        0 => "\nIdle", 1 => "\nPrecharge", 2 => "\nCharging", 3 => "\nDone", _ => "\nCharger n/a",
+    }).unwrap();
+    buf.1
+}
+
+#[test]
+fn battery_states_are_independent() {
+    let mut out = [0; 72];
+    let n = battery_reply(&mut out, 65, 3900, -31, u32::MAX);
+    assert_eq!(&out[..n], b"65% 3900 mV -31 mA\nCharger n/a");
+    let n = battery_reply(&mut out, u32::MAX, 0, 0, 2);
+    assert_eq!(&out[..n], b"Battery n/a\nCharging");
+}
+
+pub fn health_reply(out: &mut [u8; 72], temp: i32, khz: [u32; 2]) -> usize {
+    use core::fmt::Write;
+    let mut buf = Buffer(out, 0);
+    if temp == i32::MIN {
+        buf.write_str("TSENS n/a").unwrap();
+    } else {
+        let abs = temp.unsigned_abs();
+        let sign = if temp < 0 { "-" } else { "" };
+        write!(buf, "TSENS {sign}{}.{} C", abs / 10, abs % 10).unwrap();
+    }
+    buf.write_str("\nCPU request kHz").unwrap();
+    for rate in khz {
+        if rate == 0 { buf.write_str(" n/a").unwrap(); }
+        else { write!(buf, " {rate}").unwrap(); }
+    }
+    buf.1
+}
+
+#[test]
+fn health_units_and_missing_values() {
+    let mut out = [0; 72];
+    let n = health_reply(&mut out, -1, [0, 1920000]);
+    assert_eq!(&out[..n], b"TSENS -0.1 C\nCPU request kHz n/a 1920000");
+    let n = health_reply(&mut out, i32::MIN, [0; 2]);
+    assert_eq!(&out[..n], b"TSENS n/a\nCPU request kHz n/a n/a");
+}
