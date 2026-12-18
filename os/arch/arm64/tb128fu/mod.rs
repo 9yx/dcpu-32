@@ -11,6 +11,7 @@ mod fdt;
 mod adreno;
 mod display;
 mod process_ram;
+mod process_tables;
 pub(crate) mod memory;
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
 pub use memory::publish;

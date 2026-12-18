@@ -6,6 +6,8 @@ SECTIONS {
     text_end = .;
     .rodata : { *(.rodata .rodata.*) }
     .data : { *(.data .data.*) }
+    .roots ALIGN(4096) : { *(.process_roots) }
+    ASSERT(. <= 0x404ff000, "process tables overlap EL0 code")
     .fixture 0x404ff000 : { KEEP(*(.fixture)) }
     .user 0x40500000 : { KEEP(*(.user)) }
     user_end = ALIGN(4096);

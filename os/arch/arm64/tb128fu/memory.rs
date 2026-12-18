@@ -1,10 +1,15 @@
-//! Single-core TB128FU identity map, installed once after validating the FDT.
+//! TB128FU boot tree and single-writer process address-space switches.
 //! Keep the two trusted clients in one address space and DMA outside the cache.
 use core::arch::asm;
 use super::process_ram::{self, BANK, BASE_SLOTS};
 pub use super::process_ram::SLOTS;
 
 use crate::mmu::*;
+use super::process_tables::{self, CODE, NG, Root};
+
+// In the EL1-only gap before the fixed EL0 fixture, outside process banks.
+#[link_section = ".process_roots"]
+static mut ROOTS: [Root; SLOTS - 2] = [const { Root::empty() }; SLOTS - 2];
 static mut TABLES: Tables<43> = Tables::empty();
 
 extern "C" {
@@ -31,11 +36,11 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     map(0x404ff000, 0x40760000, RAM | USER | RO | PXN);
     map(0x40760000, 0x40800000, RAM | USER | RO | XN);
     map(0x40800000, 0x40804000, UNCACHED | USER);
-    map(0x40804000, end, RAM | USER | XN);
+    map(0x40804000, end, RAM | USER | XN | NG);
     let mail = &raw const cpu_mail_start as usize;
     map(end, mail, RAM | XN);
     map(mail, shared, UNCACHED);
-    map(shared, stacks, RAM | USER | XN);
+    map(shared, stacks, RAM | USER | XN | NG);
     map(stacks, &raw const kernel_sp as usize, RAM | XN);
     map(
         super::BASE,
@@ -43,8 +48,8 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
         UNCACHED | USER,
     );
     if devices & (1 << 25) != 0 {
-        map(0x42000000, 0x42200000, RAM | XN);
-        map(0x42200000, 0x42800000, RAM | USER | XN);
+        map(CODE, 0x42200000, RAM | XN | NG);
+        map(0x42200000, 0x42800000, RAM | USER | XN | NG);
         AVAILABLE = true;
     }
     let mut port = |addr| map(addr, addr + PAGE, DEVICE | USER);
@@ -106,7 +111,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     }
 
     if devices & (1 << 26) != 0 {
-        map(SCRATCH, SCRATCH + 4 * MB, RAM | USER | XN);
+        map(SCRATCH, SCRATCH + 4 * MB, RAM | USER | XN | NG);
         let l2 = (tables.0[0][1] as usize - tables.0.as_ptr() as usize) / PAGE;
         PROCESS_END = if devices & process_ram::EXTENDED != 0 { SLOTS } else { BASE_SLOTS };
         for addr in (2..PROCESS_END).flat_map(|slot| {
@@ -139,29 +144,26 @@ pub unsafe fn publish(commit: bool) -> bool {
     if !AVAILABLE || !commit {
         return AVAILABLE;
     }
-    const BASE: usize = 0x42000000;
-    let tables = &mut *(&raw mut TABLES);
-    let base = tables.0.as_ptr() as usize;
-    let mut index = 0;
-    for shift in [30, 21] {
-        index = (tables.0[index][(BASE >> shift) & 511] as usize - base) / PAGE;
-    }
-    let entries = &mut tables.0[index];
+    let entries = if ACTIVE == 0 {
+        process_tables::code(&mut *(&raw mut TABLES))
+    } else {
+        process_tables::code(&mut ROOTS[ACTIVE - 2])
+    };
     let mut protect = |attr: u64| {
         for (i, entry) in entries.iter_mut().enumerate() {
             core::ptr::write_volatile(
                 entry,
-                (physical(ACTIVE, BASE, 0) + i * PAGE) as u64 | attr | AF | 3,
+                (physical(ACTIVE, CODE, 0) + i * PAGE) as u64 | attr | NG | AF | 3,
             );
         }
         // Only permissions change, on the one online core.
         asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
     };
     protect(RAM | XN);
-    core::ptr::copy_nonoverlapping(0x42400000 as *const u8, BASE as *mut u8, 0x200000);
+    core::ptr::copy_nonoverlapping(0x42400000 as *const u8, CODE as *mut u8, 0x200000);
     let ctr: u64;
     asm!("mrs {}, ctr_el0",out(reg)ctr);
-    for address in (BASE..BASE + 0x200000).step_by(4 << ((ctr >> 16) & 15)) {
+    for address in (CODE..CODE + 0x200000).step_by(4 << ((ctr >> 16) & 15)) {
         asm!("dc cvau, {}",in(reg)address);
     }
     asm!("dsb ish", "ic iallu", "dsb ish", "isb");
@@ -188,7 +190,7 @@ fn physical(slot: usize, va: usize, offset: usize) -> usize {
 // staging buffers. Sysmem grants, devices and the server heap stay shared.
 fn regions() -> [(usize, usize, usize); 4] {
     [
-        (0x42000000, 6 * MB, 0),
+        (CODE, 6 * MB, 0),
         (&raw const crate::client_sp as usize - MB, MB, 6 * MB),
         (0x40804000, MB, 7 * MB),
         (SCRATCH, 4 * MB, 8 * MB),
@@ -196,7 +198,7 @@ fn regions() -> [(usize, usize, usize); 4] {
 }
 
 pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
-    if parent != ACTIVE || !(2..PROCESS_END).contains(&child) {
+    if parent != ACTIVE || parent == child || !(2..PROCESS_END).contains(&child) {
         return Err(11);
     }
     for (va, len, offset) in regions() {
@@ -207,6 +209,8 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
             core::ptr::copy_nonoverlapping(va as *const u8, target, len);
         }
     }
+    process_tables::build(&mut ROOTS[child - 2], &*(&raw const TABLES),
+        process_ram::bank(child), regions(), PUBLISHED[parent]);
     PUBLISHED[child] = PUBLISHED[parent];
     Ok(())
 }
@@ -215,37 +219,16 @@ pub unsafe fn activate(slot: usize) {
     if ACTIVE == slot {
         return;
     }
-    let tables = &mut *(&raw mut TABLES);
-    let base = tables.0.as_ptr() as usize;
-    let l2 = (tables.0[0][1] as usize - base) / PAGE;
-    // Break before make for a changed physical address under the same ASID.
-    for install in [false, true] {
-        for (start, len, offset) in regions() {
-            for va in (start..start + len).step_by(PAGE) {
-                let table = (tables.0[l2][(va >> 21) & 511] as usize - base) / PAGE;
-                let entry = &mut tables.0[table][(va >> 12) & 511];
-                let attr = if (0x42000000..0x42200000).contains(&va) {
-                    if PUBLISHED[slot] {
-                        USER | RO | PXN
-                    } else {
-                        XN
-                    }
-                } else {
-                    USER | XN
-                };
-                let pa = physical(slot, va, offset + va - start);
-                core::ptr::write_volatile(
-                    entry,
-                    if install {
-                        pa as u64 | RAM | attr | AF | 3
-                    } else {
-                        0
-                    },
-                );
-            }
-        }
-        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
-    }
-    asm!("ic iallu", "dsb ish", "isb");
+    let root = if slot == 0 {
+        &raw const TABLES as usize
+    } else {
+        assert!((2..PROCESS_END).contains(&slot));
+        &raw const ROOTS[slot - 2] as usize
+    };
+    // Private mappings are non-global. Keep a distinct 8-bit ASID per slot,
+    // and invalidate locally even on slot reuse after exit or exec.
+    let ttbr = process_tables::ttbr(root, slot as u8);
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1",
+         "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
     ACTIVE = slot;
 }

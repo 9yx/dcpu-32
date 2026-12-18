@@ -19,3 +19,56 @@ mod display {
 }
 #[path = "../../arch/arm64/tb128fu/dwc3.rs"]
 mod dwc3;
+
+#[path = "../../arch/arm64/mmu.rs"]
+mod mmu;
+#[path = "../../arch/arm64/tb128fu/process_tables.rs"]
+mod process_tables;
+
+#[test]
+fn process_roots_keep_neighbors_and_reset_exec_permissions() {
+    use mmu::{Tables, PAGE, RAM, USER, RO, PXN, XN, AF};
+    use process_tables::{build, code, leaf, Root, CODE, NG};
+    const MB: usize = 1 << 20;
+    // Force the stack across an L2 boundary to exercise both partial leaves.
+    let ranges = [(CODE, 6*MB, 0), (0x41380000, MB, 6*MB),
+                  (0x40804000, MB, 7*MB), (0x44c00000, 4*MB, 8*MB)];
+    let mut boot = Tables::<16>::empty();
+    let mut next = 1;
+    for (va, len, _) in ranges {
+        boot.map(&mut next, va, va + len, RAM | NG | USER | XN);
+    }
+    let neighbor = 0x40803000;
+    boot.map(&mut next, neighbor, neighbor + PAGE, RAM | XN);
+    let mut tree = Root::empty();
+    for slot in 2..process_ram::SLOTS {
+        let bank = process_ram::bank(slot);
+        let ttbr = process_tables::ttbr(0x404a9000, slot as u8);
+        assert_eq!(ttbr >> 48, slot as u64);
+        assert_eq!(ttbr & 0x0000_ffff_ffff_ffff, 0x404a9000);
+        for published in [true, false] {
+            build(&mut tree, &boot, bank, ranges, published);
+            let l2 = leaf(&tree, tree.0[0][1]);
+            assert_eq!(l2, 1);
+            let adjacent = leaf(&tree, tree.0[l2][(neighbor >> 21) & 511]);
+            assert_eq!(tree.0[adjacent][3], neighbor as u64 | RAM | XN | AF | 3);
+            for (start, len, offset) in ranges {
+                for delta in (0..len).step_by(PAGE) {
+                    let va = start + delta;
+                    let desc = tree.0[l2][(va >> 21) & 511];
+                    let entry = if desc & 3 == 1 {
+                        desc | (va as u64 & 0x1ff000) | 2
+                    } else {
+                        tree.0[leaf(&tree, desc)][(va >> 12) & 511]
+                    };
+                    let attr = if (CODE..CODE + 2*MB).contains(&va) {
+                        if published { USER | RO | PXN } else { XN }
+                    } else { USER | XN };
+                    assert_eq!(entry, (bank + offset + delta) as u64 | RAM | NG | attr | AF | 3);
+                }
+            }
+            code(&mut tree)[0] = 0;
+            assert_ne!(code(&mut boot)[0], 0);
+        }
+    }
+}

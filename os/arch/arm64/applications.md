@@ -56,6 +56,12 @@ banks skip firmware regions and use the same virtual layout.
 Run `proctest slots` on an extended board. It holds eight children on a
 pipe until the next fork fails, then checks private data and exit codes
 while reaping them in reverse order. A successful run returns zero.
+At fork the [table builder](tb128fu/process_tables.rs) creates a private
+TTBR0 root for each child. Staging and exec scratch use 2 MiB blocks.
+Code, stack and data use 4 KiB pages so publication and partial ranges
+preserve their neighbors. The POSIX server selects the IPC owner's root.
+The adapter invalidates the local TLB on switches, including reused slots.
+
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
 Execution is cooperative. Signed programs still share trusted service memory
 and device mappings. Only run trusted builds. Linux binaries are unsupported.

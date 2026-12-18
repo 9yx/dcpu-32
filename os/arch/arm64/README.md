@@ -21,7 +21,8 @@ its kernel identity mapping or write to the read-only code page. The handler
 checks ESR, ELR and FAR before resuming. QEMU must report six data aborts
 per CPU across three rounds. Only the rendezvous page is shared writable
 between these tasks. Ordinary builds omit this fixture. On the tablet the POSIX server
-and process scheduler still use CPU 0 and a single active translation table.
+and process scheduler still use CPU 0. [Process roots](applications.md)
+are switched on that CPU before returning to EL0.
 
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.
