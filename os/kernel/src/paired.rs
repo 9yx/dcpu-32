@@ -1,0 +1,70 @@
+//! Admission for the two-service boot profile (console, POSIX, then apps).
+//! Keep native-width arguments until admission so truncation cannot grant access.
+use dcpu32_os_abi::{
+    process::{READ_ARGUMENTS, SNAPSHOT},
+    signal::{KILL, KILL_GROUP_OTHERS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGWAIT_INFO},
+    CLOCK_SLEEP_US, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETSID, NICE_ADJUST,
+    PRIO_ADJUST, PRIO_GET, PRIO_SET, PROCESS_USAGE, RECEIVE_EVENT, SETPGID, WAITPID,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Dispatch,
+    Deny(u32),
+    InvalidBootCall,
+}
+
+pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> Admission {
+    use Admission::*;
+    let unsupported = if slot < 2 { InvalidBootCall } else { Deny(38) }; // ENOSYS
+    let Ok(call) = u32::try_from(call) else { return unsupported };
+    match (slot, call) {
+        (0, 1 | WAITPID) => Dispatch,
+        (1, 2 | 3 | FORK_CALLER | EXEC_CALLER | DEFER_REPLY | RECEIVE_EVENT) => Dispatch,
+        (0 | 1, _) => InvalidBootCall,
+        (_, 0 | 1 | WAITPID | GETPGID | GETSID | SIGACTION | SIGMASK | SIGPENDING | SIGRAISE
+            | CLOCK_SLEEP_US | SIGWAIT_INFO | PROCESS_USAGE | PRIO_GET | PRIO_SET | NICE_ADJUST
+            | PRIO_ADJUST | SNAPSHOT | READ_ARGUMENTS) => Dispatch,
+        // An app may create its own job, never move either boot task.
+        (_, SETPGID) if a == 0 && b == 0 => Dispatch,
+        (_, KILL | KILL_GROUP_OTHERS) if a == 0 && application_group => Dispatch,
+        (_, KILL) if b == 0 || (a as i32) > 2 => Dispatch,
+        (_, SETPGID | KILL | KILL_GROUP_OTHERS) => Deny(1), // EPERM
+        _ => unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{admit, Admission::*};
+
+    #[test]
+    fn boot_roles_and_application_calls_are_disjoint_where_required() {
+        for slot in 0..=2 {
+            for op in 0..=120 {
+                let allowed = match slot {
+                    0 => matches!(op, 1 | 6),
+                    1 => matches!(op, 2 | 3 | 5 | 7..=9),
+                    _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 59 | 64..=68 | 70),
+                };
+                assert_eq!(admit(slot, op, 0, 0, false) == Dispatch, allowed, "{slot}/{op}");
+            }
+        }
+        assert_eq!(admit(0, 2, 0, 0, false), InvalidBootCall);
+        assert_eq!(admit(2, 1 << 32 | 1, 0, 0, true), Deny(38));
+    }
+
+    #[test]
+    fn job_control_protects_the_boot_pair() {
+        for op in [26, 106] {
+            for pid in [0, 1, 2, u32::MAX as u64] {
+                assert_eq!(admit(2, op, pid, 9, false), Deny(1));
+            }
+            assert_eq!(admit(2, op, 0, 9, true), Dispatch);
+        }
+        assert_eq!(admit(2, 26, 1, 0, false), Dispatch);
+        assert_eq!(admit(2, 26, 3, 9, false), Dispatch);
+        assert_eq!(admit(2, 15, 0, 1, false), Deny(1));
+        assert_eq!(admit(2, 15, 1 << 32, 0, false), Deny(1));
+    }
+}

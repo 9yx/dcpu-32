@@ -19,7 +19,7 @@ use std::{env, fs, path::Path, process::ExitCode};
 const MIN_RAM: u32 = 16 << 20;
 // Both POSIX test profiles run with 32 MiB.
 const POSIX_RAM: u32 = 32 << 20;
-// The emulator and Hercules checks use GRAPHICS_RAM_MIB in os/Makefile.
+// The emulator and Hercules checks use GRAPHICS_RAM_MIB in os/arch/dcpu32/build.mk.
 const GRAPHICS_RAM: u32 = 40 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;

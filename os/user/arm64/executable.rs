@@ -3,7 +3,9 @@
 mod elf64;
 pub const SPLIT: usize = 0x180000;
 const BASE: usize = 0x42000000;
-pub const LIMIT: usize = 0x200000;
+#[path = "../../arch/arm64/exec_layout.rs"]
+pub mod layout;
+pub use layout::LIMIT;
 pub const BLOCK: usize = 2048;
 pub const ENTRY: usize = 0x42001000;
 pub const TRAILER: usize = 56;

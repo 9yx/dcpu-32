@@ -159,14 +159,26 @@ pub struct LaunchArguments {
 impl LaunchArguments {
     pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], range: [0; 2], env_bytes: 0, stack_start: 0, image: ImageBounds::EMPTY, image_hash: [0; 2], len: 0 };
 
-    pub(crate) fn capture(bytes: &[u8]) -> Self {
+    pub fn capture(bytes: &[u8]) -> Self {
         let mut arguments = Self::EMPTY;
         arguments.len = bytes.len().min(ARGUMENT_BYTES);
         arguments.bytes[..arguments.len].copy_from_slice(&bytes[..arguments.len]);
         arguments
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    /// Attach the loader's mapped argument range and image identity. Only
+    /// the bounded argv copy is exposed through as_bytes, never envp.
+    pub fn from_image(argv: &[u8], text: u32, env_bytes: u32, stack_start: u32,
+                      image: ImageBounds, image_hash: [u32; 2]) -> Self {
+        Self {
+            range: [text, argv.len() as u32], env_bytes, stack_start, image, image_hash,
+            ..Self::capture(argv)
+        }
+    }
+
+    pub fn image_hash(&self) -> [u32; 2] { self.image_hash }
+
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 }
@@ -274,10 +286,9 @@ impl Kernel {
                 exit_code: match task.state { State::Zombie(status) if permitted => status.encoded(), _ => 0 },
                 signal_masks: task.signals.process_masks(), argv, env_bytes, stack_start, image,
             };
-            // ProcessAccounting has no padding and the guest uses this same ABI.
-            let bytes = unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&record).cast(), core::mem::size_of_val(&record)) };
-            let capacity = if capacity == 0 { dcpu32_os_abi::process::LEGACY_ACCOUNTING_BYTES } else { capacity as usize };
-            transfer(BufferOperation::WriteUser { root: self.tasks[caller].frame.root, address, bytes: &bytes[..capacity.min(bytes.len())] })
+            transfer(BufferOperation::WriteUser {
+                root: self.tasks[caller].frame.root, address, bytes: record.reply_bytes(capacity),
+            })
         })();
         match result {
             Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),

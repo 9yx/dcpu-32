@@ -1,0 +1,60 @@
+//! EL0 IPC adapter. File and descriptor semantics live in dcpu32_user::server.
+use super::{files, realtime, request};
+use dcpu32_user::{
+    ninep::{ArchiveMount, TerminalConnection},
+    server::{MessageQueueService, SemaphoreSetService, Server},
+};
+use request::ipc;
+
+static mut TERMINAL: TerminalConnection = TerminalConnection::new();
+static mut FRAME: [u8; 512] = [0; 512];
+static mut MOUNT: ArchiveMount =
+    ArchiveMount::devices(unsafe { &mut *(&raw mut FRAME) }, files::devices)
+        .with_terminal(unsafe { &mut *(&raw mut TERMINAL) });
+
+// Called once by the boot service before receiving requests.
+pub(super) unsafe fn mount() -> &'static mut Server<'static> {
+    static mut QUEUES: MessageQueueService = MessageQueueService::new(realtime);
+    static mut SETS: SemaphoreSetService = SemaphoreSetService::new(realtime);
+    let server = unsafe { &mut *(&raw mut files::SERVER) };
+    server.install_message_queues(unsafe { &mut *(&raw mut QUEUES) });
+    server.install_semaphore_sets(unsafe { &mut *(&raw mut SETS) });
+    server
+        .mount_devices_from(unsafe { &mut *(&raw mut MOUNT) }, 2)
+        .unwrap();
+    server
+}
+
+pub(super) fn serve<const N: usize>(
+    server: &mut Server,
+    mut trace: impl FnMut(u32, u32),
+    mut read_key: impl FnMut() -> ([u8; N], usize),
+    mut put: impl FnMut(u8),
+) -> ! {
+    loop {
+        while let Some((pid, reply)) = server.next_pipe_reply() {
+            ipc(3, pid, reply);
+        }
+        let (caller, req) = request::receive();
+        if caller == 0 {
+            server.process_exited(req[0]);
+            continue;
+        }
+        trace(req[0], req[1]);
+        let (input, len) = if caller == 1 && req == request::READ_KEY {
+            read_key()
+        } else {
+            ([0; N], 0)
+        };
+        let mut bytes = input[..len].iter().copied();
+        let Some(reply) = server.request(caller, req, &mut put, |_| Ok(bytes.next()))
+        else {
+            assert!(request::defer(caller));
+            continue;
+        };
+        server
+            .complete_shared_memory_reply(caller, caller, req, reply)
+            .unwrap();
+        ipc(3, caller, reply);
+    }
+}

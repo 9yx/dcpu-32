@@ -140,7 +140,7 @@ To run the example, execute `make -C os linux-bpf-check`. The example creates a 
 
 ## Verification in the emulator
 
-From the repository root, execute `make -C os linux-check`. Separate targets are available for a single interface, for example `linux-process-check`, `linux-uring-check`, and `linux-netlink-check`. Each loads the microkernel, the guest program, and the POSIX service into the emulator. The network scenario also loads the network 9P service. The guest code completes the check after observing the result through the public interface. [Build targets](../os/Makefile)
+From the repository root, execute `make -C os linux-check`. Separate targets are available for a single interface, for example `linux-process-check`, `linux-uring-check`, and `linux-netlink-check`. Each loads the microkernel, the guest program, and the POSIX service into the emulator. The network scenario also loads the network 9P service. The guest code completes the check after observing the result through the public interface. [Build targets](../os/arch/dcpu32/build.mk)
 
 
 <a id="профилирование-приложений"></a>

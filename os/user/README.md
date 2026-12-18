@@ -1321,7 +1321,7 @@ Old ELFs with a direct publication call retain the previous copy behavior. To ho
 
 `mlock()` and `munlock()` apply to all pages that intersect the byte range. `mlockall(MCL_CURRENT)` locks current mappings, and `MCL_FUTURE` enables locking of new ones. `munlockall()` removes both settings. The calls are available from [<sys/mman.h>](include/sys/mman.h) and the Rust module `dcpu32_user::vm`. `sysconf()` reports support for both variants.
 
-The guest's available pages are already in RAM. The microkernel stores a lock for each virtual mapping. Two mappings of the same physical page have independent lock state. `fork()` and `exec()` start with a clean lock state. `msync(MS_INVALIDATE)` returns `EBUSY` when intersecting a locked page. For a range with a hole, `mlock()` and `munlock()` return `ENOMEM`, and when attempting to lock pages beyond the end of the file, `mlock()` returns `EAGAIN`. [Microkernel accounting](../kernel/src/memory/anonymous/locks.rs) · [Guest check](tests/memory-lock.c)
+The guest's available pages are already in RAM. The microkernel stores a lock for each virtual mapping. Two mappings of the same physical page have independent lock state. `fork()` and `exec()` start with a clean lock state. `msync(MS_INVALIDATE)` returns `EBUSY` when intersecting a locked page. For a range with a hole, `mlock()` and `munlock()` return `ENOMEM`, and when attempting to lock pages beyond the end of the file, `mlock()` returns `EAGAIN`. [Microkernel accounting](../kernel/src/dcpu32/memory/anonymous/locks.rs) · [Guest check](tests/memory-lock.c)
 
 <a id="именованная-общая-память-posix"></a>
 
@@ -1469,7 +1469,7 @@ The DCPU-32 extension `resource::adjust_priority` supports `renice`. It accepts 
 
 `comm` stores up to 32 bytes from `argv[0]` of the last successful `exec`. `fork` inherits the name, and when booting from an image the name of the input ELF file is used. The snapshot contains the process, group and session identifiers, real and effective UIDs and GIDs, state, controlling terminal flag, nice, lifetime and CPU time. The POSIX service passes the credentials when confirming the call. On `exec` the kernel publishes them together with the process image. The buffer is checked before the first write. [Entry ABI](../abi/src/process.rs) · [Snapshot rules](../kernel/src/scheduler/process.rs) · [ps utility](../programs/src/bin/ps.rs)
 
-`dcpu32_user::process::snapshot_with_memory(&mut rows)` additionally fills in `virtual_kib`. The size in KiB includes all mapped user pages, including pages with `PROT_NONE`. For a process without an address space after termination, the size is zero. An ordinary `snapshot` skips the page table walk. [Kernel accounting](../kernel/src/memory.rs) · [Guest test](src/bin/vm-probe.rs)
+`dcpu32_user::process::snapshot_with_memory(&mut rows)` additionally fills in `virtual_kib`. The size in KiB includes all mapped user pages, including pages with `PROT_NONE`. For a process without an address space after termination, the size is zero. An ordinary `snapshot` skips the page table walk. [Kernel accounting](../kernel/src/dcpu32/memory.rs) · [Guest test](src/bin/vm-probe.rs)
 
 `dcpu32_user::process::snapshot_with_start_time(&mut rows)` returns `started_realtime_us` in microseconds from the Unix epoch. The kernel records this time when booting the initial tasks and on `fork`. Subsequent `exec` and system clock adjustments preserve the timestamp. The start time format skips the page table walk.
 

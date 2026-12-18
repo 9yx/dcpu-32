@@ -149,14 +149,11 @@ pub(super) fn load(
         Ok(())
     })?;
     let argv = &args[EXEC_ARG_HEADER_BYTES..EXEC_ARG_HEADER_BYTES + argument_bytes];
-    let mut arguments = LaunchArguments::capture(argv);
     let string_bytes = args.len() - EXEC_ARG_HEADER_BYTES;
     let text = STACK_TOP + (launch_size - string_bytes) as u32;
-    arguments.range = [text, argument_bytes as u32];
-    arguments.env_bytes = (string_bytes - argument_bytes) as u32;
-    arguments.stack_start = STACK_TOP;
-    arguments.image = image;
-    arguments.image_hash = hash.finish();
+    let arguments = LaunchArguments::from_image(
+        argv, text, (string_bytes - argument_bytes) as u32, STACK_TOP, image, hash.finish(),
+    );
     Ok((pc, arguments))
 }
 

@@ -40,7 +40,7 @@ places the entry at 0x42001000 and writable data at 0x42200000. The
 ## Processes
 
 The console forks a command and waits for it. PID 2 serves POSIX calls and
-9P file access. The [ARM64 adapter](../../kernel/src/arm64.rs) uses the common
+9P file access. The [ARM64 adapter](../../kernel/src/arm64/main.rs) uses the common
 scheduler for fork, exit, child status, signals and exec. Child writes to the
 stack, ELF data, staging area and TLS are private. Duplicated descriptors
 share the open file offset. The server handles exit notifications, deferred

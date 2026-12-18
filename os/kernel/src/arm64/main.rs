@@ -2,23 +2,30 @@
 #![no_std]
 #![no_main]
 
-#[allow(dead_code, unused_imports)]
-mod scheduler;
+mod exec;
+
+use dcpu32_microkernel::scheduler;
 
 #[cfg(not(feature = "tb128fu"))]
-use core::arch::asm;
+#[path = "../../../arch/arm64/virt.rs"]
+mod virt;
+#[cfg(not(feature = "tb128fu"))]
+use virt::{check_virt, finish};
 use core::arch::global_asm;
 #[cfg(feature = "tb128fu")]
-#[path = "../../arch/arm64/monitor.rs"]
+#[path = "../../../arch/arm64/entry_policy.rs"]
+mod entry_policy;
+#[cfg(feature = "tb128fu")]
+#[path = "../../../arch/arm64/monitor.rs"]
 mod monitor;
 #[cfg(feature = "tb128fu")]
-#[path = "../../arch/arm64/tb128fu.rs"]
+#[path = "../../../arch/arm64/tb128fu.rs"]
 mod tablet;
 
 use scheduler::{Context, Kernel};
 
-global_asm!(include_str!("../../arch/arm64/entry.S"));
-const _: &str = include_str!("../../arch/arm64/virt.ld");
+global_asm!(include_str!("../../../arch/arm64/entry.S"));
+const _: &str = include_str!("../../../arch/arm64/virt.ld");
 
 #[cfg(feature = "tb128fu")]
 #[used]
@@ -122,7 +129,7 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     #[cfg(feature = "tb128fu")]
     tablet::memory::activate(if slot == 1 { OWNER } else { slot });
     // Only the scheduler's committed exec reply replaces the saved PC.
-    if slot >= 2 && context.pc == 0x4050000c && frame.pc != u64::from(context.pc) {
+    if slot >= 2 && context.pc == exec::TRAMPOLINE && frame.pc != u64::from(context.pc) {
         *frame = Frame {
             x: [0; 31],
             pc: context.pc as u64,
@@ -174,7 +181,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
     let mut context = CURRENT.unwrap();
     #[cfg(feature = "tb128fu")]
-    if esr >> 26 == 0x15 && (0x40500000..0x40800000).contains(&saved.pc) {
+    if esr >> 26 == 0x15 && entry_policy::boot_code(saved.pc) {
         if context.root >= 2 && esr & 0xffff == 10 {
             let (addr, n) = (saved.x[0] as usize, saved.x[1] as usize);
             if n <= dcpu32_os_abi::process::ARGUMENT_BYTES && private_output(addr, n) {
@@ -222,34 +229,30 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     if esr >> 26 != 0x15 {
         fault();
     }
-    match (context.root, esr & 0xffff, saved.x[8]) {
-        (0, 1, 0) if saved.x[1] == 42 => {
-            #[cfg(not(feature = "tb128fu"))]
-            finish(true);
-            #[cfg(feature = "tb128fu")]
-            {
-                tablet::ipc_ok();
-                FRAMES[0] = *saved;
-                return &raw const FRAMES[0];
-            }
+    if context.root == 0 && esr & 0xffff == 1 && saved.x[8] == 0 && saved.x[1] == 42 {
+        #[cfg(not(feature = "tb128fu"))]
+        finish(true);
+        #[cfg(feature = "tb128fu")]
+        {
+            tablet::ipc_ok();
+            FRAMES[0] = *saved;
+            return &raw const FRAMES[0];
         }
-        (1, 0, 2 | 3 | 5 | 7 | 8 | 9)
-        | (0, 0, 1 | 6)
-        | (2.., 0, 0 | 1 | 6 | 14 | 16 | 19..=22 | 34 | 49 | 59 | 64..=68 | 70) => (),
-        // Applications can start their own job, never move a trusted task.
-        (2.., 0, 15) if saved.x[0] == 0 && saved.x[1] == 0 => (),
-        (2.., 0, 26 | 106) if saved.x[0] == 0 && kernel.in_application_group() => (),
-        (2.., 0, 26) if saved.x[1] == 0 || (saved.x[0] as i32) > 2 => (),
-        (2.., 0, _) => {
-            // Unsupported system calls and signals aimed at the console
-            // must not halt either trusted boot task.
+    }
+    if esr & 0xffff != 0 {
+        fault();
+    }
+    use dcpu32_microkernel::paired::{admit, Admission};
+    match admit(context.root as u32, saved.x[8], saved.x[0], saved.x[1], kernel.in_application_group()) {
+        Admission::Dispatch => (),
+        Admission::InvalidBootCall => fault(),
+        Admission::Deny(errno) => {
             let f = &mut FRAMES[context.root as usize];
             *f = *saved;
             f.x[8] = u32::MAX as u64;
-            f.x[1] = if matches!(saved.x[8], 15 | 26 | 106) { 1 } else { 38 };
+            f.x[1] = errno as u64;
             return f;
         }
-        _ => fault(),
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
@@ -263,37 +266,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     kernel.syscall_trap(
         context,
         |parent, slot| duplicate(parent, slot),
-        |req| {
-            if OWNER < 2
-                || req.image != 0x44c00000
-                || req.image_len > 0x200000
-                || req.args != 0x44e00000
-                || !(4..=dcpu32_os_abi::EXEC_ARG_MAX as u32).contains(&req.args_len)
-            {
-                return Err(22);
-            }
-            let bytes =
-                core::slice::from_raw_parts((req.args + 4) as *const u8, req.args_len as usize - 4);
-            // The POSIX block also contains envp. Only publish argv in ps.
-            let count = (req.args as *const u16).read_unaligned() as usize;
-            let mut end = 0;
-            for _ in 0..count {
-                end += bytes[end..].iter().position(|&b| b == 0).ok_or(22u32)? + 1;
-            }
-            let bytes = &bytes[..end];
-            let name = bytes.split(|&b| b == 0).next().unwrap_or_default();
-            let mut command = [0; dcpu32_os_abi::process::NAME_BYTES];
-            let n = name.len().min(command.len() - 1);
-            command[..n].copy_from_slice(&name[..n]);
-            Ok(scheduler::ExecImage {
-                root: OWNER as u32,
-                pc: 0x4050000c,
-                sp: &raw const client_sp as u32,
-                start_block: req.image_len,
-                command,
-                arguments: scheduler::LaunchArguments::capture(bytes),
-            })
-        },
+        |req| exec::prepare(OWNER, req),
         |op| transfer(op),
         |_| fault(),
     );
@@ -312,31 +285,4 @@ extern "C" fn fault() -> ! {
     tablet::fault();
     #[cfg(not(feature = "tb128fu"))]
     finish(false)
-}
-
-#[cfg(not(feature = "tb128fu"))]
-unsafe fn check_virt(dtb: usize) {
-    if !(0x4000_0000..=0x47ff_ffd8).contains(&dtb) || dtb % 8 != 0 {
-        fault();
-    }
-    let header = dtb as *const u32;
-    let size = u32::from_be(header.add(1).read()) as usize;
-    if u32::from_be(header.read()) != 0xd00d_feed || !(40..=0x4800_0000 - dtb).contains(&size) {
-        fault();
-    }
-}
-
-#[cfg(not(feature = "tb128fu"))]
-fn finish(ok: bool) -> ! {
-    let message = if ok {
-        "ARM64 EL0 IPC 41 -> 42 OK\n"
-    } else {
-        "ARM64 fault\n"
-    };
-    for byte in message.bytes() {
-        unsafe { core::ptr::write_volatile(0x0900_0000 as *mut u32, u32::from(byte)) };
-    }
-    // AArch64 semihosting SYS_EXIT, ADP_Stopped_ApplicationExit.
-    let args = [0x20026_u64, u64::from(!ok)];
-    unsafe { asm!("hlt #0xf000", in("x0") 0x18_u64, in("x1") &args, options(noreturn)) }
 }

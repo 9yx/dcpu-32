@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
-[[bin]]
-name = "microkernel"
-path = "src/main.rs"
-
 [dependencies]
 dcpu32-os-abi = { path = "../abi" }
 
@@ -17,7 +13,11 @@ tb128fu = ["arm64-virt"]
 
 [[bin]]
 name = "arm64-virt"
-path = "src/arm64.rs"
+path = "src/arm64/main.rs"
 required-features = ["arm64-virt"]
 test = false
 bench = false
+
+[[bin]]
+name = "microkernel"
+path = "src/dcpu32/main.rs"

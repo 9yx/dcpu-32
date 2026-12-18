@@ -1,16 +1,20 @@
-# ARM64 IPC on QEMU virt
+# ARM64 microkernel
+
+[System architecture](../../architecture.md) · [Русский](../../architecture.ru.md)
+
+## QEMU virt IPC check
 
 Install Rust with the `aarch64-unknown-none-softfloat` target, Cargo, GNU
 objcopy, make, timeout and qemu-system-aarch64. From the repository root run
 
 ```sh
-make -C os/arch/arm64 check
+make -C os arm64-check
 ```
 
 The check boots `target/arm64/Image` and expects
 `ARM64 EL0 IPC 41 -> 42 OK` on the PL011 UART and a successful semihosting exit.
 
-Follow [_start and the two EL0 tasks](entry.S), [the EL1 adapter](../../kernel/src/arm64.rs)
+Follow [_start and the two EL0 tasks](entry.S), [the EL1 adapter](../../kernel/src/arm64/main.rs)
 and [Kernel::syscall_trap](../../kernel/src/scheduler.rs). The client sends 41 to
 PID 2. The server receives it and replies with 42. The client also checks that
 its saved x19 survived the context switch. The adapter keeps full integer frames

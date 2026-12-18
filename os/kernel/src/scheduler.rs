@@ -42,8 +42,7 @@ mod vectors;
 mod word_wait;
 mod request_slice;
 pub use vectors::{BufferOperation, VectorCopy};
-#[cfg(test)]
-pub(crate) use vectors::VectorSpan;
+pub use vectors::VectorSpan;
 pub use signal::{FaultKind, UserFault};
 use accounting::{CpuTimes, SystemCharge};
 use vectors::VectorGrant;
@@ -497,7 +496,6 @@ impl Kernel {
         self.tasks[CLIENT].frame.regs[A] = start;
     }
 
-    #[cfg(target_arch = "aarch64")]
     pub fn in_application_group(&self) -> bool {
         let group = self.tasks[self.current].membership.group;
         group != self.tasks[CLIENT].membership.group && group != self.tasks[SERVER].membership.group
@@ -522,7 +520,6 @@ impl Kernel {
     }
 
     /// Record a trusted loader's initial launch before the first exec.
-    #[cfg(feature = "tb128fu")]
     pub fn record_launch(&mut self, argv: &[u8]) {
         let task = &mut self.tasks[self.current];
         let name = argv.split(|&b| b == 0).next().unwrap_or_default();

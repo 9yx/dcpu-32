@@ -170,7 +170,7 @@ QUEUE 和 STACK 映射用`key_size = 0`创建。传递`key = NULL`：`BPF_MAP_UP
 
 ## 在模拟器中验证
 
-从仓库根目录执行`make -C os linux-check`。有用于单个接口的单独目标，例如`linux-process-check`、`linux-uring-check`和`linux-netlink-check`。每个目标将微内核、客户机程序和 POSIX 服务加载到模拟器中。网络场景还加载网络 9P 服务。客户机代码在通过公共接口观察结果后完成检查。[构建目标](../os/Makefile)
+从仓库根目录执行`make -C os linux-check`。有用于单个接口的单独目标，例如`linux-process-check`、`linux-uring-check`和`linux-netlink-check`。每个目标将微内核、客户机程序和 POSIX 服务加载到模拟器中。网络场景还加载网络 9P 服务。客户机代码在通过公共接口观察结果后完成检查。[构建目标](../os/arch/dcpu32/build.mk)
 
 
 <a id="профилирование-приложений"></a>

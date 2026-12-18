@@ -88,6 +88,6 @@ PC K IE PHASE r0 … r15 TVEC EPC ESTATUS CAUSE BADADDR PTBR ASID USP IP KSP TAG
 
 [Machine.lean](Dcpu/Machine.lean) 描述所有指令、IRQ 进入、精确异常传递和等待模式。[Memory.lean](Dcpu/Memory.lean) 在每次用户访问时执行完整的两级页表遍历。基础迹模型始终看到当前 RAM 内容并使用当前页表。解码缓存证明使用相同的遍历。为了与缓存机器比较，程序必须执行规定的 FENCEI 和 TLBI。隔离假设要求微内核正确设置权限，并且不授予对受保护表或帧的访问。显式共享的页根据授予的权限保持可访问。
 
-共享帧模型将映射列表与占用位和计数器分开存储。定理假设被移除的映射存在、子映射尚不存在，并且继承期间计数器适合一个字节。模型用任意数表示帧内容，并接受调用方对新帧可用性检查的结果。多帧容量检查以及与页表的集成由[微内核测试](../os/kernel/src/memory/anonymous.rs)和[客户机场景](../os/user/src/bin/vm-probe.rs)检查。
+共享帧模型将映射列表与占用位和计数器分开存储。定理假设被移除的映射存在、子映射尚不存在，并且继承期间计数器适合一个字节。模型用任意数表示帧内容，并接受调用方对新帧可用性检查的结果。多帧容量检查以及与页表的集成由[微内核测试](../os/kernel/src/dcpu32/memory/anonymous.rs)和[客户机场景](../os/user/src/bin/vm-probe.rs)检查。
 
 [Board.lean](Dcpu/Board.lean) 指定定时器、UART、IRQ 控制器和 PIO 磁盘的确定性模型。客户机看到原子扇区更新；设备不执行 DMA。终端效果按发送顺序存储，外部磁盘拒绝可由模型状态设置。主机文件系统、实时、OS 适配器以及外部内核正确性的属性不在证明范围内。迹在执行程序上比较 Rust 与 Lean；这里的通用定理指 Lean 定义。

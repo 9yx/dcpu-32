@@ -1,6 +1,6 @@
 //! Exception adapter for the trusted, flat-mapped tablet build.
 //! The USB service only observes the application frame. No register writes.
-use super::{fault, tablet, Frame, FRAMES};
+use super::{entry_policy, fault, tablet, Frame, FRAMES};
 use core::arch::asm;
 extern "C" {
     static monitor_sp: u8;
@@ -43,87 +43,9 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         HANDLER = *saved;
         return Some(&raw const HANDLER);
     }
-    if root == 0 && svc && matches!(op, 27..=33) && (0x40500000..0x40800000).contains(&saved.pc) {
+    if svc && entry_policy::board_call(root, saved.pc, op) {
         HANDLER = *saved;
-        if op == 30 {
-            for (dst, word) in HANDLER.x[..3].iter_mut().zip(tablet::gpu_zap()) {
-                *dst = u64::from(word);
-            }
-            return Some(&raw const HANDLER);
-        }
-        for (dst, word) in HANDLER.x[..8].iter_mut().zip(tablet::gpu_cp(op)) {
-            *dst = u64::from(word);
-        }
-        return Some(&raw const HANDLER);
-    }
-    if root == 0 && svc && matches!(op, 25 | 26) && (0x40500000..0x40800000).contains(&saved.pc) {
-        HANDLER = *saved;
-        HANDLER.x[0] = if op == 25 { tablet::gpu_stage() as u64 } else { tablet::gpu_bind() };
-        return Some(&raw const HANDLER);
-    }
-    if root == 1 && svc && matches!(op, 12..=24) && (0x40500000..0x40800000).contains(&saved.pc) {
-        HANDLER = *saved;
-        if op == 23 || op == 24 {
-            HANDLER.x[0] = 0;
-            let report = if op == 24 { tablet::gpu_bank() } else { tablet::gpu_smmu() };
-            if let Some(words) = report {
-                HANDLER.x[0] = 1;
-                for (dst, word) in HANDLER.x[1..8].iter_mut().zip(words) {
-                    *dst = u64::from(word);
-                }
-            }
-            return Some(&raw const HANDLER);
-        }
-        if op == 22 {
-            HANDLER.x[0] = 0;
-            if let Some(words) = tablet::gpu_sample() {
-                HANDLER.x[0] = 1;
-                for (dst, word) in HANDLER.x[1..4].iter_mut().zip(words) {
-                    *dst = u64::from(word);
-                }
-            }
-            return Some(&raw const HANDLER);
-        }
-        if op == 20 || op == 21 {
-            let (status, words) = tablet::gpu_clocks(op == 21);
-            HANDLER.x[0] = status;
-            for (dst, word) in HANDLER.x[1..7].iter_mut().zip(words) {
-                *dst = u64::from(word);
-            }
-            return Some(&raw const HANDLER);
-        }
-        if op == 18 || op == 19 {
-            HANDLER.x[0] = tablet::gpu_power(op == 19);
-            return Some(&raw const HANDLER);
-        }
-        if op == 17 {
-            for (dst, word) in HANDLER.x[..8].iter_mut().zip(tablet::rpm_headers()) {
-                *dst = u64::from(word);
-            }
-            return Some(&raw const HANDLER);
-        }
-        if op == 15 || op == 16 {
-            HANDLER.x[0] = tablet::rpm_request(op == 16);
-            return Some(&raw const HANDLER);
-        }
-        if op == 13 {
-            HANDLER.x[0] = tablet::gpucc_prepare();
-            return Some(&raw const HANDLER);
-        }
-        HANDLER.x[0] = 0;
-        if op == 14 {
-            if let Some(words) = tablet::rpm_queues() {
-                HANDLER.x[0] = 1;
-                for (dst, word) in HANDLER.x[1..5].iter_mut().zip(words) {
-                    *dst = u64::from(word);
-                }
-            }
-        } else if let Some(words) = tablet::gpucc_snapshot() {
-            HANDLER.x[0] = 1;
-            for (dst, word) in HANDLER.x[1..8].iter_mut().zip(words) {
-                *dst = u64::from(word);
-            }
-        }
+        tablet::board_call(op, &mut *(&raw mut HANDLER.x));
         return Some(&raw const HANDLER);
     }
     if root == 1 && svc && op == 3 {
@@ -131,7 +53,7 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         HANDLER.x[0] = snapshot();
         return Some(&raw const HANDLER);
     }
-    if root != 1 && svc && op == 8 && (0x40500000..0x40800000).contains(&saved.pc) {
+    if root != 1 && svc && op == 8 && entry_policy::boot_code(saved.pc) {
         HANDLER = *saved;
         HANDLER.x[0] = tablet::publish(saved.x[0] == 1) as u64;
         return Some(&raw const HANDLER);

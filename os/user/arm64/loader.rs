@@ -403,8 +403,7 @@ impl Loader {
     }
 }
 
-const EXEC: usize = 0x44c00000;
-const ARGS: usize = EXEC + LIMIT;
+use executable::layout::{ARGS, EXEC};
 pub fn stage_exec(
     size: usize,
     load: &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,

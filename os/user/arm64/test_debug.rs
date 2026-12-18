@@ -1,3 +1,5 @@
+#[path = "../../arch/arm64/entry_policy.rs"]
+mod entry_policy;
 #[path = "../../arch/arm64/process_ram.rs"]
 mod process_ram;
 #[path = "../../arch/arm64/adreno.rs"]

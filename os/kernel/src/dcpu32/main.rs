@@ -4,7 +4,7 @@
 
 mod interrupts;
 mod memory;
-mod scheduler;
+use dcpu32_microkernel::scheduler;
 
 use core::ptr;
 use dcpu32_os_abi::process::{CommandName, BOOT_NAMES};

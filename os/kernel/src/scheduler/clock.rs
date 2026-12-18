@@ -18,14 +18,14 @@ pub(super) fn quantum_us(nice: i8) -> u32 {
 }
 
 impl Context {
-    pub(crate) fn clock_call(&self) -> bool {
+    pub fn clock_call(&self) -> bool {
         matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
             || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
             || (self.regs[EX] == SCHEDULING_INFO && self.payload()[1] == SCHED_SPORADIC as u32)
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
     }
 
-    pub(crate) fn changes_timer(&self) -> bool {
+    pub fn changes_timer(&self) -> bool {
         matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM | TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE)
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
             || matches!(self.regs[EX], WAKE_WORD | RELEASE_WORD)

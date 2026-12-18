@@ -145,6 +145,27 @@ pub struct ProcessAccounting {
 
 // All fields are fixed-width integers. Verify the wire layout has no padding.
 const _: () = assert!(core::mem::size_of::<ProcessAccounting>() == 136);
+
+impl ProcessAccounting {
+    /// Native-endian wire record, truncated for older 9P clients.
+    pub fn reply_bytes(&self, capacity: u32) -> &[u8] {
+        let limit = if capacity == 0 { LEGACY_ACCOUNTING_BYTES } else { capacity as usize };
+        let len = limit.min(core::mem::size_of::<Self>());
+        // SAFETY: repr(C), integer fields only, no padding (size checked above).
+        // The returned slice is bounded by the record and borrows it.
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), len) }
+    }
+}
+
+#[test]
+fn accounting_reply_respects_legacy_and_bounded_reads() {
+    let record = ProcessAccounting { env_bytes: 0x11223344, ..Default::default() };
+    assert_eq!(record.reply_bytes(0).len(), 96);
+    assert_eq!(record.reply_bytes(1).len(), 1);
+    assert_eq!(&record.reply_bytes(100)[96..], &0x11223344u32.to_ne_bytes());
+    assert_eq!(record.reply_bytes(u32::MAX).len(), 136);
+}
+
 pub const REPLY_CREDENTIALS: u32 = 69;
 pub const READ_ARGUMENTS: u32 = 70;
 /// Return the current task's process ID in B.

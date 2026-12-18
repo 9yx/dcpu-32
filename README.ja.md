@@ -2,6 +2,10 @@
 
 # DCPU-32
 
+[DCPU-32 OS](os/README.ja.md) の主な開発対象は ARM64 です。`make -C os arm64-check` で共通マイクロカーネルをテストし、QEMU で起動できます。[Lenovo TB128FU](os/arch/arm64/README.md) と DCPU-32 仮想マシンは Rust のスケジューラと IPC 実装を共有します。
+
+## DCPU-32 仮想マシン
+
 DCPU-32 は、アプリケーションプログラム用の単一プロセッサ 32 ビット仮想マシンであり、Unix ライクなマイクロカーネルである。リポジトリには、エミュレータ、アセンブラ、Rust アプリケーション用 SDK、プロセッサおよび仮想ボード仕様、静的 ELF32 ローダー、Lean 4 による独立した実行可能モデルが含まれる。命令語は 4 バイト長で、ポインタはバイトを指す。DCPU に特徴的なレジスタ名および擬似命令名は保持される。プログラムには DCPU-32 マシンコードが必要である。
 
 ネイティブ Rust および LLVM IR のコンパイルでは、LLVM 23.1.6 用の DCPU-32 バックエンドが利用可能です。[アプリケーションのビルドと実行](docs/llvm.ja.md)
@@ -197,7 +201,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [GDI フォントディレクトリ](os/user/src/ninep/font_session.rs) | `/dev/gdifontctl` と `/dev/gdifonts` を介した共有 NE フォント登録 · [ゲスト起動とシナリオ](os/gdi.ja.md) |
 | [os](os/README.ja.md) | マイクロカーネル、POSIX サービス、9P サーバおよび [ゲストプログラムの起動](os/README.ja.md#как-запускается-новая-программа) |
 | [procfs 内のファイルディスクリプタと exe](os/user/src/filesystem/proc_links.rs) | `/proc/self/fd` を介した保持中のファイルの再オープン。[ゲスト検証](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`。|
-| [9P 経由の cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [スケジューラ](os/kernel/src/scheduler/cgroup.rs) / [ページアカウンティング](os/kernel/src/memory/frames.rs) | `/sys/fs/cgroup` 内の CPU および RAM コントローラ。[2 プロセス検証](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
+| [9P 経由の cgroups v2](os/user/src/ninep/boot/cgroup.rs) / [スケジューラ](os/kernel/src/scheduler/cgroup.rs) / [ページアカウンティング](os/kernel/src/dcpu32/memory/frames.rs) | `/sys/fs/cgroup` 内の CPU および RAM コントローラ。[2 プロセス検証](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [io_uring](os/user/src/io_uring) / [POSIX サービスキュー](os/user/src/server/io_uring.rs) | sysmem を介した非同期 I/O で、スレッドとプロセス間で共有される。[ゲスト検証](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`。|
 | [cgroups v2 コントローラ](os/kernel/src/scheduler/cgroup.rs) / [9P サービス](os/user/src/ninep/boot/cgroup.rs) | `/sys/fs/cgroup` を介したプロセスグループの CPU とメモリの制限。[ゲスト例](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`。|
 | [os/rootfs](os/rootfs/etc) | `/etc` ゲストシェルの標準ディスクのファイル · [初回起動](os/README.ja.md#первый-запуск) |

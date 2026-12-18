@@ -2,6 +2,10 @@ English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) �
 
 # DCPU-32
 
+ARM64 is the primary target of the [DCPU-32 operating system](os/README.md). Run `make -C os arm64-check` for the shared microkernel tests and a QEMU boot. The [Lenovo TB128FU](os/arch/arm64/README.md) and the DCPU-32 virtual machine use the same Rust scheduler and IPC implementation.
+
+## The DCPU-32 virtual machine
+
 DCPU-32 is a single-processor 32-bit virtual machine for application programs and a Unix-like microkernel. The repository contains an emulator, an assembler, an SDK for Rust applications, a processor and virtual board specification, a static ELF32 loader, and an independent executable model in Lean 4. Instruction words are 4 bytes long, and pointers address bytes. Register and pseudo-instruction names characteristic of DCPU are preserved. Programs require DCPU-32 machine code.
 
 For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is available. [Building and running an application](docs/llvm.md)
@@ -187,7 +191,7 @@ The guest `MessageBeep` sends a signal via `/dev/speaker`. It sounds when the US
 | [GDI font directory](os/user/src/ninep/font_session.rs) | Shared NE font registrations via `/dev/gdifontctl` and `/dev/gdifonts` · [guest startup and scenario](os/gdi.md) |
 | [os](os/README.md) | Microkernel, POSIX service, 9P servers and [guest program startup](os/README.md#как-запускается-новая-программа) |
 | [Descriptors and exe in procfs](os/user/src/filesystem/proc_links.rs) | Reopening a held file via `/proc/self/fd`. [Guest verification](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`. |
-| [cgroups v2 via 9P](os/user/src/ninep/boot/cgroup.rs) / [scheduler](os/kernel/src/scheduler/cgroup.rs) / [page accounting](os/kernel/src/memory/frames.rs) | CPU and RAM controllers in `/sys/fs/cgroup`. [Two-process verification](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
+| [cgroups v2 via 9P](os/user/src/ninep/boot/cgroup.rs) / [scheduler](os/kernel/src/scheduler/cgroup.rs) / [page accounting](os/kernel/src/dcpu32/memory/frames.rs) | CPU and RAM controllers in `/sys/fs/cgroup`. [Two-process verification](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
 | [io_uring](os/user/src/io_uring) / [POSIX service queues](os/user/src/server/io_uring.rs) | Asynchronous I/O via sysmem, shared by threads and processes. [Guest verification](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
 | [cgroups v2 controllers](os/kernel/src/scheduler/cgroup.rs) / [9P service](os/user/src/ninep/boot/cgroup.rs) | Limit CPU and memory of a process group via `/sys/fs/cgroup`. [Guest example](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
 | [os/rootfs](os/rootfs/etc) | Files of the `/etc` guest shell's standard disk · [first startup](os/README.md#первый-запуск) |

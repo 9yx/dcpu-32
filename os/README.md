@@ -2,7 +2,11 @@ English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) �
 
 <a id="гостевая-ос-dcpu-32"></a>
 
-# DCPU-32 Guest OS
+# Microkernel and operating system
+
+ARM64 is the primary development target. Start with `make -C os` to build the QEMU image or `make -C os arm64-check` to test and boot it. [ARM64 setup and checks](arch/arm64/README.md) · [Kernel, adapters and services](architecture.md)
+
+## DCPU-32 emulator
 
 This is where the microkernel and the programs it launches live. The emulator executes DCPU-32 instructions. On the developer machine, a separate utility assembles the ELF of the kernel, applications, and services into a boot image. The processor starts at physical address 0 and transfers control to the guest kernel.
 
@@ -57,7 +61,7 @@ In the guest shell, `man ctags` shows a command description, and `man -k 'source
 | [image/](image/src/main.rs) | Preparation of the boot image on the host. The utility uses a shared ELF loader and places the kernel, page tables, stacks, and initial task descriptors in RAM. |
 | [abi/](abi/src/lib.rs) | Boot block format and shared constants for the kernel, image, and user server. |
 | [arch/dcpu32/](arch/dcpu32/entry.s) | The first instructions after reset, trap entry, and return from it. This is where hardware registers are switched, including the page table root. |
-| [kernel/](kernel/src/scheduler.rs) | Task states, scheduling, message passing, and wake conditions. [Rust entry points](kernel/src/main.rs) connect these rules to the processor code. |
+| [kernel/](kernel/src/scheduler.rs) | Task states, scheduling, message passing, and wake conditions. [Rust entry points](kernel/src/dcpu32/main.rs) connect these rules to the processor code. |
 | [user/](user/src/lib.rs) | Client functions, request format, terminal discipline, and file reading. The [interface for Rust and C](user/README.md) describes the headers, static library, and disk mounting. The runnable processes are in [bin/](user/src/bin). |
 | [user/src/filesystem.rs](user/src/filesystem.rs) | File namespace. The archive root is served by [archive.rs](user/src/archive.rs), and changes in `/tmp` are performed by [tmpfs.rs](user/src/tmpfs.rs). |
 | [user/src/ninep/](user/src/ninep.rs) | 9P2000.L frames, session state, and archive export. The host test calls the handler directly. |
@@ -147,7 +151,7 @@ The end-to-end test loads two instances of the same ELF. Both close stdout in th
 
 ## How an application launches another program
 
-The [client example](user/src/bin/exec-probe.rs) calls `execve` with a file name, arguments and environment. The [POSIX server](user/src/server.rs) finds the file and checks the execute permission. The [kernel loader](kernel/src/exec.rs) validates the ELF and assembles the launch block. The [scheduler](kernel/src/scheduler.rs) switches the address space after the server's successful response, and the [new program](user/src/bin/exec-target.rs) reads the launch block. `make -C os check` builds both programs for DCPU-32 and runs this scenario on the emulator.
+The [client example](user/src/bin/exec-probe.rs) calls `execve` with a file name, arguments and environment. The [POSIX server](user/src/server.rs) finds the file and checks the execute permission. The [kernel loader](kernel/src/dcpu32/exec.rs) validates the ELF and assembles the launch block. The [scheduler](kernel/src/scheduler.rs) switches the address space after the server's successful response, and the [new program](user/src/bin/exec-target.rs) reads the launch block. `make -C os check` builds both programs for DCPU-32 and runs this scenario on the emulator.
 
 <a id="как-процессы-передают-данные-через-канал"></a>
 
@@ -159,7 +163,7 @@ The [pipe example](user/src/bin/pipe-probe.rs) calls `pipe`, creates child proce
 
 ## How a process waits on a timer
 
-The [example](user/src/bin/clock-probe.rs) calls `nanosleep` via the [library](user/src/time.rs). The [board driver](kernel/src/interrupts.rs) reads the microsecond counter, and the [scheduler](kernel/src/scheduler/clock.rs) removes the process from execution until the specified deadline. If there is nothing left to run, the kernel waits for an interrupt in `WFI`. The timer wakes it at the nearest deadline. A caught signal can move a sleeping process to ready earlier. `make -C os check` checks this scenario in the emulator with both file profiles. [Rust and C interface](user/README.md#часы-posix-и-ожидание)
+The [example](user/src/bin/clock-probe.rs) calls `nanosleep` via the [library](user/src/time.rs). The [board driver](kernel/src/dcpu32/interrupts.rs) reads the microsecond counter, and the [scheduler](kernel/src/scheduler/clock.rs) removes the process from execution until the specified deadline. If there is nothing left to run, the kernel waits for an interrupt in `WFI`. The timer wakes it at the nearest deadline. A caught signal can move a sleeping process to ready earlier. `make -C os check` checks this scenario in the emulator with both file profiles. [Rust and C interface](user/README.md#часы-posix-и-ожидание)
 
 <a id="abi-загрузочного-образа"></a>
 
@@ -261,9 +265,9 @@ On entry to the signal handler, A contains the signal number, and L — the addr
 
 For a synchronous exception, the input adapter passes `CAUSE`, `BADADDR` and the saved PC. On a page fault, the memory adapter checks for a mapping, including pages with `PROT_NONE`. The scheduler passes the exception type to the existing signal delivery mechanism for the current process. [Kernel entry](arch/dcpu32/entry.s) · [Exception causes](../docs/isa.md#6-точный-шаг-и-вход-в-ядро)
 
-Anonymous private pages are allocated from the shared RAM pool and belong to the process page table. The `[0x40000000, 0x60000000)` range is reserved for them both on cold boot and on `exec`. The kernel checks permissions and page presence before modifying the tables, updates translations and invalidates the code cache. On `fork` the child receives a copy of the mappings, and `exec` switches the process to the new table root. On exit or confirmed `exec`, the scheduler removes the reference to the old root from the task context. When the last reference disappears, the memory adapter returns the dynamic pages to the pool. On a load error, the kernel frees the pages of the incomplete image. [ABI contract](abi/src/vm.rs) · [User page adapter](kernel/src/memory/anonymous.rs)
+Anonymous private pages are allocated from the shared RAM pool and belong to the process page table. The `[0x40000000, 0x60000000)` range is reserved for them both on cold boot and on `exec`. The kernel checks permissions and page presence before modifying the tables, updates translations and invalidates the code cache. On `fork` the child receives a copy of the mappings, and `exec` switches the process to the new table root. On exit or confirmed `exec`, the scheduler removes the reference to the old root from the task context. When the last reference disappears, the memory adapter returns the dynamic pages to the pool. On a load error, the kernel frees the pages of the incomplete image. [ABI contract](abi/src/vm.rs) · [User page adapter](kernel/src/dcpu32/memory/anonymous.rs)
 
-On return from IPC, register EX is zero on success and `0xffffffff` on a kernel error. The kernel issues requests in arrival order and accepts a reply for the client of the current or a deferred request. The PID is checked together with the slot generation. The 9 operation issues accumulated exit events before requests. When a server terminates, the kernel wakes all waiting clients with an error. When the clients have terminated and notifications have been issued, the receive operation returns an error. Within a successful reply, the server passes its error code and result. Short messages carry data in registers. For large replies, the buffer length is passed to the server, while its address remains in the kernel. One-shot transfer uses one copy grant. A vector grant copies consecutive blocks up to 4 KiB, validates the entire next block before the first write, and is held until the request completes. A deferred read from a channel uses a write right into the calling process's buffer list. [Vector IPC rights](kernel/src/scheduler/vectors.rs) · [Page validation and copying](kernel/src/memory.rs)
+On return from IPC, register EX is zero on success and `0xffffffff` on a kernel error. The kernel issues requests in arrival order and accepts a reply for the client of the current or a deferred request. The PID is checked together with the slot generation. The 9 operation issues accumulated exit events before requests. When a server terminates, the kernel wakes all waiting clients with an error. When the clients have terminated and notifications have been issued, the receive operation returns an error. Within a successful reply, the server passes its error code and result. Short messages carry data in registers. For large replies, the buffer length is passed to the server, while its address remains in the kernel. One-shot transfer uses one copy grant. A vector grant copies consecutive blocks up to 4 KiB, validates the entire next block before the first write, and is held until the request completes. A deferred read from a channel uses a write right into the calling process's buffer list. [Vector IPC rights](kernel/src/scheduler/vectors.rs) · [Page validation and copying](kernel/src/dcpu32/memory.rs)
 
 <a id="ввод-вывод-и-очереди"></a>
 

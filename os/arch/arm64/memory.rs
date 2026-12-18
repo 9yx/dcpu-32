@@ -209,7 +209,7 @@ pub unsafe fn publish(commit: bool) -> bool {
 }
 
 const MB: usize = 1 << 20;
-const SCRATCH: usize = 0x44c00000;
+use crate::exec::layout::EXEC as SCRATCH;
 static mut ACTIVE: usize = 0;
 static mut PUBLISHED: [bool; SLOTS] = [false; SLOTS];
 static mut PROCESS_END: usize = 2;
