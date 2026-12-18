@@ -100,6 +100,8 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                         };
                     }
                     gpu.property(path[1], path[2], name, value);
+                } else if depth == 4 && path[1] == b"soc" && path[2] == adreno::IOMMU {
+                    gpu.property(path[2], path[3], name, value);
                 }
                 let reserved = depth >= 2 && path[1] == b"reserved-memory";
                 if depth == 1 && name == b"compatible" {

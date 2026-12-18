@@ -206,10 +206,17 @@ without preemption. The panel is a console view without a window manager.
 ## Adreno 610 diagnostics
 
 Run `python3 -B usb_debug.py run gpu`. The [board probe](adreno.rs) reports
-properties from the loader FDT. In `GPU FDT 1FFF CPU GPI`, bits 0–3 match
+properties from the loader FDT. In `GPU FDT 7FFF CPU GPI`, bits 0–3 match
 the chip ID, register range, compatible string and status, bits 4–5 GPUCC,
 6–8 the SMMU, 9–10 the ZAP name and PAS ID, and 11–12 the no-map reservation
-at 0x55615000. Bit 15 flags a repeated match. This gives no MMIO access.
+at 0x55615000. Bit 13 checks the eight clock names and the five GPUCC
+references against the local controller phandle and Khaje clock indices.
+Bit 14 checks the KGSL IOMMU register range, user offset and two context
+links against the SMMU phandle. The [two-cell SMMU format](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/iommu/arm%2Csmmu.yaml)
+uses a stream ID and mask. The reference has user (0, 1) and secure (2, 0).
+Bit 15 flags repeated matches and suppresses both link checks. These are
+passive diagnostics. They grant no MMIO or DMA access, and CPU GPI still
+renders the display.
 
 For the optional offline test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
