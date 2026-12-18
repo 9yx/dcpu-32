@@ -11,13 +11,22 @@ pub const SQE: usize = 0x1000_1000;
 pub const RING: usize = SQE + 9 * PAGE;
 pub const RESULT: usize = RING + 2 * PAGE;
 
+// Prestage immutable type-7 packets before cleaning the arena to PoC.
+// Publish each boundary separately, the last two only after PAS success.
+pub const INIT_END: usize = super::pm4::INIT.len();
+pub const MODE_END: usize = INIT_END + 2;
+pub const WRITE_END: usize = MODE_END + 4;
+pub const MARKER: u32 = 0xa610_dc32;
+const MODE: [u32; 2] = [0x70e60001, 0]; // CP_SET_SECURE_MODE
+const WRITE: [u32; 4] = [0x703d8003, RESULT as u32 + 4, 0, MARKER]; // CP_MEM_WRITE
+
 // Each object starts on its own page. Only the last ten pages are GPU-visible.
 #[repr(C, align(4096))]
 pub struct Arena {
     tables: [[u64; 512]; 3],
     code: [u8; 8 * PAGE],
     ring: [u32; 1024],
-    result: [u8; PAGE],
+    pub(super) result: [u8; PAGE],
 }
 
 impl Arena {
@@ -40,7 +49,9 @@ impl Arena {
         self.code.fill(0);
         self.code[..SQE_BYTES].copy_from_slice(code);
         self.ring.fill(0);
-        self.ring[..super::pm4::INIT.len()].copy_from_slice(&super::pm4::INIT);
+        self.ring[..INIT_END].copy_from_slice(&super::pm4::INIT);
+        self.ring[INIT_END..MODE_END].copy_from_slice(&MODE);
+        self.ring[MODE_END..WRITE_END].copy_from_slice(&WRITE);
         self.result.fill(0);
         self.tables[0][SQE >> 30] = (pa + PAGE) as u64 | TABLE;
         self.tables[1][(SQE >> 21) & 511] = (pa + 2 * PAGE) as u64 | TABLE;
@@ -74,8 +85,10 @@ impl Arena {
         }
         self.code[..SQE_BYTES] == *code
             && self.code[SQE_BYTES..].iter().all(|&v| v == 0)
-            && self.ring[..9] == super::pm4::INIT
-            && self.ring[9..].iter().all(|&v| v == 0)
+            && self.ring[..INIT_END] == super::pm4::INIT
+            && self.ring[INIT_END..MODE_END] == MODE
+            && self.ring[MODE_END..WRITE_END] == WRITE
+            && self.ring[WRITE_END..].iter().all(|&v| v == 0)
             && self.result.iter().all(|&v| v == 0)
     }
 }
@@ -223,6 +236,10 @@ mod tests {
         assert!(!a.prepare(pa + 1, &code));
         assert!(!a.prepare(pa, &code[1..]));
         assert!(a.prepare(pa, &code));
+        assert_eq!(&a.ring[9..15], &[0x70e60001, 0, 0x703d8003, 0x1000c004, 0, MARKER]);
+        a.ring[12] ^= 4;
+        assert!(!a.valid(pa, &code));
+        a.ring[12] ^= 4;
         for page in 1..=8 { assert_eq!(a.tables[2][page] & (XN | RO), RO); }
         assert_eq!(a.tables[2][10] & (XN | RO), XN | RO);
         assert_eq!(a.tables[2][12] & (XN | RO), XN);

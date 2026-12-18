@@ -328,7 +328,7 @@ extern "C" fn console_main() -> ! {
                     }
                 }
             }
-            b"gpuroute" | b"gpustart" | b"gpucp" | b"gpufault" => {
+            b"gpuroute" | b"gpustart" | b"gpucp" | b"gpufault" | b"gpuwrite" => {
                 let (rc, ctrl, rp, wp, st, irq, cp, fault): (u32,u32,u32,u32,u32,u32,u32,u32);
                 macro_rules! report {
                     ($svc:literal) => {
@@ -341,6 +341,7 @@ extern "C" fn console_main() -> ! {
                         b"gpuroute" => report!("svc #27"),
                         b"gpustart" => report!("svc #28"),
                         b"gpufault" => report!("svc #31"),
+                        b"gpuwrite" => report!("svc #32"),
                         _ => report!("svc #29"),
                     }
                 }
@@ -348,6 +349,8 @@ extern "C" fn console_main() -> ! {
                 let mut out = [0; debug::LINE_BYTES];
                 let template: &[u8] = if command == b"gpufault" {
                     b"RC=00000000 FS=00000000 LO=00000000 HI=00000000 A=00000000 B=00000000 ID=00000000 G=00000000"
+                } else if command == b"gpuwrite" {
+                    b"RC=00000000 DATA=00000000 R=00000000 W=00000000 S=00000000 I=00000000 P=00000000 F=00000000"
                 } else {
                     b"RC=00000000 C=00000000 R=00000000 W=00000000 S=00000000 I=00000000 P=00000000 F=00000000"
                 };

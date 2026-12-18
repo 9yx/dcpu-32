@@ -1,6 +1,6 @@
-//! A610 cold-start diagnostic. Only the private CP_ME_INIT packet is submitted.
+//! A610 cold-start diagnostic. Fixed packets only, with bounded waits.
 //! Offsets are 32-bit word indices in the A6xx register file.
-use super::{gpu_memory::{RING, SQE}, pm4::INIT};
+use super::gpu_memory::{RING, SQE, INIT_END, MODE_END, WRITE_END, MARKER};
 
 const RPTR: usize = 0x806;
 const WPTR: usize = 0x807;
@@ -15,6 +15,7 @@ pub trait Core {
     fn write(&mut self, word: usize, value: u32);
     fn wait(&mut self);
     fn healthy(&mut self) -> bool;
+    fn result(&mut self) -> [u32; 3];
 }
 
 pub fn snapshot(io: &mut impl Core) -> [u32; 7] {
@@ -24,16 +25,17 @@ pub fn snapshot(io: &mut impl Core) -> [u32; 7] {
 fn idle(io: &mut impl Core, target: u32) -> bool {
     io.read(RPTR) == target && io.read(WPTR) == target
         && io.read(STATUS) & 0x800004 == 0 && io.read(IRQ) & 0x800202 == 0
-        && io.read(CP_IRQ) == 0 && io.healthy()
+        && io.read(CP_IRQ) == 0 && io.read(CP_FAULT) == 0 && io.healthy()
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Engine { Cold, Stopped, Initialized }
+pub enum Engine { Cold, Stopped, Initialized, Verified }
 
 impl Engine {
     pub fn start(&mut self, io: &mut impl Core) -> u32 {
-        let end = INIT.len() as u32;
+        let end = INIT_END as u32;
         match self {
+            Self::Verified => return if idle(io, WRITE_END as u32) { 1 } else { 3 },
             Self::Stopped => return 2,
             Self::Initialized => return if idle(io, end) { 1 } else { 3 },
             Self::Cold => (),
@@ -59,6 +61,40 @@ impl Engine {
         io.write(CONTROL, 1);
         io.wait();
         if io.read(CONTROL) != 1 || !io.healthy() { return 6; }
+        let rc = Self::submit(io, end);
+        if rc == 1 { *self = Self::Initialized; }
+        rc
+    }
+
+    pub fn probe(&mut self, io: &mut impl Core, authenticated: bool) -> u32 {
+        if !authenticated { return 0; }
+        let expected = [0, MARKER, 0];
+        if *self == Self::Verified {
+            return if idle(io, WRITE_END as u32) && io.result() == expected { 1 } else { 3 };
+        }
+        if *self != Self::Initialized || !idle(io, INIT_END as u32) || io.result() != [0; 3] {
+            return 4;
+        }
+        *self = Self::Stopped;
+        for end in [MODE_END, WRITE_END] {
+            let rc = Self::submit(io, end as u32);
+            if rc != 1 { return rc; }
+        }
+        // RPTR can advance before the external write becomes visible.
+        for _ in 0..1000 {
+            let words = io.result();
+            if !idle(io, WRITE_END as u32) { return 7; }
+            if words == expected {
+                *self = Self::Verified;
+                return 1;
+            }
+            if words != [0; 3] { break; }
+            io.wait();
+        }
+        9
+    }
+
+    fn submit(io: &mut impl Core, end: u32) -> u32 {
         io.write(WPTR, end);
         for _ in 0..20000 {
             io.wait();
@@ -68,7 +104,6 @@ impl Engine {
             if idle(io, end) {
                 io.wait();
                 if idle(io, end) {
-                    *self = Self::Initialized;
                     return 1;
                 }
             }
@@ -113,6 +148,7 @@ mod tests {
         writes: Vec<(usize, u32)>,
         reject: usize,
         complete: bool,
+        dma: [u32; 3],
     }
 
     impl Core for Fake {
@@ -124,13 +160,32 @@ mod tests {
         fn wait(&mut self) {
             if self.complete { self.regs[RPTR] = self.regs[WPTR]; }
         }
+        fn result(&mut self) -> [u32; 3] {
+            if self.regs[RPTR] == 15 { self.dma } else { [0; 3] }
+        }
         fn healthy(&mut self) -> bool { self.regs[CP_FAULT] == 0 }
+    }
+
+    #[test]
+    fn probe_requires_pas_and_visible_guarded_write_without_replay() {
+        for (dma, expected) in [([0; 3], 9), ([1, MARKER, 0], 9), ([0, MARKER, 0], 1)] {
+            let mut io = Fake { regs: vec![0; 0x4000], writes: vec![], reject: 0, complete: true, dma };
+            let mut engine = Engine::Cold;
+            assert_eq!(engine.probe(&mut io, true), 4);
+            assert_eq!(engine.start(&mut io), 1);
+            io.writes.clear();
+            assert_eq!(engine.probe(&mut io, false), 0);
+            assert!(io.writes.is_empty());
+            assert_eq!(engine.probe(&mut io, true), expected);
+            assert_eq!(engine.probe(&mut io, true), if expected == 1 { 1 } else { 4 });
+            assert_eq!(io.writes, [(WPTR, 11), (WPTR, 15)]);
+        }
     }
 
     #[test]
     fn only_doorbell_after_readback_and_never_replay() {
         for (reject, complete, expected) in [(0x830,true,5),(CONTROL,true,6),(0,false,8),(0,true,1)] {
-            let mut io = Fake { regs: vec![0; 0x4000], writes: vec![], reject, complete };
+            let mut io = Fake { regs: vec![0; 0x4000], writes: vec![], reject, complete, dma: [0; 3] };
             let mut engine = Engine::Cold;
             io.regs[CP_FAULT] = 1;
             assert_eq!(engine.start(&mut io), 4);

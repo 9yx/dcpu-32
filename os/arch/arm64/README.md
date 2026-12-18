@@ -408,6 +408,15 @@ no addresses, register values or packet contents from USB.
    step that failed. A PAS attempt is cached until reboot. No fallback
    switches security mode. The monitor uses one 4 KiB page of the validated
    GPU reserved region and a separate EL1 metadata buffer.
+5. Run `python3 -B usb_debug.py run gpuwrite`. After PAS success the
+   monitor publishes the [PM4](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml)
+   CP_SET_SECURE_MODE(0) packet and waits for idle at word 11 before
+   submitting CP_MEM_WRITE to 0x1000c004. The CPU invalidates its cache
+   line and checks the marker and the two adjacent zero words. Expect
+   `RC=00000001 DATA=A610DC32 R=0000000F W=0000000F`. RC 9 means the
+   queue advanced but the guarded write was not verified. Repeats only
+   inspect the result. Reboot after a failed submission. This checks DMA
+   to private memory without touching the display.
 
 Operating frequency selection, drawing commands and a Vello GPU backend
 remain outstanding.

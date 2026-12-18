@@ -548,6 +548,15 @@ impl adreno_cp::Core for CommandProcessor {
             asm!("dsb sy", options(nostack));
         }
     }
+    fn result(&mut self) -> [u32; 3] {
+        // Dedicated page, cleaned before routing and never written by the CPU
+        // afterwards. Drop the stale CPU line before observing DMA.
+        unsafe {
+            let p = &raw const GPU_ARENA.result as *const u32;
+            asm!("dsb sy", "dc ivac, {}", "dsb sy", in(reg) p, options(nostack));
+            core::array::from_fn(|i| ptr::read_volatile(p.add(i)))
+        }
+    }
     fn wait(&mut self) { gpucc::Registers::delay_us(&mut Controller, 1); }
     fn healthy(&mut self) -> bool {
         use gpu_memory::Context;
@@ -578,9 +587,12 @@ pub unsafe fn gpu_cp(op: u64) -> [u32; 8] {
         28 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
             (&mut *(&raw mut ENGINE)).start(&mut cp),
         29 => 1,
+        32 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
+            (&mut *(&raw mut ENGINE)).probe(&mut cp, ZAP_RESULT == Some([1, 0, 0])),
         _ => 0,
     };
     report[1..].copy_from_slice(&adreno_cp::snapshot(&mut cp));
+    if op == 32 { report[1] = adreno_cp::Core::result(&mut cp)[1]; }
     report
 }
 
