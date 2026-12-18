@@ -70,7 +70,23 @@ fn halt() -> ! {
 
 pub fn fault() -> ! {
     if unsafe { READY } {
+        // Also works after the USB service has stopped. For software panics
+        // these are the last exception registers, not the panic location.
+        let (cpu, esr, pc, far): (u64, u64, u64, u64);
+        unsafe {
+            asm!("mrs {}, mpidr_el1", "mrs {}, esr_el1", "mrs {}, elr_el1", "mrs {}, far_el1",
+                 out(reg) cpu, out(reg) esr, out(reg) pc, out(reg) far);
+        }
         draw(1, 0, b"KERNEL FAULT       ");
+        for (row, (name, value)) in [(b"MPIDR", cpu), (b"ESR  ", esr),
+                                     (b"ELR  ", pc), (b"FAR  ", far)].into_iter().enumerate() {
+            let mut line = [b' '; 22];
+            line[..5].copy_from_slice(name);
+            for (i, digit) in line[6..].iter_mut().rev().enumerate() {
+                *digit = b"0123456789ABCDEF"[((value >> (4 * i)) & 15) as usize];
+            }
+            draw(row + 2, 0, &line);
+        }
     }
     halt()
 }

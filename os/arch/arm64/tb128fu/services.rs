@@ -23,7 +23,8 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         CoreStates => words(out, crate::psci::states(CPUS)),
         MmuTest | El0Test => words(out, probe_cores(op == El0Test)),
         CoreTest => words(out, crate::psci::probe(CPUS)),
-        ArmProcess | ArmChildTest => out[0] = crate::monitor::arm_process(CPUS, op == ArmChildTest) as u64,
+        ArmProcess | ArmChildTest | ArmAppTest =>
+            out[0] = crate::monitor::arm_process(CPUS, op) as u64,
         ProcessResult => words(out, crate::monitor::process_result()),
         SmpTest => words(out, crate::smp::test(CPUS)),
         ChargerDiagnostic => {

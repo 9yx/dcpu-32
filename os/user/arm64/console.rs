@@ -274,9 +274,12 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"cpuprobe" | b"childtest" => {
-                let child = command == b"childtest";
-                let armed = if child { board_call!(ArmChildTest) } else { board_call!(ArmProcess) };
+            b"cpuprobe" | b"childtest" | b"apptest" => {
+                let armed = match command {
+                    b"childtest" => board_call!(ArmChildTest),
+                    b"apptest" => board_call!(ArmAppTest),
+                    _ => board_call!(ArmProcess),
+                };
                 if armed[0] == 0 {
                     last_status = 1;
                     write(b"CPU unavailable");
@@ -284,7 +287,12 @@ extern "C" fn console_main() -> ! {
                     let result = apps.run(b"proctest", &env);
                     let words = board_call!(ProcessResult);
                     let mut out = [0; debug::LINE_BYTES];
-                    let (template, ok) = if child {
+                    let (template, ok) = if command == b"apptest" {
+                        (b"CPU=00000000\nPC=00000000\nESR=00000000\nSP=00000000\nTP=00000000\nRC=00000000".as_slice(),
+                         (4..8).contains(&words[0]) && (executable::ENTRY + 4..=0x42200000).contains(&(words[1] as usize))
+                         && words[1] & 3 == 0 && words[2] == 0x56000000 && words[5] == 0
+                         && words[4] as usize == loader::tls_address())
+                    } else if command == b"childtest" {
                         (b"MASK=00000000\nSLOT=00000000\nRC=00000000".as_slice(),
                          words[0] == 0xfe && words[1] >= 2 && words[2] == 0)
                     } else {

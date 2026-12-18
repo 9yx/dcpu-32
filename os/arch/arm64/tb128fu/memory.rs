@@ -237,11 +237,28 @@ const STAGING: usize = CODE + 4 * MB;
 
 // Only after publication. The staging word is private, initialized and no
 // longer being copied. Never take the probe address from a user register.
+unsafe fn published_child(slot: usize, ttbr: u64) -> bool {
+    slot == ACTIVE && (2..PROCESS_END).contains(&slot) && PUBLISHED[slot]
+        && ttbr == process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8)
+}
+
+pub fn child_stack(sp: u64) -> bool {
+    let top = &raw const crate::client_sp as u64;
+    sp & 15 == 0 && (top - MB as u64..top).contains(&sp)
+}
+
+pub unsafe fn check_entry(cpu: usize, slot: usize, ttbr: u64, sp: u64) -> u32 {
+    if !published_child(slot, ttbr) { return 10; }
+    if !child_stack(sp) { return 11; }
+    let (base, _, offset) = regions()[1];
+    let entry = (CODE + PAGE, physical(slot, CODE, PAGE));
+    let stack = (sp as usize, physical(slot, base, offset) + (sp as usize - base));
+    crate::handoff::translate(cpu, ttbr, entry, stack)
+}
+
 pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
     use crate::handoff::{translate, probe};
-    if slot != ACTIVE || !(2..PROCESS_END).contains(&slot) || !PUBLISHED[slot]
-        || ttbr != process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8)
-    {
+    if !published_child(slot, ttbr) {
         return [0, slot as u32, 10];
     }
     let text = (CODE, physical(slot, CODE, 0));

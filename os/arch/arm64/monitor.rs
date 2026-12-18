@@ -2,6 +2,7 @@
 //! The USB service only observes the application frame. No register writes.
 use super::{entry_policy, fault, tablet, Frame, FRAMES};
 use core::arch::asm;
+use dcpu32_arm64::board_call::BoardCall;
 extern "C" {
     static monitor_sp: u8;
 }
@@ -37,12 +38,13 @@ unsafe fn stepping(enable: bool) {
 // Only the boot console may arm one direct child. Reading the result
 // cancels the request even if lookup, fork or loading failed.
 static mut NEXT_CPU: usize = 1;
-static mut ARMED: Option<(usize, bool)> = None;
-static mut RESULT: [u32; 3] = [0; 3];
+static mut NEXT_APP: usize = 4;
+static mut ARMED: Option<(usize, BoardCall)> = None;
+static mut RESULT: [u32; 6] = [0; 6];
 
-pub unsafe fn arm_process(count: usize, probe_only: bool) -> bool {
-    RESULT = [0; 3];
-    ARMED = (count == 8).then_some((0, probe_only));
+pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
+    RESULT = [0; 6];
+    ARMED = (count == 8).then_some((0, mode));
     count == 8
 }
 
@@ -50,28 +52,39 @@ pub unsafe fn bind_child(slot: usize) {
     if let Some((0, mode)) = ARMED { ARMED = Some((slot, mode)); }
 }
 
-pub unsafe fn process_result() -> [u32; 3] {
+pub unsafe fn process_result() -> [u32; 6] {
     ARMED = None;
     RESULT
 }
 
 unsafe fn migrate(root: usize, frame: Frame) -> Option<*const Frame> {
-    let (slot, probe_only) = ARMED?;
+    let (slot, mode) = ARMED?;
     if root != slot { return None; }
     ARMED = None;
     let (ttbr, tp): (u64, u64);
     asm!("mrs {}, ttbr0_el1", "mrs {}, tpidr_el0", out(reg) ttbr, out(reg) tp);
-    if probe_only {
-        RESULT = tablet::memory::probe_child(slot, ttbr);
+    if mode == BoardCall::ArmChildTest {
+        let [mask, slot, rc] = tablet::memory::probe_child(slot, ttbr);
+        RESULT = [mask, slot, rc, 0, 0, 0];
         // Resume the original publication frame on CPU 0.
         return None;
     }
-    let cpu = NEXT_CPU;
+    let app = mode == BoardCall::ArmAppTest;
+    let cpu = if app { NEXT_APP } else { NEXT_CPU };
+    if app {
+        let rc = tablet::memory::check_entry(cpu, slot, ttbr, frame.sp);
+        RESULT[5] = if rc == 0 { 1 } else { rc };
+        if rc != 0 { return None; }
+    }
     let slice = crate::handoff::run(cpu, frame, tp, ttbr)?;
-    // A cold EL0 handoff on the second cluster faulted on TB128FU.
-    // Keep diagnostics on the three secondary siblings of the boot CPU.
-    NEXT_CPU = cpu % 3 + 1;
-    RESULT = [cpu as u32, slice.frame.pc as u32, slice.esr as u32];
+    let rc = if app && !tablet::memory::child_stack(slice.frame.sp) { 11 } else { 0 };
+    RESULT = [cpu as u32, slice.frame.pc as u32, slice.esr as u32,
+              slice.frame.sp as u32, slice.tp as u32, rc];
+    if app {
+        if rc == 0 && slice.esr == 0x56000000 { NEXT_APP = 4 + (cpu + 1) % 4; }
+    } else {
+        NEXT_CPU = cpu % 3 + 1;
+    }
     asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) slice.tp, in(reg) slice.far);
     Some(crate::trap(&slice.frame, slice.esr))
 }

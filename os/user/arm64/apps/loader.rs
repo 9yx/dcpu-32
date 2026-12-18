@@ -70,6 +70,11 @@ use executable::{Registry, Windows, CAP, TLS_BYTES};
 struct Thread([u8; TLS_BYTES]);
 #[link_section = ".process"]
 static mut TLS: Thread = Thread([0; TLS_BYTES]);
+
+pub(super) fn tls_address() -> usize {
+    &raw const TLS as usize
+}
+
 #[link_section = ".process"]
 static mut CACHE: [u8; CAP] = [0; CAP];
 #[link_section = ".process"]
@@ -390,7 +395,7 @@ impl Loader {
         let entry: Entry = unsafe { core::mem::transmute(ENTRY) };
         let old_tp: usize;
         unsafe {
-            core::arch::asm!("mrs {old}, tpidr_el0","msr tpidr_el0, {tp}",old=out(reg)old_tp,tp=in(reg)&raw const TLS);
+            core::arch::asm!("mrs {old}, tpidr_el0","msr tpidr_el0, {tp}",old=out(reg)old_tp,tp=in(reg)tls_address());
         }
         let code = unsafe { entry(line.as_ptr(), line.len(), env, command_port) };
         unsafe {

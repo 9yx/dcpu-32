@@ -141,8 +141,23 @@ With the signed `proctest` and `execprobe` installed, run
 For two rotations run `python3 -B os/arch/arm64/check_apps.py --cpuprobe`.
 Each invocation selects one secondary in order from 1 through 3.
 CPU 4 completed one handoff, but the next attempt on CPU 5 ended in a
-kernel fault. The second cluster remains excluded from this command
-pending diagnosis. The EL1 batch still uses both clusters. The
+kernel fault. The second cluster remains excluded from this command.
+The separate `python3 -B os/arch/arm64/check_apps.py --core-probe apptest`
+runs one diagnostic launch on CPU 4 through 7 in rotation. First it
+checks the published entry page and the current private stack translation
+on the selected CPU. The next launch resumes the original loader frame
+and runs the signed application to its first synchronous exception.
+The console checks that the saved PC lies in application text, the
+exception is SVC 0 and TP matches the loader's TLS address. RC 11 means
+the saved SP was misaligned or outside the private stack. Other nonzero
+preflight codes follow the child test. CPU zero means no transfer.
+Check the exit status too. A successful preflight alone cannot pass.
+
+On a kernel fault the screen shows MPIDR, ESR, ELR and FAR. On a
+software panic these describe the last exception. FAR is meaningful
+only for exceptions that provide a valid fault address.
+
+The EL1 batch still uses both clusters. The
 [monitor](monitor.rs) binds the request to the console's direct child.
 After successful code publication the [handoff](handoff.rs) resumes that
 child with the same TTBR0, registers, stack and TLS until its first synchronous
