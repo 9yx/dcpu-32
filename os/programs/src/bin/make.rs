@@ -175,12 +175,6 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [-j maxjobs] [macro=value ...] [target ...]");
         return 2;
     }
-    // make, the recipe shell and its utility fill the three tablet slots.
-    #[cfg(target_arch = "aarch64")]
-    if invocation.options.jobs.max(inherited_jobs) > 1 {
-        diagnostic(NAME, b"-j", b"tablet supports one job");
-        return 2;
-    }
     let inherited_server = start.environment_value(c"DCPU32_MAKE_JOBSERVER")
         .and_then(|value| JobServer::from_environment(value.to_bytes(), inherited_jobs));
     let jobserver = if invocation.options.jobs == 0 && inherited_server.is_some() {

@@ -1,6 +1,8 @@
 //! Single-core TB128FU identity map, installed once after validating the FDT.
 //! Keep the two trusted clients in one address space and DMA outside the cache.
 use core::arch::asm;
+use super::process_ram::{self, BANK, BASE_SLOTS};
+pub use super::process_ram::SLOTS;
 
 const PAGE: usize = 4096;
 const USER: u64 = 1 << 6;
@@ -105,12 +107,15 @@ pub unsafe fn enable(devices: u32) {
     if devices & (1 << 26) != 0 {
         map(SCRATCH, SCRATCH + 4 * MB, RAM | USER | XN);
         let l2 = (tables.0[0][1] as usize - tables.0.as_ptr() as usize) / PAGE;
-        for addr in (POOL..SCRATCH).step_by(2 * MB) {
+        PROCESS_END = if devices & process_ram::EXTENDED != 0 { SLOTS } else { BASE_SLOTS };
+        for addr in (2..PROCESS_END).flat_map(|slot| {
+            let start = process_ram::bank(slot);
+            (start..start + BANK).step_by(2 * MB)
+        }) {
             let block = &mut tables.0[l2][(addr >> 21) & 511];
             assert_eq!(*block, 0);
             *block = addr as u64 | RAM | XN | AF | 1;
         }
-        PROCESSES = true;
     }
     // All tasks use the same virtual layout. Published RX pages are added
     // separately as they start out kernel-only.
@@ -176,18 +181,16 @@ pub unsafe fn publish(commit: bool) -> bool {
 }
 
 const MB: usize = 1 << 20;
-const POOL: usize = 0x42800000;
 const SCRATCH: usize = 0x44c00000;
-pub const SLOTS: usize = 5; // console, server and three 12 MiB process banks
 static mut ACTIVE: usize = 0;
 static mut PUBLISHED: [bool; SLOTS] = [false; SLOTS];
-static mut PROCESSES: bool = false;
+static mut PROCESS_END: usize = 2;
 
 fn physical(slot: usize, va: usize, offset: usize) -> usize {
     if slot == 0 {
         va
     } else {
-        POOL + (slot - 2) * 12 * MB + offset
+        process_ram::bank(slot) + offset
     }
 }
 
@@ -203,7 +206,7 @@ fn regions() -> [(usize, usize, usize); 4] {
 }
 
 pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
-    if !PROCESSES || parent != ACTIVE || !(2..SLOTS).contains(&child) {
+    if parent != ACTIVE || !(2..PROCESS_END).contains(&child) {
         return Err(11);
     }
     for (va, len, offset) in regions() {

@@ -7,6 +7,9 @@ dcpu32_programs::entry!(run; allocator);
 static mut MARK: u32 = 41;
 fn run(start: &Startup<'_>) -> i32 {
     let mode = start.operands().next();
+    if mode == Some(b"slots") {
+        return capacity().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"ipc") {
         return ipc_objects().err().unwrap_or(0) as i32;
     }
@@ -161,4 +164,44 @@ fn ipc_objects() -> Result<(), u32> {
         let _ = sem::remove(s);
     }
     result
+}
+
+// Keep every child live until fork reports exhaustion. The last writer
+// belongs to the parent, so closing it releases all readers together.
+fn capacity() -> Result<(), u32> {
+    let (reader, writer) = os::pipe()?;
+    let mut children = [0; 8];
+    let mut count = 0;
+    let full = loop {
+        match os::fork() {
+            Ok(0) => {
+                let tag = count as u32 + 100;
+                unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
+                let ok = os::close(writer).is_ok()
+                    && os::read(reader, &mut [0]) == Ok(0)
+                    && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
+                os::exit(if ok { tag as i32 } else { 1 });
+            }
+            Ok(pid) if count < children.len() => {
+                children[count] = pid;
+                count += 1;
+            }
+            Ok(pid) => break Some(pid),
+            Err(os::EAGAIN) => break None,
+            Err(e) => return Err(e),
+        }
+    };
+    os::close(reader)?;
+    os::close(writer)?;
+    if let Some(pid) = full {
+        os::waitpid(pid, 0)?;
+    }
+    let mut ok = full.is_none() && count == children.len();
+    for (index, &pid) in children[..count].iter().enumerate().rev() {
+        ok &= os::waitpid(pid, 0)? == (pid, (100 + index as i32) << 8);
+    }
+    if !ok || unsafe { core::ptr::read_volatile(&raw const MARK) } != 41 {
+        return Err(os::EIO);
+    }
+    Ok(())
 }

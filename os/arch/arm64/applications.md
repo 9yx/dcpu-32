@@ -44,7 +44,15 @@ share the open file offset. The server handles exit notifications, deferred
 pipe reads and close-on-exec.
 
 The board needs unreserved RAM from 0x42000000 through 0x44ffffff.
-There are three application slots in addition to the two boot tasks.
+The two boot tasks have separate slots. Three applications fit in the
+base region. The [board adapter](tb128fu.rs) enables six additional
+[12 MiB banks](process_ram.rs) only when the boot FDT reports the entire
+range 0x56000000 through 0x5a7fffff as RAM and neither static reservations,
+the header reservation list nor the FDT itself overlap it. The physical
+banks skip firmware regions and use the same virtual layout.
+Run `proctest slots` on an extended board. It holds eight children on a
+pipe until the next fork fails, then checks private data and exit codes
+while reaping them in reverse order. A successful run returns zero.
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
 Execution is cooperative. Signed programs still share trusted service memory
 and device mappings. Only run trusted builds. Linux binaries are unsupported.
@@ -170,16 +178,18 @@ python3 -B usb_debug.py run 'man -k ^echo'
 The first command prints 6. The status after wait is 1. Use `sh /tmp/script`
 for longer input. The [tablet adapter](../../programs/src/tablet.rs) preserves
 the script for the [shared shell](../../programs/src/shell/run.rs).
-The shell and two pipeline stages occupy all three process slots.
+The shell occupies one slot, leaving up to eight pipeline stages on the
+extended board and two on the base layout. The full USB regression expects
+the extended layout.
 Interactive job control and custom signal traps are unavailable.
 Use `ed -s` with input from a file or pipe. The editor inherits INT/HUP
 dispositions and cannot save an emergency copy on hangup.
 
 The [spawn implementation](../../user/src/spawn.rs) supports file actions,
 signal masks and defaults. Identity, scheduling and session/group changes
-return ENOSYS. Make runs one recipe at a time and checks blocked interrupts
-at command boundaries. A recipe running one external utility occupies the
-last slot. The signed man executable embeds the guest manual catalog.
+return ENOSYS. Make uses its normal jobserver for `-j` and checks blocked interrupts
+at command boundaries. Allow one slot per recipe shell plus slots for its
+external commands. The scheduler still runs on one core. The signed man executable embeds the guest manual catalog.
 Pages print directly unless a terminal pager is specified with PAGER.
 
 The tablet uses the stream mode of `more`, including `-s` to squeeze

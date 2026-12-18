@@ -71,6 +71,11 @@ def check(fd, accounts=False):
     run("sh -c tput -T tablet reset | wc -c", "12")
     run("tput -T missing clear", "tput: missing: unknown terminal type")
     run("status", "3")
+    # Hold eight children at once, hit EAGAIN, then reuse every slot.
+    run("proctest slots", "")
+    run("status", "0")
+    run("sh -c echo hello" + " | cat" * 6 + " | wc -c", "6")
+    run("status", "0")
     run("sh -c exit 17", "")
     run("status", "17")
     run('sh -c x="two words"; echo "$x" | wc -c', "10")
@@ -92,6 +97,9 @@ def check(fd, accounts=False):
         run(r"sh -c printf 'all:\n\t@echo built\n' >/tmp/mk", "")
         run("make -n -f /tmp/mk", "echo built")
         run("make -f /tmp/mk", "built")
+        run("status", "0")
+        run(r"sh -c printf 'all: a b\na:\n\t@echo A\nb:\n\t@echo B\n' >/tmp/mk", "")
+        assert sorted(run("make -j 2 -f /tmp/mk").splitlines()) == ["A", "B"]
         run("status", "0")
     finally:
         run("rm -f /tmp/sc /tmp/mk")

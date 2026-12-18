@@ -5,6 +5,8 @@ use core::{arch::asm, ptr};
 mod adreno;
 #[path = "display.rs"]
 mod display;
+#[path = "process_ram.rs"]
+mod process_ram;
 #[path = "memory.rs"]
 pub(crate) mod memory;
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
@@ -33,6 +35,8 @@ pub fn matches(data: &[u8]) -> Option<u32> {
     let mut khaje_id = false;
     let mut panel = false;
     let mut ram = false;
+    let mut extra_ram = false;
+    let mut extra_conflict = !process_ram::reservations_clear(data, word(data, 16)?, word(data, 8)?);
     let mut process_ram = false;
     let mut process_conflict = false;
     let mut app_ram = false;
@@ -311,6 +315,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     for entry in value.chunks_exact(16) {
                         let start = u64::from_be_bytes(entry[..8].try_into().ok()?);
                         let size = u64::from_be_bytes(entry[8..].try_into().ok()?);
+                        extra_ram |= process_ram::covers(start, start.checked_add(size)?);
                         process_ram |= start <= 0x42000000 && start.checked_add(size)? >= 0x45000000;
                         app_ram |= start <= 0x42000000 && start.checked_add(size)? >= 0x42800000;
                         ram |= start <= BASE as u64
@@ -322,6 +327,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     for pair in value.chunks_exact(16) {
                         let start = u64::from_be_bytes(pair[..8].try_into().ok()?);
                         let size = u64::from_be_bytes(pair[8..].try_into().ok()?);
+                        extra_conflict |= process_ram::overlaps(start, size);
                         process_conflict |= start < 0x45000000 && start.saturating_add(size) > 0x42800000;
                         conflict |= start < 0x42800000 && start.saturating_add(size) > 0x42000000;
                     }
@@ -354,6 +360,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                         | (u32::from(gpu.bits()) << 8)
                         | (u32::from(ufs == 15) << 24)
                         | (u32::from(app_ram && !conflict) << 25)
+                        | (if extra_ram && !extra_conflict { process_ram::EXTENDED } else { 0 })
                         | (u32::from(process_ram && !process_conflict && !conflict) << 26),
                 );
             }
@@ -384,6 +391,9 @@ pub unsafe fn init(dtb: usize) -> u32 {
         devices &= !(1 << 25);
     }
     if dtb < 0x45000000 && dtb + size > 0x42000000 { devices &= !(1 << 26); }
+    if process_ram::overlaps(dtb as u64, size as u64) {
+        devices &= !process_ram::EXTENDED;
+    }
     CAN_RESET = devices & 4 != 0;
     memory::enable(devices);
     READY = true;
