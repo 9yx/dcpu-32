@@ -455,6 +455,15 @@ pub unsafe fn gpu_clocks(start: bool) -> (u64, [u32; 6]) {
     (status, gpucc::clock_snapshot(&mut Controller))
 }
 
+pub unsafe fn gpu_smmu() -> Option<[u32; 7]> {
+    if !(&*(&raw const POWER)).smmu_clocks(&mut Controller) {
+        return None;
+    }
+    Some(gpucc::smmu_snapshot(|offset| {
+        ptr::read_volatile((adreno::SMMU + offset) as *const u32)
+    }))
+}
+
 pub unsafe fn gpu_sample() -> Option<[u32; 3]> {
     if !(&*(&raw const POWER)).can_sample(&mut Controller) {
         return None;
@@ -471,10 +480,11 @@ pub unsafe fn gpu_sample() -> Option<[u32; 3]> {
 struct Controller;
 
 fn clock_address(reg: gpucc::Register) -> usize {
-    if reg == gpucc::Register::CfgAhb {
-        adreno::GCC_GPU_PAGE + 4
-    } else {
-        adreno::GPUCC_PAGE + reg as usize
+    use gpucc::Register::*;
+    match reg {
+        CfgAhb | MemNoc | Snoc => adreno::GCC_GPU_PAGE + (reg as usize & 0xfff),
+        SmmuVote => adreno::SMMU_VOTE,
+        _ => adreno::GPUCC_PAGE + reg as usize,
     }
 }
 

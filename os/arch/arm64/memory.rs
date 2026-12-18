@@ -104,6 +104,10 @@ pub unsafe fn enable(devices: u32) {
         for base in [super::adreno::GPU_BASE, super::adreno::GPU_BASE + 2 * PAGE] {
             map(base, base + PAGE, DEVICE | RO);
         }
+        let smmu = super::adreno::SMMU;
+        map(smmu, smmu + PAGE, DEVICE | RO);
+        let vote = super::adreno::SMMU_VOTE;
+        map(vote, vote + PAGE, DEVICE);
         let gcc = super::adreno::GCC_GPU_PAGE;
         map(gcc, gcc + PAGE, DEVICE);
         for base in [super::adreno::RPM_FIFO, super::adreno::APCS] {

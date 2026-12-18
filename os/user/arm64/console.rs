@@ -175,8 +175,9 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y' | b'K' | b'J' | b'B'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R' | b'L' | b'V' | b'H' | b'X' | b'Y' | b'K' | b'J' | b'B' | b'U'), status @ ..] => {
                 write(match *prefix {
+                    b'U' => b"\r> gpusmmu\n",
                     b'K' => b"\r> gpuclk\n",
                     b'J' => b"\r> gputree\n",
                     b'B' => b"\r> gpuread\n",
@@ -687,7 +688,14 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if &line[..n] == b":gpuread\n" {
+                        if &line[..n] == b":gpusmmu\n" {
+                            let (ok, a, b, c, d, e, f, g): (u64, u32, u32, u32, u32, u32, u32, u32);
+                            unsafe {
+                                asm!("svc #23", out("x0") ok, out("x1") a, out("x2") b, out("x3") c,
+                                    out("x4") d, out("x5") e, out("x6") f, out("x7") g);
+                            }
+                            len = debug::smmu_reply(&mut input, (ok == 1).then_some([a,b,c,d,e,f,g]));
+                        } else if &line[..n] == b":gpuread\n" {
                             let (ok, status, a, b): (u64, u32, u32, u32);
                             unsafe {
                                 asm!("svc #22", out("x0") ok, out("x1") status, out("x2") a, out("x3") b);

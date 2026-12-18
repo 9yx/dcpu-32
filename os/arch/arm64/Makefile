@@ -68,6 +68,12 @@ check-adreno:
 	ADRENO_DIR="$(ADRENO_DIR)" "$(OUT)/test-adreno"
 
 # The optional std application goes through the normal signed ELF loader.
+.PHONY: adreno-app
+adreno-app: libraries check-adreno
+	ADRENO_DIR="$(abspath $(ADRENO_DIR))" python3 -B apps.py build-adreno
+	rustc --edition 2021 ../../user/arm64/check_elf.rs -o $(OUT)/check-elf
+	$(OUT)/check-elf $(OUT)/bin adrenofw
+
 .PHONY: std-app
 STD_SOURCE ?= ../../user/guest-std/stdprobe.rs
 std-app: libraries

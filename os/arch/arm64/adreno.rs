@@ -1,4 +1,6 @@
 //! Passive identification only. A matching FDT is not a GPU power or DMA grant.
+pub(crate) const SMMU: usize = 0x059a_0000;
+pub(crate) const SMMU_VOTE: usize = 0x0599_5000;
 pub(crate) const GPU_BASE: usize = 0x0590_0000;
 pub(crate) const GCC_GPU_PAGE: usize = 0x0143_6000;
 pub(crate) const GPUCC_PAGE: usize = 0x0599_1000;
@@ -46,6 +48,8 @@ pub struct Resources<'a> {
     clock_cells: Option<&'a [u8]>,
     clocks: Option<&'a [u8]>,
     names: Option<&'a [u8]>,
+    gcc: Option<&'a [u8]>,
+    smmu_clocks: Option<&'a [u8]>,
     smmu: Option<&'a [u8]>,
     iommu_cells: Option<&'a [u8]>,
     iommu_reg: Option<&'a [u8]>,
@@ -89,6 +93,8 @@ impl<'a> Resources<'a> {
             (b"soc", b"clock-controller@5990000", b"#clock-cells") => Some(&mut self.clock_cells),
             (b"soc", b"qcom,kgsl-3d0@5900000", b"clocks") => Some(&mut self.clocks),
             (b"soc", b"qcom,kgsl-3d0@5900000", b"clock-names") => Some(&mut self.names),
+            (b"soc", b"clock-controller@1400000", b"phandle") => Some(&mut self.gcc),
+            (b"soc", b"kgsl-smmu@0x59a0000", b"clocks") => Some(&mut self.smmu_clocks),
             (b"soc", b"kgsl-smmu@0x59a0000", b"phandle") => Some(&mut self.smmu),
             (b"soc", b"kgsl-smmu@0x59a0000", b"#iommu-cells") => Some(&mut self.iommu_cells),
             (b"soc", IOMMU, b"reg") => Some(&mut self.iommu_reg),
@@ -194,6 +200,9 @@ impl<'a> Resources<'a> {
                 b"status",
                 state,
             ) if !matches!(state, b"ok\0" | b"okay\0") => 15,
+            ([b"kgsl-smmu@0x59a0000"], b"qcom,skip-init", b"") => 18,
+            ([b"kgsl-smmu@0x59a0000"], b"clock-names",
+                b"gcc_gpu_memnoc_gfx\0gcc_gpu_snoc_dvm_gfx\0gpu_cc_ahb\0gpu_cc_hlos1_vote_gpu_smmu_clk\0") => 19,
             ([b"clock-controller@1400000"], b"reg", b"\x01\x40\0\0\0\x1f\0\0") => 16,
             ([b"clock-controller@1400000"], b"compatible", b"qcom,khaje-gcc\0syscon\0") => 17,
             ([b"clock-controller@1400000"], b"status", state)
@@ -209,6 +218,14 @@ impl<'a> Resources<'a> {
             self.link_flags |= 1 << 15;
         }
         self.link_flags |= 1 << bit;
+    }
+
+    fn smmu_clock_links(&self) -> bool {
+        let (Some(gcc), Some(gpu), Some(list)) =
+            (handle(self.gcc), handle(self.gpucc), self.smmu_clocks) else { return false };
+        gcc != gpu && list.len() == 32 && list.chunks_exact(4)
+            .zip([gcc, 90, gcc, 91, gpu, 3, gpu, 14])
+            .all(|(cell, wanted)| cell == wanted.to_be_bytes())
     }
 
     pub fn board_flags(&self) -> u32 {
@@ -234,7 +251,7 @@ impl<'a> Resources<'a> {
                 && self.rpm_link == self.rpm_handle
             {
                 flags |= RPM_READY;
-                if self.link_flags == 0x33fff
+                if self.link_flags == 0xf3fff && self.smmu_clock_links()
                     && self.level == self.gx_parent
                     && handle(self.reset).is_some() && self.reset == self.reset_ref
                     && handle(self.clamp).is_some() && self.clamp == self.clamp_ref

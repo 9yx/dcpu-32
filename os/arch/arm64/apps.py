@@ -15,7 +15,7 @@ COMMANDS = (HERE / "commands.txt").read_text().split()
 LIBRARIES = ["libtable.so", "libcrc.so", "libtls.so"]
 COMMANDS.extend(["dltest", "proctest", "execprobe"])
 ARTIFACTS = LIBRARIES + COMMANDS
-OPTIONAL = ["stdprobe"]
+OPTIONAL = ["stdprobe", "adrenofw"]
 FIXTURES = "pmcpl env xargs execprobe proctest dltest libtls.so libtable.so libcrc.so cksum cmp echo false grep mkdir rmdir sync true unlink".split()
 
 
@@ -89,7 +89,7 @@ def build(root, names):
         return list(pool.map(compile_one, names))
 
 
-def build_std(source, *, fixture=False):
+def build_std(source, *, fixture=False, name="stdprobe"):
     """Compile the supplied Rust binary as an optional signed diagnostic."""
     root = HERE.parents[2]
     base = root / "target/guest-std/applications"
@@ -119,14 +119,14 @@ def build_std(source, *, fixture=False):
                         f"-Clink-arg=-T{root}/os/user/arm64/console.ld",
                         source, "-o", base / (target + "-probe")], check=True)
         return
-    elf = base / "stdprobe"
+    elf = base / name
     subprocess.run([*flags, "--extern", f"force:tablet_rt={runtime}",
                     "-Clink-arg=--undefined=app_main", f"-Clink-arg={port}",
                     "-Cstrip=symbols", "-Clink-arg=-zmax-page-size=4096",
                     f"-Clink-arg=-T{root}/os/user/arm64/apps.ld", source, "-o", elf], check=True)
     key = (OUT / "monitor.key").read_bytes()
     (OUT / "bin").mkdir(exist_ok=True)
-    (OUT / "bin/stdprobe").write_bytes(package(elf.read_bytes(), key, time.time_ns(), "stdprobe"))
+    (OUT / "bin" / name).write_bytes(package(elf.read_bytes(), key, time.time_ns(), name))
 
 
 def upload(fd, data):
@@ -163,6 +163,11 @@ if __name__ == "__main__":
         build_std(HERE / "../../user/guest-std/probe.rs", fixture=True)
     elif action == "build-std" and len(args) == 1:
         build_std(Path(args[0]))
+    elif action == "build-adreno" and not args:
+        import os
+        subprocess.run(["sha256sum", "-c", HERE / "adreno.sha256"],
+                       cwd=os.environ["ADRENO_DIR"], check=True)
+        build_std(HERE / "../../user/arm64/adreno_firmware.rs", name="adrenofw")
     elif action == "install" and set(args) <= set(ARTIFACTS + OPTIONAL):
         with connect() as port:
             for name in args or ARTIFACTS:

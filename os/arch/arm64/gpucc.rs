@@ -10,6 +10,9 @@ pub enum Register {
     GmuCmd = 0x120,
     // This branch belongs to the separate GCC page.
     CfgAhb = 0x36004,
+    MemNoc = 0x3600c,
+    Snoc = 0x36018,
+    SmmuVote = 0x5000,
     Reset = 0x008,
     Clamp = 0x508,
     Cx = 0x06c,
@@ -136,6 +139,33 @@ impl Power {
             && BRANCHES.iter().all(|&reg| io.read(reg) & (CLOCK_OFF | 1) == 1)
     }
 
+    pub fn smmu_clocks(&self, io: &mut impl Registers) -> bool {
+        if !self.can_sample(io) {
+            return false;
+        }
+        let gates = [MemNoc, Snoc, SmmuVote];
+        let mut changed = 0;
+        for (i, reg) in gates.into_iter().enumerate() {
+            if io.read(reg) & 1 == 0 {
+                changed |= 1 << i;
+            }
+            if !update(io, reg, 1, 1) || !(0..200).any(|_| {
+                io.delay_us(1);
+                let value = io.read(reg);
+                // MEMNOC may auto-gate between transactions in HWCG mode.
+                value & 1 != 0 && (value & CLOCK_OFF == 0 || (reg == MemNoc && value & 2 != 0))
+            }) {
+                for j in (0..=i).rev() {
+                    if changed & (1 << j) != 0 && !update(io, gates[j], 1, 0) {
+                        break;
+                    }
+                }
+                return false;
+            }
+        }
+        self.can_sample(io)
+    }
+
     // Only the reset XO mux setting. Do not select or retune either PLL.
     pub fn start_clocks(&mut self, io: &mut impl Registers) -> ResultCode {
         use ResultCode::*;
@@ -242,6 +272,33 @@ impl Power {
     }
 }
 
+// ARM SMMUv2 GR0. Only report the two non-secure graphics streams.
+// The top byte encodes the matching SMR index. FE means ambiguous,
+// FF means no match and FD means the layout is unsupported.
+pub fn smmu_snapshot(mut read: impl FnMut(usize) -> u32) -> [u32; 7] {
+    let [id0, id1, id2, cr0, fault] = [0x20, 0x24, 0x28, 0, 0x48].map(&mut read);
+    let groups = (id0 & 255) as usize;
+    let mut routes = [0xfd000000; 2];
+    if id0 & (1 << 27) != 0 && cr0 & 8 == 0 && (1..=128).contains(&groups) {
+        routes = [0xff000000; 2];
+        for i in 0..groups {
+            let smr = read(0x800 + i * 4);
+            if smr & (1 << 31) == 0 { continue; }
+            let mask = (smr >> 16) & 0x7fff;
+            for (sid, route) in routes.iter_mut().enumerate() {
+                if (smr ^ sid as u32) & 0x7fff & !mask == 0 {
+                    *route = if *route == 0xff000000 {
+                        (i as u32) << 24 | (read(0xc00 + i * 4) & 0xffffff)
+                    } else {
+                        0xfe000000
+                    };
+                }
+            }
+        }
+    }
+    [id0, id1, id2, cr0, fault, routes[0], routes[1]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,7 +308,7 @@ mod tests {
 
     #[derive(Default)]
     struct Bank {
-        extra: [u32; 6],
+        extra: [u32; 9],
         reset: u32,
         clamp: u32,
         ack: u8,
@@ -261,7 +318,7 @@ mod tests {
         reject: Vec<usize>,
     }
 
-    const EXTRA: [Register; 6] = [CfgAhb, GxXo, Cxo, GmuSource, GmuCmd, GfxCmd];
+    const EXTRA: [Register; 9] = [CfgAhb, GxXo, Cxo, GmuSource, GmuCmd, GfxCmd, MemNoc, Snoc, SmmuVote];
 
     impl Registers for Bank {
         fn delay_us(&mut self, us: u64) {
@@ -318,6 +375,48 @@ mod tests {
         assert!(power.can_sample(&mut io));
         io.words[4] |= CLOCK_OFF;
         assert!(!power.can_sample(&mut io));
+    }
+
+    #[test]
+    fn smmu_routes_keep_secure_and_unmatched_entries_separate() {
+        let mut words = [0u32; 1024];
+        words[8] = (1 << 27) | 3;
+        words[0x800 / 4] = 0x80000002;
+        words[0x804 / 4] = 0x80010000;
+        words[0xc04 / 4] = 4;
+        let probe = |w: &[u32]| smmu_snapshot(|offset| {
+            assert_ne!(offset, 0xc00);
+            w[offset / 4]
+        });
+        assert_eq!(probe(&words)[5..], [0x01000004; 2]);
+        words[0x808 / 4] = 0x80000001;
+        assert_eq!(probe(&words)[6], 0xfe000000);
+        words[0x804 / 4] = 0;
+        assert_eq!(probe(&words)[5], 0xff000000);
+        words[0] = 8;
+        assert_eq!(probe(&words)[5..], [0xfd000000; 2]);
+    }
+
+    #[test]
+    fn smmu_vote_requires_clocks_and_preserves_inherited_gates() {
+        let mut io = Bank { words: BOOT, ack: 7, clamp: 1, ..Bank::default() };
+        let mut power = Power::new();
+        assert!(!power.smmu_clocks(&mut io));
+        assert!(io.writes.is_empty());
+        power.enable(&mut io, false);
+        power.enable(&mut io, true);
+        io.words[3] = 1;
+        power.start_clocks(&mut io);
+        io.writes.clear();
+        io.extra[6] = CLOCK_OFF | 3;
+        io.extra[8] = CLOCK_OFF;
+        assert!(!power.smmu_clocks(&mut io));
+        assert_eq!(io.writes, [Snoc, SmmuVote, SmmuVote, Snoc]);
+        io.extra[8] = 0;
+        assert!(power.smmu_clocks(&mut io));
+        io.writes.clear();
+        assert!(power.smmu_clocks(&mut io));
+        assert!(io.writes.is_empty());
     }
 
     #[test]

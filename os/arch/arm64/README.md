@@ -315,15 +315,45 @@ After `gpugx`, use the paired monitor in this order.
    the low word of CP_ALWAYS_ON_COUNTER at least 100 microseconds apart.
    An advancing counter demonstrates register access, not command execution.
 
-For the optional offline test, place the six files named in
+### SMMU handoff and firmware staging
+
+After `gpuclk`, run `python3 -B usb_debug.py run gpusmmu`. The monitor
+checks the four clock links, requests MEMNOC, SNOC and the HLOS SMMU
+clock vote, and leaves these requests active on success. AHB must
+already be running. The Lenovo tree specifies `qcom,skip-init`. Only
+the first GR0 page is mapped read-only at EL1. No reset, fault clear,
+context programming or DMA is performed.
+
+I0–I2 are [ARM SMMUv2 ID registers](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu.h),
+CR is sCR0 and FS is sGFSR. S0 and S1 describe stream IDs 0 and 1.
+The high byte gives the matching SMR index or FD for unsupported layout,
+FE for multiple matches and FF for no match. The remaining bits contain
+the low 24 bits of S2CR for a unique match. A match alone does not grant
+ownership of the corresponding context bank.
+
+For the optional firmware test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
 [ZUI 15 reference](https://github.com/lenovo-sm6225-devs/lenovo_tb128fu_dump/tree/901ef08a03c8399b7ba909eb2a31e68fd66eb512/vendor/firmware)
 in `local-hardware/ZUI-15-reference/adreno/` and run
 `make -C os/arch/arm64 check-adreno`. The [Rust check](../../user/arm64/adreno_firmware.rs)
 compares split ZAP segments with the ELF and checks the SQE payload after
 the four-byte header. These files stay outside the boot image.
+
+With the guest std toolchain installed, run the following from this directory.
+
+```sh
+make adreno-app
+python3 -B apps.py install adrenofw
+python3 -B usb_debug.py run adrenofw
+```
+
+The local signed ELF in `/data/bin/adrenofw` contains the pinned MDT,
+ZAP segment and SQE file. Keep that binary private. It builds a page-aligned
+image with a [CP_ME_INIT packet](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/adreno/a6xx_gpu.c)
+in process memory, checks its contents and exits. The buffers disappear
+on exit. ZAP authentication, SQE execution and ring submission remain pending.
 The reference differs from ROW. Secure firmware must authenticate ZAP.
-GPU power and clock control, SMMU mappings, command submission and a
+Operating frequency selection, SMMU mappings, command submission and a
 Vello GPU backend are still outstanding.
 
 An isolated Cargo check for `aarch64-unknown-none-softfloat` with
