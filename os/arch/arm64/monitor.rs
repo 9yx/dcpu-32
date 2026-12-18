@@ -43,7 +43,7 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         HANDLER = *saved;
         return Some(&raw const HANDLER);
     }
-    if root == 0 && svc && matches!(op, 27..=32) && (0x40500000..0x40800000).contains(&saved.pc) {
+    if root == 0 && svc && matches!(op, 27..=33) && (0x40500000..0x40800000).contains(&saved.pc) {
         HANDLER = *saved;
         if op == 30 {
             for (dst, word) in HANDLER.x[..3].iter_mut().zip(tablet::gpu_zap()) {

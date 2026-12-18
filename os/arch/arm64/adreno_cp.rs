@@ -1,6 +1,6 @@
 //! A610 cold-start diagnostic. Fixed packets only, with bounded waits.
 //! Offsets are 32-bit word indices in the A6xx register file.
-use super::gpu_memory::{RING, SQE, INIT_END, MODE_END, WRITE_END, MARKER};
+use super::gpu_memory::{RING, SQE, INIT_END, MODE_END, WRITE_END, FILL_END, MARKER};
 
 const RPTR: usize = 0x806;
 const WPTR: usize = 0x807;
@@ -16,6 +16,7 @@ pub trait Core {
     fn wait(&mut self);
     fn healthy(&mut self) -> bool;
     fn result(&mut self) -> [u32; 3];
+    fn page_matches(&mut self, filled: bool) -> bool;
 }
 
 pub fn snapshot(io: &mut impl Core) -> [u32; 7] {
@@ -29,12 +30,13 @@ fn idle(io: &mut impl Core, target: u32) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Engine { Cold, Stopped, Initialized, Verified }
+pub enum Engine { Cold, Stopped, Initialized, Verified, Filled }
 
 impl Engine {
     pub fn start(&mut self, io: &mut impl Core) -> u32 {
         let end = INIT_END as u32;
         match self {
+            Self::Filled => return if idle(io, FILL_END as u32) { 1 } else { 3 },
             Self::Verified => return if idle(io, WRITE_END as u32) { 1 } else { 3 },
             Self::Stopped => return 2,
             Self::Initialized => return if idle(io, end) { 1 } else { 3 },
@@ -69,8 +71,8 @@ impl Engine {
     pub fn probe(&mut self, io: &mut impl Core, authenticated: bool) -> u32 {
         if !authenticated { return 0; }
         let expected = [0, MARKER, 0];
-        if *self == Self::Verified {
-            return if idle(io, WRITE_END as u32) && io.result() == expected { 1 } else { 3 };
+        if matches!(self, Self::Verified | Self::Filled) {
+            return if self.start(io) == 1 && io.result() == expected { 1 } else { 3 };
         }
         if *self != Self::Initialized || !idle(io, INIT_END as u32) || io.result() != [0; 3] {
             return 4;
@@ -89,6 +91,27 @@ impl Engine {
                 return 1;
             }
             if words != [0; 3] { break; }
+            io.wait();
+        }
+        9
+    }
+
+    pub fn fill(&mut self, io: &mut impl Core) -> u32 {
+        if *self == Self::Filled {
+            return if idle(io, FILL_END as u32) && io.page_matches(true) { 1 } else { 3 };
+        }
+        if *self != Self::Verified || !idle(io, WRITE_END as u32) || !io.page_matches(false) {
+            return 4;
+        }
+        *self = Self::Stopped;
+        let rc = Self::submit(io, FILL_END as u32);
+        if rc != 1 { return rc; }
+        for _ in 0..1000 {
+            if !idle(io, FILL_END as u32) { return 7; }
+            if io.page_matches(true) {
+                *self = Self::Filled;
+                return 1;
+            }
             io.wait();
         }
         9
@@ -163,7 +186,27 @@ mod tests {
         fn result(&mut self) -> [u32; 3] {
             if self.regs[RPTR] == 15 { self.dma } else { [0; 3] }
         }
+        fn page_matches(&mut self, filled: bool) -> bool {
+            !filled || self.dma[1] == MARKER
+        }
         fn healthy(&mut self) -> bool { self.regs[CP_FAULT] == 0 }
+    }
+
+    #[test]
+    fn fill_after_probe_only_and_no_retry_on_bad_pixels() {
+        for good in [true, false] {
+            let mut io = Fake { regs: vec![0; 0x4000], writes: vec![], reject: 0,
+                complete: true, dma: [0, MARKER, 0] };
+            let mut engine = Engine::Cold;
+            assert_eq!(engine.start(&mut io), 1);
+            assert_eq!(engine.fill(&mut io), 4);
+            assert_eq!(engine.probe(&mut io, true), 1);
+            if !good { io.dma[1] = 0; }
+            io.writes.clear();
+            assert_eq!(engine.fill(&mut io), if good { 1 } else { 9 });
+            assert_eq!(engine.fill(&mut io), if good { 1 } else { 4 });
+            assert_eq!(io.writes, [(WPTR, FILL_END as u32)]);
+        }
     }
 
     #[test]

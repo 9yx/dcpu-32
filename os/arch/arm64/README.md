@@ -417,6 +417,15 @@ no addresses, register values or packet contents from USB.
    queue advanced but the guarded write was not verified. Repeats only
    inspect the result. Reboot after a failed submission. This checks DMA
    to private memory without touching the display.
+6. After `gpuwrite`, run `python3 -B usb_debug.py run gpufill`. A fixed
+   [A6xx 2D clear](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc)
+   uses CP_BLIT on a 64×15 linear RGBA8 surface at 0x1000c100. The
+   rectangle starts at (11, 3) and spans 32×8 pixels. The two flush events
+   write completion values to 0x1000c040 and 0x1000c044. RC 1 requires
+   both values, the original marker, all 256 colored pixels and zeroes
+   everywhere else in the page. DATA reports the first rectangle pixel
+   (FFE08020). Repeat calls verify the page without submitting more work.
+   The console and GPI continue to use CPU rendering.
 
 Operating frequency selection, drawing commands and a Vello GPU backend
 remain outstanding.

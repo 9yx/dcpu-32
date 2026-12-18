@@ -20,6 +20,53 @@ pub const MARKER: u32 = 0xa610_dc32;
 const MODE: [u32; 2] = [0x70e60001, 0]; // CP_SET_SECURE_MODE
 const WRITE: [u32; 4] = [0x703d8003, RESULT as u32 + 4, 0, MARKER]; // CP_MEM_WRITE
 
+// A610 linear RGBA8, 64x15, first 256 bytes reserved for DMA and fences.
+// See Mesa fd6_blitter.cc (clear_surface_setup and emit_blit_fini).
+const fn parity(v: u32) -> u32 { 1 ^ (v.count_ones() & 1) }
+const fn reg(r: u32, n: u32) -> u32 {
+    0x40000000 | parity(r) << 27 | r << 8 | parity(n) << 7 | n
+}
+const fn pkt(op: u32, n: u32) -> u32 {
+    0x70000000 | parity(op) << 23 | op << 16 | parity(n) << 15 | n
+}
+
+pub const PIXEL: u32 = 0xffe08020;
+const BASE: u32 = RESULT as u32;
+const SOLID: u32 = (15 << 20) | (0x30 << 8) | (1 << 7);
+const FILL: &[u32] = &[
+    pkt(0x65, 1), 12,                  // RM6_BLIT2DSCALE
+    pkt(0x26, 0),                      // WAIT_FOR_IDLE
+    reg(0x8e07, 1), 0x01000001,        // CCU sysmem, color offset 8 KiB
+    pkt(0x46, 1), 0x19,                // invalidate color
+    reg(0x8400, 1), SOLID,             // GRAS_A2D_BLT_CNTL
+    reg(0x8405, 2), 3 << 16 | 11, 10 << 16 | 42, // inclusive TL, BR
+    reg(0x8c2c, 4), 0x20, 0x80, 0xe0, 0xff,
+    reg(0x8c00, 2), SOLID, 0,          // RB control, blending off
+    reg(0xacc0, 1), 0xf180,            // SP output, RGBA8
+    reg(0x8c17, 4), 0x30, BASE + 256, 0, 4, // linear, pitch in 64B units
+    pkt(0x46, 1), 0x3f,                // DEBUG_LABEL
+    pkt(0x2c, 1), 3,                   // CP_BLIT, BLIT_OP_SCALE
+    pkt(0x46, 4), 0x1d, BASE + 64, 0, 1, // CCU flush color
+    pkt(0x26, 0),
+    pkt(0x46, 4), 4, BASE + 68, 0, 2,  // CACHE_FLUSH_TS, no interrupt
+    pkt(0x26, 0),
+];
+pub const FILL_END: usize = WRITE_END + FILL.len();
+
+// Independent of packet encoding. Check every pixel and all padding.
+pub fn check_page(filled: bool, mut read: impl FnMut(usize) -> u32) -> bool {
+    (0..1024).all(|i| {
+        let expected = match i {
+            1 => MARKER,
+            16 if filled => 1,
+            17 if filled => 2,
+            _ if filled && (4..12).contains(&(i / 64)) && (11..43).contains(&(i % 64)) => PIXEL,
+            _ => 0,
+        };
+        read(i) == expected
+    })
+}
+
 // Each object starts on its own page. Only the last ten pages are GPU-visible.
 #[repr(C, align(4096))]
 pub struct Arena {
@@ -52,6 +99,7 @@ impl Arena {
         self.ring[..INIT_END].copy_from_slice(&super::pm4::INIT);
         self.ring[INIT_END..MODE_END].copy_from_slice(&MODE);
         self.ring[MODE_END..WRITE_END].copy_from_slice(&WRITE);
+        self.ring[WRITE_END..FILL_END].copy_from_slice(FILL);
         self.result.fill(0);
         self.tables[0][SQE >> 30] = (pa + PAGE) as u64 | TABLE;
         self.tables[1][(SQE >> 21) & 511] = (pa + 2 * PAGE) as u64 | TABLE;
@@ -88,7 +136,8 @@ impl Arena {
             && self.ring[..INIT_END] == super::pm4::INIT
             && self.ring[INIT_END..MODE_END] == MODE
             && self.ring[MODE_END..WRITE_END] == WRITE
-            && self.ring[WRITE_END..].iter().all(|&v| v == 0)
+            && self.ring[WRITE_END..FILL_END] == *FILL
+            && self.ring[FILL_END..].iter().all(|&v| v == 0)
             && self.result.iter().all(|&v| v == 0)
     }
 }
@@ -226,6 +275,26 @@ impl Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fill_requires_exact_rectangle_fences_and_unchanged_padding() {
+        let mut page = [0; 1024];
+        page[1] = MARKER;
+        assert!(check_page(false, |i| page[i]));
+        page[16..18].copy_from_slice(&[1, 2]);
+        assert!(!check_page(true, |i| page[i]));
+        for row in page[64..].chunks_exact_mut(64).skip(3).take(8) {
+            row[11..43].fill(0xffe08020);
+        }
+        assert!(check_page(true, |i| page[i]));
+        for i in [1, 16, 17, 266, 267, 746, 747, 1023] {
+            page[i] ^= 1;
+            assert!(!check_page(true, |i| page[i]));
+            page[i] ^= 1;
+        }
+        assert_eq!(pkt(0x3d, 3), WRITE[0]);
+        assert_eq!(pkt(0x48, 8), super::super::pm4::INIT[0]);
+    }
+
     #[test]
     fn exact_permissions_and_guard_pages() {
         let pa = 0x41000000;
