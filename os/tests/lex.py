@@ -20,34 +20,9 @@ def extract(output, start, end):
 
 
 emulator, direct, ninep, binaries, *outputs = sys.argv[1:]
-standalone = br"""%{
-#include <stdio.h>
-%}
-%%
-[0-9]+ printf("<%s>", yytext);
-%%
-"""
-scanner = br"""%{
-#include <stdlib.h>
-#include "y.tab.h"
-extern int yylval;
-%}
-%%
-[0-9]+ { yylval = atoi(yytext); return NUMBER; }
-\n     ;
-.      return yytext[0];
-%%
-"""
-grammar = br"""%{
-#include <stdio.h>
-int yylex(void);
-int yyerror(const char *);
-%}
-%token NUMBER
-%%
-input : NUMBER '+' NUMBER { printf("%d\n", $1 + $3); } ;
-%%
-"""
+standalone = (Path(__file__).parent / "generators/standalone.l").read_bytes()
+scanner = (Path(__file__).parent / "generators/scanner.l").read_bytes()
+grammar = (Path(__file__).parent / "generators/grammar.y").read_bytes()
 script = b"""set -e
 cd /tmp
 lex -t /standalone.l > standalone.c

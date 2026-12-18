@@ -23,22 +23,7 @@ printf 'SOURCE_END\n'
 if yacc /missing 2>/dev/null; then exit 90; fi
 echo yacc-ok
 """
-grammar = b"""%{
-#include <stdio.h>
-int yylex(void);
-int yyerror(const char *);
-%}
-%token WORD
-%%
-start : WORD { puts("accepted"); } ;
-%%
-int yylex(void)
-{
-    int c;
-    do { c = getchar(); } while (c == '\\n');
-    return c == EOF ? 0 : (c == 'a' ? WORD : c);
-}
-"""
+grammar = (Path(__file__).parent / "generators/word.y").read_bytes()
 
 
 def add(archive, name, data, mode=0o644):

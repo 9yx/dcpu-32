@@ -33,6 +33,49 @@ def replace(fd, name, unchanged):
     assert after[2] == before[2] and after[3] > before[3]
 
 
+def write_lines(run, name, script):
+    # The monitor accepts at most 96 bytes per command.
+    for line in script.splitlines():
+        while True:
+            piece, line = line[:42], line[42:]
+            fmt = "%s" if line else r"%s\n"
+            run(f"sh -c printf '{fmt}' {quote(piece)} >>/tmp/{name}", "")
+            run("status", "0")
+            if not line:
+                break
+
+
+def check_generators(run):
+    fixtures = Path(__file__).resolve().parents[2] / "tests/generators"
+    # The host test compiles and executes the sources with these checksums.
+    expected = {}
+    for line in (fixtures / "cksum.txt").read_text().splitlines():
+        crc, size, name = line.split()
+        expected[name] = f"{crc} {size}"
+
+    def generate(spec, command, names):
+        try:
+            write_lines(run, "spec", (fixtures / spec).read_text())
+            run(f"sh -c cd /tmp && {command}", "")
+            run("status", "0")
+            for name in names:
+                path = "/tmp/" + name
+                run("cksum " + path, expected[name] + " " + path)
+        finally:
+            run("rm -f /tmp/spec " + " ".join("/tmp/" + name for name in names))
+
+    run("ls", "(empty)")
+    generate("standalone.l", "lex -t /tmp/spec > standalone.c", ["standalone.c"])
+    generate("scanner.l", "lex -n /tmp/spec", ["lex.yy.c"])
+    generate("grammar.y", "yacc -d -l /tmp/spec", ["y.tab.c", "y.tab.h"])
+    generate("word.y", "yacc -dltv -b calc -p calc /tmp/spec",
+             ["calc.tab.c", "calc.tab.h", "calc.output"])
+    generate("word.y", "yacc -l /tmp/spec && mv y.tab.c portable.c", ["portable.c"])
+    run("yacc /tmp/missing", "yacc: cannot read specification")
+    run("status", "1")
+    run("ls", "(empty)")
+
+
 def check_awk(run):
     # Reuse the DCPU-32 shell script. USB lines are limited to 96 bytes.
     script = (Path(__file__).resolve().parents[2] / "tests/awk.sh").read_text()
@@ -42,12 +85,7 @@ def check_awk(run):
         run(r"sh -c printf 'alpha:5\nbeta:7\nalpha:11\n' >/tmp/data", "")
         run("put /tmp/utf8 xЖz", "OK")
         run('put /tmp/sum.awk $1 ~ pattern { total[$1] += $2 } END { print total["alpha"] }', "OK")
-        for line in script.splitlines():
-            while line:
-                piece, line = line[:42], line[42:]
-                fmt = "%s" if line else r"%s\n"
-                run(f"sh -c printf '{fmt}' {quote(piece)} >>/tmp/checks", "")
-                run("status", "0")
+        write_lines(run, "checks", script)
         run("sh /tmp/checks", "math 4.47\n126\n16\n3\nhello\npipe\n3 Ж\nawk-ok")
         run("status", "0")
         run("sh -c echo 10 5 | awk '{print $1 + $2}'", "15")
@@ -120,6 +158,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_generators(run)
     check_awk(run)
     check_m4(run)
     if accounts:

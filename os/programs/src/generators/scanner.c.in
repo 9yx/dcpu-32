@@ -1,0 +1,71 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <regex.h>
+#include <limits.h>
+FILE *yyin, *yyout;
+char *yytext;
+int yyleng;
+#define ECHO fwrite(yytext,1,yyleng,yyout)
+static const struct { int bol; const char *re; } yyrules[] = {
+/* RULES */
+};
+#define YYCOUNT (sizeof yyrules / sizeof yyrules[0])
+int yylex(void) {
+    static regex_t compiled[YYCOUNT];
+    static char *buf;
+    static size_t pos, size;
+    static int done;
+    if (done) return 0;
+    if (!buf) {
+        size_t cap=4096;
+        int ch;
+        if (!yyin) yyin=stdin;
+        if (!yyout) yyout=stdout;
+        buf=malloc(cap);
+        if (!buf) exit(2);
+        while ((ch=fgetc(yyin))!=EOF) {
+            if (!ch || size>=INT_MAX-1) exit(2);
+            if (size+1>=cap) {
+                cap*=2;
+                buf=realloc(buf,cap);
+                if (!buf) exit(2);
+            }
+            buf[size++]=(char)ch;
+        }
+        if (ferror(yyin)) exit(2);
+        buf[size]=0;
+        for (size_t i=0;i<YYCOUNT;i++)
+            if (regcomp(&compiled[i],yyrules[i].re,REG_EXTENDED|REG_NEWLINE)) exit(2);
+    }
+    while (pos<size) {
+        int rule=-1;
+        yyleng=0;
+        for (size_t i=0;i<YYCOUNT;i++) {
+            regmatch_t m;
+            if (yyrules[i].bol && pos && buf[pos-1]!='\n') continue;
+            int rc=regexec(&compiled[i],buf+pos,1,&m,0);
+            if (rc && rc!=REG_NOMATCH) exit(2);
+            if (!rc && !m.rm_so && m.rm_eo>yyleng) {
+                rule=(int)i;
+                yyleng=m.rm_eo;
+            }
+        }
+        if (rule<0) yyleng=1;
+        yytext=realloc(yytext,(size_t)yyleng+1);
+        if (!yytext) exit(2);
+        memcpy(yytext,buf+pos,yyleng);
+        yytext[yyleng]=0;
+        pos+=yyleng;
+        switch(rule) {
+/* ACTIONS */
+        default: ECHO;
+        }
+    }
+    for (size_t i=0;i<YYCOUNT;i++) regfree(&compiled[i]);
+    free(buf);
+    free(yytext);
+    yytext=buf=NULL;
+    done=1;
+    return 0;
+}

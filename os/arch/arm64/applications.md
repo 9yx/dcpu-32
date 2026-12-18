@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 117 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 119 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -154,7 +154,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 117 ported commands.
+The diagnostic is included in `apps` in addition to the 119 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -230,6 +230,33 @@ Use `ipcs` to list them and `ipcrm` to remove them. System V shared
 memory is unavailable. The test creates a private queue and semaphore set,
 removes them by ID, and checks that repeated removal fails.
 
+## Scanner and parser generators
+
+The [lex](../../programs/src/generators/lex_main.rs) and
+[yacc](../../programs/src/generators/yacc_main.rs) programs are separate
+Rust executables. They produce C source. Run them in a writable directory,
+for example with `sh -c cd /tmp && lex /tmp/scanner.l` and
+`sh -c cd /tmp && yacc -dl /tmp/grammar.y`. The output files are
+`lex.yy.c`, `y.tab.c` and `y.tab.h`. Compile generated code on a host with
+a C99 compiler and POSIX regex support. Only compile trusted inputs, as
+actions and user code are copied into the generated files.
+
+* `lex` accepts `-n` and `-t`, named expressions, quoted text and C actions.
+  The generated scanner buffers text to EOF and chooses the first longest
+  match. Start conditions, trailing context and REJECT are unsupported.
+* `yacc` accepts `-dltv`, `-b` and `-p`. It builds LALR tables, resolves
+  precedence and supports final actions with integer semantic values.
+  Line directives are always omitted. Mid-rule actions, typed unions and
+  error recovery are unsupported.
+* Each program reads one specification up to 32 KiB. Limits include 256
+  scanner rules, 64 parser terminals including EOF, 128 productions and
+  256 states. Generated parsers use a fixed stack of 512 entries.
+
+Run `cargo test --manifest-path os/Cargo.toml -p dcpu32-programs --lib generators`
+from the repository root with `cc` and `cksum` installed. This compiles and
+executes the generated code. The USB test checks the same eight output sizes
+and checksums against [the fixture manifest](../../tests/generators/cksum.txt).
+
 ## AWK
 
 Run `sh -c echo 10 5 | awk '{print $1 + $2}'` for inline source with spaces,
@@ -261,9 +288,9 @@ to 64 KiB, with up to 64 nested calls. A 128 KiB expansion budget charges
 shell's 32-bit integer expressions. The `-s` option emits initial file
 directives only. Tracing and regular expression extensions are unavailable.
 
-## Separate executables (117)
+## Separate executables (119)
 
-ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
+ar asa awk basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill lex link ln locale localedef logger logname ls m4 make man mesg mkdir mkfifo more msgfmt mv newgrp ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time timeout touch tput tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext yacc zcat
 
 ## Desktop and spooler (6)
 
@@ -272,7 +299,3 @@ gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 ## Shell, processes, IPC and scheduling (1)
 
 bpfprof
-
-## Text, archives, language and build tools (2)
-
-lex yacc

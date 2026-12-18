@@ -1,0 +1,54 @@
+#include <stdio.h>
+int yylex(void);
+int yyerror(const char *);
+YYSTYPE yylval;
+int yychar, yydebug, yynerrs;
+#define YYACCEPT return 0
+#define YYABORT return 1
+#define YYERROR goto syntax
+static int yylookup(int state,int symbol) {
+    for (size_t i=0;i<sizeof yytable/sizeof yytable[0];i++)
+        if (yytable[i].state==state && yytable[i].symbol==symbol)
+            return yytable[i].action;
+    return 0;
+}
+int yyparse(void) {
+    int yystates[512]={0}, yytop=0;
+    YYSTYPE yyvalues[512]={0};
+    YYSTYPE yyval;
+    yychar=-1;
+    yynerrs=0;
+    for (;;) {
+        if (yychar<0) {
+            yychar=yylex();
+            if (yychar<0) yychar=0;
+        }
+        int op=yylookup(yystates[yytop],yychar);
+#if YYDEBUG
+        if (yydebug) fprintf(stderr,"state %d token %d action %d\n",yystates[yytop],yychar,op);
+#endif
+        if (op==32767) YYACCEPT;
+        if (!op) goto syntax;
+        if (op>0) {
+            yyval=yylval;
+            yychar=-1;
+        } else {
+            int rule=-op, len=yyrules[rule].len;
+            yyval=len ? yyvalues[yytop-len+1] : (YYSTYPE){0};
+            switch(rule) {
+/* ACTIONS */
+            default: break;
+            }
+            yytop-=len;
+            op=yylookup(yystates[yytop],yyrules[rule].lhs);
+            if (op<=0) goto syntax;
+        }
+        if (yytop==511) { yyerror("parser stack overflow"); YYABORT; }
+        yystates[++yytop]=op;
+        yyvalues[yytop]=yyval;
+    }
+syntax:
+    ++yynerrs;
+    yyerror("syntax error");
+    YYABORT;
+}

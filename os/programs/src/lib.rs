@@ -33,6 +33,8 @@ pub mod listing;
 pub mod m4;
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
 pub mod awk;
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "none")))]
+pub mod generators;
 pub mod priority;
 pub mod shell;
 pub mod sort;

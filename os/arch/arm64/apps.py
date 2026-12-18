@@ -76,6 +76,7 @@ def build(root, names):
                         "-L", f"dependency={root}/user/release/deps",
                         "-L", f"dependency={release}/deps", "--crate-name", "app_" + name,
                         scripts / (name + ".rs") if name in ("dltest", "proctest", "execprobe") else
+                        HERE / f"../../programs/src/generators/{name}_main.rs" if name in ("lex", "yacc") else
                         HERE / f"../../programs/src/{name}/main.rs" if name in ("awk", "m4") else
                         HERE / f"../../programs/src/bin/{name}.rs", "-o", output], check=True)
         output.write_bytes(package(output.read_bytes(), key, time.time_ns(), name))

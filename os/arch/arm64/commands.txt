@@ -43,6 +43,7 @@ ipcrm
 ipcs
 join
 kill
+lex
 link
 ln
 locale
@@ -114,4 +115,5 @@ who
 write
 xargs
 xgettext
+yacc
 zcat
