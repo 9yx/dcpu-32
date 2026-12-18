@@ -5,16 +5,17 @@ extern crate alloc;
 
 mod command;
 mod files;
+mod queue;
+use queue::{job_state, queue_job};
 mod view;
 
 use alloc::{format, vec::Vec};
 use core::{ffi::{c_void, CStr}, ptr};
 
-use dcpu32_gpi::metafile::Metafile;
 use dcpu32_user::{
-    chdir, close, current_umask, dirent::{DT_DIR, DT_REG}, fchdir, fstat, getcwd, geteuid, lstat, mkdir, open, rename,
+    chdir, current_umask, dirent::{DT_DIR, DT_REG}, getcwd, lstat, mkdir, rename,
     rmdir, spawn::{posix_spawn, posix_spawnp}, stat, stat::{S_IFDIR, S_IFMT}, unlink, waitpid,
-    AT_FDCWD, EACCES, EEXIST, EINVAL, EIO, ENOENT, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_RDONLY, PATH_MAX, WNOHANG,
+    AT_FDCWD, EACCES, EEXIST, EINVAL, EIO, ENOENT, PATH_MAX, WNOHANG,
 };
 use dcpu32_win_user::pmwin::{
     Message, Thread, WindowPos, HWND_DESKTOP, SWP_ACTIVATE, SWP_RESTORE, SWP_SHOW, WM_CLOSE,
@@ -134,21 +135,7 @@ fn run_window(app: App, startup: &Startup<'_>) -> Result<(), u32> {
         if let Some(path) = first { chdir(path)?; }
     }
     if app == App::PrintQueue {
-        let uid = geteuid()?;
-        let path = format!("/tmp/pm-print-{uid}");
-        let path = first.unwrap_or(path.as_bytes());
-        if let Err(error) = mkdir(path, 0o700) {
-            if error != EEXIST { return Err(error); }
-        }
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)?;
-        let result = fstat(fd).and_then(|info| {
-            if info.st_mode & S_IFMT != S_IFDIR || info.st_uid != uid || info.st_mode & 0o077 != 0 {
-                return Err(EACCES);
-            }
-            fchdir(fd)
-        });
-        let closed = close(fd);
-        result.and(closed)?;
+        queue::enter(first)?;
     }
     let mut state = State {
         app, rows: Vec::new(), env: startup.environment().collect(), children: Vec::new(), pending: None,
@@ -459,13 +446,7 @@ impl State<'_> {
             }
             11 => {
                 let path = view.input(thread);
-                let mut bytes = files::regular_file(&path, 8 * 1024 * 1024)?;
-                let spool = Metafile::load(&mut bytes).map_err(|_| EINVAL)?;
-                let mut scratch = Vec::new();
-                scratch.try_reserve_exact(spool.bytes().len()).map_err(|_| dcpu32_user::ENOMEM)?;
-                scratch.resize(spool.bytes().len(), 0);
-                spool.spool_clip_slots(&mut scratch).map_err(|_| EINVAL)?;
-                queue_job(|name| publish_standard_spool(name, spool.bytes()))?;
+                queue::submit(&path, publish_standard_spool)?;
                 view.set_input(thread, b"");
                 b"Job queued"
             }
@@ -512,26 +493,6 @@ fn desktop_rows(view: &View, thread: &mut Thread<'_>) -> Vec<Row> {
     }
     (PM.end_enum_windows)(thread, enumeration);
     rows
-}
-
-fn job_state(name: &[u8]) -> Option<&'static [u8]> {
-    if name.starts_with(b".failed-") { Some(b"Failed   ") }
-    else if name.starts_with(b".printing-") { Some(b"Printing ") }
-    else if name.ends_with(b".met") && !name.starts_with(b".") { Some(b"Queued   ") }
-    else { None }
-}
-
-fn queue_job(mut publish: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
-    let sequence = dcpu32_user::time::monotonic_micros()?;
-    let pid = dcpu32_user::getpid()?;
-    for attempt in 0..32 {
-        let name = format!("{sequence:016x}-{pid:08x}-{attempt:02x}.met");
-        match publish(name.as_bytes()) {
-            Err(EEXIST) => (),
-            result => return result,
-        }
-    }
-    Err(EEXIST)
 }
 
 fn pm_failure<T>(thread: &Thread<'_>, anchor: u32, operation: &[u8]) -> Result<T, u32> {

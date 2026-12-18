@@ -72,6 +72,8 @@ paste
 patch
 pathchk
 pax
+pmexec
+pmspool
 pr
 printf
 ps

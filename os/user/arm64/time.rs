@@ -45,6 +45,10 @@ pub fn last_realtime_change(
 mod sleep_call;
 pub(crate) use sleep_call::to_micros;
 
+pub fn monotonic_micros() -> Result<u64, u32> {
+    to_micros(clock_gettime(CLOCK_MONOTONIC)?, false)
+}
+
 pub fn nanosleep(request: Timespec, remaining: Option<&mut Timespec>) -> Result<(), u32> {
     sleep_call::sleep_call(0, to_micros(request, true)?, request, remaining)
 }
