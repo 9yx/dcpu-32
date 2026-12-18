@@ -57,10 +57,7 @@ use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Start
 use dcpu32_user::{ENOENT, NGROUPS_MAX, close, fchmod, getgid, getgroups, getresgid, getresuid, link, lstat, read, rename, setresgid, setresuid, unlink};
 use dcpu32_user::{stat::{S_IFMT, S_IFREG, Stat}, temporary::mkstemp};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"sccs";
 type Error = &'static [u8];

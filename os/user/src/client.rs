@@ -648,25 +648,25 @@ pub fn getegid() -> Result<u32, u32> {
 }
 
 /// Real, effective and saved user IDs from a single POSIX service reply.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getresuid() -> Result<[u32; 3], u32> {
     call_words([GETRESUID, 0, 0, 0]).map(|[_, real, effective, saved]| [real, effective, saved])
 }
 
 /// Real, effective and saved group IDs from a single POSIX service reply.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getresgid() -> Result<[u32; 3], u32> {
     call_words([GETRESGID, 0, 0, 0]).map(|[_, real, effective, saved]| [real, effective, saved])
 }
 
 /// Set the user IDs together. Pass `u32::MAX` to preserve an ID.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setresuid(real: u32, effective: u32, saved: u32) -> Result<(), u32> {
     call([SETRESUID, real, effective, saved]).map(|_| ())
 }
 
 /// Set the group IDs together. Pass `u32::MAX` to preserve an ID.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setresgid(real: u32, effective: u32, saved: u32) -> Result<(), u32> {
     call([SETRESGID, real, effective, saved]).map(|_| ())
 }
@@ -806,7 +806,7 @@ fn send_file_times(op: u32, fd: i32, path: &[u8], times: Option<[Timespec; 2]>) 
     crate::transport::call_read_buffer(op, fd as u32, &request[..total]).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn access(path: &[u8], mode: u32) -> Result<(), u32> {
     faccessat(crate::AT_FDCWD, path, mode, 0)
 }

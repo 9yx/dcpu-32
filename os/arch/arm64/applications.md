@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 109 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 112 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -74,7 +74,7 @@ others. Without a configured record the command reports no login name.
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 108 commands still link statically. Install the monitor supporting
+The other 111 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -137,7 +137,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 109 ported commands.
+The diagnostic is included in `apps` in addition to the 112 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -147,7 +147,7 @@ python3 -B usb_debug.py run dltest
 
 ## Shell and recipes
 
-Install `sh man make ed ipcrm proctest` with the current monitor. From the
+Install `sh man make ed ipcrm more sccs write proctest` with the current monitor. From the
 paired host, pass the entire script as the remainder of the monitor line
 after `sh -c `. The host shell removes the outer quotes in these examples.
 
@@ -173,6 +173,12 @@ at command boundaries. A recipe running one external utility occupies the
 last slot. The signed man executable embeds the guest manual catalog.
 Pages print directly unless a terminal pager is specified with PAGER.
 
+The tablet uses the stream mode of `more`, including `-s` to squeeze
+blank lines. It has no interactive pager controls. The single boot console
+accepts `write` for the configured login using an inherited terminal output
+descriptor. There is no PTY routing. SCCS checks blocked SIGINT at cancellation
+points. A blocking read or validator wait can delay cancellation.
+
 ## Console limits
 
 Use `put /tmp/in abc`, then `tr a-z A-Z < /tmp/in` for file input.
@@ -197,9 +203,9 @@ Use `ipcs` to list them and `ipcrm` to remove them. System V shared
 memory is unavailable. The test creates a private queue and semaphore set,
 removes them by ID, and checks that repeated removal fails.
 
-## Separate executables (109)
+## Separate executables (112)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo more msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sccs sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who write xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
@@ -209,10 +215,10 @@ gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
 bpfprof timeout
 
-## Terminal, accounts and system information (4)
+## Terminal, accounts and system information (2)
 
-more newgrp tput write
+newgrp tput
 
-## Text, archives, language and build tools (5)
+## Text, archives, language and build tools (4)
 
-awk lex m4 sccs yacc
+awk lex m4 yacc

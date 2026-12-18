@@ -80,6 +80,21 @@ def check(fd):
     run("status", "0")
     assert run(delete).count("IPC object not found") == 2
     run("status", "1")
+    run(r"sh -c printf 'a\n\n\nb\n' | more -s", "a\n\nb")
+    run("status", "0")
+    try:
+        run("put /tmp/initial first", "OK")
+        run("sccs admin -i/tmp/initial /tmp/s.demo", "")
+        run("status", "0")
+        run("sccs val /tmp/s.demo", "")
+        run("status", "0")
+        run("sccs get -sp /tmp/s.demo", "first")
+        run("status", "0")
+    finally:
+        run("rm -f /tmp/initial /tmp/s.demo")
+    # An explicit PTY must never fall back to the boot console.
+    run("write nobody pts/2")
+    run("status", "1")
     run("proctest resize", "")
     run("status", "0")
     listing = run("env K=marker ps -ef")

@@ -6,38 +6,53 @@ extern crate alloc;
 #[path = "common/display.rs"]
 mod display;
 
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_programs::terminal_messages::device_path;
 use alloc::vec::Vec;
-use core::{
-    fmt::{self, Write},
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
-};
+use core::fmt::{self, Write};
+#[cfg(target_arch = "dcpu32")]
+use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use dcpu32_programs::{
     calendar::{LocalTime, resolve_timezone},
     calendar_format,
     io::{diagnostic, write_all},
     startup::Startup,
-    terminal_messages::{device_path, escape_text, terminal_name},
+    terminal_messages::{escape_text, terminal_name},
 };
 use dcpu32_user::{
-    close, ctermid, exit, isatty, open, read, ttyname, EINTR, EIO, ENOENT, ENOTTY,
-    O_NOCTTY, O_NOFOLLOW, O_WRONLY, TTY_NAME_MAX,
+    close, ctermid, read, ttyname, EINTR, EIO, ENOENT, ENOTTY,
+    TTY_NAME_MAX,
     config::LOGIN_NAME_MAX, login::getlogin,
     ffi::{iswprint, iswspace},
-    signal::{sigaction, SigAction, SIGINT},
     time::{clock_gettime, CLOCK_REALTIME},
+};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::{
+    isatty, open, O_NOCTTY, O_NOFOLLOW, O_WRONLY, exit, signal::{sigaction, SigAction, SIGINT},
     utmpx::{self, USER_PROCESS},
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
-
+#[cfg(target_arch = "dcpu32")]
 static RECIPIENT: AtomicI32 = AtomicI32::new(-1);
 
 struct Terminal(i32);
 
 impl Terminal {
+    // The tablet exports the console on inherited descriptors only.
+    #[cfg(target_arch = "aarch64")]
+    fn open(path: &[u8]) -> Result<Self, u32> {
+        for fd in [1, 2] {
+            let mut buffer = [0; TTY_NAME_MAX];
+            if ttyname(fd, &mut buffer).is_ok_and(|name| name.to_bytes() == path) {
+                return dcpu32_user::dup(fd).map(Self);
+            }
+        }
+        Err(ENOTTY)
+    }
+
+    #[cfg(target_arch = "dcpu32")]
     fn open(path: &[u8]) -> Result<Self, u32> {
         let terminal = Self(open(path, O_WRONLY | O_NOCTTY | O_NOFOLLOW)?);
         if !isatty(terminal.0)? {
@@ -53,6 +68,7 @@ impl Drop for Terminal {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn interrupted(_: i32) {
     let fd = RECIPIENT.load(Relaxed);
     if fd >= 0 {
@@ -93,7 +109,9 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
 
+    #[cfg(target_arch = "dcpu32")]
     RECIPIENT.store(target.0, Relaxed);
+    #[cfg(target_arch = "dcpu32")]
     if sigaction(SIGINT, Some(SigAction::handler(interrupted, 0, 0))).is_err() {
         return error(b"", b"cannot handle interrupt");
     }
@@ -104,6 +122,7 @@ fn run(start: &Startup<'_>) -> i32 {
     {
         return error(user, b"cannot deliver message");
     }
+    #[cfg(target_arch = "dcpu32")]
     RECIPIENT.store(-1, Relaxed);
     0
 }
@@ -125,6 +144,38 @@ fn sender_terminal(buffer: &mut [u8; TTY_NAME_MAX]) -> Result<(Terminal, &[u8]),
     Ok((terminal, terminal_name(name)))
 }
 
+// The tablet has one boot session. Resolve it through the same protected
+// console-login record as logname and open the device with normal checks.
+#[cfg(target_arch = "aarch64")]
+fn recipient(
+    name: &[u8],
+    requested: Option<&[u8]>,
+    selected: &mut [u8; 32],
+) -> Result<(Terminal, usize, usize), u32> {
+    let mut login = [0; LOGIN_NAME_MAX];
+    let line = terminal_name(ctermid()?.to_bytes());
+    if getlogin(&mut login)? != name || requested.is_some_and(|wanted| wanted != line) {
+        return Err(ENOENT);
+    }
+    let terminal = Terminal::open(ctermid()?.to_bytes())?;
+    let info = dcpu32_user::fstat(terminal.0)?;
+    let mode = if info.st_uid == dcpu32_user::geteuid()? {
+        0o200
+    } else {
+        let mut groups = [0; dcpu32_user::NGROUPS_MAX];
+        let count = dcpu32_user::getgroups(&mut groups)?;
+        if info.st_gid == dcpu32_user::getegid()? || groups[..count].contains(&info.st_gid) {
+            0o020
+        } else {
+            0o002
+        }
+    };
+    if info.st_mode & mode == 0 { return Err(dcpu32_user::EACCES); }
+    selected.get_mut(..line.len()).ok_or(ENOTTY)?.copy_from_slice(line);
+    Ok((terminal, line.len(), 1))
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn recipient(
     name: &[u8],
     requested: Option<&[u8]>,
@@ -163,6 +214,7 @@ fn recipient(
     Ok((terminal, length, matches))
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn text(field: &[u8]) -> &[u8] {
     field.split(|&byte| byte == 0).next().unwrap_or_default()
 }

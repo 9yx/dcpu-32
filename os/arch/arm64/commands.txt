@@ -54,6 +54,7 @@ man
 mesg
 mkdir
 mkfifo
+more
 msgfmt
 mv
 ngettext
@@ -75,6 +76,7 @@ realpath
 renice
 rm
 rmdir
+sccs
 sed
 sh
 sleep
@@ -104,6 +106,7 @@ uuencode
 wc
 what
 who
+write
 xargs
 xgettext
 zcat

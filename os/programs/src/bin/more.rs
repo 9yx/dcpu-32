@@ -3,42 +3,55 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "dcpu32")]
 #[path = "common/display.rs"]
 #[allow(dead_code)]
 mod display;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
+#[cfg(target_arch = "dcpu32")]
 #[path = "more/page.rs"]
 mod page;
+#[cfg(target_arch = "dcpu32")]
 #[path = "more/editor.rs"]
 mod editor;
+#[cfg(target_arch = "dcpu32")]
 #[path = "more/resize.rs"]
 mod resize;
+#[cfg(target_arch = "dcpu32")]
 #[path = "more/tags.rs"]
 mod tags;
 
-use alloc::{ffi::CString, format, vec, vec::Vec};
+use alloc::vec::Vec;
+#[cfg(target_arch = "dcpu32")]
+use alloc::{ffi::CString, format, vec};
+#[cfg(target_arch = "dcpu32")]
 use core::ops::Range;
-use dcpu32_programs::{io::{diagnostic, input, read_byte, select_pattern_locale, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_user::{EINVAL, read};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_programs::io::{read_byte, select_pattern_locale};
+#[cfg(target_arch = "dcpu32")]
 use dcpu32_user::{
-    EBADF, EINTR, EINVAL, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
-    close, fstat, isatty, lseek, open, read,
+    EBADF, EINTR, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
+    close, fstat, isatty, lseek, open,
     ffi::{collation_profile, locale_regex_case, locale_regex_class},
     regex::{MatchOptions, Regex, Syntax}, stat::{S_IFMT, S_IFREG},
     tcgetattr, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
 };
 use lines::{BufferedOutput, LineReader};
+#[cfg(target_arch = "dcpu32")]
 use page::Screen;
+#[cfg(target_arch = "dcpu32")]
 use resize::{Dimensions, Signals};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"more";
+#[cfg(target_arch = "dcpu32")]
 const HELP_NAME: &[u8] = b"help";
+#[cfg(target_arch = "dcpu32")]
 const HELP_TEXT: &[u8] = b"f/Space advance one page   b back one page
 j/Enter scroll down   k scroll up   s skip forward
 d/u scroll half a page   g/G go to first/last line or numbered line
@@ -109,19 +122,27 @@ fn run(start: &Startup<'_>) -> i32 {
         return 2;
     }
     let mut files: Vec<_> = args.collect();
-    if isatty(1) != Ok(true) {
-        if files.is_empty() {
-            files.push(b"-");
-        }
-        let mut status = 0;
-        for file in files {
-            if input(file, |fd| copy(fd, opts.squeeze)).is_err() {
-                diagnostic(NAME, file, b"cannot copy input");
-                status = 1;
-            }
-        }
-        return status;
+    // Only the DCPU terminal can receive interactive pager commands.
+    #[cfg(target_arch = "dcpu32")]
+    if isatty(1) == Ok(true) {
+        return page_files(start, files, opts);
     }
+    if files.is_empty() {
+        files.push(b"-");
+    }
+    let mut status = 0;
+    for file in files {
+        if input(file, |fd| copy(fd, opts.squeeze)).is_err() {
+            diagnostic(NAME, file, b"cannot copy input");
+            status = 1;
+        }
+    }
+    status
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn page_files(start: &Startup<'_>, files: Vec<&[u8]>, opts: Options<'_>) -> i32 {
+    let env = |name: &[u8]| start.environment().find_map(|s| s.strip_prefix(name));
     select_pattern_locale(start);
     let startup_tag = match opts.tag.map(tags::find).transpose() {
         Ok(tag) => tag,
@@ -130,6 +151,7 @@ fn run(start: &Startup<'_>) -> i32 {
             return 1;
         }
     };
+    let mut files = files;
     if let Some(tag) = &startup_tag {
         files.insert(0, &tag.path);
     } else if files.is_empty() {
@@ -175,12 +197,14 @@ fn copy(fd: i32, squeeze: bool) -> Result<(), u32> {
     output.flush()
 }
 
+#[cfg(target_arch = "dcpu32")]
 struct Commands {
     fd: i32,
     owned: bool,
     original: Termios,
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl Commands {
     fn open() -> Result<Self, u32> {
         if let Ok(flags) = dcpu32_user::fcntl(2, dcpu32_user::F_GETFL, 0) {
@@ -271,6 +295,7 @@ impl Commands {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl Drop for Commands {
     fn drop(&mut self) {
         let _ = self.restore();
@@ -280,6 +305,7 @@ impl Drop for Commands {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 struct Row {
     text: Vec<u8>,
     source: Option<usize>,
@@ -287,12 +313,14 @@ struct Row {
     offset: u64,
 }
 
+#[cfg(target_arch = "dcpu32")]
 struct Line {
     text: Vec<u8>,
     number: usize,
     offset: u64,
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn append_rows(
     rows: &mut Vec<Row>, line: &Line, source: usize, columns: usize, literal: bool, styling: bool,
 ) -> Result<(), u32> {
@@ -305,6 +333,7 @@ fn append_rows(
     Ok(())
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn row_at_offset(rows: &[Row], line: usize, offset: u64) -> usize {
     let start = rows.partition_point(|row| row.line < line);
     let end = rows.partition_point(|row| row.line <= line);
@@ -316,6 +345,7 @@ fn row_at_offset(rows: &[Row], line: usize, offset: u64) -> usize {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 struct File<'a> {
     fd: i32,
     owned: bool,
@@ -332,6 +362,7 @@ struct File<'a> {
     next_offset: u64,
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl<'a> File<'a> {
     fn new(fd: i32, owned: bool, opts: &'a Options<'a>, columns: usize, styling: bool) -> Self {
         let mut file = Self::empty(fd, owned, opts, columns, styling);
@@ -523,6 +554,7 @@ impl<'a> File<'a> {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl Drop for File<'_> {
     fn drop(&mut self) {
         if self.owned {
@@ -532,11 +564,13 @@ impl Drop for File<'_> {
 }
 
 #[derive(Clone)]
+#[cfg(target_arch = "dcpu32")]
 struct Source {
     name: Vec<u8>,
     stdin: bool,
 }
 
+#[cfg(target_arch = "dcpu32")]
 impl Source {
     fn operand(path: &[u8]) -> Self {
         Self { name: path.to_vec(), stdin: path == b"-" }
@@ -566,6 +600,7 @@ impl Source {
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn examine(
     argument: &[u8], source: &mut Source, previous: &mut Option<Source>,
     file: &mut File<'_>, screen: &mut Screen, environment: &[&[u8]],
@@ -589,6 +624,7 @@ fn examine(
     Ok(())
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn go_to_tag(
     tag: tags::Tag, source: &mut Source, previous: &mut Option<Source>, file: &mut File<'_>,
     screen: &mut Screen,
@@ -609,12 +645,14 @@ fn go_to_tag(
     Ok((true, row.is_some()))
 }
 
+#[cfg(target_arch = "dcpu32")]
 struct Search {
     pattern: Regex,
     inverted: bool,
     backward: bool,
 }
 
+#[cfg(target_arch = "dcpu32")]
 enum Action {
     Move(usize),
     Scroll(usize),
@@ -630,6 +668,7 @@ enum Action {
     Again,
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn select(
     command: &[u8], file: &mut File<'_>, screen: &mut Screen,
     search: &mut Option<Search>, index: usize, files: &[&[u8]],
@@ -698,6 +737,7 @@ fn select(
     }
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn prompt(file: &File<'_>, screen: &Screen, path: &[u8], next: Option<&&[u8]>) -> Result<(), u32> {
     write_all(2, path)?;
     if file.eof && screen.end == file.rows.len() {
@@ -711,6 +751,7 @@ fn prompt(file: &File<'_>, screen: &Screen, path: &[u8], next: Option<&&[u8]>) -
     write_all(2, b": ")
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn interactive(
     files: &[&[u8]], opts: &Options<'_>, mut dimensions: Dimensions, styling: bool,
     environment: &[&[u8]], startup_tag: Option<&tags::Tag>,

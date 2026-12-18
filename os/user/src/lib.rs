@@ -44,7 +44,7 @@ pub use client::{ctermid, execve, pipe, pipe2};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use console_requests::{getsid, getpgid, getpgrp, setpgid};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use client::{tcflush, tcgetpgrp, tcsetpgrp};
+pub use client::{access, getresgid, getresuid, setresgid, setresuid, tcflush, tcgetpgrp, tcsetpgrp};
 mod filesystem;
 pub mod format;
 #[cfg(any(target_arch = "dcpu32", test))]
