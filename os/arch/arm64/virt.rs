@@ -27,7 +27,8 @@ pub(super) unsafe fn check_virt(dtb: usize) {
                 }
             }
         }
-        let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP OK\n";
+        if !crate::user_round::check(count) { fault(); }
+        let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP EL0 x3 OK\n";
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
     }

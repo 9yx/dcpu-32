@@ -20,6 +20,7 @@ use dcpu32_os_abi::{
 };
 
 mod accounting;
+mod round;
 mod timing;
 mod profile;
 mod cgroup;
@@ -368,6 +369,7 @@ pub struct Kernel {
     arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
     current: usize,
+    reserved: process_abi::TaskMask,
     pending: [usize; MAX_TASKS],
     pending_count: usize,
     exited: [u32; MAX_TASKS],
@@ -428,6 +430,7 @@ impl Kernel {
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
             current: 0,
+            reserved: 0,
             pending: [0; MAX_TASKS],
             pending_count: 0,
             exited: [0; MAX_TASKS],

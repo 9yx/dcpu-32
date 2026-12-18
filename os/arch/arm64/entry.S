@@ -105,8 +105,14 @@ sync_el0:
     stp x0, x1, [sp, #256]
     mov x0, sp
     mrs x1, esr_el1
+    .if {round}
+    ldr x2, =ROUND_ACTIVE
+    ldar w2, [x2]
+    cbnz w2, round_return
+    .endif
     bl trap
     add sp, sp, #272
+.global restore
 restore:
     mov x30, x0
     ldp x0, x1, [x30, #256]

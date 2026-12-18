@@ -9,8 +9,14 @@ From the repository root, `make -C os irq-check` builds an isolated image under
 GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other
 CPUs with private stacks. Each CPU takes three EL1 timer interrupts. The
 secondaries call CPU_OFF before the normal IPC test. The test counts IRQs in
-QEMU traces for 1, 4 and 8 CPUs. This exercises CPU startup and shutdown.
-The scheduler still runs on one CPU. Ordinary builds omit `irq-test`.
+QEMU traces for 1, 4 and 8 CPUs. Each CPU also runs three [cooperative EL0 rounds](user_round.rs) and
+issues one SVC per round. CPU 0 then takes four more SVCs for the IPC test.
+The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
+address-space roots, joins all CPUs before accepting results and rotates
+the first task. The guest checks the resume PC, stack, registers and thread
+pointer across migrations. These trusted QEMU tasks run with translation
+disabled. Ordinary builds omit this fixture. On the tablet the POSIX server
+and process scheduler still use CPU 0 and a single active translation table.
 
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.

@@ -1,0 +1,89 @@
+//! Single-writer dispatch. The adapter runs a bounded cooperative slice per
+//! CPU and must join all CPUs before returning. Only yield traps are accepted.
+//! No worker borrows the scheduler or owns a pointer into its task table.
+use super::{Context, Kernel};
+
+impl Kernel {
+    /// Each element is a CPU assignment. Tasks sharing an address space
+    /// cannot run together. The adapter receives only occupied
+    /// lanes, up to N. Root identity stays kernel-owned.
+    pub fn cooperative_round<const N: usize>(
+        &mut self,
+        mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
+        run: impl FnOnce(&mut [Context]) -> bool,
+    ) -> Option<usize> {
+        let mut slots = [0; N];
+        let mut frames = [Context::EMPTY; N];
+        let mut used = 0;
+        while used < N {
+            if !self.eligible(self.current) { self.rotate(); }
+            if self.selected(&mut write).is_null() { break; }
+            let slot = self.current;
+            let frame = self.tasks[slot].frame;
+            for (i, task) in self.tasks[..self.slot_end].iter().enumerate() {
+                if task.frame.root == frame.root { self.reserved |= 1 << i; }
+            }
+            slots[used] = slot;
+            frames[used] = frame;
+            used += 1;
+        }
+        // The exclusive borrow prevents any concurrent syscall, fork, exec,
+        // signal delivery or slot reuse until the adapter has joined.
+        self.reserved = 0;
+        if used == 0 { return Some(0); }
+        if !run(&mut frames[..used]) || (0..used).any(|i| {
+            frames[i].root != self.tasks[slots[i]].frame.root
+        }) { return None; }
+        for i in 0..used {
+            self.tasks[slots[i]].frame = frames[i];
+        }
+        // Move the head by one. Moving past the last assigned CPU can
+        // permanently skip a sibling whose root was already reserved.
+        self.current = slots[0];
+        self.rotate();
+        Some(used)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }
+
+    #[test]
+    fn exclusive_roots_and_fair_resume() {
+        let mut k = Kernel::new();
+        k.start(&[[0, 10, 0], [1, 20, 0], [0, 30, 0], [3, 40, 0]], 0);
+        k.tasks[3].stopped = true;
+        for expected in [[10, 20], [21, 30], [31, 22], [11, 23]] {
+            assert_eq!(k.cooperative_round::<8>(deny, |frames| {
+                assert_eq!(frames.len(), 2);
+                for (frame, pc) in frames.iter_mut().zip(expected) {
+                    assert_eq!(frame.pc, pc);
+                    frame.pc += 1;
+                }
+                true
+            }), Some(2));
+        }
+    }
+
+    #[test]
+    fn failed_round_commits_no_frames_and_releases_slots() {
+        let mut k = Kernel::new();
+        k.start(&[[0, 10, 0], [1, 20, 0]], 0);
+        for success in [false, true] {
+            assert_eq!(k.cooperative_round::<2>(deny, |frames| {
+                assert_eq!(frames.len(), 2);
+                frames[0].pc = 99;
+                if success { frames[1].root = 99; }
+                success
+            }), None);
+            assert_eq!(k.tasks[0].frame.pc, 10);
+            assert_eq!(k.tasks[1].frame.pc, 20);
+            assert!(k.eligible(0) && k.eligible(1));
+        }
+        k.tasks[0].stopped = true;
+        k.tasks[1].stopped = true;
+        assert_eq!(k.cooperative_round::<8>(deny, |_| panic!()), Some(0));
+    }
+}

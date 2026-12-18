@@ -52,6 +52,10 @@ fn barrier(cpu: usize, count: usize, phase: u64) -> bool {
 fn run(cpu: usize, count: usize) -> u64 {
     let mut partial = [0; batch::JOBS];
     if !barrier(cpu, count, READY) { return ABORT; }
+    #[cfg(feature = "irq-test")]
+    if crate::user_round::active() && !unsafe { crate::user_round::enter(cpu) } {
+        return ABORT;
+    }
     for job in batch::jobs(cpu, count) {
         partial[job] = batch::advance(job as u32 + 1);
     }

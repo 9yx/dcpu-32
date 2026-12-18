@@ -23,6 +23,8 @@ use scheduler::{Context, Kernel};
 
 #[cfg(feature = "irq-test")]
 mod irq;
+#[cfg(feature = "irq-test")]
+mod user_round;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod psci;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
@@ -30,9 +32,9 @@ mod smp;
 #[cfg(feature = "irq-test")]
 extern "C" { fn local_irq(); }
 #[cfg(feature = "irq-test")]
-global_asm!(include_str!("entry.S"), irq_handler = sym local_irq);
+global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq);
 #[cfg(not(feature = "irq-test"))]
-global_asm!(include_str!("entry.S"), irq_handler = sym fault);
+global_asm!(include_str!("entry.S"), round = const 0, irq_handler = sym fault);
 const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]

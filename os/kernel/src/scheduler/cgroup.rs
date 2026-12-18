@@ -172,7 +172,7 @@ impl Kernel {
         self.cgroup_slot(slot)
     }
     pub(super) fn eligible(&self, slot: usize) -> bool {
-        self.tasks[slot].runnable()
+        self.reserved & (1 << slot) == 0 && self.tasks[slot].runnable()
             && (!self.groups.timed() || self.groups.left(self.cgroup_slot(slot)) != 0)
     }
     pub(super) fn group_quantum(&self, quantum: u32) -> u32 {

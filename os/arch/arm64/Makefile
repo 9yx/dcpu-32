@@ -107,8 +107,12 @@ check-irq:
 	@set -e; for n in 1 4 8; do \
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
-		for cpu in $$(seq 0 $$((n - 1))); do test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 3; done; \
-		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP OK" $$log; \
+		for cpu in $$(seq 0 $$((n - 1))); do \
+			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 3; \
+			expected=3; if test "$$cpu" = 0; then expected=7; fi; \
+			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
+		done; \
+		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
 		grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $$log; \
 	done
 
