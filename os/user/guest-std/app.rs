@@ -1,5 +1,6 @@
 //! Built with the private libstd. The tablet POSIX client has its own compiler.
 mod span;
+mod threads;
 use span::Span;
 use std::{
     alloc::Layout,
@@ -155,6 +156,9 @@ fn guest_now(real: bool) -> Duration {
 }
 #[no_mangle]
 fn guest_sleep(d: Duration) {
+    threads::sleep(d)
+}
+fn sleep_process(d: Duration) {
     result(unsafe { app_sleep(d.as_secs().try_into().unwrap(), d.subsec_nanos() as i32) }).unwrap();
 }
 #[no_mangle]
@@ -180,4 +184,41 @@ fn guest_wait(pid: i32, poll: bool) -> Result<Option<i32>, u32> {
 #[no_mangle]
 fn guest_kill(pid: i32) -> Result<(), u32> {
     result(unsafe { app_kill(pid) }).map(|_| ())
+}
+
+extern "C" {
+    fn app_stat(fd: i32, path: Span, follow: bool, out: *mut [i64; 6]) -> i64;
+    fn app_chmod(fd: i32, path: Span, mode: u32) -> i64;
+    fn app_sync(fd: i32, data: bool) -> i64;
+    fn app_truncate(fd: i32, size: i64) -> i64;
+    fn app_opendir(path: Span) -> i64;
+    fn app_next(fd: i32, out: *mut u8, len: usize) -> i64;
+}
+#[no_mangle]
+fn guest_stat(fd: i32, path: &[u8], follow: bool) -> Result<[i64; 6], u32> {
+    let mut fields = [0; 6];
+    result(unsafe { app_stat(fd, Span::new(path), follow, &mut fields) })?;
+    Ok(fields)
+}
+#[no_mangle]
+fn guest_chmod(fd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
+    result(unsafe { app_chmod(fd, Span::new(path), mode) }).map(|_| ())
+}
+#[no_mangle]
+fn guest_sync(fd: i32, data: bool) -> Result<(), u32> {
+    result(unsafe { app_sync(fd, data) }).map(|_| ())
+}
+#[no_mangle]
+fn guest_truncate(fd: i32, size: u64) -> Result<(), u32> {
+    result(unsafe { app_truncate(fd, i64::try_from(size).map_err(|_| 22u32)?) }).map(|_| ())
+}
+#[no_mangle]
+fn guest_opendir(path: &[u8]) -> Result<i32, u32> {
+    result(unsafe { app_opendir(Span::new(path)) }).map(|n| n as i32)
+}
+#[no_mangle]
+fn guest_next(fd: i32) -> Result<Option<OsString>, u32> {
+    let mut buf = [0; 768];
+    let n = result(unsafe { app_next(fd, buf.as_mut_ptr(), buf.len()) })? as usize;
+    Ok((n != 0).then(|| string(&buf[..n])))
 }

@@ -5,7 +5,19 @@ mod runtime;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, Write};
 
+#[cfg(app_fixture)]
+mod fs_check;
+#[cfg(app_fixture)]
+mod thread_check;
 fn main() {
+    #[cfg(app_fixture)]
+    {
+        thread_check::check();
+        let dir = "/tmp/fs-check";
+        fs::create_dir(dir).unwrap();
+        fs_check::check(dir).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     let path = "/tmp/rust-std";
     let mut file = OpenOptions::new()
         .create_new(true)

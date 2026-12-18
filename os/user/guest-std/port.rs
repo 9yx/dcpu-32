@@ -193,3 +193,85 @@ extern "C" fn app_wait(pid: i32, poll: bool) -> i64 {
 extern "C" fn app_kill(pid: i32) -> i64 {
     result(os::signal::kill(pid, os::signal::SIGKILL).map(|_| 0))
 }
+
+// fd == -1 selects a path relative to cwd. A real fd with no name
+// addresses the open file itself, otherwise resolve relative to the directory.
+#[no_mangle]
+unsafe extern "C" fn app_stat(fd: i32, path: Span, follow: bool, out: *mut [i64; 6]) -> i64 {
+    let path = path.bytes();
+    if path.contains(&0) {
+        return -i64::from(os::EINVAL);
+    }
+    let stat = if fd >= 0 && path.is_empty() {
+        os::fstat(fd)
+    } else {
+        os::fstatat(
+            if fd < 0 { os::AT_FDCWD } else { fd },
+            path,
+            if follow { 0 } else { os::AT_SYMLINK_NOFOLLOW },
+        )
+    };
+    result(stat.map(|s| {
+        out.write([
+            i64::from(s.st_mode),
+            s.st_size,
+            s.st_atim.tv_sec,
+            i64::from(s.st_atim.tv_nsec),
+            s.st_mtim.tv_sec,
+            i64::from(s.st_mtim.tv_nsec),
+        ]);
+        0
+    }))
+}
+#[no_mangle]
+unsafe extern "C" fn app_chmod(fd: i32, path: Span, mode: u32) -> i64 {
+    let path = path.bytes();
+    if path.contains(&0) {
+        return -i64::from(os::EINVAL);
+    }
+    result(
+        if fd < 0 {
+            os::chmod(path, mode)
+        } else {
+            os::fchmod(fd, mode)
+        }
+        .map(|_| 0),
+    )
+}
+#[no_mangle]
+extern "C" fn app_sync(fd: i32, _data: bool) -> i64 {
+    // ARM64 exposes full fsync for both data and metadata.
+    result(os::fsync(fd).map(|_| 0))
+}
+#[no_mangle]
+extern "C" fn app_truncate(fd: i32, size: i64) -> i64 {
+    result(os::ftruncate(fd, size).map(|_| 0))
+}
+#[no_mangle]
+unsafe extern "C" fn app_opendir(path: Span) -> i64 {
+    if path.bytes().contains(&0) {
+        return -i64::from(os::EINVAL);
+    }
+    result(os::open(path.bytes(), os::O_RDONLY | os::O_DIRECTORY | os::O_CLOEXEC).map(i64::from))
+}
+#[no_mangle]
+unsafe extern "C" fn app_next(fd: i32, out: *mut u8, len: usize) -> i64 {
+    let mut entry = os::dirent::DirEntry::EMPTY;
+    loop {
+        match os::read_dir(fd, slice::from_mut(&mut entry), 0) {
+            Ok(0) => return 0,
+            Ok(1) => {}
+            Ok(_) => return -i64::from(os::EIO),
+            Err(e) => return -i64::from(e),
+        }
+        let name = entry.name();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if name.is_empty() || name.len() > len || name.contains(&b'/') || name.contains(&0) {
+            return -i64::from(os::EIO);
+        }
+        core::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
+        return name.len() as i64;
+    }
+}

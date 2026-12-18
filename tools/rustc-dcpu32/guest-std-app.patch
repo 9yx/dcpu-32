@@ -1,24 +1,3 @@
---- a/std/src/sys/guest.rs
-+++ b/std/src/sys/guest.rs
-@@ -13,3 +13,18 @@
- pub fn cvt<T>(r: Result<T, u32>) -> io::Result<T> {
-     r.map_err(|e| io::Error::from_raw_os_error(e as i32))
- }
-+
-+unsafe extern "Rust" {
-+    pub safe fn guest_args() -> Vec<crate::ffi::OsString>;
-+    pub safe fn guest_env() -> Vec<(crate::ffi::OsString, crate::ffi::OsString)>;
-+    pub safe fn guest_now(realtime: bool) -> crate::time::Duration;
-+    pub safe fn guest_sleep(duration: crate::time::Duration);
-+    pub safe fn guest_mkdir(path: &[u8]) -> Result<(), u32>;
-+    pub safe fn guest_rmdir(path: &[u8]) -> Result<(), u32>;
-+    pub safe fn guest_rename(from: &[u8], to: &[u8]) -> Result<(), u32>;
-+    pub safe fn guest_pid() -> u32;
-+    pub safe fn guest_exit(code: i32) -> !;
-+    pub safe fn guest_spawn(argv: &[crate::ffi::OsString], env: &[crate::ffi::OsString]) -> Result<i32, u32>;
-+    pub safe fn guest_wait(pid: i32, poll: bool) -> Result<Option<i32>, u32>;
-+    pub safe fn guest_kill(pid: i32) -> Result<(), u32>;
-+}
 --- a/std/src/sys/args/mod.rs
 +++ b/std/src/sys/args/mod.rs
 @@ -3,6 +3,7 @@
@@ -29,16 +8,6 @@
      all(target_family = "unix", not(any(target_os = "espidf", target_os = "vita"))),
      target_family = "windows",
      target_os = "hermit",
---- a/std/src/sys/env/mod.rs
-+++ b/std/src/sys/env/mod.rs
-@@ -3,6 +3,7 @@
- #![forbid(unsafe_op_in_unsafe_fn)]
- 
- #[cfg(any(
-+    target_os = "none",
-     target_family = "unix",
-     target_os = "hermit",
-     target_os = "motor",
 --- a/std/src/sys/args/unsupported.rs
 +++ b/std/src/sys/args/unsupported.rs
 @@ -1,42 +1,5 @@
@@ -86,6 +55,16 @@
 -        0
 -    }
 -}
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -3,6 +3,7 @@
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ 
+ #[cfg(any(
++    target_os = "none",
+     target_family = "unix",
+     target_os = "hermit",
+     target_os = "motor",
 --- a/std/src/sys/env/unsupported.rs
 +++ b/std/src/sys/env/unsupported.rs
 @@ -1,27 +1,13 @@
@@ -122,37 +101,6 @@
  }
  
  pub unsafe fn setenv(_: &OsStr, _: &OsStr) -> io::Result<()> {
---- a/std/src/sys/time/unsupported.rs
-+++ b/std/src/sys/time/unsupported.rs
-@@ -10,7 +10,7 @@
- 
- impl Instant {
-     pub fn now() -> Instant {
--        panic!("time not implemented on this platform")
-+        Instant(crate::sys::guest::guest_now(false))
-     }
- 
-     pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
-@@ -32,7 +32,7 @@
-     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
- 
-     pub fn now() -> SystemTime {
--        panic!("time not implemented on this platform")
-+        SystemTime(crate::sys::guest::guest_now(true))
-     }
- 
-     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
---- a/std/src/sys/thread/unsupported.rs
-+++ b/std/src/sys/thread/unsupported.rs
-@@ -41,6 +41,6 @@
-     // nope
- }
- 
--pub fn sleep(_dur: Duration) {
--    panic!("can't sleep");
-+pub fn sleep(dur: Duration) {
-+    crate::sys::guest::guest_sleep(dur);
- }
 --- a/std/src/sys/exit.rs
 +++ b/std/src/sys/exit.rs
 @@ -93,6 +93,7 @@
@@ -165,7 +113,260 @@
              unique_thread_exit();
 --- a/std/src/sys/fs/unsupported.rs
 +++ b/std/src/sys/fs/unsupported.rs
-@@ -290,7 +290,7 @@
+@@ -1,7 +1,6 @@
+ use crate::ffi::OsString;
+-use crate::fmt;
+ use crate::fs::TryLockError;
+-use crate::hash::{Hash, Hasher};
++use crate::sync::Arc;
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+ use crate::path::{Path, PathBuf};
+ pub use crate::sys::fs::common::Dir;
+@@ -13,11 +12,13 @@
+ #[derive(Debug)]
+ pub struct File(i32);
+ 
+-pub struct FileAttr(!);
+-
+-pub struct ReadDir(!);
+-
+-pub struct DirEntry(!);
++#[derive(Clone)]
++pub struct FileAttr([i64; 6]);
++
++#[derive(Debug)]
++pub struct ReadDir(Arc<File>, PathBuf);
++
++pub struct DirEntry(Arc<File>, PathBuf, OsString);
+ 
+ #[derive(Clone, Debug)]
+ pub struct OpenOptions([bool; 6]);
+@@ -25,72 +26,41 @@
+ #[derive(Copy, Clone, Debug, Default)]
+ pub struct FileTimes {}
+ 
+-pub struct FilePermissions(!);
+-
+-pub struct FileType(!);
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct FilePermissions(u32);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
++pub struct FileType(u32);
+ 
+ #[derive(Debug)]
+ pub struct DirBuilder {}
+ 
+ impl FileAttr {
+-    pub fn size(&self) -> u64 {
+-        self.0
+-    }
+-
+-    pub fn perm(&self) -> FilePermissions {
+-        self.0
+-    }
+-
+-    pub fn file_type(&self) -> FileType {
+-        self.0
+-    }
+-
+-    pub fn modified(&self) -> io::Result<SystemTime> {
+-        self.0
+-    }
+-
+-    pub fn accessed(&self) -> io::Result<SystemTime> {
+-        self.0
+-    }
+-
+-    pub fn created(&self) -> io::Result<SystemTime> {
+-        self.0
+-    }
+-}
+-
+-impl Clone for FileAttr {
+-    fn clone(&self) -> FileAttr {
+-        self.0
+-    }
++    pub fn size(&self) -> u64 { self.0[1] as u64 }
++    pub fn perm(&self) -> FilePermissions { FilePermissions(self.0[0] as u32 & 0o7777) }
++    pub fn file_type(&self) -> FileType { FileType(self.0[0] as u32 & 0o170000) }
++
++    fn timestamp(&self, index: usize) -> io::Result<SystemTime> {
++        let sec = self.0[index];
++        let ns = self.0[index + 1];
++        if sec < 0 || !(0..1_000_000_000).contains(&ns) {
++            return Err(io::ErrorKind::InvalidData.into());
++        }
++        crate::sys::time::UNIX_EPOCH
++            .checked_add_duration(&crate::time::Duration::new(sec as u64, ns as u32))
++            .ok_or_else(|| io::ErrorKind::InvalidData.into())
++    }
++
++    pub fn modified(&self) -> io::Result<SystemTime> { self.timestamp(4) }
++    pub fn accessed(&self) -> io::Result<SystemTime> { self.timestamp(2) }
++    pub fn created(&self) -> io::Result<SystemTime> { unsupported() }
+ }
+ 
+ impl FilePermissions {
+-    pub fn readonly(&self) -> bool {
+-        self.0
+-    }
+-
+-    pub fn set_readonly(&mut self, _readonly: bool) {
+-        self.0
+-    }
+-}
+-
+-impl Clone for FilePermissions {
+-    fn clone(&self) -> FilePermissions {
+-        self.0
+-    }
+-}
+-
+-impl PartialEq for FilePermissions {
+-    fn eq(&self, _other: &FilePermissions) -> bool {
+-        self.0
+-    }
+-}
+-
+-impl Eq for FilePermissions {}
+-
+-impl fmt::Debug for FilePermissions {
+-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
++    pub fn readonly(&self) -> bool { self.0 & 0o222 == 0 }
++
++    pub fn set_readonly(&mut self, readonly: bool) {
++        if readonly { self.0 &= !0o222; } else { self.0 |= 0o222; }
+     }
+ }
+ 
+@@ -100,76 +70,31 @@
+ }
+ 
+ impl FileType {
+-    pub fn is_dir(&self) -> bool {
+-        self.0
+-    }
+-
+-    pub fn is_file(&self) -> bool {
+-        self.0
+-    }
+-
+-    pub fn is_symlink(&self) -> bool {
+-        self.0
+-    }
+-}
+-
+-impl Clone for FileType {
+-    fn clone(&self) -> FileType {
+-        self.0
+-    }
+-}
+-
+-impl Copy for FileType {}
+-
+-impl PartialEq for FileType {
+-    fn eq(&self, _other: &FileType) -> bool {
+-        self.0
+-    }
+-}
+-
+-impl Eq for FileType {}
+-
+-impl Hash for FileType {
+-    fn hash<H: Hasher>(&self, _h: &mut H) {
+-        self.0
+-    }
+-}
+-
+-impl fmt::Debug for FileType {
+-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
+-    }
+-}
+-
+-impl fmt::Debug for ReadDir {
+-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
+-    }
++    pub fn is_dir(&self) -> bool { self.0 == 0o040000 }
++    pub fn is_file(&self) -> bool { self.0 == 0o100000 }
++    pub fn is_symlink(&self) -> bool { self.0 == 0o120000 }
+ }
+ 
+ impl Iterator for ReadDir {
+     type Item = io::Result<DirEntry>;
+ 
+-    fn next(&mut self) -> Option<io::Result<DirEntry>> {
+-        self.0
++    fn next(&mut self) -> Option<Self::Item> {
++        cvt(guest_next(self.0.0)).transpose().map(|r| {
++            r.map(|name| DirEntry(self.0.clone(), self.1.clone(), name))
++        })
+     }
+ }
+ 
+ impl DirEntry {
+-    pub fn path(&self) -> PathBuf {
+-        self.0
+-    }
+-
+-    pub fn file_name(&self) -> OsString {
+-        self.0
+-    }
++    pub fn path(&self) -> PathBuf { self.1.join(&self.2) }
++    pub fn file_name(&self) -> OsString { self.2.clone() }
+ 
+     pub fn metadata(&self) -> io::Result<FileAttr> {
+-        self.0
++        cvt(guest_stat(self.0.0, self.2.as_encoded_bytes(), false)).map(FileAttr)
+     }
+ 
+     pub fn file_type(&self) -> io::Result<FileType> {
+-        self.0
++        self.metadata().map(|m| m.file_type())
+     }
+ }
+ 
+@@ -192,15 +117,15 @@
+     }
+ 
+     pub fn file_attr(&self) -> io::Result<FileAttr> {
+-        unsupported()
++        cvt(guest_stat(self.0, &[], false)).map(FileAttr)
+     }
+ 
+     pub fn fsync(&self) -> io::Result<()> {
+-        unsupported()
++        cvt(guest_sync(self.0, false))
+     }
+ 
+     pub fn datasync(&self) -> io::Result<()> {
+-        unsupported()
++        cvt(guest_sync(self.0, true))
+     }
+ 
+     pub fn lock(&self) -> io::Result<()> {
+@@ -224,7 +149,7 @@
+     }
+ 
+     pub fn truncate(&self, _size: u64) -> io::Result<()> {
+-        unsupported()
++        cvt(guest_truncate(self.0, _size))
+     }
+ 
+     pub fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+@@ -276,7 +201,7 @@
+     }
+ 
+     pub fn set_permissions(&self, _perm: FilePermissions) -> io::Result<()> {
+-        unsupported()
++        cvt(guest_chmod(self.0, &[], _perm.0))
+     }
+ 
+     pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
+@@ -290,7 +215,7 @@
      }
  
      pub fn mkdir(&self, _p: &Path) -> io::Result<()> {
@@ -174,7 +375,16 @@
      }
  }
  
-@@ -307,7 +307,7 @@
+@@ -299,7 +224,7 @@
+ }
+ 
+ pub fn readdir(_p: &Path) -> io::Result<ReadDir> {
+-    unsupported()
++    cvt(guest_opendir(_p.as_os_str().as_encoded_bytes())).map(|fd| ReadDir(Arc::new(File(fd)), _p.to_owned()))
+ }
+ 
+ pub fn unlink(_p: &Path) -> io::Result<()> {
+@@ -307,15 +232,15 @@
  }
  
  pub fn rename(_old: &Path, _new: &Path) -> io::Result<()> {
@@ -183,7 +393,20 @@
  }
  
  pub fn set_perm(_p: &Path, perm: FilePermissions) -> io::Result<()> {
-@@ -327,7 +327,7 @@
+-    match perm.0 {}
+-}
+-
+-pub fn set_perm_nofollow(_p: &Path, perm: FilePermissions) -> io::Result<()> {
+-    match perm.0 {}
++    cvt(guest_chmod(-1, _p.as_os_str().as_encoded_bytes(), perm.0))
++}
++
++pub fn set_perm_nofollow(_p: &Path, _perm: FilePermissions) -> io::Result<()> {
++    unsupported()
+ }
+ 
+ pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
+@@ -327,7 +252,7 @@
  }
  
  pub fn rmdir(_p: &Path) -> io::Result<()> {
@@ -192,6 +415,86 @@
  }
  
  pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
+@@ -335,7 +260,11 @@
+ }
+ 
+ pub fn exists(_path: &Path) -> io::Result<bool> {
+-    unsupported()
++    match stat(_path) {
++        Ok(_) => Ok(true),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
++        Err(e) => Err(e),
++    }
+ }
+ 
+ pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
+@@ -351,11 +280,11 @@
+ }
+ 
+ pub fn stat(_p: &Path) -> io::Result<FileAttr> {
+-    unsupported()
++    cvt(guest_stat(-1, _p.as_os_str().as_encoded_bytes(), true)).map(FileAttr)
+ }
+ 
+ pub fn lstat(_p: &Path) -> io::Result<FileAttr> {
+-    unsupported()
++    cvt(guest_stat(-1, _p.as_os_str().as_encoded_bytes(), false)).map(FileAttr)
+ }
+ 
+ pub fn canonicalize(_p: &Path) -> io::Result<PathBuf> {
+@@ -363,5 +292,10 @@
+ }
+ 
+ pub fn copy(_from: &Path, _to: &Path) -> io::Result<u64> {
+-    unsupported()
+-}
++    let mut src = crate::fs::File::open(_from)?;
++    let meta = src.metadata()?;
++    if !meta.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
++    let mut dst = crate::fs::File::create(_to)?;
++    dst.set_permissions(meta.permissions())?;
++    io::copy(&mut src, &mut dst)
++}
+--- a/std/src/sys/guest.rs
++++ b/std/src/sys/guest.rs
+@@ -13,3 +13,37 @@
+ pub fn cvt<T>(r: Result<T, u32>) -> io::Result<T> {
+     r.map_err(|e| io::Error::from_raw_os_error(e as i32))
+ }
++
++unsafe extern "Rust" {
++    pub safe fn guest_stat(fd: i32, path: &[u8], follow: bool) -> Result<[i64; 6], u32>;
++    pub safe fn guest_chmod(fd: i32, path: &[u8], mode: u32) -> Result<(), u32>;
++    pub safe fn guest_sync(fd: i32, data: bool) -> Result<(), u32>;
++    pub safe fn guest_truncate(fd: i32, size: u64) -> Result<(), u32>;
++    pub safe fn guest_opendir(path: &[u8]) -> Result<i32, u32>;
++    pub safe fn guest_next(fd: i32) -> Result<Option<crate::ffi::OsString>, u32>;
++    pub safe fn guest_args() -> Vec<crate::ffi::OsString>;
++    pub safe fn guest_env() -> Vec<(crate::ffi::OsString, crate::ffi::OsString)>;
++    pub safe fn guest_now(realtime: bool) -> crate::time::Duration;
++    pub safe fn guest_sleep(duration: crate::time::Duration);
++    pub safe fn guest_mkdir(path: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_rmdir(path: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_rename(from: &[u8], to: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_pid() -> u32;
++    pub safe fn guest_exit(code: i32) -> !;
++    pub safe fn guest_spawn(argv: &[crate::ffi::OsString], env: &[crate::ffi::OsString]) -> Result<i32, u32>;
++    pub safe fn guest_wait(pid: i32, poll: bool) -> Result<Option<i32>, u32>;
++    pub safe fn guest_kill(pid: i32) -> Result<(), u32>;
++}
++
++unsafe extern "Rust" {
++    pub fn guest_start(stack: usize, entry: unsafe fn(*mut u8), arg: *mut u8) -> Result<usize, u32>;
++    pub safe fn guest_join(id: usize);
++    pub safe fn guest_detach(id: usize);
++    pub safe fn guest_yield();
++    pub safe fn guest_park(word: *mut u32, timeout: Option<crate::time::Duration>) -> bool;
++    pub safe fn guest_wake(word: *mut u32, all: bool) -> bool;
++    pub safe fn guest_tls_key(dtor: Option<unsafe extern "C" fn(*mut u8)>) -> usize;
++    pub fn guest_tls_set(key: usize, value: *mut u8);
++    pub fn guest_tls_get(key: usize) -> *mut u8;
++    pub safe fn guest_tls_cleanup();
++}
 --- a/std/src/sys/process/unsupported.rs
 +++ b/std/src/sys/process/unsupported.rs
 @@ -6,6 +6,7 @@
@@ -348,3 +651,202 @@
 -}
 +    guest_pid()
 +}
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "none",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+--- a/std/src/sys/sync/futex/mod.rs
++++ b/std/src/sys/sync/futex/mod.rs
+@@ -1,4 +1,23 @@
+ cfg_select! {
++    target_os = "none" => {
++        pub type Primitive = u32;
++        pub type SmallPrimitive = u32;
++        pub type Futex = crate::sync::atomic::AtomicU32;
++        pub type SmallFutex = Futex;
++
++        pub fn futex_wait(word: &Futex, expected: u32, timeout: Option<crate::time::Duration>) -> bool {
++            word.load(crate::sync::atomic::Ordering::Relaxed) != expected
++                || crate::sys::guest::guest_park(word.as_ptr(), timeout)
++        }
++
++        pub fn futex_wake(word: &Futex) -> bool {
++            crate::sys::guest::guest_wake(word.as_ptr(), false)
++        }
++
++        pub fn futex_wake_all(word: &Futex) {
++            crate::sys::guest::guest_wake(word.as_ptr(), true);
++        }
++    }
+     any(
+         target_os = "linux",
+         target_os = "android",
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "none",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -10,6 +10,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "none",
+         target_os = "linux",
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "none",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "none",
+         target_os = "linux",
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+--- a/std/src/sys/thread/unsupported.rs
++++ b/std/src/sys/thread/unsupported.rs
+@@ -4,43 +4,53 @@
+ use crate::thread::ThreadInit;
+ use crate::time::Duration;
+ 
+-// Silence dead code warnings for the otherwise unused ThreadInit::init() call.
+-#[expect(dead_code)]
+-fn dummy_init_call(init: Box<ThreadInit>) {
+-    drop(init.init());
++use crate::sys::guest::*;
++
++pub struct Thread(usize);
++pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
++
++unsafe fn run(arg: *mut u8) {
++    // Successful guest_start transfers the single Box to this stack.
++    let init = unsafe { Box::from_raw(arg.cast::<ThreadInit>()) };
++    init.init()();
++    guest_tls_cleanup();
++    crate::rt::thread_cleanup();
+ }
+ 
+-pub struct Thread(!);
+-
+-pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
+-
+ impl Thread {
+-    // unsafe: see thread::Builder::spawn_unchecked for safety requirements
+-    pub unsafe fn new(_stack: usize, _init: Box<ThreadInit>) -> io::Result<Thread> {
+-        Err(io::Error::UNSUPPORTED_PLATFORM)
++    pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
++        let ptr = Box::into_raw(init);
++        match cvt(unsafe { guest_start(stack, run, ptr.cast()) }) {
++            Ok(id) => Ok(Thread(id)),
++            Err(e) => {
++                drop(unsafe { Box::from_raw(ptr) });
++                Err(e)
++            }
++        }
+     }
+ 
+     pub fn join(self) {
+-        self.0
++        guest_join(self.0);
++        crate::mem::forget(self);
+     }
+ }
+ 
+-pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+-    Err(io::Error::UNKNOWN_THREAD_COUNT)
++impl Drop for Thread {
++    fn drop(&mut self) { guest_detach(self.0); }
+ }
+ 
+-pub fn current_os_id() -> Option<u64> {
+-    None
++pub fn available_parallelism() -> io::Result<NonZero<usize>> {
++    Ok(NonZero::<usize>::MIN)
+ }
+ 
+-pub fn yield_now() {
+-    // do nothing
+-}
++pub fn current_os_id() -> Option<u64> { None }
++
++pub fn yield_now() { guest_yield(); }
+ 
+ pub fn set_name(_name: &CStr) {
+     // nope
+ }
+ 
+-pub fn sleep(_dur: Duration) {
+-    panic!("can't sleep");
++pub fn sleep(dur: Duration) {
++    crate::sys::guest::guest_sleep(dur);
+ }
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -39,7 +39,6 @@
+         target_os = "uefi",
+         target_os = "zkvm",
+         target_os = "trusty",
+-        target_os = "none",
+         target_os = "vexos",
+     ) => {
+         mod no_threads;
+@@ -152,6 +151,15 @@
+ /// with a pointer which we can get and set to store our data.
+ pub(crate) mod key {
+     cfg_select! {
++        target_os = "none" => {
++            mod racy;
++            pub(super) use racy::LazyKey;
++            pub(super) type Key = usize;
++            pub(super) use crate::sys::guest::{guest_tls_get as get, guest_tls_set as set};
++            use crate::sys::guest::guest_tls_key as create;
++            // Cooperative scheduling cannot race LazyKey initialization.
++            unsafe fn destroy(_: Key) { crate::process::abort() }
++        }
+         any(
+             all(not(target_vendor = "apple"), not(target_family = "wasm"), target_family = "unix"),
+             all(not(target_thread_local), target_vendor = "apple"),
+--- a/std/src/sys/time/unsupported.rs
++++ b/std/src/sys/time/unsupported.rs
+@@ -10,7 +10,7 @@
+ 
+ impl Instant {
+     pub fn now() -> Instant {
+-        panic!("time not implemented on this platform")
++        Instant(crate::sys::guest::guest_now(false))
+     }
+ 
+     pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
+@@ -32,7 +32,7 @@
+     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
+ 
+     pub fn now() -> SystemTime {
+-        panic!("time not implemented on this platform")
++        SystemTime(crate::sys::guest::guest_now(true))
+     }
+ 
+     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {

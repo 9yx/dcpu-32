@@ -1,4 +1,6 @@
-# Single-threaded Rust std experiment
+# Guest Rust std profiles
+
+## Single-threaded base profile
 
 [probe.rs](probe.rs) runs the same Rust program on DCPU-32 and on the
 ARM64 tablet machine in QEMU. It allocates a string, creates a new file
@@ -73,21 +75,42 @@ python3 -B usb_debug.py run 'sh -c stdprobe check'
 ```
 
 The check-std-app target uses the same private libstd and C ABI to
-run the original file probe in QEMU. It never signs the test image or
+run the file and thread checks in QEMU. It never signs the test image or
 puts it in the USB installation directory.
 
 The [example](stdprobe.rs) uses an ordinary Rust main and returns an
-ExitCode. Both commands should print `std main fs env time process ok`.
+ExitCode. Both commands should print `std main fs env time process threads ok`.
 For a local experiment, pass `STD_SOURCE=/absolute/path/to/main.rs` to
 `make std-app`. The output still occupies the optional stdprobe slot.
 Restore the example before running check_apps.py. The regular apps
 build and installation do not include this optional diagnostic.
 
 This profile adds args and read-only environment snapshots, Instant,
-SystemTime, thread::sleep, directory creation and removal, rename, process
-IDs, exit, Command::spawn/status with inherited streams, and child
-wait/try_wait/kill. As with the guest posix_spawnp interface a failed
-exec in a spawned child can produce status 127. Redirection, captured
-output, changing the child's working directory, OS threads, networking
-and directory iteration remain unsupported. The single-threaded allocator,
-locks and TLS restrictions still apply.
+SystemTime, directory creation and removal, rename, process IDs, exit,
+Command::spawn/status with inherited streams and child wait/try_wait/kill.
+As with the guest posix_spawnp interface a failed exec in a spawned child
+can produce status 127. Redirection, captured output, changing the child's
+working directory and networking remain unsupported.
+
+[fs_check.rs](fs_check.rs) exercises metadata, permissions, set_len,
+sync_data, sync_all, copy and read_dir. The client in [port.rs](port.rs)
+uses POSIX and the usual 9P exports. Both sync methods use fsync.
+DirEntry keeps its directory descriptor alive for fstatat even after a
+rename. Creation time and timestamps before the Unix epoch are unavailable.
+
+[threads.rs](threads.rs) schedules Rust threads cooperatively on one ARM64
+execution context. The application patch uses the standard library's
+key-based TLS and futex-based synchronization. [thread_check.rs](thread_check.rs)
+covers spawn, join, scope, TLS destruction, contention and slot reuse.
+The signed probe also checks a timed channel receive while a worker sleeps.
+
+* Switch points include yield_now, sleep, join and blocking synchronization.
+  CPU loops must yield. A blocking POSIX call stalls all workers. The runtime
+  requires exclusive access to the allocator and POSIX buffer during calls.
+* The main thread and up to seven workers share the process. Each worker
+  uses at least 64 KiB of the 1 MiB heap. Use Builder::spawn to handle
+  capacity errors. Stacks have no guard page. Avoid deep recursion and
+  large stack locals. There are 127 TLS keys including libstd internals.
+* This profile uses panic=abort. A panic or TLS key exhaustion terminates
+  the application. Kernel preemption between workers and concurrent entry
+  from foreign threads or signal handlers are unsupported.

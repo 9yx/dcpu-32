@@ -5,6 +5,8 @@ use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::process::{self, Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod fs_check;
+mod thread_check;
 fn main() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.first().is_some_and(|s| s == "child") {
@@ -17,6 +19,14 @@ fn main() -> io::Result<ExitCode> {
         process::exit(19);
     }
     assert_eq!(args, ["check"]);
+    thread_check::check();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        tx.send(42).unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(42));
+    worker.join().unwrap();
     let start = Instant::now();
     std::thread::sleep(Duration::from_millis(10));
     assert!(start.elapsed() >= Duration::from_millis(10));
@@ -24,6 +34,7 @@ fn main() -> io::Result<ExitCode> {
 
     let dir = format!("/tmp/std-{}", process::id());
     fs::create_dir(&dir)?;
+    fs_check::check(&dir)?;
     let path = format!("{dir}/sample");
     let renamed = format!("{dir}/renamed");
     let mut file = OpenOptions::new()
@@ -62,6 +73,6 @@ fn main() -> io::Result<ExitCode> {
         Command::new("true").output().unwrap_err().kind(),
         ErrorKind::Unsupported
     );
-    println!("std main fs env time process ok");
+    println!("std main fs env time process threads ok");
     Ok(ExitCode::SUCCESS)
 }

@@ -50,7 +50,7 @@ def write_lines(run, name, script):
 def check_std(run):
     run("ls", "(empty)")
     for command in ("stdprobe check", "sh -c stdprobe check", "pmexec stdprobe check"):
-        run(command, "std main fs env time process ok")
+        run(command, "std main fs env time process threads ok")
         run("status", "0")
         run("ls", "(empty)")
 
