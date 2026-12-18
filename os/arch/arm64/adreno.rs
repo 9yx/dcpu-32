@@ -1,4 +1,8 @@
 //! Passive identification only. A matching FDT is not a GPU power or DMA grant.
+pub(crate) const GPUCC_PAGE: usize = 0x0599_1000;
+pub(crate) const RPM_TOC_PAGE: usize = 0x045f_6000;
+pub(crate) const RPM_READY: u32 = 1 << 29;
+pub(crate) const GPUCC_READY: u32 = 1 << 28;
 const CLOCKS: u16 = 1 << 13;
 const CONTEXTS: u16 = 1 << 14;
 const DUPLICATE: u16 = 1 << 15;
@@ -9,6 +13,20 @@ const GPU_CLOCK_NAMES: &[u8] =
 #[derive(Default)]
 pub struct Resources<'a> {
     flags: u16,
+    rpm_reg: Option<&'a [u8]>,
+    rpm_compat: Option<&'a [u8]>,
+    rpm_handle: Option<&'a [u8]>,
+    rpm_link: Option<&'a [u8]>,
+    rpm_glink: Option<&'a [u8]>,
+    cc_status: Option<&'a [u8]>,
+    cx: Option<&'a [u8]>,
+    gx: Option<&'a [u8]>,
+    cx_wait: Option<&'a [u8]>,
+    cx_status: Option<&'a [u8]>,
+    gx_status: Option<&'a [u8]>,
+    hw_ref: Option<&'a [u8]>,
+    hw_ctrl: Option<&'a [u8]>,
+    hw_reg: Option<&'a [u8]>,
     gpucc: Option<&'a [u8]>,
     clock_cells: Option<&'a [u8]>,
     clocks: Option<&'a [u8]>,
@@ -30,6 +48,20 @@ impl<'a> Resources<'a> {
     pub fn property(&mut self, parent: &[u8], node: &[u8], name: &[u8], value: &'a [u8]) {
         // Resolve after traversal. Overlay application can renumber phandles.
         let slot = match (parent, node, name) {
+            (b"soc", b"memory@045f0000", b"reg") => Some(&mut self.rpm_reg),
+            (b"soc", b"memory@045f0000", b"compatible") => Some(&mut self.rpm_compat),
+            (b"soc", b"memory@045f0000", b"phandle") => Some(&mut self.rpm_handle),
+            (b"soc", b"rpm-glink", b"qcom,rpm-msg-ram") => Some(&mut self.rpm_link),
+            (b"soc", b"rpm-glink", b"compatible") => Some(&mut self.rpm_glink),
+            (b"soc", b"qcom,gdsc@599106c", b"qcom,clk-dis-wait-val") => Some(&mut self.cx_wait),
+            (b"soc", b"clock-controller@5990000", b"status") => Some(&mut self.cc_status),
+            (b"soc", b"qcom,gdsc@599106c", b"reg") => Some(&mut self.cx),
+            (b"soc", b"qcom,gdsc@599100c", b"reg") => Some(&mut self.gx),
+            (b"soc", b"qcom,gdsc@599106c", b"status") => Some(&mut self.cx_status),
+            (b"soc", b"qcom,gdsc@599100c", b"status") => Some(&mut self.gx_status),
+            (b"soc", b"qcom,gdsc@599106c", b"hw-ctrl-addr") => Some(&mut self.hw_ref),
+            (b"soc", b"syscon@5991540", b"phandle") => Some(&mut self.hw_ctrl),
+            (b"soc", b"syscon@5991540", b"reg") => Some(&mut self.hw_reg),
             (b"soc", b"clock-controller@5990000", b"phandle") => Some(&mut self.gpucc),
             (b"soc", b"clock-controller@5990000", b"#clock-cells") => Some(&mut self.clock_cells),
             (b"soc", b"qcom,kgsl-3d0@5900000", b"clocks") => Some(&mut self.clocks),
@@ -103,6 +135,34 @@ impl<'a> Resources<'a> {
             self.flags |= DUPLICATE;
         }
         self.flags |= flag;
+    }
+
+    pub fn board_flags(&self) -> u32 {
+        let bits = self.bits();
+        let enabled = |s: Option<&[u8]>| matches!(s, Some(b"ok\0" | b"okay\0"));
+        let mut flags = u32::from(bits) << 8;
+        if bits == 0x7fff
+            && (self.cc_status.is_none() || enabled(self.cc_status))
+            && handle(self.cx_wait) == Some(8)
+            && enabled(self.cx_status)
+            && enabled(self.gx_status)
+            && self.cx == Some(&0x0599106c_00000004u64.to_be_bytes()[..])
+            && self.gx == Some(&0x0599100c_00000004u64.to_be_bytes()[..])
+            && self.hw_reg == Some(&0x05991540_00000004u64.to_be_bytes()[..])
+            && handle(self.hw_ctrl).is_some()
+            && self.hw_ref == self.hw_ctrl
+        {
+            flags |= GPUCC_READY;
+            if self.rpm_reg == Some(&0x045f0000_00007000u64.to_be_bytes()[..])
+                && self.rpm_compat == Some(b"qcom,rpm-msg-ram\0")
+                && self.rpm_glink == Some(b"qcom,glink-rpm\0")
+                && handle(self.rpm_handle).is_some()
+                && self.rpm_link == self.rpm_handle
+            {
+                flags |= RPM_READY;
+            }
+        }
+        flags
     }
 
     pub fn bits(&self) -> u16 {
@@ -205,6 +265,33 @@ mod tests {
         r.clocks = Some(&clocks[..60]);
         assert_eq!(r.bits(), CONTEXTS);
         r.clocks = Some(&clocks);
+
+        // The FDT report alone must never expose the GPUCC page.
+        r.flags = 0x1fff;
+        assert_eq!(r.board_flags(), 0x7fff00);
+        let cx = 0x0599106c_00000004u64.to_be_bytes();
+        let gx = 0x0599100c_00000004u64.to_be_bytes();
+        let hw = 0x05991540_00000004u64.to_be_bytes();
+        r.property(b"soc", b"qcom,gdsc@599106c", b"reg", &cx);
+        r.property(b"soc", b"qcom,gdsc@599100c", b"reg", &gx);
+        r.property(b"soc", b"qcom,gdsc@599106c", b"status", b"ok\0");
+        r.property(b"soc", b"qcom,gdsc@599100c", b"status", b"okay\0");
+        r.property(b"soc", b"syscon@5991540", b"reg", &hw);
+        r.property(b"soc", b"syscon@5991540", b"phandle", b"\0\0\0X");
+        r.property(b"soc", b"qcom,gdsc@599106c", b"hw-ctrl-addr", b"\0\0\0Y");
+        assert_eq!(r.board_flags() & GPUCC_READY, 0);
+        r.hw_ref = r.hw_ctrl;
+        assert_eq!(r.board_flags() & GPUCC_READY, 0);
+        r.property(
+            b"soc",
+            b"qcom,gdsc@599106c",
+            b"qcom,clk-dis-wait-val",
+            b"\0\0\0\x08",
+        );
+        assert_eq!(r.board_flags() & GPUCC_READY, GPUCC_READY);
+        r.cc_status = Some(b"disabled\0");
+        assert_eq!(r.board_flags() & GPUCC_READY, 0);
+        r.flags = 0;
         r.property(b"soc", cc, b"phandle", b"\0\0\0*");
         assert_eq!(r.bits(), DUPLICATE);
     }

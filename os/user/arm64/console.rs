@@ -175,8 +175,11 @@ extern "C" fn console_main() -> ! {
             }
         }
         let command = match &line[..used - 1] {
-            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G'), status @ ..] => {
+            [prefix @ (b'T' | b'S' | b'I' | b'M' | b'F' | b'D' | b'G' | b'C' | b'P' | b'R'), status @ ..] => {
                 write(match *prefix {
+                    b'R' => b"\r> gpurpm\n",
+                    b'P' => b"\r> gpuset\n",
+                    b'C' => b"\r> gpucc \n",
                     b'G' => b"\r> gpu   \n",
                     b'T' => b"\r> touch \n",
                     b'S' => b"\r> tstat \n",
@@ -676,7 +679,34 @@ extern "C" fn posix_main(board: u32) -> ! {
                             b":tdiag\n" => b'D',
                             _ => 0,
                         };
-                        if &line[..n] == b":gpu\n" {
+                        if &line[..n] == b":gpurpm\n" {
+                            let (ok, tx, tx_len, rx, rx_len): (u64, u32, u32, u32, u32);
+                            unsafe {
+                                asm!("svc #14", out("x0") ok, out("x1") tx, out("x2") tx_len,
+                                    out("x3") rx, out("x4") rx_len);
+                            }
+                            len = debug::rpm_reply(&mut input, (ok == 1).then_some([tx, tx_len, rx, rx_len]));
+                        } else if &line[..n] == b":gpuset\n" {
+                            let status: u64;
+                            unsafe { asm!("svc #13", out("x0") status) };
+                            let reply: &[u8] = match status {
+                                1 => b"PGPUCC timings ready\n",
+                                2 => b"PGPUCC state refused\n",
+                                3 => b"PGPUCC restored\n",
+                                4 => b"PGPUCC restore failed\n",
+                                _ => b"PGPUCC unavailable\n",
+                            };
+                            len = reply.len();
+                            input[..len].copy_from_slice(reply);
+                        } else if &line[..n] == b":gpucc\n" {
+                            let (ok, cx, hw, gx, ahb, gfx, cfg, gmu): (u64, u32, u32, u32, u32, u32, u32, u32);
+                            unsafe {
+                                asm!("svc #12", out("x0") ok, out("x1") cx, out("x2") hw,
+                                    out("x3") gx, out("x4") ahb, out("x5") gfx,
+                                    out("x6") cfg, out("x7") gmu);
+                            }
+                            len = debug::gpucc_reply(&mut input, (ok == 1).then_some([cx, hw, gx, ahb, gfx, cfg, gmu]));
+                        } else if &line[..n] == b":gpu\n" {
                             input[..22].copy_from_slice(b"GGPU FDT 0000 CPU GPI\n");
                             for (i, digit) in input[9..13].iter_mut().enumerate() {
                                 *digit =

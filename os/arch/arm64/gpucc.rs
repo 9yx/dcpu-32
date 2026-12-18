@@ -1,0 +1,212 @@
+//! Khaje GPUCC. Only program idle timing fields, never a rail or PLL.
+//! Offsets are relative to the 0x5991000 page, not the controller base.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum Register {
+    Cx = 0x06c,
+    CxStatus = 0x540,
+    Gx = 0x00c,
+    Ahb = 0x078,
+    Gfx = 0x054,
+    Source = 0x020,
+    Gmu = 0x098,
+}
+use Register::*;
+
+pub trait Registers {
+    fn read(&mut self, reg: Register) -> u32;
+    fn write(&mut self, reg: Register, value: u32);
+}
+
+const ORDER: [Register; 7] = [Cx, CxStatus, Gx, Ahb, Gfx, Source, Gmu];
+pub fn snapshot(io: &mut impl Registers) -> [u32; 7] {
+    ORDER.map(|reg| io.read(reg))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum ResultCode {
+    Ready = 1,
+    Refused,
+    Restored,
+    RestoreFailed,
+}
+
+const POWER_ON: u32 = 1 << 31;
+const CLOCK_OFF: u32 = 1 << 31;
+
+fn idle([cx, hw, gx, _, gfx, _, gmu]: [u32; 7]) -> bool {
+    // SW_COLLAPSE set, HW_CONTROL and SW_OVERRIDE clear. Never interfere
+    // with an enabled or requested graphics/GMU branch.
+    [cx, gx].iter().all(|v| v & (POWER_ON | 7) == 1)
+        && hw & POWER_ON == 0
+        && [gfx, gmu].iter().all(|v| v & (CLOCK_OFF | 1) == CLOCK_OFF)
+}
+
+fn update(io: &mut impl Registers, reg: Register, mask: u32, bits: u32) -> bool {
+    let now = io.read(reg);
+    let next = (now & !mask) | (bits & mask);
+    if now != next {
+        io.write(reg, next);
+    }
+    io.read(reg) & mask == next & mask
+}
+
+pub fn prepare(io: &mut impl Registers) -> ResultCode {
+    use ResultCode::*;
+    const WAIT: u32 = 0xf000;
+    const WAKE_SLEEP: u32 = 0xff0;
+    let before = snapshot(io);
+    if !idle(before) {
+        return Refused;
+    }
+    let cx = update(io, Cx, WAIT, 8 << 12);
+    if cx && idle(snapshot(io)) && update(io, Gmu, WAKE_SLEEP, WAKE_SLEEP) {
+        let after = snapshot(io);
+        if idle(after) && after[0] & WAIT == 8 << 12 && after[6] & WAKE_SLEEP == WAKE_SLEEP {
+            return Ready;
+        }
+    }
+    if !idle(snapshot(io)) {
+        return RestoreFailed;
+    }
+    let gmu_ok = update(io, Gmu, WAKE_SLEEP, before[6]);
+    if update(io, Cx, WAIT, before[0]) && gmu_ok {
+        Restored
+    } else {
+        RestoreFailed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BOOT: [u32; 7] = [
+        0x222001, 0x5ff4, 0x222001, 0x80000001, 0x80004220, 0, 0x80004220,
+    ];
+
+    #[derive(Default)]
+    struct Bank {
+        words: [u32; 7],
+        writes: Vec<Register>,
+        reject: Vec<usize>,
+    }
+
+    impl Registers for Bank {
+        fn read(&mut self, reg: Register) -> u32 {
+            self.words[ORDER.iter().position(|&r| r == reg).unwrap()]
+        }
+        fn write(&mut self, reg: Register, value: u32) {
+            self.writes.push(reg);
+            if !self.reject.contains(&self.writes.len()) {
+                self.words[ORDER.iter().position(|&r| r == reg).unwrap()] = value;
+            }
+        }
+    }
+
+    #[test]
+    fn only_timing_bits_change_once() {
+        let mut io = Bank {
+            words: BOOT,
+            ..Bank::default()
+        };
+        assert_eq!(prepare(&mut io), ResultCode::Ready);
+        assert_eq!(prepare(&mut io), ResultCode::Ready);
+        assert_eq!(io.writes, [Cx, Gmu]);
+        let mut expected = BOOT;
+        expected[0] = 0x228001;
+        expected[6] = 0x80004ff0;
+        assert_eq!(io.words, expected);
+    }
+
+    #[test]
+    fn refuse_live_or_hardware_controlled_domains() {
+        for (i, mask) in [
+            (0, 2),
+            (0, 4),
+            (1, POWER_ON),
+            (2, 1),
+            (4, 1),
+            (6, CLOCK_OFF),
+        ] {
+            let mut io = Bank {
+                words: BOOT,
+                ..Bank::default()
+            };
+            io.words[i] ^= mask;
+            assert_eq!(prepare(&mut io), ResultCode::Refused);
+            assert!(io.writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_write_rolls_back_and_checks_restore() {
+        for reject in [vec![1], vec![2]] {
+            let mut io = Bank {
+                words: BOOT,
+                reject,
+                ..Bank::default()
+            };
+            assert_eq!(prepare(&mut io), ResultCode::Restored);
+            assert_eq!(io.words, BOOT);
+        }
+        let mut io = Bank {
+            words: BOOT,
+            reject: vec![2, 3],
+            ..Bank::default()
+        };
+        assert_eq!(prepare(&mut io), ResultCode::RestoreFailed);
+    }
+}
+
+// GLINK RPM message RAM ends with a 256-byte table. Only return the
+// validated descriptors. Never follow offsets or consume firmware messages.
+pub fn rpm_queues(toc: &[u32; 64]) -> Option<[u32; 4]> {
+    if toc[0] != 0x67727430 || toc[1] > 20 {
+        return None;
+    }
+    let mut tx = None;
+    let mut rx = None;
+    for entry in toc[2..].chunks_exact(3).take(toc[1] as usize) {
+        let slot = match entry[0] {
+            0x61703272 => &mut tx,
+            0x72326170 => &mut rx,
+            _ => continue,
+        };
+        let (offset, size) = (entry[1], entry[2]);
+        // Two 32-bit cursors precede each ring. GLINK frames are padded to 8 bytes.
+        if offset % 4 != 0
+            || size < 16
+            || size % 8 != 0
+            || offset.checked_add(8)?.checked_add(size)? > 0x6f00
+            || slot.replace((offset, size)).is_some()
+        {
+            return None;
+        }
+    }
+    let (a, n) = tx?;
+    let (b, m) = rx?;
+    (a + 8 + n <= b || b + 8 + m <= a).then_some([a, n, b, m])
+}
+
+#[test]
+fn rpm_rejects_bad_tables() {
+    let mut toc = [0; 64];
+    toc[..8].copy_from_slice(&[
+        0x67727430, 2, 0x72326170, 0x100, 256, 0x61703272, 0x208, 512,
+    ]);
+    assert_eq!(rpm_queues(&toc), Some([0x208, 512, 0x100, 256]));
+    for (index, bad) in [
+        (0, 0),
+        (1, 21),
+        (1, 1),
+        (2, toc[5]),
+        (6, 0x200),
+        (6, 0x6e00),
+        (7, 0xfffffff8),
+    ] {
+        let mut malformed = toc;
+        malformed[index] = bad;
+        assert_eq!(rpm_queues(&malformed), None);
+    }
+}

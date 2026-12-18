@@ -527,3 +527,42 @@ fn pairing_and_permissions() {
     dev.disconnect();
     assert_eq!(dev.setup(reset, &mut buf), Reply::Stall);
 }
+
+// Keep the command echo out of the USB response, as for the FDT probe.
+pub fn gpucc_reply(out: &mut [u8; LINE_BYTES], words: Option<[u32; 7]>) -> usize {
+    let Some(words) = words else {
+        let msg = b"CGPUCC unavailable\n";
+        out[..msg.len()].copy_from_slice(msg);
+        return msg.len();
+    };
+    let template = b"CCX=00000000 HW=00000000 GX=00000000 AHB=00000000 GFX=00000000 CFG=00000000 GMU=00000000\n";
+    hex_reply(out, template, words)
+}
+
+pub fn rpm_reply(out: &mut [u8; LINE_BYTES], words: Option<[u32; 4]>) -> usize {
+    let Some(words) = words else {
+        let msg = b"RRPM unavailable\n";
+        out[..msg.len()].copy_from_slice(msg);
+        return msg.len();
+    };
+    hex_reply(out, b"RTX=00000000 LEN=00000000 RX=00000000 LEN=00000000\n", words)
+}
+
+fn hex_reply<const N: usize>(out: &mut [u8; LINE_BYTES], template: &[u8], words: [u32; N]) -> usize {
+    out[..template.len()].copy_from_slice(template);
+    for (field, word) in out[..template.len()].split_mut(|b| *b == b'=').skip(1).zip(words) {
+        for (i, digit) in field[..8].iter_mut().enumerate() {
+            *digit = b"0123456789ABCDEF"[((word >> (28 - i * 4)) & 15) as usize];
+        }
+    }
+    template.len()
+}
+
+#[test]
+fn gpucc_console_response() {
+    let mut out = [0; LINE_BYTES];
+    let len = gpucc_reply(&mut out, Some([0x80000001, 2, 3, 4, 5, 6, 0xabcdef01]));
+    assert_eq!(&out[..len], b"CCX=80000001 HW=00000002 GX=00000003 AHB=00000004 GFX=00000005 CFG=00000006 GMU=ABCDEF01\n");
+    let len = gpucc_reply(&mut out, None);
+    assert_eq!(&out[..len], b"CGPUCC unavailable\n");
+}

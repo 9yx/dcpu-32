@@ -218,6 +218,35 @@ Bit 15 flags repeated matches and suppresses both link checks. These are
 passive diagnostics. They grant no MMIO or DMA access, and CPU GPI still
 renders the display.
 
+### GPUCC on the tablet
+
+From this directory use the paired USB monitor. Only the trusted console
+can request these operations. The page at 0x05991000 stays inaccessible
+to EL0. The boot path checks the CX and GX domain ranges and status,
+the CX hardware-status link and the board's clock-disable wait value.
+It performs no GPU register transactions during boot.
+
+* `python3 -B usb_debug.py run gpucc` reads seven hexadecimal words.
+  CX and GX are GDSCRs, HW is the CX hardware status, AHB, GFX and GMU
+  are branch registers, and CFG is the GFX clock source configuration.
+  Check bit 31 of HW for CX power and bit 0 of each GDSCR for a
+  software collapse request. CFG alone cannot establish the running rate.
+* `python3 -B usb_debug.py run gpuset` explicitly applies the idle timing
+  fields from the [Khaje clock driver](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/clk/qcom/gpucc-khaje.c)
+  and [GDSC driver](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/clk/qcom/gdsc-regulator.c).
+  Both domains must be collapsed, with graphics and GMU branches stopped.
+  Check with `gpucc` again. CX bits 15–12 should be 8 and GMU bits 11–4
+  should be 0xff. The monitor verifies writes and attempts rollback on
+  mismatch while the domains remain idle. Stop on a restore failure.
+* `python3 -B usb_debug.py run gpurpm` checks the read-only
+  [RPM GLINK directory](https://github.com/torvalds/linux/blob/master/drivers/rpmsg/qcom_glink_rpm.c)
+  and reports TX and RX offsets and lengths in hexadecimal. The command
+  leaves FIFO cursors untouched. No voltage vote is sent.
+
+The paired commands do not power up CX/GX or change PLL rates. CX requires
+a parent supply vote on the shared PM6125 S3 rail before clearing collapse.
+Keep the graphics core and its DMA disabled until power is confirmed.
+
 For the optional offline test, place the six files named in
 [adreno.sha256](adreno.sha256) from the
 [ZUI 15 reference](https://github.com/lenovo-sm6225-devs/lenovo_tb128fu_dump/tree/901ef08a03c8399b7ba909eb2a31e68fd66eb512/vendor/firmware)

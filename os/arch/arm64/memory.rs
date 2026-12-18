@@ -100,6 +100,14 @@ pub unsafe fn enable(devices: u32) {
             port(0x500000 + gpio * PAGE);
         }
     }
+    if devices & super::adreno::RPM_READY != 0 {
+        let base = super::adreno::RPM_TOC_PAGE;
+        map(base, base + PAGE, DEVICE | RO);
+    }
+    if devices & super::adreno::GPUCC_READY != 0 {
+        let base = super::adreno::GPUCC_PAGE;
+        map(base, base + PAGE, DEVICE);
+    }
     if devices & 4 != 0 {
         map(0xc125000, 0xc126000, DEVICE);
     }

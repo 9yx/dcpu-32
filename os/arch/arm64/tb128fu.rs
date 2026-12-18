@@ -3,6 +3,8 @@ use core::{arch::asm, ptr};
 
 #[path = "adreno.rs"]
 mod adreno;
+#[path = "gpucc.rs"]
+mod gpucc;
 #[path = "display.rs"]
 mod display;
 #[path = "process_ram.rs"]
@@ -359,7 +361,7 @@ pub fn matches(data: &[u8]) -> Option<u32> {
                     | (((usb == (63 | 128 | 256)) as u8) << 1);
                 return Some(
                     u32::from(devices)
-                        | (u32::from(gpu.bits()) << 8)
+                        | gpu.board_flags()
                         | (u32::from(ufs == 15) << 24)
                         | (u32::from(app_ram && !conflict) << 25)
                         | (if extra_ram && !extra_conflict { process_ram::EXTENDED } else { 0 })
@@ -369,6 +371,44 @@ pub fn matches(data: &[u8]) -> Option<u32> {
             _ => return None,
         }
     }
+}
+
+static mut GPUCC_MAPPED: bool = false;
+static mut RPM_MAPPED: bool = false;
+
+pub unsafe fn rpm_queues() -> Option<[u32; 4]> {
+    if !RPM_MAPPED {
+        return None;
+    }
+    let toc = (adreno::RPM_TOC_PAGE + 0xf00) as *const u32;
+    let words = core::array::from_fn(|i| ptr::read_volatile(toc.add(i)));
+    gpucc::rpm_queues(&words)
+}
+
+struct Controller;
+
+impl gpucc::Registers for Controller {
+    fn read(&mut self, reg: gpucc::Register) -> u32 {
+        unsafe { ptr::read_volatile((adreno::GPUCC_PAGE + reg as usize) as *const u32) }
+    }
+
+    fn write(&mut self, reg: gpucc::Register, value: u32) {
+        unsafe {
+            ptr::write_volatile((adreno::GPUCC_PAGE + reg as usize) as *mut u32, value);
+            asm!("dsb sy", options(nostack));
+        }
+    }
+}
+
+pub unsafe fn gpucc_snapshot() -> Option<[u32; 7]> {
+    GPUCC_MAPPED.then(|| gpucc::snapshot(&mut Controller))
+}
+
+pub unsafe fn gpucc_prepare() -> u64 {
+    if !GPUCC_MAPPED {
+        return 0;
+    }
+    gpucc::prepare(&mut Controller) as u64
 }
 
 static mut CAN_RESET: bool = false;
@@ -398,6 +438,8 @@ pub unsafe fn init(dtb: usize) -> u32 {
     }
     CAN_RESET = devices & 4 != 0;
     memory::enable(devices);
+    RPM_MAPPED = devices & adreno::RPM_READY != 0;
+    GPUCC_MAPPED = devices & adreno::GPUCC_READY != 0;
     READY = true;
     for i in 0..WIDTH * HEIGHT {
         ptr::write_volatile((BASE as *mut u32).add(i), 0xff181818);
