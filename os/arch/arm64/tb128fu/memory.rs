@@ -160,7 +160,7 @@ pub unsafe fn publish(commit: bool) -> bool {
         asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
     };
     protect(RAM | XN);
-    core::ptr::copy_nonoverlapping(0x42400000 as *const u8, CODE as *mut u8, 0x200000);
+    core::ptr::copy_nonoverlapping(STAGING as *const u8, CODE as *mut u8, 0x200000);
     let ctr: u64;
     asm!("mrs {}, ctr_el0",out(reg)ctr);
     for address in (CODE..CODE + 0x200000).step_by(4 << ((ctr >> 16) & 15)) {
@@ -231,4 +231,29 @@ pub unsafe fn activate(slot: usize) {
     asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1",
          "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
     ACTIVE = slot;
+}
+
+const STAGING: usize = CODE + 4 * MB;
+
+// Only after publication. The staging word is private, initialized and no
+// longer being copied. Never take the probe address from a user register.
+pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
+    use crate::handoff::{translate, probe};
+    if slot != ACTIVE || !(2..PROCESS_END).contains(&slot) || !PUBLISHED[slot]
+        || ttbr != process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8)
+    {
+        return [0, slot as u32, 10];
+    }
+    let text = (CODE, physical(slot, CODE, 0));
+    let scratch = (STAGING, text.1 + (STAGING - CODE));
+    let mut mask = 0;
+    for cpu in 1..8 {
+        let mut rc = translate(cpu, ttbr, text, scratch);
+        if rc == 0 {
+            rc = probe(cpu, ttbr, STAGING, STAGING as *mut u64);
+        }
+        if rc != 0 { return [mask, slot as u32, rc]; }
+        mask |= 1 << cpu;
+    }
+    [mask, slot as u32, 0]
 }

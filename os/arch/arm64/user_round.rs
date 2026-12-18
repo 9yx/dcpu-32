@@ -124,10 +124,14 @@ pub unsafe fn check(count: usize) -> bool {
     for cpu in 1..count {
         prepare(cpu, cpu);
         let ttbr = (&raw const TREES[cpu] as u64) | ((cpu as u64) << 48);
-        for enter in [false, true] {
-            if super::handoff::probe(cpu, ttbr, STACK + MARKER * 8,
-                &raw mut STACKS[cpu].0[MARKER], enter) != 0 { return false; }
-        }
+        use super::handoff::{fixture, translate, probe};
+        let sp = STACK + MARKER * 8;
+        let marker = &raw mut STACKS[cpu].0[MARKER];
+        marker.write_volatile(0x1234);
+        if translate(cpu, ttbr, fixture(), (sp, marker as usize + PAGE)) != 9
+            || translate(cpu, ttbr, fixture(), (sp, marker as usize)) != 0
+            || probe(cpu, ttbr, sp, marker) != 0
+            || marker.read_volatile() != 0x1234 { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);

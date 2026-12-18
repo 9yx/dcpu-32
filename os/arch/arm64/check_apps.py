@@ -359,8 +359,12 @@ def check_accounts(run):
 
 def check_core_probe(fd, command):
     before = status(fd)
-    reply = run_line(fd, command).split()
-    if reply != [f"{i}={0xfe if i == 0 else 0:08X}" for i in range(8)]:
+    reply = run_line(fd, command).strip()
+    if command == "childtest":
+        match = re.fullmatch(r"fork exec waitpid OK\nMASK=000000FE\nSLOT=([0-9A-F]{8})\nRC=00000000", reply)
+        if not match or int(match[1], 16) < 2 or run_line(fd, "status").strip() != "0":
+            raise AssertionError((command, reply))
+    elif reply.split() != [f"{i}={0xfe if i == 0 else 0:08X}" for i in range(8)]:
         raise AssertionError((command, reply))
     states = run_line(fd, "cores").split()
     if states != [f"{i}={int(i != 0):08X}" for i in range(8)]:
@@ -368,7 +372,7 @@ def check_core_probe(fd, command):
     after = status(fd)
     if before[2] != after[2] or before[3] >= after[3]:
         raise AssertionError((before, after))
-    print(command, *reply, "secondaries offline")
+    print(command, *reply.split(), "secondaries offline")
 
 
 def check_handoff(fd):
@@ -597,7 +601,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest"], help="Only check the selected cold handoff phase on CPUs 1–7")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
     parser.add_argument("--replace-lib", action="store_true", help="Replace libcrc.so and verify cksum stays installed")

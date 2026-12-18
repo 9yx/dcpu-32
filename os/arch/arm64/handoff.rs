@@ -118,15 +118,18 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             (*mail).esr = round_enter(&raw mut (*mail).frame);
         } else {
             // Validate the EL0 text translation without executing user code.
-            let (control, read, write): (u64, u64, u64);
+            let (control, read, write, stack): (u64, u64, u64, u64);
             asm!("mrs {control}, sctlr_el1",
                  "at s1e0r, {pc}", "isb", "mrs {read}, par_el1",
                  "at s1e0w, {pc}", "isb", "mrs {write}, par_el1",
+                 "at s1e0w, {sp}", "isb", "mrs {stack}, par_el1",
+                 sp = in(reg) (*mail).frame.sp, stack = out(reg) stack,
                  pc = in(reg) (*mail).frame.pc, control = out(reg) control,
                  read = out(reg) read, write = out(reg) write);
             (*mail).frame.x[0] = control;
             (*mail).frame.x[1] = read;
             (*mail).frame.x[2] = write;
+            (*mail).frame.x[3] = stack;
         }
         asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
              out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
@@ -171,25 +174,40 @@ unsafe fn dispatch(cpu: usize, frame: Frame, tp: u64, ttbr: u64, mode: u32) -> O
     Some(slice)
 }
 
-/// sp must map the aligned scratch word seen by CPU 0 at marker.
-pub unsafe fn probe(cpu: usize, ttbr: u64, sp: usize, marker: *mut u64, enter: bool) -> u32 {
-    extern "C" { fn slice_client(); fn slice_end(); }
-    let pc = slice_client as *const () as u64;
-    let mut frame = Frame { x: [0; 31], sp: sp as u64, pc, pstate: 0x3c0 };
-    frame.x[19] = cpu as u64;
-    marker.write_volatile(0);
-    let mode = if enter { ENTER } else { TRANSLATE };
-    let Some(result) = dispatch(cpu, frame, 0, ttbr, mode) else { return 1; };
+/// Check EL0 permissions and physical pages before attempting a user write.
+pub unsafe fn translate(cpu: usize, ttbr: u64, text: (usize, usize), stack: (usize, usize)) -> u32 {
+    let frame = Frame { x: [0; 31], sp: stack.0 as u64, pc: text.0 as u64, pstate: 0x3c0 };
+    let Some(result) = dispatch(cpu, frame, 0, ttbr, TRANSLATE) else { return 1; };
     let x = result.frame.x;
-    if !enter {
-        if x[0] & 1 == 0 { return 2; }
-        if x[1] & 0x0000_ffff_ffff_f001 != pc & !0xfff { return 3; }
-        if x[2] & 1 == 0 { return 4; }
-    } else {
-        if result.esr != 0x56000006 { return (result.esr as u32).max(5); }
-        if result.frame.pc != slice_end as *const () as u64 { return 6; }
-        if x[19] != cpu as u64 + 1 || result.tp != x[19] { return 7; }
-        if marker.read_volatile() != result.tp { return 8; }
-    }
+    // PAR.F must be clear and the translated page must match.
+    let maps = |par: u64, pa: usize| par & 0x0000_ffff_ffff_f001 == pa as u64 & !0xfff;
+    if x[0] & 1 == 0 { return 2; }
+    if !maps(x[1], text.1) { return 3; }
+    if x[2] & 1 == 0 { return 4; }
+    if !maps(x[3], stack.1) { return 9; }
+    0
+}
+
+extern "C" { fn slice_client(); fn slice_end(); }
+
+pub fn fixture() -> (usize, usize) {
+    let pc = slice_client as *const () as usize;
+    (pc, pc)
+}
+
+/// sp must map the aligned scratch word seen by CPU 0 at marker.
+pub unsafe fn probe(cpu: usize, ttbr: u64, sp: usize, marker: *mut u64) -> u32 {
+    let mut frame = Frame { x: [0; 31], sp: sp as u64, pc: fixture().0 as u64, pstate: 0x3c0 };
+    frame.x[19] = cpu as u64;
+    let original = marker.read_volatile();
+    marker.write_volatile(0);
+    let result = run(cpu, frame, 0, ttbr);
+    let observed = marker.read_volatile();
+    marker.write_volatile(original);
+    let Some(result) = result else { return 1; };
+    if result.esr != 0x56000006 { return (result.esr as u32).max(5); }
+    if result.frame.pc != slice_end as *const () as u64 { return 6; }
+    if result.frame.x[19] != cpu as u64 + 1 || result.tp != result.frame.x[19] { return 7; }
+    if observed != result.tp { return 8; }
     0
 }

@@ -23,7 +23,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         CoreStates => words(out, crate::psci::states(CPUS)),
         MmuTest | El0Test => words(out, probe_cores(op == El0Test)),
         CoreTest => words(out, crate::psci::probe(CPUS)),
-        ArmProcess => out[0] = crate::monitor::arm_process(CPUS) as u64,
+        ArmProcess | ArmChildTest => out[0] = crate::monitor::arm_process(CPUS, op == ArmChildTest) as u64,
         ProcessResult => words(out, crate::monitor::process_result()),
         SmpTest => words(out, crate::smp::test(CPUS)),
         ChargerDiagnostic => {
@@ -424,11 +424,12 @@ unsafe fn probe_cores(enter: bool) -> [u32; 8] {
     asm!("mrs {}, ttbr0_el1", out(reg) ttbr);
     let marker = &raw mut SCRATCH.0;
     for cpu in 1..8 {
-        for phase in 0..=usize::from(enter) {
-            let rc = crate::handoff::probe(cpu, ttbr, marker as usize, marker, phase == 1);
-            result[cpu] = rc;
-            if rc != 0 { return result; }
+        use crate::handoff::{fixture, translate, probe};
+        result[cpu] = translate(cpu, ttbr, fixture(), (marker as usize, marker as usize));
+        if result[cpu] == 0 && enter {
+            result[cpu] = probe(cpu, ttbr, marker as usize, marker);
         }
+        if result[cpu] != 0 { return result; }
         result[0] |= 1 << cpu;
     }
     result

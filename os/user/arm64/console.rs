@@ -274,17 +274,26 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"cpuprobe" => {
-                if board_call!(ArmProcess)[0] == 0 {
+            b"cpuprobe" | b"childtest" => {
+                let child = command == b"childtest";
+                let armed = if child { board_call!(ArmChildTest) } else { board_call!(ArmProcess) };
+                if armed[0] == 0 {
                     last_status = 1;
                     write(b"CPU unavailable");
                 } else {
                     let result = apps.run(b"proctest", &env);
                     let words = board_call!(ProcessResult);
                     let mut out = [0; debug::LINE_BYTES];
-                    let len = debug::hex_reply(&mut out, b"CPU=00000000\nPC=00000000\nESR=00000000", words);
+                    let (template, ok) = if child {
+                        (b"MASK=00000000\nSLOT=00000000\nRC=00000000".as_slice(),
+                         words[0] == 0xfe && words[1] >= 2 && words[2] == 0)
+                    } else {
+                        (b"CPU=00000000\nPC=00000000\nESR=00000000".as_slice(),
+                         words[0] != 0 && words[2] == 0x56000000)
+                    };
+                    let len = debug::hex_reply(&mut out, template, words);
                     write(&out[..len]);
-                    last_status = u64::from(result != Some(0) || words[0] == 0 || words[2] != 0x56000000);
+                    last_status = u64::from(result != Some(0) || !ok);
                 }
             }
             b"smptest" => {

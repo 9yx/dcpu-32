@@ -37,17 +37,17 @@ unsafe fn stepping(enable: bool) {
 // Only the boot console may arm one direct child. Reading the result
 // cancels the request even if lookup, fork or loading failed.
 static mut NEXT_CPU: usize = 1;
-static mut ARMED: Option<usize> = None;
+static mut ARMED: Option<(usize, bool)> = None;
 static mut RESULT: [u32; 3] = [0; 3];
 
-pub unsafe fn arm_process(count: usize) -> bool {
+pub unsafe fn arm_process(count: usize, probe_only: bool) -> bool {
     RESULT = [0; 3];
-    ARMED = (count == 8).then_some(0);
+    ARMED = (count == 8).then_some((0, probe_only));
     count == 8
 }
 
 pub unsafe fn bind_child(slot: usize) {
-    if ARMED == Some(0) { ARMED = Some(slot); }
+    if let Some((0, mode)) = ARMED { ARMED = Some((slot, mode)); }
 }
 
 pub unsafe fn process_result() -> [u32; 3] {
@@ -55,10 +55,17 @@ pub unsafe fn process_result() -> [u32; 3] {
     RESULT
 }
 
-unsafe fn migrate(frame: Frame) -> Option<*const Frame> {
+unsafe fn migrate(root: usize, frame: Frame) -> Option<*const Frame> {
+    let (slot, probe_only) = ARMED?;
+    if root != slot { return None; }
     ARMED = None;
     let (ttbr, tp): (u64, u64);
     asm!("mrs {}, ttbr0_el1", "mrs {}, tpidr_el0", out(reg) ttbr, out(reg) tp);
+    if probe_only {
+        RESULT = tablet::memory::probe_child(slot, ttbr);
+        // Resume the original publication frame on CPU 0.
+        return None;
+    }
     let cpu = NEXT_CPU;
     let slice = crate::handoff::run(cpu, frame, tp, ttbr)?;
     // A cold EL0 handoff on the second cluster faulted on TB128FU.
@@ -93,8 +100,8 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
     if root != 1 && svc && op == 8 && entry_policy::boot_code(saved.pc) {
         HANDLER = *saved;
         HANDLER.x[0] = tablet::publish(saved.x[0] == 1) as u64;
-        if root >= 2 && ARMED == Some(root as usize) && saved.x[0] == 1 && HANDLER.x[0] == 1 {
-            if let Some(next) = migrate(HANDLER) { return Some(next); }
+        if root >= 2 && saved.x[0] == 1 && HANDLER.x[0] == 1 {
+            if let Some(next) = migrate(root as usize, HANDLER) { return Some(next); }
         }
         return Some(&raw const HANDLER);
     }

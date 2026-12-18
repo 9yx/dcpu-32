@@ -118,7 +118,21 @@ FFFFFFFF means skipped. The first failure stops the sequence. Codes 1–4
 mean launch refused, MMU disabled, wrong read translation or unexpected
 write permission. An unexpected exception returns ESR (minimum 5). Codes
 6–8 indicate wrong return PC, register/TLS mismatch or missing stack write.
-These probes use the console mapping and do not run a POSIX child.
+Code 9 means the writable scratch translation failed or pointed to a
+different physical page. These two probes use the console mapping.
+
+With signed `proctest` and `execprobe` installed, run
+`python3 -B os/arch/arm64/check_apps.py --core-probe childtest`.
+The [monitor](monitor.rs) stops the direct child just after publication.
+[Memory checks](tb128fu/memory.rs) require the active slot and TTBR0
+including its ASID to match that child (code 10 on mismatch). Each
+secondary checks the first published code page for EL0 read access and
+write denial, then checks the private staging page for write access.
+The same short fixture uses the first staging word, which CPU 0 saves
+and restores before resuming the child. Only CPU 0 runs the application
+in this test. Expect `fork exec waitpid OK`, mask FE, slot at least 2,
+RC zero and exit status zero. On failure the first missing bit starting
+at bit 1 identifies the failing CPU unless the slot check failed.
 
 ### POSIX process handoff
 
