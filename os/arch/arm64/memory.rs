@@ -101,11 +101,15 @@ pub unsafe fn enable(devices: u32) {
         }
     }
     if devices & super::adreno::RPM_LINK != 0 {
-        for base in [super::adreno::GPU_BASE, super::adreno::GPU_BASE + 2 * PAGE] {
-            map(base, base + PAGE, DEVICE | RO);
+        for page in [0, 2, 15] {
+            let base = super::adreno::GPU_BASE + page * PAGE;
+            map(base, base + PAGE, DEVICE);
         }
+        // Dedicated first page of the validated GPU reserved region.
+        let zap = super::adreno::ZAP;
+        map(zap, zap + PAGE, UNCACHED);
         let smmu = super::adreno::SMMU;
-        map(smmu, smmu + PAGE, DEVICE | RO);
+        map(smmu, smmu + PAGE, DEVICE);
         map(smmu + PAGE, smmu + 2 * PAGE, DEVICE);
         map(smmu + 8 * PAGE, smmu + 9 * PAGE, DEVICE);
         let vote = super::adreno::SMMU_VOTE;

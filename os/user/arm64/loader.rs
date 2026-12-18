@@ -148,10 +148,25 @@ impl Loader {
         }
         Ok(unsafe { core::slice::from_raw_parts_mut(STAGING as *mut u8, LIMIT) })
     }
+    pub fn gpu_zap(&mut self) -> Result<[u32; 3], u32> {
+        let buf = self.buffer()?;
+        let image = read(b"/data/bin/adrenofw", b"adrenofw", buf)?;
+        let mdt = request::adreno_object(image.text, "a610_zap.mdt").ok_or(os::EINVAL)?;
+        let zap = request::adreno_object(image.text, "a610_zap.b02").ok_or(os::EINVAL)?;
+        // Fixed staging layout. Handle even an ELF with the objects reversed.
+        let mut segment = [0; 2096];
+        segment.copy_from_slice(&image.text[zap..zap + 2096]);
+        buf.copy_within(mdt..mdt + 6860, 0);
+        buf[8192..8192 + 2096].copy_from_slice(&segment);
+        let (step, status, reply): (u32, u32, u32);
+        unsafe { core::arch::asm!("svc #30", out("x0") step, out("x1") status, out("x2") reply) };
+        Ok([step, status, reply])
+    }
+
     pub fn gpu_stage(&mut self) -> Result<bool, u32> {
         let buf = self.buffer()?;
         let image = read(b"/data/bin/adrenofw", b"adrenofw", buf)?;
-        let offset = request::adreno_sqe(image.text).ok_or(os::EINVAL)?;
+        let offset = request::adreno_object(image.text, "a630_sqe.fw").ok_or(os::EINVAL)? + 4;
         buf.copy_within(offset..offset + 32260, 0);
         let ready: u64;
         unsafe { core::arch::asm!("svc #25", out("x0") ready) };

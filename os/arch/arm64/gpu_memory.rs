@@ -2,9 +2,10 @@
 const PAGE: usize = 4096;
 const SQE_BYTES: usize = 32260;
 const TABLE: u64 = 3;
-// MAIR index 0 must be Normal NC. Inner shareable, AF, nG, user,
-// XN for instruction fetch (SQE is read as data by the command processor).
-const LEAF: u64 = (3 << 53) | (1 << 11) | (1 << 10) | (3 << 8) | (1 << 6) | 3;
+// MAIR index 0 is Normal NC. Only the pinned KGSL_MEMDESC_UCODE pages
+// permit instruction fetch. Neither writable data nor PM4 is executable.
+const XN: u64 = 3 << 53;
+const LEAF: u64 = (1 << 11) | (1 << 10) | (3 << 8) | (1 << 6) | 3;
 const RO: u64 = 1 << 7;
 pub const SQE: usize = 0x1000_1000;
 pub const RING: usize = SQE + 9 * PAGE;
@@ -49,7 +50,7 @@ impl Arena {
                 9 => RESULT,
                 _ => SQE + i * PAGE,
             };
-            let flags = LEAF | if i == 9 { 0 } else { RO };
+            let flags = LEAF | match i { 9 => XN, 8 => RO | XN, _ => RO };
             self.tables[2][(addr >> 12) & 511] = (pa + (3 + i) * PAGE) as u64 | flags;
         }
         self.valid(pa, code)
@@ -64,8 +65,8 @@ impl Arena {
                     (1, 128) => (pa + 2 * PAGE) as u64 | TABLE,
                     (2, 1..=8) => (pa + core::mem::offset_of!(Self, code)
                         + (index - 1) * PAGE) as u64 | LEAF | RO,
-                    (2, 10) => (pa + core::mem::offset_of!(Self, ring)) as u64 | LEAF | RO,
-                    (2, 12) => (pa + core::mem::offset_of!(Self, result)) as u64 | LEAF,
+                    (2, 10) => (pa + core::mem::offset_of!(Self, ring)) as u64 | LEAF | RO | XN,
+                    (2, 12) => (pa + core::mem::offset_of!(Self, result)) as u64 | LEAF | XN,
                     _ => 0,
                 };
                 if entry != expected { return false; }
@@ -100,7 +101,6 @@ pub fn bank(mut read: impl FnMut(usize) -> u32) -> Option<[u32; 7]> {
           read(0x8004), read(0x8030), read(0x8058)])
 }
 
-// Only GR1 bank zero and CB0 are writable. No global, stream or secure writes.
 // CB_FSR[10:9] reports the translation format even without a fault.
 // On this SMMU it changes to 0x400 when CBA2R.VA64 is selected.
 pub const FSR_FORMAT: u32 = 3 << 9;
@@ -113,15 +113,48 @@ pub trait Context {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Binding { Cold, Stopped, Bound }
+pub enum Binding { Cold, Stopped, Bound, Routed }
 
 impl Binding {
+    // Program S2CR before setting SMR.VALID. The exact match mask ignores
+    // only SID bit 0, keeping SID 2 and every other stream disconnected.
+    pub fn route(&mut self, io: &mut impl Context, pa: u64) -> bool {
+        const SMR: usize = 0x800;
+        const S2CR: usize = 0xc00;
+        const PAIR: u32 = 0x80010000;
+        if *self == Self::Routed {
+            return io.read(SMR) == PAIR && io.read(S2CR) == 0
+                && self.bind(io, pa) == 1;
+        }
+        if *self != Self::Bound || self.bind(io, pa) != 1
+            || io.read(0) & 0x409 != 0x400 {
+            return false;
+        }
+        let old = [io.read(SMR), io.read(S2CR)];
+        if old[0] >> 31 != 0 { return false; }
+        *self = Self::Stopped;
+        io.write(S2CR, 0); // translate, CB0, default privilege
+        if io.read(S2CR) == 0 {
+            io.write(SMR, PAIR);
+            *self = Self::Routed;
+            if self.route(io, pa) { return true; }
+            *self = Self::Stopped;
+            io.write(SMR, old[0]);
+        }
+        if io.read(SMR) == old[0] { io.write(S2CR, old[1]); }
+        false
+    }
+
     pub fn bind(&mut self, io: &mut impl Context, pa: u64) -> u64 {
         // Never reclaim a live bank.
         if *self == Self::Stopped || pa == 0 || pa & !0xfffff000 != 0 {
             return 2;
         }
-        let Some([0, cb, va, s, _, _, fs]) = bank(|r| io.read(r)) else { return 2 };
+        let Some([flags, cb, va, s, _, _, fs]) = bank(|r| io.read(r)) else { return 2 };
+        if *self == Self::Routed {
+            if flags != 0x301 || io.read(0x800) != 0x80010000 || io.read(0xc00) != 0
+                || io.read(0x48) != 0 || io.read(0) & 0x409 != 0x400 { return 2; }
+        } else if flags != 0 { return 2; }
         if fs & !FSR_FORMAT != 0 { return 2; }
         const CONTROL: usize = 0x8000;
         const ENABLE: u32 = 0x1027; // S1 ASIDPNE, fault reporting, AFE/TRE, M
@@ -135,7 +168,7 @@ impl Binding {
             (0x8030, 0x803019, 0xc0ffbf),   // TTBR1 disabled, NC, 4 KiB, 39-bit VA
             (0x8038, 0x44, 0xff),           // AttrIdx 0: Normal NC
         ];
-        if *self == Self::Bound {
+        if matches!(*self, Self::Bound | Self::Routed) {
             return if s & REQUIRED == REQUIRED && io.root(None) == pa
                 && SETTINGS.iter().all(|&(r,v,m)| io.read(r) & m == v) { 1 } else { 9 };
         }
@@ -190,7 +223,10 @@ mod tests {
         assert!(!a.prepare(pa + 1, &code));
         assert!(!a.prepare(pa, &code[1..]));
         assert!(a.prepare(pa, &code));
-        for (page, mask) in [(0, 3), (1, RO), (8, RO), (9, 3), (10, RO), (11, 3),
+        for page in 1..=8 { assert_eq!(a.tables[2][page] & (XN | RO), RO); }
+        assert_eq!(a.tables[2][10] & (XN | RO), XN | RO);
+        assert_eq!(a.tables[2][12] & (XN | RO), XN);
+        for (page, mask) in [(1, XN), (10, XN), (12, XN), (0, 3), (1, RO), (8, RO), (9, 3), (10, RO), (11, 3),
                              (12, RO), (13, 3), (511, 1)] {
             a.tables[2][page] ^= mask;
             assert!(!a.valid(pa, &code));
@@ -208,7 +244,7 @@ mod tests {
     impl Context for Mock {
         fn read(&mut self, r: usize) -> u32 { self.regs[r / 4] }
         fn write(&mut self, r: usize, value: u32) {
-            assert!(matches!(r, 0x1800 | 0x1000 | 0x8010 | 0x8030 | 0x8038 |
+            assert!(matches!(r, 0x800 | 0xc00 | 0x1800 | 0x1000 | 0x8010 | 0x8030 | 0x8038 |
                 0x8020 | 0x8610 | 0x87f0 | 0x8000));
             self.writes.push(r);
             if r != self.reject {
@@ -249,6 +285,38 @@ mod tests {
             io.regs[0x8058 / 4] = 0x402;
             assert_ne!(state.bind(&mut io, 0x41000000), 1);
             assert_eq!(io.writes.len(), n);
+        }
+    }
+
+    #[test]
+    fn only_route_the_user_pair_after_binding() {
+        for reject in [0, 0x800, 0xc00] {
+            let mut io = Mock { regs: [0; 0x9000 / 4], writes: vec![], reject };
+            let mut state = Binding::Cold;
+            io.regs[8..11].copy_from_slice(&[0x4c017e04, 0x20000005, 0x5511]);
+            io.regs[0xc00 / 4] = 0x20000;
+            let pa = 0x41000000;
+            assert!(!state.route(&mut io, pa));
+            assert_eq!(state.bind(&mut io, pa), 1);
+            io.writes.clear();
+            assert!(!state.route(&mut io, pa)); // unmatched bypass forbidden
+            io.regs[0] = 0x400;
+            io.regs[0x804 / 4] = 0x80000002;
+            assert!(!state.route(&mut io, pa));
+            assert!(io.writes.is_empty());
+            io.regs[0x804 / 4] = 0;
+            assert_eq!(state.route(&mut io, pa), reject == 0);
+            if reject == 0 {
+                assert_eq!(io.writes, [0xc00, 0x800]);
+                assert_eq!(super::super::gpucc::smmu_snapshot(|r| io.read(r))[5..], [0, 0]);
+                assert!(state.route(&mut io, pa));
+                io.regs[0x48 / 4] = 2;
+                assert!(!state.route(&mut io, pa));
+                assert_eq!(io.writes.len(), 2);
+            } else {
+                assert_eq!(io.read(0x800), 0);
+                assert_eq!(io.read(0xc00), 0x20000);
+            }
         }
     }
 

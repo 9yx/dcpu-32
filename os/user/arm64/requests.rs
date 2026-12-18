@@ -166,16 +166,26 @@ pub fn write_block(fd: i32, bytes: &[u8]) -> Result<usize, u32> {
         &mut [],
     )
 }
-// Match only the pinned ZUI15 SQE object inside the authenticated RX segment.
-pub fn adreno_sqe(text: &[u8]) -> Option<usize> {
+// Locate pinned ZUI15 objects only inside the authenticated RX segment.
+pub fn adreno_object(text: &[u8], name: &str) -> Option<usize> {
     use sha2::{Digest, Sha256};
-    const DIGEST: [u8; 32] = [
-        0x57,0xee,0xce,0x0d,0x80,0x32,0xb0,0xab,0x24,0x67,0xd8,0x56,0xc3,0x04,0xce,0x22,
-        0xf5,0x02,0xae,0x8d,0x4b,0x2f,0x81,0x69,0xb9,0xd1,0xca,0x89,0x0c,0xeb,0x46,0x3c,
-    ];
-    let offset = text.windows(8).position(|w| w == [0,0,0,0,0x97,0xe1,0x6e,1])?;
-    let object = text.get(offset..offset + 32264)?;
-    (Sha256::digest(object)[..] == DIGEST).then_some(offset + 4)
+    let (marker, size): (&[u8], usize) = match name {
+        "a630_sqe.fw" => (&[0,0,0,0,0x97,0xe1,0x6e,1], 32264),
+        "a610_zap.mdt" => (b"\x7fELF\x01\x01\x01", 6860),
+        "a610_zap.b02" => (&[0x20,0xf0,0x6f,1,0x0c,2,0x0f,0x88], 2096),
+        _ => return None,
+    };
+    let hash = include_str!("../../arch/arm64/adreno.sha256").lines()
+        .filter_map(|s| s.split_once("  ")).find(|&(_, file)| file == name)?.0;
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hash.get(i*2..i*2+2)?, 16).ok()?;
+    }
+    text.windows(marker.len()).enumerate().find_map(|(i, bytes)| {
+        if bytes != marker { return None; }
+        let object = text.get(i..i + size)?;
+        (Sha256::digest(object)[..] == digest).then_some(i)
+    })
 }
 
 pub fn authentic(key: &[u8; 32], image: &[u8], tag: &[u8]) -> bool {

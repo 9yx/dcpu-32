@@ -311,7 +311,7 @@ After `gpugx`, use the paired monitor in this order.
    after a failed start or restore. No PLL or mux is programmed.
 3. `python3 -B usb_debug.py run gpuread` rechecks the domains and clocks
    before reading [A6xx registers](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/registers/adreno/a6xx.xml)
-   from two read-only EL1 pages. RBBM is RBBM_STATUS. T0 and T1 sample
+   from two EL1-only pages. RBBM is RBBM_STATUS. T0 and T1 sample
    the low word of CP_ALWAYS_ON_COUNTER at least 100 microseconds apart.
    An advancing counter demonstrates register access, not command execution.
 
@@ -320,9 +320,9 @@ After `gpugx`, use the paired monitor in this order.
 After `gpuclk`, run `python3 -B usb_debug.py run gpusmmu`. The monitor
 checks the four clock links, requests MEMNOC, SNOC and the HLOS SMMU
 clock vote, and leaves these requests active on success. AHB must
-already be running. The Lenovo tree specifies `qcom,skip-init`. Only
-the first GR0 page is mapped read-only at EL1. No reset, fault clear,
-context programming or DMA is performed.
+already be running. The Lenovo tree specifies `qcom,skip-init`.
+This command only reads GR0. It performs no reset, fault clear,
+context programming or DMA.
 
 I0–I2 are [ARM SMMUv2 ID registers](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu.h),
 CR is sCR0 and FS is sGFSR. S0 and S1 describe stream IDs 0 and 1.
@@ -351,7 +351,7 @@ The local signed ELF in `/data/bin/adrenofw` contains the pinned MDT,
 ZAP segment and SQE file. Keep that binary private. It builds a page-aligned
 image with a [CP_ME_INIT packet](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/adreno/a6xx_gpu.c)
 in process memory, checks its contents and exits. The buffers disappear
-on exit. ZAP authentication, SQE execution and ring submission remain pending.
+on exit. The monitor separately loads authenticated inputs from this ELF.
 
 After `gpuclk`, use `python3 -B usb_debug.py run gpubank` to inspect
 [the Adreno context bank](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c).
@@ -366,13 +366,14 @@ With the signed app installed, `python3 -B usb_debug.py run gpumap`
 reads the ELF through the console loader, verifies its authentication
 tag and the pinned SQE digest, then copies the code to a persistent
 EL1 buffer for this boot. The [stage-1 image](gpu_memory.rs) has three
-private table pages. It describes eight read-only SQE pages at 0x10001000,
-a read-only command page at 0x1000a000 and one writable result page at
+private table pages. Only the eight read-only SQE pages at 0x10001000
+allow instruction fetch, following the [KGSL microcode flag](https://github.com/mi-sdm680/android_kernel_xiaomi_sm6225/blob/HEAD/drivers/gpu/msm/kgsl_iommu.c).
+It also maps a read-only command page at 0x1000a000 and one writable result page at
 0x1000c000. Holes separate the ranges. A repeat checks the existing image.
 This step leaves the tables offline. No TTBR or stream entry is changed.
 
 Use `python3 -B usb_debug.py run gpubind` to configure the disconnected
-bank after `gpumap`. Only GR1 and CB0 are mapped writable at EL1 for
+bank after `gpumap`. Only GR1 and CB0 are written by
 this step. It requires disabled translation, unassigned CBAR and CBA2R,
 idle TLB synchronization, no valid SMR and no fault. The [context setup](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu.c)
 uses a 39-bit input, 32-bit physical output and 4 KiB pages. It checks
@@ -381,9 +382,35 @@ TLB synchronization before enabling translation. Repeat `gpubind` for
 readback. Reboot after a failed write or sync. No stream is connected
 to CB0, so register readback cannot establish that GPU DMA works.
 
-The reference differs from ROW. Secure firmware must authenticate ZAP.
-Operating frequency selection, SMMU mappings, command submission and a
-Vello GPU backend are still outstanding.
+### A610 command processor
+
+Use the paired USB monitor after `gpubind`. The monitor maps GR0 and
+the RBBM, CP and GBIF pages writable only at EL1. The commands accept
+no addresses, register values or packet contents from USB.
+
+1. `gpucp` reads SQE control, ring read and write pointers, RBBM status,
+   interrupt status, CP interrupt status and CP fault. RC is the result
+   of the requested operation.
+2. `gpuroute` requires all SMRs invalid, unmatched streams configured to
+   fault, and verified CB0. It writes S2CR0 before enabling SMR0 with
+   mask 1 and ID 0. Check `gpusmmu` for S0 and S1 both zero. SID 2 stays
+   outside the match. Use `gpubank` for routed status.
+3. `gpustart` programs the [A610 command processor](adreno_cp.rs)
+   and submits only the nine words of CP_ME_INIT. RC 1 requires R and W
+   both 9, idle status and no observed CP or SMMU fault. Repeats only
+   recheck completion. On failure, `gpufault` reports CB0 FSR, the low
+   and high address words, FSYNR0/1, SID and global fault status without
+   clearing a fault. Reboot after an unsuccessful submission.
+4. `gpuzap` checks the pinned MDT and ZAP segment in the signed ELF.
+   The ZUI reference differs from ROW. Only [Qualcomm PAS](https://github.com/torvalds/linux/blob/master/drivers/firmware/qcom/qcom_scm.c)
+   can authenticate the segment. ZAP 0 indicates missing prerequisites,
+   1 success, 2–5 the support, initialization, memory setup or authentication
+   step that failed. A PAS attempt is cached until reboot. No fallback
+   switches security mode. The monitor uses one 4 KiB page of the validated
+   GPU reserved region and a separate EL1 metadata buffer.
+
+Operating frequency selection, drawing commands and a Vello GPU backend
+remain outstanding.
 
 An isolated Cargo check for `aarch64-unknown-none-softfloat` with
 `vello_gpu` 0.4.0 or 0.5.0, default features disabled and only `wgpu`

@@ -9,6 +9,8 @@ mod gpucc;
 mod pm4;
 #[path = "gpu_memory.rs"]
 mod gpu_memory;
+#[path = "adreno_cp.rs"]
+mod adreno_cp;
 #[path = "rpm.rs"]
 mod rpm;
 #[path = "display.rs"]
@@ -529,7 +531,112 @@ impl gpu_memory::Context for ContextBank {
 
 pub unsafe fn gpu_bind() -> u64 {
     if !STAGED || !(&*(&raw const POWER)).smmu_clocks(&mut Controller) { return 0; }
+    if BINDING == gpu_memory::Binding::Routed { return 18; }
     (&mut *(&raw mut BINDING)).bind(&mut ContextBank, &raw const GPU_ARENA as u64)
+}
+
+static mut ENGINE: adreno_cp::Engine = adreno_cp::Engine::Cold;
+
+struct CommandProcessor;
+impl adreno_cp::Core for CommandProcessor {
+    fn read(&mut self, word: usize) -> u32 {
+        unsafe { ptr::read_volatile((adreno::GPU_BASE as *const u32).add(word)) }
+    }
+    fn write(&mut self, word: usize, value: u32) {
+        unsafe {
+            ptr::write_volatile((adreno::GPU_BASE as *mut u32).add(word), value);
+            asm!("dsb sy", options(nostack));
+        }
+    }
+    fn wait(&mut self) { gpucc::Registers::delay_us(&mut Controller, 1); }
+    fn healthy(&mut self) -> bool {
+        use gpu_memory::Context;
+        ContextBank.read(0x48) == 0 && ContextBank.read(0x8058) & !gpu_memory::FSR_FORMAT == 0
+    }
+}
+
+pub unsafe fn gpu_cp(op: u64) -> [u32; 8] {
+    if !STAGED || !(&*(&raw const POWER)).smmu_clocks(&mut Controller) {
+        return [0; 8];
+    }
+    if op == 31 {
+        use gpu_memory::Context;
+        if BINDING != gpu_memory::Binding::Routed { return [0; 8]; }
+        let mut io = ContextBank;
+        let fs = io.read(0x8058);
+        if fs & !gpu_memory::FSR_FORMAT == 0 { return [1,fs,0,0,0,0,0,0]; }
+        let address = ptr::read_volatile((adreno::SMMU + 0x8060) as *const u64);
+        return [1, fs, address as u32, (address >> 32) as u32, io.read(0x8068),
+            io.read(0x806c), io.read(0x1400) & 0xffff, io.read(0x48)];
+    }
+    let pa = &raw const GPU_ARENA as u64;
+    let binding = &mut *(&raw mut BINDING);
+    let mut cp = CommandProcessor;
+    let mut report = [0; 8];
+    report[0] = match op {
+        27 if binding.route(&mut ContextBank, pa) => 1,
+        28 if *binding == gpu_memory::Binding::Routed && binding.route(&mut ContextBank, pa) =>
+            (&mut *(&raw mut ENGINE)).start(&mut cp),
+        29 => 1,
+        _ => 0,
+    };
+    report[1..].copy_from_slice(&adreno_cp::snapshot(&mut cp));
+    report
+}
+
+#[repr(align(4096))]
+struct Metadata([u8; 8192]);
+static mut MDT: Metadata = Metadata([0; 8192]);
+static mut ZAP_RESULT: Option<[u32; 3]> = None;
+
+// Qualcomm SiP PIL, standard SMC64 convention. Preserve the continuation
+// cookie in x6 for interrupted requests. No caller-supplied PAS ID.
+unsafe fn scm(function: u64, info: u64, arg0: u64, a: u64, b: u64) -> [u32; 2] {
+    let mut call = 0x42000000 | function;
+    let mut cookie = 0u64;
+    let mut reply: u64;
+    for _ in 0..64 {
+        asm!("dsb sy", "smc #0", "isb",
+            inout("x0") call, inout("x1") info => reply, inout("x2") arg0 => _,
+            inout("x3") a => _, inout("x4") b => _, inout("x5") 0u64 => _,
+            inout("x6") cookie, inout("x7") 0u64 => _, clobber_abi("C"));
+        if call != 1 { return [call as u32, reply as u32]; }
+    }
+    [1, 0]
+}
+
+pub unsafe fn gpu_zap() -> [u32; 3] {
+    if let Some(result) = ZAP_RESULT { return result; }
+    if !CAN_RESET || ENGINE != adreno_cp::Engine::Initialized || gpu_cp(28)[0] != 1 {
+        return [0; 3];
+    }
+    let mdt = &raw mut MDT.0 as *mut u8;
+    ptr::copy_nonoverlapping(0x42400000 as *const u8, mdt, 6860);
+    let ctr: u64;
+    asm!("mrs {}, ctr_el0", out(reg) ctr);
+    for offset in (0..8192).step_by(4 << ((ctr >> 16) & 15)) {
+        asm!("dc civac, {}", in(reg) mdt.add(offset));
+    }
+    let result = adreno_cp::authenticate(|step| match step {
+        adreno_cp::Pas::Supported => {
+            // The Khaje PIL driver uses these three calls. Check their SiP
+            // function IDs individually using SCM_INFO_IS_CALL_AVAIL.
+            for id in [0x02000201, 0x02000202, 0x02000205] {
+                let [status, reply] = scm(0x601, 1, id, 0, 0);
+                if status != 0 || reply == 0 { return [status, 0]; }
+            }
+            [0, 1]
+        },
+        adreno_cp::Pas::Init => scm(0x201, 0x82, 13, mdt as u64, 0),
+        adreno_cp::Pas::Setup => scm(0x202, 3, 13, adreno::ZAP as u64, 4096),
+        adreno_cp::Pas::Auth => {
+            ptr::copy_nonoverlapping(0x42402000 as *const u8, adreno::ZAP as *mut u8, 2096);
+            ptr::write_bytes((adreno::ZAP + 2096) as *mut u8, 0, 4096 - 2096);
+            scm(0x205, 1, 13, 0, 0)
+        }
+    });
+    ZAP_RESULT = Some(result);
+    result
 }
 
 pub unsafe fn gpu_sample() -> Option<[u32; 3]> {
@@ -609,6 +716,9 @@ pub unsafe fn init(dtb: usize) -> u32 {
     if dtb < 0x45000000 && dtb + size > 0x42000000 { devices &= !(1 << 26); }
     if process_ram::overlaps(dtb as u64, size as u64) {
         devices &= !process_ram::EXTENDED;
+    }
+    if dtb < adreno::ZAP + 8192 && dtb + size > adreno::ZAP {
+        devices &= !adreno::RPM_LINK;
     }
     CAN_RESET = devices & 4 != 0;
     memory::enable(devices);

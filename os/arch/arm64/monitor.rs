@@ -43,6 +43,19 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         HANDLER = *saved;
         return Some(&raw const HANDLER);
     }
+    if root == 0 && svc && matches!(op, 27..=31) && (0x40500000..0x40800000).contains(&saved.pc) {
+        HANDLER = *saved;
+        if op == 30 {
+            for (dst, word) in HANDLER.x[..3].iter_mut().zip(tablet::gpu_zap()) {
+                *dst = u64::from(word);
+            }
+            return Some(&raw const HANDLER);
+        }
+        for (dst, word) in HANDLER.x[..8].iter_mut().zip(tablet::gpu_cp(op)) {
+            *dst = u64::from(word);
+        }
+        return Some(&raw const HANDLER);
+    }
     if root == 0 && svc && matches!(op, 25 | 26) && (0x40500000..0x40800000).contains(&saved.pc) {
         HANDLER = *saved;
         HANDLER.x[0] = if op == 25 { tablet::gpu_stage() as u64 } else { tablet::gpu_bind() };

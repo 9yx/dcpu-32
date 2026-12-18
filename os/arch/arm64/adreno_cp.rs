@@ -1,0 +1,146 @@
+//! A610 cold-start diagnostic. Only the private CP_ME_INIT packet is submitted.
+//! Offsets are 32-bit word indices in the A6xx register file.
+use super::{gpu_memory::{RING, SQE}, pm4::INIT};
+
+const RPTR: usize = 0x806;
+const WPTR: usize = 0x807;
+const CONTROL: usize = 0x808;
+const STATUS: usize = 0x210;
+const IRQ: usize = 0x201;
+const CP_IRQ: usize = 0x823;
+const CP_FAULT: usize = 0x821;
+
+pub trait Core {
+    fn read(&mut self, word: usize) -> u32;
+    fn write(&mut self, word: usize, value: u32);
+    fn wait(&mut self);
+    fn healthy(&mut self) -> bool;
+}
+
+pub fn snapshot(io: &mut impl Core) -> [u32; 7] {
+    [CONTROL, RPTR, WPTR, STATUS, IRQ, CP_IRQ, CP_FAULT].map(|r| io.read(r))
+}
+
+fn idle(io: &mut impl Core, target: u32) -> bool {
+    io.read(RPTR) == target && io.read(WPTR) == target
+        && io.read(STATUS) & 0x800004 == 0 && io.read(IRQ) & 0x800202 == 0
+        && io.read(CP_IRQ) == 0 && io.healthy()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Engine { Cold, Stopped, Initialized }
+
+impl Engine {
+    pub fn start(&mut self, io: &mut impl Core) -> u32 {
+        let end = INIT.len() as u32;
+        match self {
+            Self::Stopped => return 2,
+            Self::Initialized => return if idle(io, end) { 1 } else { 3 },
+            Self::Cold => (),
+        }
+        if !idle(io, 0) || io.read(CONTROL) == 1 { return 4; }
+        *self = Self::Stopped;
+        // A610 GBIF QoS, CP reorder queue thresholds and pool depth.
+        for r in 0x3c03..=0x3c06 { io.write(r, 0x71620); }
+        for (reg, value) in [
+            (0x11, 3), (0x842, 1), (0x8c2, 0x00800060), (0x8c1, 0x40201b16),
+            (0x8c3, 48), (0x90e, 47), (0x98d, 1),
+        ] { io.write(reg, value); }
+
+        // 4 KiB ring, 32-byte blocks, no memory RPTR updates or polling.
+        let registers = [
+            (0x830, SQE as u32), (0x831, 0), (0x800, RING as u32), (0x801, 0),
+            (0x802, (1 << 27) | (2 << 8) | 9),
+        ];
+        for (r, v) in registers { io.write(r, v); }
+        if registers.iter().any(|&(r,v)| io.read(r) != v) || !idle(io, 0) {
+            return 5;
+        }
+        io.write(CONTROL, 1);
+        io.wait();
+        if io.read(CONTROL) != 1 || !io.healthy() { return 6; }
+        io.write(WPTR, end);
+        for _ in 0..20000 {
+            io.wait();
+            if io.read(IRQ) & 0x800202 != 0 || io.read(CP_IRQ) != 0 || !io.healthy() {
+                return 7;
+            }
+            if idle(io, end) {
+                io.wait();
+                if idle(io, end) {
+                    *self = Self::Initialized;
+                    return 1;
+                }
+            }
+        }
+        8
+    }
+}
+
+// OEM signed, relocatable ZAP only. No fallback on a failed PAS call.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pas { Supported, Init, Setup, Auth }
+
+pub fn authenticate(mut call: impl FnMut(Pas) -> [u32; 2]) -> [u32; 3] {
+    for step in [Pas::Supported, Pas::Init, Pas::Setup, Pas::Auth] {
+        let [status, reply] = call(step);
+        if status != 0 || reply != u32::from(step == Pas::Supported) {
+            return [step as u32 + 2, status, reply];
+        }
+    }
+    [1, 0, 0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pas_failure_never_falls_through_to_later_steps() {
+        for failed in 0..=4 {
+            let mut n = 0;
+            let result = authenticate(|step| {
+                assert_eq!(step as usize, n);
+                n += 1;
+                if n == failed { [0, 7] } else { [0, u32::from(step == Pas::Supported)] }
+            });
+            assert_eq!(n, if failed == 0 { 4 } else { failed });
+            assert_eq!(result[0] == 1, failed == 0);
+        }
+    }
+
+    struct Fake {
+        regs: Vec<u32>,
+        writes: Vec<(usize, u32)>,
+        reject: usize,
+        complete: bool,
+    }
+
+    impl Core for Fake {
+        fn read(&mut self, r: usize) -> u32 { self.regs[r] }
+        fn write(&mut self, r: usize, v: u32) {
+            self.writes.push((r, v));
+            if r != self.reject { self.regs[r] = v; }
+        }
+        fn wait(&mut self) {
+            if self.complete { self.regs[RPTR] = self.regs[WPTR]; }
+        }
+        fn healthy(&mut self) -> bool { self.regs[CP_FAULT] == 0 }
+    }
+
+    #[test]
+    fn only_doorbell_after_readback_and_never_replay() {
+        for (reject, complete, expected) in [(0x830,true,5),(CONTROL,true,6),(0,false,8),(0,true,1)] {
+            let mut io = Fake { regs: vec![0; 0x4000], writes: vec![], reject, complete };
+            let mut engine = Engine::Cold;
+            io.regs[CP_FAULT] = 1;
+            assert_eq!(engine.start(&mut io), 4);
+            assert!(io.writes.is_empty());
+            io.regs[CP_FAULT] = 0;
+            assert_eq!(engine.start(&mut io), expected);
+            let n = io.writes.len();
+            assert_eq!(engine.start(&mut io), if expected == 1 { 1 } else { 2 });
+            assert_eq!(io.writes.len(), n);
+            assert_eq!(io.writes.contains(&(WPTR, 9)), reject == 0);
+        }
+    }
+}

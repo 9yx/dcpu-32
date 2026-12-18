@@ -8,6 +8,8 @@ mod gpucc;
 mod pm4;
 #[path = "../../arch/arm64/gpu_memory.rs"]
 mod gpu_memory;
+#[path = "../../arch/arm64/adreno_cp.rs"]
+mod adreno_cp;
 #[path = "../../arch/arm64/rpm.rs"]
 mod rpm;
 mod touch;

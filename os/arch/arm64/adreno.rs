@@ -1,4 +1,5 @@
 //! Passive identification only. A matching FDT is not a GPU power or DMA grant.
+pub(crate) const ZAP: usize = 0x55615000;
 pub(crate) const SMMU: usize = 0x059a_0000;
 pub(crate) const SMMU_VOTE: usize = 0x0599_5000;
 pub(crate) const GPU_BASE: usize = 0x0590_0000;

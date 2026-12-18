@@ -314,6 +314,46 @@ extern "C" fn console_main() -> ! {
                     b"invalid locale"
                 });
             }
+            b"gpuzap" => {
+                match apps.gpu_zap() {
+                    Ok(words) => {
+                        last_status = u64::from(words[0] != 1);
+                        let mut out = [0; debug::LINE_BYTES];
+                        let n = debug::hex_reply(&mut out, b"ZAP=00000000 SCM=00000000 PAS=00000000", words);
+                        write(&out[..n]);
+                    }
+                    Err(_) => {
+                        last_status = 1;
+                        write(b"GPU firmware unavailable");
+                    }
+                }
+            }
+            b"gpuroute" | b"gpustart" | b"gpucp" | b"gpufault" => {
+                let (rc, ctrl, rp, wp, st, irq, cp, fault): (u32,u32,u32,u32,u32,u32,u32,u32);
+                macro_rules! report {
+                    ($svc:literal) => {
+                        asm!($svc, out("x0") rc, out("x1") ctrl, out("x2") rp, out("x3") wp,
+                            out("x4") st, out("x5") irq, out("x6") cp, out("x7") fault)
+                    };
+                }
+                unsafe {
+                    match command {
+                        b"gpuroute" => report!("svc #27"),
+                        b"gpustart" => report!("svc #28"),
+                        b"gpufault" => report!("svc #31"),
+                        _ => report!("svc #29"),
+                    }
+                }
+                last_status = u64::from(rc != 1);
+                let mut out = [0; debug::LINE_BYTES];
+                let template: &[u8] = if command == b"gpufault" {
+                    b"RC=00000000 FS=00000000 LO=00000000 HI=00000000 A=00000000 B=00000000 ID=00000000 G=00000000"
+                } else {
+                    b"RC=00000000 C=00000000 R=00000000 W=00000000 S=00000000 I=00000000 P=00000000 F=00000000"
+                };
+                let len = debug::hex_reply(&mut out, template, [rc, ctrl, rp, wp, st, irq, cp, fault]);
+                write(&out[..len]);
+            }
             b"gpubind" => {
                 let rc: u64;
                 unsafe { asm!("svc #26", out("x0") rc) };
