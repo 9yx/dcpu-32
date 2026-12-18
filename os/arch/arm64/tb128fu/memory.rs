@@ -4,41 +4,8 @@ use core::arch::asm;
 use super::process_ram::{self, BANK, BASE_SLOTS};
 pub use super::process_ram::SLOTS;
 
-const PAGE: usize = 4096;
-const USER: u64 = 1 << 6;
-const RO: u64 = 1 << 7;
-const PXN: u64 = 1 << 53;
-const UXN: u64 = 1 << 54;
-const XN: u64 = PXN | UXN;
-const RAM: u64 = 0b11 << 8; // inner shareable, MAIR index 0
-const UNCACHED: u64 = (0b10 << 8) | (1 << 2) | XN;
-const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
-const AF: u64 = 1 << 10;
-
-#[repr(align(4096))]
-struct Tables([[u64; 512]; 43]);
-static mut TABLES: Tables = Tables([[0; 512]; 43]);
-
-impl Tables {
-    fn map(&mut self, next: &mut usize, start: usize, end: usize, attr: u64) {
-        assert_eq!(start % PAGE, 0);
-        let base = self.0.as_ptr() as usize;
-        for addr in (start..end).step_by(PAGE) {
-            let mut table = 0;
-            for shift in [30, 21] {
-                let slot = &mut self.0[table][(addr >> shift) & 511];
-                if *slot == 0 {
-                    *slot = (base + *next * PAGE) as u64 | 3;
-                    *next += 1;
-                }
-                table = (*slot as usize - base) / PAGE;
-            }
-            let slot = &mut self.0[table][(addr >> 12) & 511];
-            assert_eq!(*slot, 0);
-            *slot = addr as u64 | attr | AF | 3;
-        }
-    }
-}
+use crate::mmu::*;
+static mut TABLES: Tables<43> = Tables::empty();
 
 extern "C" {
     static text_end: u8;
@@ -158,18 +125,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
         .flatten()
         .filter(|&&e| e & (USER | AF | 3) == USER | AF | 3)
         .count() as u32;
-    // 4 KiB granule, 39-bit TTBR0, 32-bit physical addresses. Disable TTBR1.
-    // MAIR: normal WBWA, normal non-cacheable, Device-nGnRnE.
-    let tcr: u64 = (1 << 23) | (3 << 12) | (1 << 10) | (1 << 8) | 25;
-    asm!(
-        "dsb sy", "ic iallu", "dsb sy", "isb",
-        "msr mair_el1, {mair}", "msr tcr_el1, {tcr}", "msr ttbr0_el1, {root}",
-        "isb", "tlbi vmalle1", "dsb sy", "isb",
-        "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, #1", "orr {tmp}, {tmp}, #4", "orr {tmp}, {tmp}, #0x1000",
-        "msr sctlr_el1, {tmp}", "isb",
-        mair=in(reg) 0x44ffu64, tcr=in(reg)tcr, root=in(reg)tables.0.as_ptr(),
-        tmp=out(reg) _,
-    );
+    crate::mmu::enable(tables.0.as_ptr() as usize, true);
 }
 
 // Only the trusted console can request publication, between commands.

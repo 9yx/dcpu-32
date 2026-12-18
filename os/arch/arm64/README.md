@@ -14,8 +14,13 @@ issues one SVC per round. CPU 0 then takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. The guest checks the resume PC, stack, registers and thread
-pointer across migrations. These trusted QEMU tasks run with translation
-disabled. Ordinary builds omit this fixture. On the tablet the POSIX server
+pointer across migrations. Each CPU installs its own [stage 1 translation tree](mmu.rs) before entering
+EL0. All tasks use the same virtual stack address. A distinct marker follows
+each task across CPUs. Every round checks that EL0 cannot read a stack via
+its kernel identity mapping or write to the read-only code page. The handler
+checks ESR, ELR and FAR before resuming. QEMU must report six data aborts
+per CPU across three rounds. Only the rendezvous page is shared writable
+between these tasks. Ordinary builds omit this fixture. On the tablet the POSIX server
 and process scheduler still use CPU 0 and a single active translation table.
 
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the

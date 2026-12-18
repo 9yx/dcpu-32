@@ -10,7 +10,7 @@ SECTIONS {
     .user 0x40500000 : { KEEP(*(.user)) }
     user_end = ALIGN(4096);
     .bss (NOLOAD) : {
-        . = ALIGN(16);
+        . = ALIGN(4096);
         bss_start = .;
         *(.bss .bss.*)
         . = ALIGN(4096);
