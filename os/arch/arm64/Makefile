@@ -67,6 +67,19 @@ check-adreno:
 	rustc --test --edition 2021 ../../user/arm64/adreno_firmware.rs -o "$(OUT)/test-adreno"
 	ADRENO_DIR="$(ADRENO_DIR)" "$(OUT)/test-adreno"
 
+# The optional std application goes through the normal signed ELF loader.
+.PHONY: std-app
+STD_SOURCE ?= ../../user/guest-std/stdprobe.rs
+std-app: libraries
+	python3 -B apps.py build-std $(STD_SOURCE)
+	rustc --edition 2021 ../../user/arm64/check_elf.rs -o $(OUT)/check-elf
+	$(OUT)/check-elf $(OUT)/bin stdprobe
+
+.PHONY: check-std-app
+check-std-app: libraries
+	python3 -B apps.py fixture-std
+	$(MAKE) check-std STD_OUT=$(STD_OUT)/applications
+
 # Keep the single-threaded std experiment separate from the USB payload.
 .PHONY: check-std
 STD_OUT := $(abspath ../../../target/guest-std)

@@ -2,6 +2,9 @@
 
 All 126 distinct shell and desktop commands in the OS Makefile build as individual AArch64 ELF files. This list excludes probes and demos. Some commands support a subset of the original modes, as described below.
 
+The optional [Rust std application](../../user/guest-std/README.md#signed-arm64-applications)
+uses the same signed ELF loader. Its stdprobe diagnostic is outside the 126 commands.
+
 ## Install or replace one program
 
 Run from `os/arch/arm64` after installing the USB monitor with ELF support.

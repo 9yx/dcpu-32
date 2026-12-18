@@ -47,6 +47,14 @@ def write_lines(run, name, script):
                 break
 
 
+def check_std(run):
+    run("ls", "(empty)")
+    for command in ("stdprobe check", "sh -c stdprobe check", "pmexec stdprobe check"):
+        run(command, "std main fs env time process ok")
+        run("status", "0")
+        run("ls", "(empty)")
+
+
 def check_bpfprof(run):
     # The command and its profile share the console. Use a private test file
     # with a trailing newline to keep the child's output on separate lines.
@@ -356,7 +364,11 @@ def check(fd, accounts=False):
             raise AssertionError((command, value, expected))
         return value
 
-    assert sorted(run("apps").split()) == sorted(COMMANDS)
+    installed = run("apps").split()
+    if "stdprobe" in installed:
+        installed.remove("stdprobe")
+        check_std(run)
+    assert sorted(installed) == sorted(COMMANDS)
     run("ls", "(empty)")
     check_bpfprof(run)
     check_pmshell(run)

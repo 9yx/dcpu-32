@@ -47,7 +47,7 @@ extern "C" fn std_server() -> ! {
         .unwrap();
     let mut at = 0;
     loop {
-        let (pid, msg) = ipc(2, 0, [0; 4]);
+        let (pid, msg) = request::receive();
         assert_eq!(pid, 1);
         let reply = server
             .request(

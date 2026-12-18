@@ -90,12 +90,18 @@ fn exchange(frame: &mut [u8], n: usize) -> Result<usize, u32> {
     Ok(len)
 }
 
-pub static mut SERVER: Server =
-    Server::with_process_ops(NoDisk, request::fork_caller, super::loader::prepare_exec, unsafe {
-        &mut *(&raw mut SCRATCH)
-    })
-    .with_exec_staging(super::loader::stage_exec)
-    .with_clock(super::realtime)
+pub static mut SERVER: Server = {
+    let scratch = unsafe { &mut *(&raw mut SCRATCH) };
+    #[cfg(guest_std_probe)]
+    let server = Server::with_process_ops(
+        NoDisk, |_, _| Err(dcpu32_user::ENOSYS), |_, _, _| Err(dcpu32_user::ENOSYS), scratch,
+    );
+    #[cfg(not(guest_std_probe))]
+    let server = Server::with_process_ops(NoDisk, request::fork_caller, super::loader::prepare_exec, scratch)
+        .with_exec_staging(super::loader::stage_exec)
+        .with_clock(super::realtime);
+    server
+}
     .with_archive(unsafe { &mut *(&raw mut ROOT) })
     .with_buffer_copy(request::copy_output)
     .with_input_copy(request::copy_input)

@@ -1,6 +1,6 @@
-#![feature(restricted_std)]
-#![no_main]
+#![cfg_attr(not(app_fixture), feature(restricted_std), no_main)]
 
+#[cfg(not(app_fixture))]
 mod runtime;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, Write};
@@ -34,5 +34,5 @@ pub extern "C" fn _start() -> ! {
     dcpu32_user::exit(0)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(app_fixture)))]
 mod tablet;

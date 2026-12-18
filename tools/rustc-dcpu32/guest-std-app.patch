@@ -1,0 +1,350 @@
+--- a/std/src/sys/guest.rs
++++ b/std/src/sys/guest.rs
+@@ -13,3 +13,18 @@
+ pub fn cvt<T>(r: Result<T, u32>) -> io::Result<T> {
+     r.map_err(|e| io::Error::from_raw_os_error(e as i32))
+ }
++
++unsafe extern "Rust" {
++    pub safe fn guest_args() -> Vec<crate::ffi::OsString>;
++    pub safe fn guest_env() -> Vec<(crate::ffi::OsString, crate::ffi::OsString)>;
++    pub safe fn guest_now(realtime: bool) -> crate::time::Duration;
++    pub safe fn guest_sleep(duration: crate::time::Duration);
++    pub safe fn guest_mkdir(path: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_rmdir(path: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_rename(from: &[u8], to: &[u8]) -> Result<(), u32>;
++    pub safe fn guest_pid() -> u32;
++    pub safe fn guest_exit(code: i32) -> !;
++    pub safe fn guest_spawn(argv: &[crate::ffi::OsString], env: &[crate::ffi::OsString]) -> Result<i32, u32>;
++    pub safe fn guest_wait(pid: i32, poll: bool) -> Result<Option<i32>, u32>;
++    pub safe fn guest_kill(pid: i32) -> Result<(), u32>;
++}
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -3,6 +3,7 @@
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ 
+ #[cfg(any(
++    target_os = "none",
+     all(target_family = "unix", not(any(target_os = "espidf", target_os = "vita"))),
+     target_family = "windows",
+     target_os = "hermit",
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -3,6 +3,7 @@
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ 
+ #[cfg(any(
++    target_os = "none",
+     target_family = "unix",
+     target_os = "hermit",
+     target_os = "motor",
+--- a/std/src/sys/args/unsupported.rs
++++ b/std/src/sys/args/unsupported.rs
+@@ -1,42 +1,5 @@
+-use crate::ffi::OsString;
+-use crate::fmt;
+-
+-pub struct Args {}
++pub use super::common::Args;
+ 
+ pub fn args() -> Args {
+-    Args {}
++    Args::new(crate::sys::guest::guest_args())
+ }
+-
+-impl fmt::Debug for Args {
+-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_list().finish()
+-    }
+-}
+-
+-impl Iterator for Args {
+-    type Item = OsString;
+-
+-    #[inline]
+-    fn next(&mut self) -> Option<OsString> {
+-        None
+-    }
+-
+-    #[inline]
+-    fn size_hint(&self) -> (usize, Option<usize>) {
+-        (0, Some(0))
+-    }
+-}
+-
+-impl DoubleEndedIterator for Args {
+-    #[inline]
+-    fn next_back(&mut self) -> Option<OsString> {
+-        None
+-    }
+-}
+-
+-impl ExactSizeIterator for Args {
+-    #[inline]
+-    fn len(&self) -> usize {
+-        0
+-    }
+-}
+--- a/std/src/sys/env/unsupported.rs
++++ b/std/src/sys/env/unsupported.rs
+@@ -1,27 +1,13 @@
++pub use super::common::Env;
+ use crate::ffi::{OsStr, OsString};
+-use crate::{fmt, io};
++use crate::io;
+ 
+-pub struct Env(!);
+-
+-impl fmt::Debug for Env {
+-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
+-    }
++pub fn env() -> Env {
++    Env::new(crate::sys::guest::guest_env())
+ }
+ 
+-impl Iterator for Env {
+-    type Item = (OsString, OsString);
+-    fn next(&mut self) -> Option<(OsString, OsString)> {
+-        self.0
+-    }
+-}
+-
+-pub fn env() -> Env {
+-    panic!("not supported on this platform")
+-}
+-
+-pub fn getenv(_: &OsStr) -> Option<OsString> {
+-    None
++pub fn getenv(key: &OsStr) -> Option<OsString> {
++    env().find_map(|(name, value)| (name == key).then_some(value))
+ }
+ 
+ pub unsafe fn setenv(_: &OsStr, _: &OsStr) -> io::Result<()> {
+--- a/std/src/sys/time/unsupported.rs
++++ b/std/src/sys/time/unsupported.rs
+@@ -10,7 +10,7 @@
+ 
+ impl Instant {
+     pub fn now() -> Instant {
+-        panic!("time not implemented on this platform")
++        Instant(crate::sys::guest::guest_now(false))
+     }
+ 
+     pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
+@@ -32,7 +32,7 @@
+     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
+ 
+     pub fn now() -> SystemTime {
+-        panic!("time not implemented on this platform")
++        SystemTime(crate::sys::guest::guest_now(true))
+     }
+ 
+     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
+--- a/std/src/sys/thread/unsupported.rs
++++ b/std/src/sys/thread/unsupported.rs
+@@ -41,6 +41,6 @@
+     // nope
+ }
+ 
+-pub fn sleep(_dur: Duration) {
+-    panic!("can't sleep");
++pub fn sleep(dur: Duration) {
++    crate::sys::guest::guest_sleep(dur);
+ }
+--- a/std/src/sys/exit.rs
++++ b/std/src/sys/exit.rs
+@@ -93,6 +93,7 @@
+ 
+ pub fn exit(code: i32) -> ! {
+     cfg_select! {
++        target_os = "none" => crate::sys::guest::guest_exit(code),
+         target_os = "hermit" => unsafe { hermit_abi::exit(code) },
+         target_os = "linux" => unsafe {
+             unique_thread_exit();
+--- a/std/src/sys/fs/unsupported.rs
++++ b/std/src/sys/fs/unsupported.rs
+@@ -290,7 +290,7 @@
+     }
+ 
+     pub fn mkdir(&self, _p: &Path) -> io::Result<()> {
+-        unsupported()
++        cvt(guest_mkdir(_p.as_os_str().as_encoded_bytes()))
+     }
+ }
+ 
+@@ -307,7 +307,7 @@
+ }
+ 
+ pub fn rename(_old: &Path, _new: &Path) -> io::Result<()> {
+-    unsupported()
++    cvt(guest_rename(_old.as_os_str().as_encoded_bytes(), _new.as_os_str().as_encoded_bytes()))
+ }
+ 
+ pub fn set_perm(_p: &Path, perm: FilePermissions) -> io::Result<()> {
+@@ -327,7 +327,7 @@
+ }
+ 
+ pub fn rmdir(_p: &Path) -> io::Result<()> {
+-    unsupported()
++    cvt(guest_rmdir(_p.as_os_str().as_encoded_bytes()))
+ }
+ 
+ pub fn remove_dir_all(_path: &Path) -> io::Result<()> {
+--- a/std/src/sys/process/unsupported.rs
++++ b/std/src/sys/process/unsupported.rs
+@@ -6,6 +6,7 @@
+ use crate::process::StdioPipes;
+ use crate::sys::fs::File;
+ use crate::sys::unsupported;
++use crate::sys::guest::*;
+ use crate::{fmt, io};
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+@@ -102,7 +103,22 @@
+         _default: Stdio,
+         _needs_stdin: bool,
+     ) -> io::Result<(Process, StdioPipes)> {
+-        unsupported()
++        if self.cwd.is_some() || !matches!(_default, Stdio::Inherit)
++            || [&self.stdin, &self.stdout, &self.stderr].iter()
++                .any(|s| !matches!(s, None | Some(Stdio::Inherit))) {
++            return unsupported();
++        }
++        let mut env = Vec::new();
++        for (mut key, value) in self.env.capture() {
++            if key.is_empty() || key.as_encoded_bytes().contains(&b'=') {
++                return Err(io::Error::from(io::ErrorKind::InvalidInput));
++            }
++            key.push("=");
++            key.push(value);
++            env.push(key);
++        }
++        let pid = cvt(guest_spawn(&self.args, &env))?;
++        Ok((Process { pid, status: None }, StdioPipes { stdin: None, stdout: None, stderr: None }))
+     }
+ }
+ 
+@@ -199,57 +215,37 @@
+ }
+ 
+ #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+-pub struct ExitStatus();
++pub struct ExitStatus(i32);
+ 
+ impl ExitStatus {
+     pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
+-        Ok(())
++        if self.0 == 0 { Ok(()) } else { Err(ExitStatusError(*self)) }
+     }
+ 
+     pub fn code(&self) -> Option<i32> {
+-        Some(0)
++        (self.0 & 127 == 0).then_some((self.0 >> 8) & 255)
+     }
+ }
+ 
+ impl fmt::Display for ExitStatus {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        write!(f, "<dummy exit status>")
+-    }
+-}
+-
+-pub struct ExitStatusError(!);
+-
+-impl Clone for ExitStatusError {
+-    fn clone(&self) -> ExitStatusError {
+-        self.0
+-    }
+-}
+-
+-impl Copy for ExitStatusError {}
+-
+-impl PartialEq for ExitStatusError {
+-    fn eq(&self, _other: &ExitStatusError) -> bool {
+-        self.0
+-    }
+-}
+-
+-impl Eq for ExitStatusError {}
+-
+-impl fmt::Debug for ExitStatusError {
+-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self.0
+-    }
+-}
+-
+-impl Into<ExitStatus> for ExitStatusError {
+-    fn into(self) -> ExitStatus {
+-        self.0
+-    }
++        match self.code() {
++            Some(code) => write!(f, "exit status: {code}"),
++            None => write!(f, "signal: {}", self.0 & 127),
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct ExitStatusError(ExitStatus);
++
++impl From<ExitStatusError> for ExitStatus {
++    fn from(error: ExitStatusError) -> Self { error.0 }
+ }
+ 
+ impl ExitStatusError {
+     pub fn code(self) -> Option<NonZero<i32>> {
+-        self.0
++        self.0.code().and_then(NonZero::new)
+     }
+ }
+ 
+@@ -271,23 +267,32 @@
+     }
+ }
+ 
+-pub struct Process(!);
++pub struct Process {
++    pid: i32,
++    status: Option<ExitStatus>,
++}
+ 
+ impl Process {
+-    pub fn id(&self) -> u32 {
+-        self.0
+-    }
++    pub fn id(&self) -> u32 { self.pid as u32 }
+ 
+     pub fn kill(&mut self) -> io::Result<()> {
+-        self.0
++        if self.status.is_some() { return Ok(()); }
++        cvt(guest_kill(self.pid))
++    }
++
++    fn collect(&mut self, poll: bool) -> io::Result<Option<ExitStatus>> {
++        if self.status.is_none() {
++            self.status = cvt(guest_wait(self.pid, poll))?.map(ExitStatus);
++        }
++        Ok(self.status)
+     }
+ 
+     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+-        self.0
++        self.collect(false)?.ok_or(io::ErrorKind::Other.into())
+     }
+ 
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+-        self.0
++        self.collect(true)
+     }
+ }
+ 
+@@ -332,5 +337,5 @@
+ }
+ 
+ pub fn getpid() -> u32 {
+-    panic!("no pids on this platform")
+-}
++    guest_pid()
++}

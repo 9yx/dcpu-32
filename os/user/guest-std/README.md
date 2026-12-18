@@ -43,3 +43,51 @@ platform fallback.
 The ARM64 probe uses the normal POSIX server and 9P exports. Its test
 terminal writes to the reserved USB page for inspection by QEMU. **Keep
 this image off physical devices.** Use the regular monitor for USB updates.
+
+## Signed ARM64 applications
+
+The application build has its own sysroot under
+`target/guest-std/applications`. It links the normal Rust compiler entry
+point to [app.rs](app.rs) and reuses the tablet argument and environment
+adapter. [port.rs](port.rs) is a static library built with the normal
+tablet compiler. Its private C ABI uses pointer-length pairs and integer
+results so the compiler versions share no Rust object layouts. The
+resulting two-segment ELF uses the running console's POSIX
+server and 9P mounts. No kernel update or QEMU image is needed.
+
+Use the compiler, matching vendored library and loader paths described
+above. Keep the project's stage1 compiler libraries on LD_LIBRARY_PATH,
+put rust-lld on PATH and set RUSTC_BOOTSTRAP=1 for the private compiler.
+Use the paired host with its existing target/arm64/monitor.key.
+
+```sh
+python3 tools/rustc-dcpu32/guest-std.py arm "$RUST_LIBRARY" --applications
+source target/arm64/env.sh
+export RUSTC_BOOTSTRAP=1
+export PATH="$PWD/target/arm64/tools/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH"
+make -C os/arch/arm64 std-app check-std-app
+cd os/arch/arm64
+python3 -B apps.py install stdprobe
+python3 -B usb_debug.py run 'stdprobe check'
+python3 -B usb_debug.py run 'sh -c stdprobe check'
+```
+
+The check-std-app target uses the same private libstd and C ABI to
+run the original file probe in QEMU. It never signs the test image or
+puts it in the USB installation directory.
+
+The [example](stdprobe.rs) uses an ordinary Rust main and returns an
+ExitCode. Both commands should print `std main fs env time process ok`.
+For a local experiment, pass `STD_SOURCE=/absolute/path/to/main.rs` to
+`make std-app`. The output still occupies the optional stdprobe slot.
+Restore the example before running check_apps.py. The regular apps
+build and installation do not include this optional diagnostic.
+
+This profile adds args and read-only environment snapshots, Instant,
+SystemTime, thread::sleep, directory creation and removal, rename, process
+IDs, exit, Command::spawn/status with inherited streams, and child
+wait/try_wait/kill. As with the guest posix_spawnp interface a failed
+exec in a spawned child can produce status 127. Redirection, captured
+output, changing the child's working directory, OS threads, networking
+and directory iteration remain unsupported. The single-threaded allocator,
+locks and TLS restrictions still apply.

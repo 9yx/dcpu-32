@@ -15,10 +15,10 @@ PATCH = Path(__file__).resolve().with_suffix(".patch")
 TARGETS = {"arm": "aarch64-unknown-none-softfloat", "dc": "dcpu32-unknown-none-elf"}
 
 
-def prepare(library):
+def prepare(library, patches=(PATCH,)):
     if not (library / "vendor").is_dir():
         raise SystemExit("Pass the library directory of a vendored Rust 1.100 source tree")
-    identity = hashlib.sha256(PATCH.read_bytes() + os.fsencode(library)).hexdigest()
+    identity = hashlib.sha256(b"".join(p.read_bytes() for p in patches) + os.fsencode(library)).hexdigest()
     staged = WORK / "library"
     if staged.exists() and not (staged / identity).is_file():
         staged = WORK / identity
@@ -26,8 +26,9 @@ def prepare(library):
         with tempfile.TemporaryDirectory(dir=WORK) as tmp:
             copy = Path(tmp) / "library"
             shutil.copytree(library, copy)
-            subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", PATCH],
-                           cwd=copy, check=True)
+            for patch in patches:
+                subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", patch],
+                               cwd=copy, check=True)
             (copy / identity).touch()
             copy.rename(staged)
     return staged
@@ -72,18 +73,30 @@ def build_std(arch, env, library):
 
 
 def main():
+    global WORK
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=TARGETS)
     parser.add_argument("library", type=Path)
+    parser.add_argument("--applications", action="store_true",
+                        help="build the ARM64 application sysroot instead of the QEMU probe")
     args = parser.parse_args()
+    patches = [PATCH]
+    if args.applications:
+        if args.arch != "arm":
+            parser.error("--applications requires arm")
+        WORK = WORK / "applications"
+        patches.append(PATCH.with_name("guest-std-app.patch"))
     os.chdir(ROOT)
     WORK.mkdir(parents=True, exist_ok=True)
     target = TARGETS[args.arch]
     compiler = ROOT / "target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
     env = dict(os.environ, RUSTC=str(compiler), RUSTC_BOOTSTRAP="1")
-    env["DCPU32_LLVM_PLUGIN"] = subprocess.check_output(
-        [PATCH.with_name("guest-build.py"), "--backend"], env=env, text=True).strip()
-    build_std(args.arch, env, prepare(args.library.resolve()))
+    if "DCPU32_LLVM_PLUGIN" not in env:
+        env["DCPU32_LLVM_PLUGIN"] = subprocess.check_output(
+            [PATCH.with_name("guest-build.py"), "--backend"], env=env, text=True).strip()
+    build_std(args.arch, env, prepare(args.library.resolve(), patches))
+    if args.applications:
+        return
     sysroot = WORK / "sysroot"
     build = WORK / ("guest-" + target)
     env.update(RUSTFLAGS=f"--sysroot={sysroot}", CARGO_PROFILE_RELEASE_OPT_LEVEL="s")
@@ -91,7 +104,7 @@ def main():
                     "--target", target, "--target-dir", build, "--release", "-p",
                     "dcpu32-user", "--lib"], env=env, check=True)
     deps = build / target / "release"
-    link = ["-C", "link-arg=-Tos/user/arm64/console.ld"] if args.arch == "arm" else []
+    link = ["--cfg", "guest_std_probe", "-C", "link-arg=-Tos/user/arm64/console.ld"] if args.arch == "arm" else []
     subprocess.run([compiler, "--sysroot", sysroot, "--target", target, "--edition=2021",
                     "-C", "opt-level=s", "-C", "panic=abort", "-L", f"dependency={deps}/deps",
                     "--extern", f"dcpu32_user={deps}/libdcpu32_user.rlib",
