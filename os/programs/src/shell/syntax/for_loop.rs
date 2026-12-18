@@ -4,10 +4,10 @@ use super::{
     conditional::{Keyword, Lists},
     here, name_end, skip_layout, word_break, Error, Expansion, Here, Lexer, Output, Vec,
 };
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 use super::{path_arguments, PathLookup, Word};
 
-#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
 pub(in crate::shell) struct ForLoop<'a> {
     pub name: &'a [u8],
     pub words: Option<&'a [u8]>,
@@ -80,13 +80,13 @@ fn checked_list(line: &[u8], mut at: usize, depth: u8, here: Option<Here<'_>>) -
     }
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(in crate::shell) struct ForItems {
     text: Vec<u8>,
     fields: Vec<Word>,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl ForItems {
     pub(in crate::shell) const fn new() -> Self {
         Self { text: Vec::new(), fields: Vec::new() }
@@ -151,7 +151,7 @@ impl ForItems {
         self.fields.iter().map(|field| field.get(&self.text))
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn complete(
         &mut self, source: &[u8], expansion: &mut Expansion<'_>, lookup: PathLookup,
     ) -> Result<(), Error> {

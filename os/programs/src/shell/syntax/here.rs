@@ -1,6 +1,6 @@
 //! Here-document source ranges shared by syntax checks and selected commands.
 use core::cell::RefCell;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 use super::Fields;
 use super::{comment_end, skip_layout, word_break, Error, Lexer, Output, Vec, Word};
 
@@ -37,17 +37,17 @@ struct Registry {
 pub(in crate::shell) struct Documents<'a> {
     source: &'a [u8],
     registry: RefCell<Registry>,
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     alias_probe: Option<&'a super::alias::Probe<'a>>,
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     lines: Option<&'a super::SourceLines>,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl<'a> Documents<'a> {
     pub(in crate::shell) fn new(source: &'a [u8]) -> Self {
-        Self { source, #[cfg(target_arch = "dcpu32")] alias_probe: None,
-            #[cfg(target_arch = "dcpu32")] lines: None, registry: RefCell::new(Registry {
+        Self { source, #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))] alias_probe: None,
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))] lines: None, registry: RefCell::new(Registry {
             entries: Vec::new(), delimiters: Vec::new(),
         }) }
     }
@@ -56,12 +56,12 @@ impl<'a> Documents<'a> {
         Here { documents: self, scope: 0 }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn with_alias_probe(source: &'a [u8], probe: &'a super::alias::Probe<'a>) -> Self {
         Self { alias_probe: Some(probe), ..Self::new(source) }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn with_lines(source: &'a [u8], lines: &'a super::SourceLines) -> Self {
         Self { lines: Some(lines), ..Self::new(source) }
     }
@@ -82,7 +82,7 @@ impl<'a> Here<'a> {
         Self { scope: self.offset(line) + start, ..self }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn line_number(self, source: &[u8], at: usize) -> Option<u32> {
         let lines = self.documents.lines?;
         let start = (source.as_ptr() as usize).checked_sub(self.documents.source.as_ptr() as usize)?;
@@ -90,7 +90,7 @@ impl<'a> Here<'a> {
         (position <= self.documents.source.len()).then(|| lines.number(position))
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn source_lines(self, source: &[u8]) -> Result<Option<super::SourceLines>, Error> {
         self.documents.lines.map(|lines| {
             let start = self.offset(source);
@@ -98,7 +98,7 @@ impl<'a> Here<'a> {
         }).transpose()
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn alias(self, line: &[u8], start: usize, end: usize, command: bool) -> Result<(), Error> {
         let Some(probe) = self.documents.alias_probe else { return Ok(()) };
         let base = self.offset(line);
@@ -172,7 +172,7 @@ impl<'a> Here<'a> {
         Ok((after - base).min(line.len()))
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(in crate::shell) fn body(self, key: usize) -> Option<Body<'a>> {
         let registry = self.documents.registry.borrow();
         let entry = registry.entries.iter().find(|entry| entry.key == key)?;
@@ -181,7 +181,7 @@ impl<'a> Here<'a> {
         })
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn append_function_documents(
         self, command: &[u8], output: &mut Vec<u8>,
     ) -> Result<(), Error> {
@@ -209,14 +209,14 @@ impl<'a> Here<'a> {
     }
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(in crate::shell) struct Body<'a> {
     bytes: &'a [u8],
     pub literal: bool,
     tabs: bool,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl Body<'_> {
     pub(in crate::shell) fn normalize(&self) -> Result<Vec<u8>, Error> {
         let mut at = 0;
@@ -370,7 +370,7 @@ impl Lexer<'_, '_, '_> {
         Ok((Word { start, end: self.used }, literal))
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn here_body(&mut self, data: &mut Output<'_>) -> Result<usize, Error> {
         let mut fields = Fields { arguments: None, count: 0, start: 0, keep_empty: false, whitespace: false };
         while let Some(mut byte) = self.peek() {

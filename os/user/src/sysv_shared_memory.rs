@@ -28,10 +28,12 @@ pub fn shmget(key: i32, size: usize, flags: u32) -> Result<i32, u32> {
     call([SYSV_SHM_GET, key as u32, size as u32, flags]).map(|id| id as i32)
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn shmat(id: i32, address: *const u8, flags: u32) -> Result<*mut u8, u32> {
     call([SYSV_SHM_ATTACH, id as u32, address as u32, flags]).map(|mapped| mapped as *mut u8)
 }
 
+#[cfg(target_arch = "dcpu32")]
 /// # Safety
 /// No live Rust references may point into the region being detached.
 pub unsafe fn shmdt(address: *const u8) -> Result<(), u32> {

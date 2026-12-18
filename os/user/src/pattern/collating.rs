@@ -86,7 +86,7 @@ impl Pattern<'_> {
         false
     }
 
-    #[cfg(any(test, target_arch = "dcpu32"))]
+    #[cfg(any(test, target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn has_collating_wildcard(&self, collation: CollationRecord<'_>) -> Result<bool, u32> {
         if collation.scalar_width() > 1 || self.has_collating_syntax() {
             let mut at = 0;

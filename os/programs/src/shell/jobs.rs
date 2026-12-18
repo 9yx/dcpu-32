@@ -78,7 +78,7 @@ impl Job {
         self.pids[self.len - 1]
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn terminated_by(&self, signal: u8) -> bool {
         matches!(self.stages[self.len - 1], Stage::Done(_, observed) if observed == signal)
     }
@@ -312,7 +312,7 @@ impl Jobs {
         }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn notice_delivered(&mut self, id: usize) {
         if let Some(job) = self.slots[id - 1].as_mut() {
             job.notice = false;

@@ -516,7 +516,12 @@ extern "C" fn posix_main(board: u32) -> ! {
     ufs::configure(board);
     let devices = board as u8;
     let gpu = (board >> 8) as u16;
+    use dcpu32_user::server::{MessageQueueService, SemaphoreSetService};
+    static mut QUEUES: MessageQueueService = MessageQueueService::new(realtime);
+    static mut SETS: SemaphoreSetService = SemaphoreSetService::new(realtime);
     let server = unsafe { &mut *(&raw mut files::SERVER) };
+    server.install_message_queues(unsafe { &mut *(&raw mut QUEUES) });
+    server.install_semaphore_sets(unsafe { &mut *(&raw mut SETS) });
     server
         .mount_devices_from(unsafe { &mut *(&raw mut MOUNT) }, 2)
         .unwrap();

@@ -3,10 +3,10 @@ use super::{
     conditional::{Keyword, ListEnd, Lists},
     here, skip_layout, word_break, Error, Expansion, Here, Lexer, Output, Vec,
 };
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 use super::pattern;
 
-#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
 pub(in crate::shell) struct CaseArm<'a> {
     patterns: &'a [u8],
     pub body: &'a [u8],
@@ -15,7 +15,7 @@ pub(in crate::shell) struct CaseArm<'a> {
 
 pub(in crate::shell) struct CaseArms<'a> {
     lists: Lists<'a>,
-    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
     subject: &'a [u8],
     finished: bool,
 }
@@ -76,7 +76,7 @@ impl<'a> CaseArms<'a> {
         Ok(Some(CaseArm { patterns, body, fall_through }))
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(in crate::shell) fn expand_subject(
         &self, expansion: &mut Expansion<'_>,
     ) -> Result<Vec<u8>, Error> {
@@ -85,7 +85,7 @@ impl<'a> CaseArms<'a> {
         Ok(subject)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     #[inline(never)]
     pub(in crate::shell) fn select(
         &mut self, subject: &[u8], expansion: &mut Expansion<'_>,

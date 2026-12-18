@@ -3,13 +3,14 @@ use crate::{
     client::encode_arguments,
     exec::{exec_path, Arguments, DEFAULT_PATH},
     config::{sysconf, SC_OPEN_MAX},
-    process::{self, SchedParam},
+    process::SchedParam,
     signal::{sigaction, sigfillset, signal_bit, sigprocmask, SigAction, SigSet, SIGKILL,
              SIGSTOP, SIG_BLOCK, SIG_SETMASK},
     EBADF, EINVAL, ENAMETOOLONG, ENOENT, ENOEXEC, ENOMEM, FD_CLOEXEC, F_GETFD, F_SETFD, PATH_MAX,
 };
 use dcpu32_os_abi::signal::SIGNALS;
 
+#[cfg(target_arch = "dcpu32")]
 pub mod ffi;
 
 pub const POSIX_SPAWN_RESETIDS: u32 = 1;
@@ -235,8 +236,16 @@ pub(crate) fn spawn_with(
         return Err(EINVAL);
     }
 
+    #[cfg(target_arch = "aarch64")]
+    if attrs.flags & !(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK) != 0 {
+        return Err(crate::ENOSYS);
+    }
+
     // Prevent an inherited user handler from running in the intermediate child.
     let mask = sigprocmask(SIG_BLOCK, Some(sigfillset()))?;
+    #[cfg(target_arch = "aarch64")]
+    let pid = crate::fork();
+    #[cfg(target_arch = "dcpu32")]
     let pid = crate::allocator::with_heap_lock(crate::fork_without_handlers);
     if pid == Ok(0) {
         if prepare_child(attrs, mask, actions).is_ok() {
@@ -249,20 +258,8 @@ pub(crate) fn spawn_with(
 }
 
 fn prepare_child(attrs: Attributes, mask: SigSet, actions: Option<&FileActions>) -> Result<(), u32> {
-    if attrs.flags & POSIX_SPAWN_SETSID != 0 {
-        crate::setsid()?;
-    }
-    if attrs.flags & POSIX_SPAWN_SETPGROUP != 0 {
-        crate::setpgid(0, attrs.group)?;
-    }
-    if attrs.flags & (POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) != 0 {
-        let policy = (attrs.flags & POSIX_SPAWN_SETSCHEDULER != 0).then_some(attrs.sched_policy);
-        process::set_scheduling(0, policy, attrs.sched_param)?;
-    }
-    if attrs.flags & POSIX_SPAWN_RESETIDS != 0 {
-        crate::setegid(crate::getgid()?)?;
-        crate::seteuid(crate::getuid()?)?;
-    }
+    #[cfg(target_arch = "dcpu32")]
+    prepare_identity(attrs)?;
 
     for signal in 1..=SIGNALS as i32 {
         let Some(bit) = signal_bit(signal) else { continue; };
@@ -280,6 +277,25 @@ fn prepare_child(attrs: Attributes, mask: SigSet, actions: Option<&FileActions>)
     sigprocmask(SIG_SETMASK, Some(mask))?;
     if let Some(actions) = actions {
         actions.apply()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn prepare_identity(attrs: Attributes) -> Result<(), u32> {
+    if attrs.flags & POSIX_SPAWN_SETSID != 0 {
+        crate::setsid()?;
+    }
+    if attrs.flags & POSIX_SPAWN_SETPGROUP != 0 {
+        crate::setpgid(0, attrs.group)?;
+    }
+    if attrs.flags & (POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM) != 0 {
+        let policy = (attrs.flags & POSIX_SPAWN_SETSCHEDULER != 0).then_some(attrs.sched_policy);
+        crate::process::set_scheduling(0, policy, attrs.sched_param)?;
+    }
+    if attrs.flags & POSIX_SPAWN_RESETIDS != 0 {
+        crate::setegid(crate::getgid()?)?;
+        crate::seteuid(crate::getuid()?)?;
     }
     Ok(())
 }

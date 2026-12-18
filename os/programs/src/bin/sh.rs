@@ -4,12 +4,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::diagnostic, shell, startup::Startup};
-use dcpu32_user::allocator::Allocator;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };

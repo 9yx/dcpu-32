@@ -76,20 +76,20 @@ impl Keyword {
     }
 }
 
-#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
 pub(in crate::shell) struct Branch<'a> {
     pub condition: Option<&'a [u8]>,
     pub consequent: &'a [u8],
 }
 
-#[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
 pub(in crate::shell) struct LoopLists<'a> {
     pub condition: &'a [u8],
     pub body: &'a [u8],
     pub until: bool,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(in crate::shell) enum Compound<'a> {
     If(IfBranches<'a>),
     Loop(LoopLists<'a>),
@@ -98,9 +98,9 @@ pub(in crate::shell) enum Compound<'a> {
     Group(&'a [u8]),
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl<'a> Compound<'a> {
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(in crate::shell) fn requires_subshell(source: &[u8]) -> bool {
         matches!(Keyword::at(source, 0), Ok(Some((Keyword::OpenParen, _))))
     }

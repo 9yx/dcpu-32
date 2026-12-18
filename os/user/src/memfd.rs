@@ -37,7 +37,7 @@ pub(crate) fn merged(current: u32, mut add: u32, executable: bool) -> Result<u32
     Ok(current | add)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn memfd_create(name: &[u8], flags: u32) -> Result<i32, u32> {
     validate_flags(flags)?;
     if name.len() > NAME_MAX || name.contains(&0) {

@@ -33,7 +33,7 @@ fn display(mask: u32, symbolic: bool, out: &mut [u8; 18]) -> &[u8] {
     &out[..used]
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> u8 {
     use crate::io::{diagnostic, write_all};
 

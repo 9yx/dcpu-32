@@ -3,9 +3,11 @@
 pub use crate::semaphore_set::{
     Permissions, SemaphoreOperation, IPC_CREAT, IPC_EXCL, IPC_PRIVATE, OPERATIONS_MAX, SEMAPHORES_MAX, VALUE_MAX,
 };
+#[cfg(target_arch = "dcpu32")]
+use crate::{transport::call_exchange_buffer, E2BIG};
 use crate::{
-    client::restart_deferred, protocol::*, transport::{call, call_buffer, call_exchange_buffer, call_read_buffer},
-    E2BIG, EINVAL, EIO,
+    protocol::*, transport::{call, call_buffer, call_read_buffer},
+    EINVAL, EIO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,7 @@ pub fn semget(key: i32, count: usize, flags: u32) -> Result<i32, u32> {
     call([SYSV_SEM_GET, key as u32, count as u32, flags]).map(|id| id as i32)
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn semop(id: i32, operations: &[SemaphoreOperation]) -> Result<(), u32> {
     if operations.is_empty() {
         return Err(EINVAL);
@@ -42,7 +45,7 @@ pub fn semop(id: i32, operations: &[SemaphoreOperation]) -> Result<(), u32> {
     }
     // The server completes the wait before a handler runs. A restart passes a
     // new grant for the original operation array.
-    restart_deferred(|| call_exchange_buffer(SYSV_SEM_OP, &mut buffer[..end], end)).map(|_| ())
+    crate::client::restart_deferred(|| call_exchange_buffer(SYSV_SEM_OP, &mut buffer[..end], end)).map(|_| ())
 }
 
 const fn control(command: u32) -> u32 {

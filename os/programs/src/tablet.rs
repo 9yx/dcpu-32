@@ -73,8 +73,12 @@ fn invoke(line: &[u8], envp: *const *const core::ffi::c_char, command: Command) 
     }
     let mut argv = [ptr::null(); COMMAND_BYTES.div_ceil(2) + 1];
     let mut argc = 0;
+    // The monitor submits a raw command line. Keep shell syntax intact
+    // after "sh -c ". Counted execve arguments bypass this adapter.
+    const SCRIPT: &[u8] = b"sh -c ";
+    let script = line.starts_with(SCRIPT);
     for (i, &byte) in line.iter().enumerate() {
-        if !byte.is_ascii_whitespace() {
+        if (script && i >= SCRIPT.len()) || !byte.is_ascii_whitespace() {
             if i == 0 || storage[i - 1] == 0 {
                 argv[argc] = storage.as_ptr().wrapping_add(i).cast();
                 argc += 1;

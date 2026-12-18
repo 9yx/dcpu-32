@@ -336,7 +336,7 @@ fn read_inline(fd: i32, len: usize, cancel_flag: u32, mut copy: impl FnMut(usize
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcgetpgrp(fd: i32) -> Result<i32, u32> {
     call([TCGETPGRP, fd as u32, 0, 0]).map(|group| group as i32)
 }
@@ -526,7 +526,7 @@ pub fn isatty(fd: i32) -> Result<bool, u32> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcsetpgrp(fd: i32, group: i32) -> Result<(), u32> {
     call([TCSETPGRP, fd as u32, group as u32, 0]).map(|_| ())
 }
@@ -565,7 +565,7 @@ pub fn tcsetattr(fd: i32, action: u32, attrs: &crate::termios::Termios) -> Resul
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn tcflush(fd: i32, queue_selector: u32) -> Result<(), u32> {
     call([TCFLUSH, fd as u32, queue_selector, 0]).map(|_| ())
 }

@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::{borrow::Cow, vec::Vec};
 
 mod arithmetic;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) mod alias;
 mod case;
 use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse, SCALAR_BYTES}, variables::{name_byte, valid_name, WriteError}};
@@ -13,9 +13,9 @@ mod dollar_quote;
 mod for_loop;
 mod here;
 pub(super) use here::Here;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(super) use here::Documents;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) use for_loop::{ForItems, ForLoop};
 pub(super) mod pattern;
 mod substring;
@@ -23,22 +23,22 @@ mod substitution;
 mod source_lines;
 pub(super) use source_lines::SourceLines;
 mod tilde;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 mod path_arguments;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(super) use path_arguments::PathLookup;
 pub(super) use pattern::PatternLocale;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) use pattern::Pattern;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) use case::CaseArms;
 
 use conditional::Keyword;
 use substring::parameter_len;
 pub(super) use conditional::MAX_COMPOUND_DEPTH;
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 pub(super) use conditional::Compound;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) use conditional::LoopLists;
 
 pub const MAX_LINE: usize = 1024;
@@ -59,7 +59,7 @@ pub enum Error {
     Unsupported,
     Incomplete,
     EscapedNewline,
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     Alias,
 }
 
@@ -93,9 +93,9 @@ struct Stage {
     compound: (usize, usize),
     function: (usize, usize),
     source: (usize, usize),
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     command_start: usize,
-    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
     first_assignment: usize,
     end_assignment: usize,
     capture_status: Option<u8>,
@@ -103,7 +103,7 @@ struct Stage {
 
 impl Stage {
     const EMPTY: Self = Self { first: 0, end: 0, first_redirect: 0, end_redirect: 0, compound: (0, 0), function: (0, 0), source: (0, 0),
-        #[cfg(target_arch = "dcpu32")] command_start: 0, first_assignment: 0, end_assignment: 0, capture_status: None };
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))] command_start: 0, first_assignment: 0, end_assignment: 0, capture_status: None };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +149,7 @@ impl Link {
         matches!(self, Self::And | Self::Or)
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn allows(self, status: u8) -> bool {
         match self {
             Self::And => status == 0,
@@ -160,11 +160,11 @@ impl Link {
 }
 
 pub(super) struct Boundary {
-    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
     pub end: usize,
     pub next: usize,
     pub link: Link,
-    #[cfg_attr(not(any(target_arch = "dcpu32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test)), allow(dead_code))]
     present: bool,
 }
 
@@ -185,7 +185,7 @@ impl Boundary {
     }
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 #[derive(Clone, Copy)]
 pub(super) struct Clause {
     start: usize,
@@ -193,13 +193,13 @@ pub(super) struct Clause {
     pub link: Link,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl Clause {
     pub(super) fn text(self, line: &[u8]) -> &[u8] {
         &line[self.start..self.end]
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn through(self, last: Self, line: &[u8]) -> &[u8] {
         &line[self.start..last.end]
     }
@@ -207,7 +207,7 @@ impl Clause {
 
 // Walk the validated source instead of retaining a worst-case clause array
 // on the guest stack for each nested compound command.
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 #[derive(Clone, Copy)]
 pub(super) struct CommandList<'a> {
     source: &'a [u8],
@@ -217,7 +217,7 @@ pub(super) struct CommandList<'a> {
     finished: bool,
 }
 
-#[cfg(any(target_arch = "dcpu32", test))]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
 impl<'a> CommandList<'a> {
     pub(super) fn new(source: &'a [u8], here: Option<Here<'a>>) -> Self {
         Self { source, here, at: 0, previous: Link::End, finished: false }
@@ -254,7 +254,7 @@ impl<'a> CommandList<'a> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn validate_input(source: &[u8]) -> Result<(), Error> {
     if may_have_here_documents(source) {
         validate_input_documents(source)
@@ -263,7 +263,7 @@ pub(super) fn validate_input(source: &[u8]) -> Result<(), Error> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn may_have_here_documents(source: &[u8]) -> bool {
     source.iter().enumerate().any(|(at, &byte)| {
         if byte != b'<' {
@@ -274,7 +274,7 @@ pub(super) fn may_have_here_documents(source: &[u8]) -> bool {
     })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 #[inline(never)]
 fn validate_input_documents(source: &[u8]) -> Result<(), Error> {
     let documents = Documents::new(source);
@@ -382,7 +382,7 @@ impl Pipeline {
             };
             let compound = stage.compound.1 != 0;
             if !present {
-                #[cfg(target_arch = "dcpu32")]
+                #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
                 {
                     stage.command_start = lexer.at;
                     if let Some(number) = lexer.expansion.here.and_then(|here| here.line_number(line, lexer.at)) {
@@ -396,7 +396,7 @@ impl Pipeline {
                 if keyword.is_none() {
                     let start = lexer.at;
                     if let Some((name_end, after_header)) = function_header(line, start)? {
-                        #[cfg(target_arch = "dcpu32")]
+                        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
                         if let Some(here) = lexer.expansion.here {
                             here.alias(line, start, name_end, true)?;
                         }
@@ -440,7 +440,7 @@ impl Pipeline {
                 self.words[stage.first..stage.end].iter().map(|word| word.get(&self.text)),
             );
             let assignment = declaration.then(|| assignment_name(&line[lexer.at..])).flatten();
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             let token_start = lexer.at;
             let token = if let Some(name_len) = assignment {
                 lexer.declaration_assignment(&mut Output(&mut self.text), &mut Output(&mut self.quoted), name_len)?
@@ -455,7 +455,7 @@ impl Pipeline {
                 let quoted = (!lexer.expansion.checking && !lexer.expansion.noglob).then_some(&mut bits);
                 lexer.next_token(&mut Output(&mut self.text), Some(&mut self.words), quoted, stage.function.1 != 0)?
             };
-            #[cfg(target_arch = "dcpu32")]
+            #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
             if !compound && matches!(token, Token::Word(_) | Token::Words | Token::Absent) {
                 if let Some(here) = lexer.expansion.here {
                     here.alias(line, token_start, lexer.at, stage.first == stage.end)?;
@@ -487,7 +487,7 @@ impl Pipeline {
                         let Token::Word(operand) = lexer.next_token(&mut Output(&mut self.text), None, None, defer)? else {
                             return Err(Error::Syntax);
                         };
-                        #[cfg(target_arch = "dcpu32")]
+                        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
                         if let Some(here) = lexer.expansion.here {
                             here.alias(line, start, lexer.at, false)?;
                         }
@@ -528,7 +528,7 @@ impl Pipeline {
                                 compound: (0, 0),
                                 function: (0, 0),
                                 source: (lexer.at, 0),
-                                #[cfg(target_arch = "dcpu32")]
+                                #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
                                 command_start: 0,
                                 first_assignment: stage.end_assignment,
                                 end_assignment: stage.end_assignment,
@@ -543,12 +543,12 @@ impl Pipeline {
         Ok(boundary)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn is_negated(&self) -> bool {
         self.negated
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn expand_paths(
         &mut self, lookup: PathLookup, variables: super::variables::View<'_>, locale: LocaleLookup,
     ) -> Result<(), Error> {
@@ -559,7 +559,7 @@ impl Pipeline {
         self.repack_paths(lookup, locale(variables, LocaleUse::Pattern))
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     #[inline(never)]
     fn repack_paths(
         &mut self, lookup: PathLookup, locale: PatternLocale<'static>,
@@ -593,24 +593,24 @@ impl Pipeline {
         self.background_end.is_some()
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn stage_source<'a>(&self, index: usize, line: &'a [u8]) -> &'a [u8] {
         let (start, end) = self.stages[index].source;
         &line[start..end]
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn stage_line(&self, index: usize, source: &[u8], here: Option<Here<'_>>) -> Option<u32> {
         here?.line_number(source, self.stages[index].command_start)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn compound<'a>(&self, index: usize, source: &'a [u8]) -> Option<&'a [u8]> {
         let (start, end) = self.stages[index].compound;
         (end != 0).then(|| &source[start..end])
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn function<'a>(&self, index: usize, source: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         let stage = self.stages[index];
         let (name, name_end) = stage.function;
@@ -620,7 +620,7 @@ impl Pipeline {
         ))
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn assignments<'a>(
         &'a self, index: usize, source: &'a [u8],
     ) -> impl ExactSizeIterator<Item = &'a [u8]> + 'a {
@@ -630,7 +630,7 @@ impl Pipeline {
         })
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn capture_status(&self, index: usize) -> Option<u8> {
         self.stages[index].capture_status
     }
@@ -774,7 +774,7 @@ fn name_end(source: &[u8]) -> Option<usize> {
     name_byte(first, true).then(|| 1 + continued_prefix(tail, |byte| name_byte(byte, false)))
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn assignment_key(source: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
     let end = assignment_name(source).ok_or(Error::Syntax)?;
     joined_name(&source[..end])
@@ -819,7 +819,7 @@ impl Output<'_> {
 }
 
 #[inline(never)]
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn expand_here(
     body: &[u8], expansion: &mut Expansion<'_>,
 ) -> Result<Vec<u8>, Error> {
@@ -829,7 +829,7 @@ pub(super) fn expand_here(
     Ok(output)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) fn expand_redirection(source: &[u8], expansion: &mut Expansion<'_>) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
     let mut lexer = Lexer::new(source, 0, expansion, 0);

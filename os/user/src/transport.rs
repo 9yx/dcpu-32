@@ -4,7 +4,7 @@ use dcpu32_os_abi::signal::{CANCEL_DEFERRED, EVENT_INTERRUPT};
 use dcpu32_os_abi::{
     ARCHIVE_PID, GRAPHICS_PID, NETWORK_ENDPOINT, CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_WRITE_BUFFER, COPY_FROM_CALLER,
     COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY,
-    EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
+    EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT, SERVER_PID,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_KEYBOARD, EVENT_TTY_RECHECK, EVENT_UART,
     IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_KEYBOARD, RECEIVE_UART,
     TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
@@ -523,38 +523,9 @@ pub fn waitid(idtype: u32, id: u32, options: u32) -> Result<Option<WaitInfo>, u3
     Ok((pid != 0).then_some(WaitInfo { pid: pid as i32, code, status: status as i32, uid }))
 }
 
-fn process_call(op: u32, pid: i32, group: i32) -> Result<i32, u32> {
-    let reply = invoke(op, pid as u32, [group as u32, 0, 0, 0]);
-    if reply.status == 0 {
-        Ok(reply.words[0] as i32)
-    } else {
-        Err(reply.words[0])
-    }
-}
-
-pub fn getppid() -> Result<i32, u32> {
-    process_call(GETPPID, 0, 0)
-}
-
-pub fn getpgid(pid: i32) -> Result<i32, u32> {
-    process_call(GETPGID, pid, 0)
-}
-
-pub fn getpgrp() -> Result<i32, u32> {
-    getpgid(0)
-}
-
-pub fn setpgid(pid: i32, group: i32) -> Result<(), u32> {
-    process_call(SETPGID, pid, group).map(|_| ())
-}
-
-pub fn getsid(pid: i32) -> Result<i32, u32> {
-    process_call(GETSID, pid, 0)
-}
-
-pub fn setsid() -> Result<i32, u32> {
-    process_call(SETSID, 0, 0)
-}
+#[path="process_calls.rs"]
+mod process_calls;
+pub use process_calls::*;
 
 /// Prepare the replacement from server-owned memory. The kernel copies the
 /// ELF and arguments before returning, then commits on the server reply.

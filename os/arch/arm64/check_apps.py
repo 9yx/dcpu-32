@@ -39,6 +39,47 @@ def check(fd):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    run("sh -c exit 17", "")
+    run("status", "17")
+    run('sh -c x="two words"; echo "$x" | wc -c', "10")
+    run("status", "0")
+    run("sh -c true & wait $!", "")
+    run("status", "0")
+    run("sh -c false & wait $!", "")
+    run("status", "1")
+    run("sh -c exec false", "")
+    run("status", "1")
+    run("sh -c missingxyz", "sh: missingxyz: not found")
+    run("status", "127")
+    run("sh -c echo $(echo hi)", "hi")
+    run(r"sh -c printf 'a\nfoo\n.\ns/foo/bar/\np\nQ\n' | ed -s", "bar")
+    run("status", "0")
+    try:
+        run(r"sh -c printf 'echo script\n' >/tmp/sc; sh /tmp/sc", "script")
+        run("sh -c cat < /tmp/sc", "echo script")
+        run(r"sh -c printf 'all:\n\t@echo built\n' >/tmp/mk", "")
+        run("make -n -f /tmp/mk", "echo built")
+        run("make -f /tmp/mk", "built")
+        run("status", "0")
+    finally:
+        run("rm -f /tmp/sc /tmp/mk")
+    summary = "echo - Write arguments to standard output"
+    run("man -k ^echo", summary)
+    page = run("man echo")
+    assert page.startswith(summary) and "SYNOPSIS" in page
+    run("env PAGER=cat man echo", page)
+    run("status", "0")
+    queue, semaphore = run("proctest ipc").split()
+    assert queue.isdecimal() and semaphore.isdecimal()
+    delete = f"ipcrm -q {queue} -s {semaphore}"
+    try:
+        listing = run("ipcs")
+        assert "Message Queues:" in listing and "Semaphores:" in listing
+    finally:
+        run(delete, "")
+    run("status", "0")
+    assert run(delete).count("IPC object not found") == 2
+    run("status", "1")
     run("proctest resize", "")
     run("status", "0")
     listing = run("env K=marker ps -ef")

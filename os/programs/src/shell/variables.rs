@@ -25,7 +25,7 @@ const EXPORTED: u8 = 2;
 const READONLY: u8 = 4;
 const LINENO_UNSET: u8 = 8;
 const LINENO: &[u8] = b"LINENO";
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(super) const LINE_ENTRY_BYTES: usize = b"LINENO=".len() + 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub(super) enum WriteError {
 }
 
 impl WriteError {
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn message(self) -> &'static [u8] {
         match self {
             Self::Readonly => b"readonly variable",
@@ -176,7 +176,7 @@ impl Edits {
         Ok(())
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn overrides_path(&self) -> bool {
         self.get(b"PATH").is_some()
     }
@@ -187,13 +187,13 @@ pub(super) struct View<'a> {
     inherited: &'a [&'a [u8]],
     edited: Option<&'a Edits>,
     temporary: Option<&'a Edits>,
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     line: Option<Variable<'a>>,
 }
 
 impl<'a> View<'a> {
     pub(super) const EMPTY: Self = Self { inherited: &[], edited: None, temporary: None,
-        #[cfg(target_arch = "dcpu32")] line: None };
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))] line: None };
 
     pub(super) fn with(self, temporary: &'a Edits) -> Self {
         Self { temporary: Some(temporary), ..self }
@@ -203,7 +203,7 @@ impl<'a> View<'a> {
         self.edit(LINENO).is_none_or(|entry| entry.flags & (DEFINED | LINENO_UNSET) == 0)
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn at_line(mut self, number: Option<u32>, storage: &'a mut [u8; LINE_ENTRY_BYTES]) -> Self {
         if let Some(number) = number.filter(|_| self.tracks_line_number()) {
             let mut digits = [0; 10];
@@ -233,7 +233,7 @@ impl<'a> View<'a> {
 
     #[inline(never)]
     fn get(self, name: &[u8]) -> Option<Variable<'a>> {
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         if let Some(line) = self.line.filter(|_| name == LINENO) {
             return Some(line);
         }
@@ -252,13 +252,13 @@ impl<'a> View<'a> {
         self.get(name).is_some_and(Variable::readonly)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn option_cursor(self) -> OptionCursor {
         self.temporary.filter(|edits| edits.get(b"OPTIND").is_some()).or(self.edited)
             .map_or(OptionCursor::Next, |edits| edits.option_cursor)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn readonly_names(self) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
         self.records().filter(|var| var.readonly()).map(|var| (var.name(), var.value()))
     }
@@ -267,7 +267,7 @@ impl<'a> View<'a> {
         self.records().filter(|var| var.exported()).map(|var| (var.name(), var.value()))
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn defined_names(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
         self.records().filter_map(|var| Some((var.name(), var.value()?)))
     }
@@ -290,7 +290,7 @@ impl<'a> View<'a> {
         let temporary = self.temporary.into_iter().flat_map(Edits::entries)
             .filter(move |var| self.inherited_value(var.name()).is_none());
         let records = inherited.chain(edited).chain(temporary);
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         let records = records.filter(move |entry| self.line.is_none() || entry.name() != LINENO).chain(self.line);
         records
     }
@@ -304,7 +304,7 @@ pub(super) enum Bindings<'a> {
 impl Bindings<'_> {
     // Called in the forked child only. Reuse its private writable table,
     // merging lower bindings only when a temporary assignment overlays them.
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn child(&mut self) -> Option<Variables<'_>> {
         let Self::Write { base, edits, allexport } = self else { return None; };
         let cursor = base.with(edits).option_cursor();
@@ -369,7 +369,7 @@ impl<'a> Variables<'a> {
         View { inherited: self.inherited, edited: Some(&*self.edited), ..View::EMPTY }
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn enter_temporary(&mut self, overlay: &Edits, saved: &mut Edits) -> Result<(), WriteError> {
         let edits = &mut *self.edited;
         // Reserve room for both the overlay and the shadowed entries.
@@ -393,7 +393,7 @@ impl<'a> Variables<'a> {
         Ok(())
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn leave_temporary(&mut self, overlay: &Edits, saved: &Edits) {
         let edits = &mut *self.edited;
         for variable in overlay.entries() {
@@ -411,7 +411,7 @@ impl<'a> Variables<'a> {
         }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn path_revision(&self) -> u32 {
         self.edited.path_revision
     }
@@ -433,7 +433,7 @@ impl<'a> Variables<'a> {
         self.mark_attribute(name, EXPORTED)
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn make_readonly(&mut self, name: &[u8], value: Option<&[u8]>) -> Result<(), WriteError> {
         if let Some(value) = value {
             self.writable(None).write(name, value, READONLY)
@@ -481,7 +481,7 @@ impl<'a> Variables<'a> {
         }
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"), test))]
     pub(super) fn set_options<'b>(
         &mut self, name: &'b [u8], option: &[u8], argument: Option<&[u8]>, index: &[u8], cursor: OptionCursor,
     ) -> Result<(), (&'b [u8], WriteError)> {
@@ -527,13 +527,13 @@ impl<'a> Variables<'a> {
         Ok(())
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn reserve_directory_space(&mut self, old: usize, current: usize) -> bool {
         let edits = &mut *self.edited;
         edits.reserve(edits.text.len() + 11 + old + current, edits.entries.len() + 2).is_ok()
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(super) fn update_directories(&mut self, old: &[u8], current: Option<&[u8]>) {
         let _ = self.assign(b"OLDPWD", old, false);
         if let Some(path) = current {

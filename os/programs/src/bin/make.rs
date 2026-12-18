@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
 use dcpu32_user::{
     close, getcwd, open, open_mode, pipe2, read, unlink, utimensat, waitpid,
-    poll::{PollFd, POLLIN},
+
     signal::{kill, SIGTERM},
     spawn::{posix_spawn, FileActions},
     stat::{S_IFDIR, S_IFMT}, stat,
@@ -31,10 +31,7 @@ use jobserver::JobServer;
 use signals::Signals;
 use description::{archive_member, command_assignment, split, Assignment, Automatic, Description, Origin, ParsePort, EXPANSION_BYTES};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"make";
 
@@ -176,6 +173,12 @@ fn run(start: &Startup<'_>) -> i32 {
     let inherited_macros = invocation.macros.len();
     if invocation.args(start.operands()).is_err() {
         diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [-j maxjobs] [macro=value ...] [target ...]");
+        return 2;
+    }
+    // make, the recipe shell and its utility fill the three tablet slots.
+    #[cfg(target_arch = "aarch64")]
+    if invocation.options.jobs.max(inherited_jobs) > 1 {
+        diagnostic(NAME, b"-j", b"tablet supports one job");
         return 2;
     }
     let inherited_server = start.environment_value(c"DCPU32_MAKE_JOBSERVER")
@@ -504,8 +507,10 @@ impl Guest<'_> {
     fn read_shell_output(&mut self, reader: i32, max_bytes: usize) -> Result<Vec<u8>, &'static [u8]> {
         let mut output = Vec::new();
         let mut chunk = [0; 4096];
-        let mut fds = [PollFd::new(reader, POLLIN)];
+        #[cfg(target_arch = "dcpu32")]
+        let mut fds = [dcpu32_user::poll::PollFd::new(reader, dcpu32_user::poll::POLLIN)];
         loop {
+            #[cfg(target_arch = "dcpu32")]
             if !self.signals.wait_readable(&mut fds).map_err(|_| b"cannot wait for shell output".as_slice())? {
                 return Err(b"shell command interrupted");
             }
@@ -616,7 +621,6 @@ impl Port for Guest<'_> {
         diagnostic(NAME, target, message);
     }
 }
-
 
 fn remove_changed_file(target: &[u8], original: Option<Timestamp>) -> Result<bool, &'static [u8]> {
     let Ok(current) = stat(target) else { return Ok(false); };

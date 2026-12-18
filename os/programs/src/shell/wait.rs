@@ -2,16 +2,27 @@
 use super::{
     foreground::{self, WAIT_CHANGES},
     jobs::{Jobs, WaitStatus, WaitTarget},
-    run::traps,
 };
+#[cfg(target_arch = "dcpu32")]
+use super::run::traps;
 use crate::io::diagnostic;
+use dcpu32_user::{signal::SIGINT, waitpid, EINTR};
+#[cfg(target_arch = "dcpu32")]
 use dcpu32_user::{
     signal::{sigaction, signal_bit, sigprocmask, sigtimedwait, sigwaitinfo, SigSet,
-             SIGCHLD, SIGINT, SIG_BLOCK, SIG_SETMASK},
-    time::Timespec, waitpid, EAGAIN, EINTR, WNOHANG,
+             SIGCHLD, SIG_BLOCK, SIG_SETMASK},
+    time::Timespec, EAGAIN, WNOHANG,
 };
 
 pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>, notify: bool) -> u8 {
+    #[cfg(target_arch = "aarch64")]
+    return wait_for_jobs(jobs, args, None, notify);
+    #[cfg(target_arch = "dcpu32")]
+    wait_trapping(jobs, args, notify)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn wait_trapping<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>, notify: bool) -> u8 {
     let caught = traps::caught_mask();
     if caught == 0 {
         return wait_for_jobs(jobs, args, None, notify);
@@ -28,6 +39,10 @@ pub(super) fn run<'a>(jobs: &mut Jobs, args: impl Iterator<Item = &'a [u8]>, not
     if sigprocmask(SIG_SETMASK, Some(previous)).is_ok() { status } else { wait_error() }
 }
 
+#[cfg(target_arch = "aarch64")]
+type WaitSignals = core::convert::Infallible;
+
+#[cfg(target_arch = "dcpu32")]
 #[derive(Clone, Copy)]
 struct WaitSignals {
     caught: SigSet,
@@ -96,6 +111,9 @@ fn wait_for_jobs<'a>(
 
 fn receive(jobs: &mut Jobs, pid: i32, options: u32, signals: Option<WaitSignals>, notify: bool) -> Result<(), u8> {
     if let Some(signals) = signals {
+        #[cfg(target_arch = "aarch64")]
+        match signals {}
+        #[cfg(target_arch = "dcpu32")]
         receive_with_signals(jobs, pid, options, signals)?;
     } else {
         match waitpid(pid, options) {
@@ -111,6 +129,7 @@ fn receive(jobs: &mut Jobs, pid: i32, options: u32, signals: Option<WaitSignals>
     Ok(())
 }
 
+#[cfg(target_arch = "dcpu32")]
 fn receive_with_signals(jobs: &mut Jobs, pid: i32, options: u32, signals: WaitSignals) -> Result<(), u8> {
     loop {
         if let Some(signal) = traps::pending(signals.caught) {

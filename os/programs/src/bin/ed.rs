@@ -23,19 +23,19 @@ use dcpu32_user::{
     open_mode, read, tcflush, write,
     ffi::{LC_COLLATE, ctype_codeset, locale_name_from_environment, locale_regex_case,
         named_collation, select_environment_ctype},
-    signal::{SIGHUP, SIGINT, SIGQUIT, SigAction, sigaction},
+    signal::{SIGHUP, SIGQUIT, SigAction, sigaction},
     termios::TCIFLUSH,
 };
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::signal::SIGINT;
 use editor::{Editor, Io, Result, ShellIo};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 static HUNG_UP: AtomicBool = AtomicBool::new(false);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "dcpu32")]
 extern "C" fn note_signal(signal: i32) {
     match signal {
         SIGHUP => HUNG_UP.store(true, Ordering::Relaxed),
@@ -233,12 +233,20 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn install_signals() -> core::result::Result<(), u32> {
+    // Batch editing on the tablet inherits the default INT/HUP actions.
+    #[cfg(target_arch = "dcpu32")]
+    install_handlers()?;
+    sigaction(SIGQUIT, Some(SigAction::IGNORE))?;
+    Ok(())
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn install_handlers() -> core::result::Result<(), u32> {
     let handler = SigAction::handler(note_signal, 0, 0);
     if !sigaction(SIGHUP, None)?.is_ignored() {
         sigaction(SIGHUP, Some(handler))?;
     }
     sigaction(SIGINT, Some(handler))?;
-    sigaction(SIGQUIT, Some(SigAction::IGNORE))?;
     Ok(())
 }
 

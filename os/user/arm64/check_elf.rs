@@ -99,14 +99,15 @@ fn check_link(app: &[u8], library: &[u8], leaf: &[u8]) {
         alt[at..at + 9].copy_from_slice(b"libalt.so");
     }
     let mut both = app.to_vec();
-    let start = get(app, 96) as usize;
+    // The final RX page can have less than one string table of padding.
+    // Use the reserved gap between the program headers and the entry point.
+    let start = 64 + usize::from(app[56]) * 56;
     let strings = (get(app, tag(5) + 8) - 0x42000000) as usize;
     let len = get(app, tag(10) + 8) as usize;
+    assert!(start + len + 10 <= 4096);
+    assert!(both[start..start + len + 10].iter().all(|&b| b == 0));
     both.copy_within(strings..strings + len, start);
     both[start + len..start + len + 10].copy_from_slice(b"libalt.so\0");
-    for at in [96, 104] {
-        put(&mut both, at, (start + len + 10) as u64);
-    }
     put(&mut both, tag(5) + 8, (start + 0x42000000) as u64);
     put(&mut both, tag(10) + 8, (len + 10) as u64);
     put(&mut both, tag(21), 1);

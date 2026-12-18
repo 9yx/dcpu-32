@@ -58,7 +58,8 @@ pub unsafe fn enable(devices: u32) {
     map(text, 0x404ff000, RAM | XN);
     // EL0 IPC fixtures, then the flat console image. Both linker scripts
     // enforce the page boundaries. USB and UFS use separate DMA pages.
-    map(0x404ff000, 0x40800000, RAM | USER | RO | PXN);
+    map(0x404ff000, 0x40760000, RAM | USER | RO | PXN);
+    map(0x40760000, 0x40800000, RAM | USER | RO | XN);
     map(0x40800000, 0x40804000, UNCACHED | USER);
     map(0x40804000, end, RAM | USER | XN);
     map(end, shared, RAM | XN);

@@ -26,7 +26,9 @@ use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables,
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_COMPOUND_DEPTH, REDIRECT_FDS}, Error, Pipeline};
 use super::syntax::{alias::{Aliases, Expanded}, SourceLines};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
-use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGCHLD, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::signal::{signal_bit, sigprocmask, SIG_BLOCK, SIG_SETMASK, SIGCHLD};
+use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, exit, fork, getpid, isatty, pipe, waitpid, EINTR,
 };
@@ -145,6 +147,11 @@ impl CommandInput<'_> {
         }
     }
 
+    // Tablet commands have no interactive terminal input.
+    #[cfg(target_arch = "aarch64")]
+    fn terminal_eof(&self) -> bool { false }
+
+    #[cfg(target_arch = "dcpu32")]
     fn terminal_eof(&self) -> bool {
         use dcpu32_user::poll::{poll, PollFd};
         use dcpu32_user::termios::ICANON;
@@ -156,6 +163,12 @@ impl CommandInput<'_> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn input_byte(fd: i32, _: bool, _: Option<&mut Jobs>) -> Result<Option<u8>, u32> {
+    read_byte(fd)
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn input_byte(fd: i32, interruptible: bool, mut jobs: Option<&mut Jobs>) -> Result<Option<u8>, u32> {
     if !interruptible && jobs.is_none() {
         return read_byte(fd);

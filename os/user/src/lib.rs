@@ -42,12 +42,14 @@ pub use exec::{execvp, execvp_iter};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use client::{ctermid, execve, pipe, pipe2};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use console_requests::getsid;
+pub use console_requests::{getsid, getpgid, getpgrp, setpgid};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use client::{tcflush, tcgetpgrp, tcsetpgrp};
 mod filesystem;
 pub mod format;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod float_parse;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod glob;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod integer;
@@ -66,14 +68,14 @@ pub mod named_message_queue;
 pub mod mqueue;
 pub mod semaphore_set;
 pub mod shared_memory;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod sysv_shared_memory;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod sysv_semaphore;
 mod sysv_ipc;
 pub mod ipc_status;
 pub mod file_usage;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod sysv_message;
 #[cfg(feature = "graphics")]
 mod clipboard;
@@ -151,7 +153,7 @@ mod dns;
 pub mod server;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod signal;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub mod spawn;
 mod terminal;
 pub mod termios;

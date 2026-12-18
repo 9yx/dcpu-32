@@ -1,10 +1,13 @@
 //! Guest API for System V queues served by the POSIX process.
 
 pub use crate::message_queue::{QueueStatus, IPC_CREAT, IPC_EXCL, IPC_PRIVATE, MESSAGE_BYTES_MAX};
+#[cfg(target_arch = "dcpu32")]
+use crate::{transport::call_exchange_buffer, EINVAL};
 use crate::{
-    message_queue::STATUS_BYTES, protocol::*, transport::{call, call_buffer, call_exchange_buffer, call_read_buffer},
-    EINVAL, EIO,
+    message_queue::STATUS_BYTES, protocol::*, transport::{call, call_buffer, call_read_buffer},
+    EIO,
 };
+#[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::IO_BUFFER_MAX;
 
 pub const IPC_NOWAIT: u32 = SYSV_NOWAIT;
@@ -14,6 +17,7 @@ pub fn msgget(key: i32, flags: u32) -> Result<i32, u32> {
     call([SYSV_MSG_GET, key as u32, flags, 0]).map(|id| id as i32)
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn msgsnd(id: i32, kind: i32, bytes: &[u8], flags: u32) -> Result<(), u32> {
     crate::pthread::cancellation::pthread_testcancel();
     if kind <= 0 || bytes.len() > MESSAGE_BYTES_MAX || flags & !IPC_NOWAIT != 0 {
@@ -27,10 +31,12 @@ pub fn msgsnd(id: i32, kind: i32, bytes: &[u8], flags: u32) -> Result<(), u32> {
     call_exchange_buffer(SYSV_MSG_SEND | CANCELLABLE_IO | flags << 16, &mut buffer[..end], end).map(|_| ())
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub fn msgrcv(id: i32, kind: i32, bytes: &mut [u8], flags: u32) -> Result<(i32, usize), u32> {
     receive(id, kind, bytes.len(), flags, |_, data| bytes[..data.len()].copy_from_slice(data))
 }
 
+#[cfg(target_arch = "dcpu32")]
 pub(crate) fn receive(
     id: i32, kind: i32, capacity: usize, flags: u32, deliver: impl FnOnce(i32, &[u8]),
 ) -> Result<(i32, usize), u32> {

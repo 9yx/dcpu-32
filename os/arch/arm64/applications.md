@@ -1,6 +1,6 @@
 # ARM64 console coverage
 
-Of 126 distinct shell and desktop commands in the OS Makefile, 104 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
+Of 126 distinct shell and desktop commands in the OS Makefile, 109 build as individual AArch64 ELF files. This list excludes probes and demos. Each pending group describes the area to port and test.
 
 ## Install or replace one program
 
@@ -74,7 +74,7 @@ others. Without a configured record the command reports no login name.
 
 `cksum` calls `dcpu_crc_step` in `/data/lib/libcrc.so`, which imports
 `dcpu_crc_table` from [libtable.so](../../programs/src/bin/cksum/libtable.rs).
-The other 103 commands still link statically. Install the monitor supporting
+The other 108 commands still link statically. Install the monitor supporting
 transitive dependencies first. Install libraries before their consumers.
 The next launch picks up changes to either library.
 
@@ -137,7 +137,7 @@ After installing the new monitor and the checksum libraries, run the
 [diagnostic](../../user/arm64/dltest.rs) from the paired host. It checks
 error clearing, handle lifetime, symbol scope and the [TLS counter](../../user/arm64/libtls.rs)
 across an additional library load. Each run should print `dlopen TLS 41->43 OK`.
-The diagnostic is included in `apps` in addition to the 104 ported commands.
+The diagnostic is included in `apps` in addition to the 109 ported commands.
 
 ```sh
 make install-apps COMMANDS="libtls.so dltest"
@@ -145,11 +145,39 @@ python3 -B usb_debug.py run dltest
 python3 -B usb_debug.py run dltest
 ```
 
+## Shell and recipes
+
+Install `sh man make ed ipcrm proctest` with the current monitor. From the
+paired host, pass the entire script as the remainder of the monitor line
+after `sh -c `. The host shell removes the outer quotes in these examples.
+
+```sh
+python3 -B usb_debug.py run 'sh -c echo hello | wc -c'
+python3 -B usb_debug.py run 'sh -c false & wait $!'
+python3 -B usb_debug.py run status
+python3 -B usb_debug.py run 'man -k ^echo'
+```
+
+The first command prints 6. The status after wait is 1. Use `sh /tmp/script`
+for longer input. The [tablet adapter](../../programs/src/tablet.rs) preserves
+the script for the [shared shell](../../programs/src/shell/run.rs).
+The shell and two pipeline stages occupy all three process slots.
+Interactive job control and custom signal traps are unavailable.
+Use `ed -s` with input from a file or pipe. The editor inherits INT/HUP
+dispositions and cannot save an emergency copy on hangup.
+
+The [spawn implementation](../../user/src/spawn.rs) supports file actions,
+signal masks and defaults. Identity, scheduling and session/group changes
+return ENOSYS. Make runs one recipe at a time and checks blocked interrupts
+at command boundaries. A recipe running one external utility occupies the
+last slot. The signed man executable embeds the guest manual catalog.
+Pages print directly unless a terminal pager is specified with PAGER.
+
 ## Console limits
 
 Use `put /tmp/in abc`, then `tr a-z A-Z < /tmp/in` for file input.
 The console restores its event descriptor after the program exits. Interactive
-stdin, pipelines and shell quoting are unavailable. Bare `ls`, `ls /tmp`,
+stdin is unavailable. Use the sh executable for pipelines and quoting. Bare `ls`, `ls /tmp`,
 `ls /data`, `uname`, `cat name` and `rm name` retain the console shortcuts.
 Use `ls -l /tmp`, `uname -a` or `rm /tmp/name` to invoke the ELF variants.
 The 9P exFAT mount uses the POSIX clock for changes including ftruncate.
@@ -164,25 +192,27 @@ The console, GPI panel, storage and USB recovery remain in the boot image.
 Run `python3 -B check_apps.py` with an empty /tmp to check the installed list
 and exercise locale handling. It restores LANG to C.UTF-8.
 
-The ipcs utility reports the facilities exposed by the server. System V queues,
-shared memory and semaphore sets are currently absent from the tablet service.
+The POSIX server provides System V message queues and semaphore sets.
+Use `ipcs` to list them and `ipcrm` to remove them. System V shared
+memory is unavailable. The test creates a private queue and semaphore set,
+removes them by ID, and checks that repeated removal fails.
 
-## Separate executables (104)
+## Separate executables (109)
 
-ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcs join kill link ln locale localedef logname logger ls mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sed sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
+ar asa basename bc cal cat chgrp chmod chown cksum cmp comm compress cp csplit ctags cut date dd df diff dirname du echo ed env expand expr false file find fold fuser gencat getconf gettext grep head iconv id ipcrm ipcs join kill link ln locale localedef logger logname ls make man mesg mkdir mkfifo msgfmt mv ngettext nice nl nm nohup od paste patch pathchk pax pr printf ps pwd readlink realpath renice rm rmdir sed sh sleep sort split strings strip stty sync tabs tail tee test time touch tr true tsort tty uname uncompress unexpand uniq unlink uudecode uuencode wc what who xargs xgettext zcat
 
 ## Desktop and spooler (6)
 
 gpi-spooler pmcpl pmexec pmfile pmshell pmspool
 
-## Shell, processes, IPC and scheduling (5)
+## Shell, processes, IPC and scheduling (2)
 
-bpfprof ipcrm make sh timeout
+bpfprof timeout
 
-## Terminal, accounts and system information (5)
+## Terminal, accounts and system information (4)
 
-man more newgrp tput write
+more newgrp tput write
 
-## Text, archives, language and build tools (6)
+## Text, archives, language and build tools (5)
 
-awk ed lex m4 sccs yacc
+awk lex m4 sccs yacc

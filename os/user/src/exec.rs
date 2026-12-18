@@ -12,8 +12,10 @@ use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_AR
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod search;
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use search::{exec_path, execvp_with_args};
-#[cfg(target_arch = "dcpu32")]
+pub(crate) use search::execvp_with_args;
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+pub(crate) use search::exec_path;
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) use crate::config::DEFAULT_PATH;
 #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use search::{execvp, execvp_iter};

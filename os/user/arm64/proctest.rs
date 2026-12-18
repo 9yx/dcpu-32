@@ -6,7 +6,11 @@ dcpu32_programs::entry!(run; allocator);
 
 static mut MARK: u32 = 41;
 fn run(start: &Startup<'_>) -> i32 {
-    if start.operands().next() == Some(b"resize".as_slice()) {
+    let mode = start.operands().next();
+    if mode == Some(b"ipc") {
+        return ipc_objects().err().unwrap_or(0) as i32;
+    }
+    if mode == Some(b"resize") {
         let test = || -> Result<(), u32> {
             let path = b"/data/resizeprobe";
             let fd = os::open_mode(path, os::O_WRONLY | os::O_CREAT | os::O_EXCL, 0o600)?;
@@ -132,4 +136,29 @@ fn exercise() -> Result<(), u32> {
         return Err(96);
     }
     os::close(fd)
+}
+
+// Return only newly allocated IDs so the host can exercise ipcrm safely.
+fn ipc_objects() -> Result<(), u32> {
+    use dcpu32_programs::io::number;
+    use os::{sysv_message as queue, sysv_semaphore as sem};
+    let q = queue::msgget(queue::IPC_PRIVATE, 0o600)?;
+    let s = match sem::semget(sem::IPC_PRIVATE, 1, 0o600) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = queue::remove(q);
+            return Err(e);
+        }
+    };
+    let result = (|| {
+        write_all(1, number(q as u64, &mut [0; 20]))?;
+        write_all(1, b" ")?;
+        write_all(1, number(s as u64, &mut [0; 20]))?;
+        write_all(1, b"\n")
+    })();
+    if result.is_err() {
+        let _ = queue::remove(q);
+        let _ = sem::remove(s);
+    }
+    result
 }

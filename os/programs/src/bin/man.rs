@@ -3,26 +3,26 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "dcpu32")]
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
 
 use alloc::vec::Vec;
-use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{
     EINVAL, EINTR, EPIPE, close, isatty, pipe, waitpid,
     regex::{MatchOptions, Regex, Syntax},
     signal::{SIGPIPE, SigAction, sigaction},
     spawn::{FileActions, posix_spawn},
 };
+#[cfg(target_arch = "dcpu32")]
 use lines::LineReader;
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"man";
+#[cfg(target_arch = "dcpu32")]
 const CATALOG: &[u8] = b"/usr/share/man/commands.tsv";
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -60,22 +60,37 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn records(mut visit: impl FnMut([&[u8]; 4]) -> Result<bool, u32>) -> Result<bool, u32> {
-    input(CATALOG, |fd| {
+    #[cfg(target_arch = "dcpu32")]
+    return dcpu32_programs::io::input(CATALOG, |fd| {
         let mut reader = LineReader::new();
         while let Some(line) = reader.next(fd)? {
-            let mut fields = line.splitn(4, |&byte| byte == b'\t');
-            let record = [
-                fields.next().ok_or(EINVAL)?,
-                fields.next().ok_or(EINVAL)?,
-                fields.next().ok_or(EINVAL)?,
-                fields.next().ok_or(EINVAL)?,
-            ];
-            if visit(record)? {
+            if visit(parse_record(line)?)? {
                 return Ok(true);
             }
         }
         Ok(false)
-    })
+    });
+    #[cfg(target_arch = "aarch64")]
+    {
+        let catalog = include_bytes!("../../../rootfs/usr/share/man/commands.tsv");
+        for line in catalog.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+            if visit(parse_record(line)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn parse_record(line: &[u8]) -> Result<[&[u8]; 4], u32> {
+    let mut fields = line.splitn(4, |&byte| byte == b'\t');
+    let record = [
+        fields.next().ok_or(EINVAL)?,
+        fields.next().ok_or(EINVAL)?,
+        fields.next().ok_or(EINVAL)?,
+        fields.next().ok_or(EINVAL)?,
+    ];
+    Ok(record)
 }
 
 fn pages(names: &[&[u8]], fd: i32) -> Result<bool, u32> {
@@ -126,7 +141,11 @@ fn search(keywords: &[&[u8]]) -> Result<bool, u32> {
 
 fn paged(start: &Startup<'_>, names: &[&[u8]]) -> Result<bool, u32> {
     let command = start.environment().find_map(|value| value.strip_prefix(b"PAGER="))
-        .filter(|value| !value.is_empty()).unwrap_or(b"/bin/more");
+        .filter(|value| !value.is_empty());
+    #[cfg(target_arch = "aarch64")]
+    let Some(command) = command else { return pages(names, 1) };
+    #[cfg(target_arch = "dcpu32")]
+    let command = command.unwrap_or(b"/bin/more");
     let environment: Vec<_> = start.environment().collect();
     let (reader, writer) = pipe()?;
     let child = (|| {

@@ -63,3 +63,7 @@ pub fn nanosleep(request: Timespec, _: Option<&mut Timespec>) -> Result<(), u32>
 #[path="../src/usage.rs"]
 mod usage;
 pub use usage::*;
+
+#[path = "../src/process_times.rs"]
+mod process_times;
+pub use process_times::*;

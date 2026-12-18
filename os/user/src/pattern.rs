@@ -101,12 +101,12 @@ impl<'a> Pattern<'a> {
         }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn filename(self) -> Self {
         Self { flags: self.flags | FNM_PERIOD, ..self }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn pathname_component(self, start: usize, end: usize) -> Self {
         let component = self.slice(start, end);
         // A quoted slash still separates pathname components.
@@ -120,7 +120,7 @@ impl<'a> Pattern<'a> {
 
     /// Return the literal bytes of a path component if it has no active wildcard.
     /// An incomplete escape represents a pattern that cannot match a name.
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn component(self, dest: &mut [u8]) -> Component<'a> {
         let (mut at, mut len) = (0, 0);
         while at < self.text.len() {
@@ -139,7 +139,7 @@ impl<'a> Pattern<'a> {
         if len <= dest.len() { Component::Literal(len) } else { Component::LongLiteral(self, len) }
     }
 
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     pub(crate) fn literal_bytes(self) -> impl Iterator<Item = u8> + 'a {
         let mut at = 0;
         core::iter::from_fn(move || {
@@ -263,7 +263,7 @@ impl<'a> Pattern<'a> {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) enum Component<'a> {
     Literal(usize),
     LongLiteral(Pattern<'a>, usize),

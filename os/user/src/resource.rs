@@ -72,7 +72,7 @@ impl FileSizeLimit {
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn getrlimit(resource: i32) -> Result<Rlimit, u32> {
     match resource {
         RLIMIT_CPU => return kernel_limit(dcpu32_os_abi::CPU_LIMIT_GET, 0, 0),
@@ -84,7 +84,7 @@ pub fn getrlimit(resource: i32) -> Result<Rlimit, u32> {
     Ok(Rlimit { rlim_cur, rlim_max })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn setrlimit(resource: i32, limit: Rlimit) -> Result<(), u32> {
     let op = match resource {
         RLIMIT_CPU => dcpu32_os_abi::CPU_LIMIT_SET,
@@ -96,7 +96,7 @@ pub fn setrlimit(resource: i32, limit: Rlimit) -> Result<(), u32> {
     kernel_limit(op, limit.rlim_cur, limit.rlim_max).map(|_| ())
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn kernel_limit(op: u32, soft: u32, hard: u32) -> Result<Rlimit, u32> {
     let reply = crate::transport::invoke(op, 0, [soft, hard, 0, 0]);
     let [rlim_cur, rlim_max, _, _] = reply.words;

@@ -22,6 +22,7 @@ diff
 dirname
 du
 echo
+ed
 env
 expand
 expr
@@ -37,6 +38,7 @@ grep
 head
 iconv
 id
+ipcrm
 ipcs
 join
 kill
@@ -44,9 +46,11 @@ link
 ln
 locale
 localedef
-logname
 logger
+logname
 ls
+make
+man
 mesg
 mkdir
 mkfifo
@@ -72,6 +76,7 @@ renice
 rm
 rmdir
 sed
+sh
 sleep
 sort
 split

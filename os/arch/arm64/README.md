@@ -67,8 +67,8 @@ through the 9P client and server. [The file adapter](../../user/arm64/files.rs)
 connects the same POSIX service to an ArchiveMount with tmpfs. A local
 9P session dispatches requests to BootTrees with a fixed RAM buffer for
 /tmp and an optional [UFS volume](#persistent-storage) at /data. The
-console still lacks a general shell,
-preemption or isolation between the two trusted tasks.
+[non-interactive shell](applications.md#shell-and-recipes) runs from /data/bin.
+Scheduling remains cooperative and the two trusted tasks share memory.
 
 After FDT validation the [tablet memory map](memory.rs) enables the MMU
 and caches on one core. EL0 shares a single identity mapping with separate

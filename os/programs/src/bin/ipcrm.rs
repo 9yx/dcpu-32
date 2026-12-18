@@ -7,10 +7,7 @@ use alloc::vec::Vec;
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 use dcpu32_user::{EACCES, EINVAL, ENOENT, EPERM, sysv_message as message, sysv_semaphore as semaphore, sysv_shared_memory as memory};
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"ipcrm";
 

@@ -5,7 +5,7 @@ use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM, ESRCH};
 use dcpu32_os_abi::{
     ALARM, CLOCK_LAST_REALTIME_CHANGE_US, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US,
     CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
-    CPU_CLOCK_THREAD, PROCESS_CPU_CLOCK, PROCESS_TIMES,
+    CPU_CLOCK_THREAD, PROCESS_CPU_CLOCK,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
@@ -95,24 +95,9 @@ fn timer_times([value_lo, value_hi, interval_lo, interval_hi]: [u32; 4]) -> Itim
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProcessTimes {
-    pub user: i32,
-    pub system: i32,
-    pub children_user: i32,
-    pub children_system: i32,
-}
-
-/// Return elapsed board time and CPU counters in sysconf(SC_CLK_TCK) units.
-pub fn times() -> Result<(i32, ProcessTimes), u32> {
-    let reply = crate::transport::invoke(PROCESS_TIMES, 0, [0; 4]);
-    if reply.status != 0 {
-        return Err(errno(reply.words[0]));
-    }
-    let [user, system, children_user, children_system] = reply.words.map(|ticks| ticks as i32);
-    Ok((reply.endpoint as i32, ProcessTimes { user, system, children_user, children_system }))
-}
+#[path="process_times.rs"]
+mod process_times;
+pub use process_times::*;
 
 #[path="usage.rs"]
 mod usage;

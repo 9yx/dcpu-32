@@ -24,9 +24,9 @@ impl<'line> Lexer<'line, '_, '_> {
         }
         let source = self.command_source()?;
         let line_number = self.source_line(source).or(self.expansion.line_number);
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         let source_lines = self.expansion.here.map(|here| here.source_lines(source)).transpose()?.flatten();
-        #[cfg(not(target_arch = "dcpu32"))]
+        #[cfg(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"))))]
         let source_lines = None;
         self.capture_word(source, line_number, source_lines, data, fields, quoted)?;
         Ok(false)
@@ -46,10 +46,10 @@ impl<'line> Lexer<'line, '_, '_> {
         let mut lines = first.map(SourceLines::new);
         let mut source = Vec::new();
         let len = self.backquote_source(Some((&mut Output(&mut source), &mut lines)), quoted)?;
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         let previous = core::mem::replace(&mut self.expansion.aliases_expanded, false);
         let result = self.capture_word(&source[..len], line_number, lines, data, fields, quoted);
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         {
             self.expansion.aliases_expanded = previous;
         }
@@ -100,11 +100,11 @@ impl<'line> Lexer<'line, '_, '_> {
     }
 
     fn source_line(&self, source: &[u8]) -> Option<u32> {
-        #[cfg(target_arch = "dcpu32")]
+        #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
         {
             self.expansion.here.and_then(|here| here.line_number(source, 0))
         }
-        #[cfg(not(target_arch = "dcpu32"))]
+        #[cfg(not(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none"))))]
         {
             let _ = source;
             None

@@ -3,8 +3,8 @@ pub(crate) use crate::posix_ipc::invoke;
 pub fn defer(caller: u32) -> bool {
     invoke(dcpu32_os_abi::DEFER_REPLY, caller, [0; 4]).status == 0
 }
+pub(crate) use crate::posix_ipc::{call, call_words};
 use crate::{
-    posix_ipc::call_words,
     protocol::{Message, READ},
 };
 pub const READ_KEY: Message = [READ | 8 << 16, 0, 0, 0];
@@ -108,14 +108,9 @@ pub fn exec_caller(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
         Err(r.words[0])
     }
 }
-pub fn getsid(pid: i32) -> Result<i32, u32> {
-    let reply = invoke(dcpu32_os_abi::GETSID, pid as u32, [0; 4]);
-    if reply.status == 0 {
-        Ok(reply.words[0] as i32)
-    } else {
-        Err(reply.words[0])
-    }
-}
+#[path = "../src/process_calls.rs"]
+mod process_calls;
+pub use process_calls::*;
 
 pub fn fork() -> Result<i32, u32> {
     crate::posix_ipc::call([crate::protocol::FORK, 0, 0, 0]).map(|pid| pid as i32)
