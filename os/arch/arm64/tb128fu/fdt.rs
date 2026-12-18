@@ -13,7 +13,7 @@ fn block(data: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
 // Check fixed board resources. Never use an address
 // from an arbitrary property as a pointer. All FDT cells are big endian.
 pub(super) fn matches(data: &[u8]) -> Option<(u32, super::health::Resources)> {
-    let mut sensors = super::health::Resources::NONE;
+    let mut sensors = super::health::Resources::default();
     if word(data, 0)? != 0xd00dfeed || word(data, 4)? != data.len() || word(data, 20)? != 17 {
         return None;
     }
@@ -64,6 +64,9 @@ pub(super) fn matches(data: &[u8]) -> Option<(u32, super::health::Resources)> {
                 let name = &names[..names.iter().position(|&b| b == 0)?];
                 let value = tokens.get(8..8 + len)?;
                 tokens = tokens.get((11 + len) & !3..)?;
+                if (3..=6).contains(&depth) && path[1] == b"soc" {
+                    sensors.routing.property(&path[2..depth], name, value);
+                }
                 if matches!(depth, 3 | 4) && path[1] == b"soc" {
                     sensors.buses.property(&path[2..depth], name, value);
                 }

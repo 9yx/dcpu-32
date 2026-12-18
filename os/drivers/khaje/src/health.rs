@@ -3,7 +3,9 @@
 
 /// Hottest valid enabled channel in tenths of a degree Celsius.
 pub fn hottest(control: u32, mut tm: impl FnMut(usize) -> u32) -> Option<i32> {
-    if control & 3 != 1 || tm(0xe4) & 1 == 0 { return None; }
+    // TSENS v2 validates each sample individually. TRDY bit 0 is not a
+    // prerequisite on Khaje. Reject raw ADC codes and controllers in reset.
+    if control & ((1 << 21) | 3) != (1 << 21) | 1 { return None; }
     (0..16).filter_map(|i| {
         if control & (8 << i) == 0 { return None; }
         let status = tm(0xa0 + i * 4);
@@ -24,18 +26,23 @@ pub fn requested_khz(mut read: impl FnMut(usize) -> u32) -> Option<u32> {
 }
 
 #[test]
-fn temperature_checks_ready_valid_enable_and_sign() {
-    assert_eq!(hottest(0, |_| panic!()), None);
-    assert_eq!(hottest(9, |reg| { assert_eq!(reg, 0xe4); 0 }), None);
-    assert_eq!(hottest(1 | 8 | 16 | (8 << 15), |reg| match reg {
-        0xe4 => 1,
+fn temperature_checks_format_valid_enable_and_sign() {
+    const TEMP: u32 = 1 << 21;
+    for control in [0, 9, TEMP | 11] {
+        assert_eq!(hottest(control, |_| panic!()), None);
+    }
+    assert_eq!(hottest(TEMP | 1 | 8 | 16 | (8 << 15), |reg| match reg {
         0xa0 => (1 << 21) | 0xff0,
         0xa4 => 500,
         0xdc => (1 << 21) | 0xfff,
         _ => panic!(),
     }), Some(-1));
-    assert_eq!(hottest(9, |_| 1), None);
-    assert_eq!(hottest(9, |_| (1 << 21) | 305), Some(305));
+    assert_eq!(hottest(TEMP | 9, |_| 1), None);
+    assert_eq!(hottest(0x0de7fff9, |reg| match reg {
+        0xe4 => 8,
+        0xa0 => (1 << 21) | 305,
+        _ => 0,
+    }), Some(305));
 }
 
 #[test]

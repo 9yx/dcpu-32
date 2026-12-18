@@ -22,16 +22,32 @@ After loading an ordinary tablet build, the authenticated USB console accepts
 ```sh
 python3 -B os/arch/arm64/usb_debug.py run health
 python3 -B os/arch/arm64/usb_debug.py run battery
+python3 -B os/arch/arm64/usb_debug.py run powerdiag
+python3 -B os/arch/arm64/usb_debug.py run busdiag
+python3 -B os/arch/arm64/usb_debug.py run battfifo
 ```
 
 [Health](../../drivers/khaje/src/health.rs) reports the hottest valid TSENS
 channel in Celsius and the two requested CPU rates in kHz. Alternate clock
 sources and unavailable channels display `n/a`. EL1 maps these pages read-only.
-[Battery](../../drivers/khaje/src/battery.rs) needs idle, clocked, firmware-configured
+The optional `battfifo` diagnostic needs idle, clocked, firmware-configured
 GENI I²C FIFO engines. It queries BQ27541 and checks the BQ25890 part number
 before reading its charge phase. It does not configure charge limits or OTG.
 The [board adapter](tb128fu/battery.rs) limits these transfers to two buses.
 These commands are diagnostics. They do not implement thermal or charge control.
+
+Use `powerdiag` to see TSENS control and readiness, then enable, requested
+index and LUT entry for each CPU domain. `busdiag` reports GENI firmware,
+clock, activity and TLMM state for the gauge and charger in that order.
+Each IO half-word holds the pin configuration in bits 0–9 and the sampled
+level in bit 15, with SDA first. Missing resources report FFFFFFFF.
+
+The `battery` command uses [fixed register selectors](../../drivers/khaje/src/battery.rs)
+through [open-drain I²C](../../drivers/khaje/src/i2c.rs) on the validated
+[TLMM pin groups](tb128fu/wires.rs). It checks the pinctrl handles, refuses
+busy sequencers, waits for both lines to rise, and restores mux and latch
+state when the probe exits. If the BQ25890 address does not acknowledge,
+the adapter checks for a DTB-declared SGM41513 at 0x6b before reading its phase. No GPIO numbers or device addresses come from USB.
 
 ## QEMU virt IPC check
 

@@ -43,4 +43,7 @@ calls! {
     Fill = 33 => 0,
     Health = 34 => 0,
     Battery = 35 => 0,
+    BatteryPins = 36 => 0,
+    BusDiagnostic = 37 => 0,
+    HealthDiagnostic = 38 => 0,
 }

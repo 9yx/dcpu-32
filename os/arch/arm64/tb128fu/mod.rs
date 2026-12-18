@@ -4,6 +4,7 @@ use core::{arch::asm, ptr};
 mod services;
 mod health;
 mod battery;
+mod wires;
 pub(super) use services::dispatch as board_call;
 mod fdt;
 

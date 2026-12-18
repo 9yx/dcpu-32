@@ -81,6 +81,9 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        assert_eq!(board_call!(HealthDiagnostic), [u32::MAX; 8]);
+        assert_eq!(board_call!(BusDiagnostic), [u32::MAX; 8]);
+        assert_eq!(&board_call!(BatteryPins)[..4], &[u32::MAX; 4]);
         assert_eq!(&board_call!(Battery)[..4], &[u32::MAX; 4]);
         assert_eq!(&board_call!(Health)[..3], &[i32::MIN as u32, 0, 0]);
         let fd = dcpu32_user::open_mode(
@@ -268,8 +271,22 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"battery" => {
-                let [soc, mv, ma, phase, ..] = board_call!(Battery);
+            b"busdiag" | b"powerdiag" => {
+                let (template, words) = if command == b"busdiag" {
+                    (b"FW=00000000 CK=00000000 ST=00000000 IO=00000000\nFW=00000000 CK=00000000 ST=00000000 IO=00000000".as_slice(), board_call!(BusDiagnostic))
+                } else {
+                    (b"TC=00000000 RD=00000000\nE=00000000 I=00000000 L=00000000\nE=00000000 I=00000000 L=00000000".as_slice(), board_call!(HealthDiagnostic))
+                };
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out, template, words);
+                write(&out[..len]);
+            }
+            b"battery" | b"battfifo" => {
+                let [soc, mv, ma, phase, ..] = if command == b"battfifo" {
+                    board_call!(Battery)
+                } else {
+                    board_call!(BatteryPins)
+                };
                 let mut out = [0; 72];
                 let len = debug::battery_reply(&mut out, soc, mv, ma as i32, phase);
                 write(&out[..len]);

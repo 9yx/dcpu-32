@@ -100,6 +100,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
             port(0x500000 + gpio * PAGE);
         }
     }
+    sensors.buses.pin_pages(sensors.routing, |addr| map(addr, addr + PAGE, DEVICE));
     sensors.buses.pages(|addr| map(addr, addr + PAGE, DEVICE));
     sensors.pages(|addr| map(addr, addr + PAGE, DEVICE | RO));
     if devices & super::adreno::RPM_LINK != 0 {

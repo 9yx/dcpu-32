@@ -9,6 +9,8 @@ mod process_ram;
 mod health;
 #[path = "tb128fu/battery.rs"]
 mod battery;
+#[path = "tb128fu/wires.rs"]
+mod wires;
 fn micros() -> u64 { unreachable!() }
 #[path = "tb128fu/fdt.rs"]
 mod fdt;
@@ -46,6 +48,15 @@ fn main() {
     ] {
         let mut mapped = vec![];
         fdt::matches(&tree).unwrap().1.buses.pages(|addr| mapped.push(addr));
+        assert_eq!(mapped, expected);
+    }
+    for (tree, expected) in [
+        (data.clone(), vec![0x504000, 0x505000, 0x506000, 0x507000]),
+        (break_property(&data, b"qupv3_se1_i2c_active\0"), vec![0x506000, 0x507000]),
+    ] {
+        let mut mapped = vec![];
+        let r = fdt::matches(&tree).unwrap().1;
+        r.buses.pin_pages(r.routing, |addr| mapped.push(addr));
         assert_eq!(mapped, expected);
     }
     assert_eq!(pages(&data), [0x4410000, 0x4411000, 0xf521000, 0xf523000]);

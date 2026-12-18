@@ -20,8 +20,17 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
-        Battery => words(out, SENSORS.buses.sample()),
-        Health => words(out, SENSORS.sample()),
+        Battery => words(out, SENSORS.unwrap().buses.sample(None)),
+        BatteryPins => {
+            let sensors = SENSORS.unwrap();
+            words(out, sensors.buses.sample(Some(sensors.routing)));
+        }
+        BusDiagnostic => {
+            let sensors = SENSORS.unwrap();
+            words(out, sensors.buses.diagnostic(sensors.routing));
+        }
+        HealthDiagnostic => words(out, SENSORS.unwrap().diagnostic()),
+        Health => words(out, SENSORS.unwrap().sample()),
         ClockSnapshot => optional(out, gpucc_snapshot()),
         Prepare => out[0] = gpucc_prepare(),
         RpmQueues => optional(out, rpm_queues()),
@@ -44,7 +53,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
 }
 
 pub(super) unsafe fn init(devices: u32, sensors: super::health::Resources) {
-    SENSORS = sensors;
+    SENSORS = Some(sensors);
     if devices & adreno::RPM_LINK != 0 {
         LINK = Some(rpm::Link::Cold);
     }
@@ -52,7 +61,7 @@ pub(super) unsafe fn init(devices: u32, sensors: super::health::Resources) {
     GPUCC_MAPPED = devices & adreno::GPUCC_READY != 0;
 }
 
-static mut SENSORS: super::health::Resources = super::health::Resources::NONE;
+static mut SENSORS: Option<super::health::Resources> = None;
 static mut GPUCC_MAPPED: bool = false;
 static mut RPM_MAPPED: bool = false;
 

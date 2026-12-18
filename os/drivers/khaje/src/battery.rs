@@ -9,7 +9,18 @@ pub trait Engine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error { Unavailable, Busy, Transfer, Timeout, Invalid }
 
-fn register(io: &mut impl Engine, address: u32, reg: u8, bytes: u32) -> Result<u16, Error> {
+pub trait RegisterRead {
+    fn register(&mut self, addr: u8, reg: u8, len: u32) -> Result<u16, Error>;
+}
+
+impl<T: Engine> RegisterRead for T {
+    fn register(&mut self, addr: u8, reg: u8, len: u32) -> Result<u16, Error> {
+        if addr > 127 || !matches!(len, 1 | 2) { return Err(Error::Invalid); }
+        fifo_read(self, u32::from(addr), reg, len)
+    }
+}
+
+fn fifo_read(io: &mut impl Engine, address: u32, reg: u8, bytes: u32) -> Result<u16, Error> {
     if (io.read(0x68) >> 8) & 255 != 3 || io.read(0x48) & 1 == 0
         || io.read(0x64) & 1 != 0 || io.read(0x258) & 1 != 0 {
         return Err(Error::Unavailable);
@@ -51,19 +62,26 @@ pub struct Gauge {
     pub milliamps: i16,
 }
 
-pub fn gauge(io: &mut impl Engine) -> Result<Gauge, Error> {
-    let percent = register(io, 0x55, 0x2c, 2)?;
+pub fn gauge(io: &mut impl RegisterRead) -> Result<Gauge, Error> {
+    let percent = io.register(0x55, 0x2c, 2)?;
     if percent > 100 { return Err(Error::Invalid); }
-    let millivolts = register(io, 0x55, 8, 2)?;
+    let millivolts = io.register(0x55, 8, 2)?;
     if matches!(millivolts, 0 | 65535) { return Err(Error::Invalid); }
-    let milliamps = register(io, 0x55, 0x14, 2)? as i16;
+    let milliamps = io.register(0x55, 0x14, 2)? as i16;
     Ok(Gauge { percent, millivolts, milliamps })
 }
 
 /// BQ25890 REG0B charge phase. Other chips on this bus are not interchangeable.
-pub fn phase(io: &mut impl Engine) -> Result<u16, Error> {
-    if (register(io, 0x6a, 0x14, 1)? >> 3) & 7 != 3 { return Err(Error::Invalid); }
-    Ok((register(io, 0x6a, 0x0b, 1)? >> 3) & 3)
+pub fn phase(io: &mut impl RegisterRead) -> Result<u16, Error> {
+    if (io.register(0x6a, 0x14, 1)? >> 3) & 7 != 3 { return Err(Error::Invalid); }
+    Ok((io.register(0x6a, 0x0b, 1)? >> 3) & 3)
+}
+
+/// SGM41513 family. Only try this after a NACK on the BQ25890 address.
+pub fn sgm_phase(io: &mut impl RegisterRead) -> Result<u16, Error> {
+    let id = io.register(0x6b, 0x0b, 1)?;
+    if (id >> 3) & 15 > 1 { return Err(Error::Invalid); }
+    Ok((io.register(0x6b, 8, 1)? >> 3) & 3)
 }
 
 #[cfg(test)]
@@ -95,6 +113,8 @@ mod tests {
                     (0x55, 0x14) => 0xff9c,
                     (0x6a, 0x14) => if self.wrong_chip { 0 } else { 24 },
                     (0x6a, 0x0b) => 16,
+                    (0x6b, 0x0b) => if self.wrong_chip { 0x78 } else { 8 },
+                    (0x6b, 8) => 24,
                     _ => panic!(),
                 },
                 _ => 0,
@@ -136,5 +156,8 @@ mod tests {
         let mut bus = Bus { irq: 1, ..Bus::default() };
         assert_eq!(gauge(&mut bus), Ok(Gauge { percent: 87, millivolts: 4010, milliamps: -100 }));
         assert_eq!(phase(&mut bus), Ok(2));
+        assert_eq!(sgm_phase(&mut bus), Ok(3));
+        bus.wrong_chip = true;
+        assert_eq!(sgm_phase(&mut bus), Err(Error::Invalid));
     }
 }

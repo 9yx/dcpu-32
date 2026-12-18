@@ -7,12 +7,29 @@ const CPU: [usize; 2] = [0xf521000, 0xf523000];
 #[derive(Default, Clone, Copy)]
 pub struct Resources {
     pub buses: super::battery::Buses,
+    pub routing: super::wires::Routing,
     thermal: u8,
     frequency: u8,
 }
 
 impl Resources {
-    pub const NONE: Self = Self { thermal: 0, frequency: 0, buses: super::battery::Buses::NONE };
+    pub unsafe fn diagnostic(self) -> [u32; 8] {
+        let mut out = [u32::MAX; 8];
+        let read = |addr| core::ptr::read_volatile(addr as *const u32);
+        if self.thermal & !8 == 3 {
+            out[0] = read(TSENS + 4);
+            out[1] = read(TSENS + 0x10e4);
+        }
+        if self.frequency & !8 == 7 {
+            for (i, base) in CPU.into_iter().enumerate() {
+                let n = 2 + i * 3;
+                out[n] = read(base);
+                out[n + 1] = read(base + 0x920);
+                if out[n + 1] < 12 { out[n + 2] = read(base + 0x110 + out[n + 1] as usize * 32); }
+            }
+        }
+        out
+    }
 
     pub fn property(&mut self, node: &[u8], key: &[u8], val: &[u8]) {
         let (flags, compatible, reg) = match node {

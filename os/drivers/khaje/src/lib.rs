@@ -10,3 +10,4 @@ pub mod pm4;
 pub mod rpm;
 pub mod health;
 pub mod battery;
+pub mod i2c;
