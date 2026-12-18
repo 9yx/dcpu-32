@@ -34,7 +34,7 @@ USER := $(OUT)/user/$(TARGET)/release
 libraries:
 	mkdir -p $(OUT) && chmod 700 $(OUT)
 	python3 pairing.py $(OUT) --key-only
-	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi -p dcpu32-collation -p dcpu32-programs -p miniz_oxide -p num-bigint --features dcpu32-user/exfat,dcpu32-programs/text-extras --lib
+	cargo build --manifest-path ../../Cargo.toml --target-dir $(OUT)/user --locked --release --target $(TARGET) -p dcpu32-user -p dcpu32-gpi -p dcpu32-collation -p dcpu32-programs -p miniz_oxide -p num-bigint --features dcpu32-user/exfat,dcpu32-programs/text-extras,dcpu32-programs/printer --lib
 apps: libraries
 	python3 -B apps.py build $(OUT) $(COMMANDS)
 	rustc --edition 2021 ../../user/arm64/check_elf.rs -o $(OUT)/check-elf

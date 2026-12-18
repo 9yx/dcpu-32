@@ -68,13 +68,14 @@ def build(root, names):
         subprocess.run(["rustc", "--edition", "2021", "--target", target, "-Copt-level=s",
                         "-Cpanic=abort", "-Cstrip=symbols", "-Clink-arg=-zmax-page-size=4096",
                         *link,
+                        "--extern", f"dcpu32_gpi={release}/libdcpu32_gpi.rlib",
                         "--extern", f"dcpu32_programs={release}/libdcpu32_programs.rlib",
                         "--extern", f"dcpu32_collation={release}/libdcpu32_collation.rlib",
                         "--extern", f"num_bigint={release}/libnum_bigint.rlib",
                         "--extern", f"miniz_oxide={release}/libminiz_oxide.rlib",
                         "--extern", f"dcpu32_user={release}/libdcpu32_user.rlib",
                         "-L", f"dependency={root}/user/release/deps",
-                        "-L", f"dependency={release}/deps", "--crate-name", "app_" + name,
+                        "-L", f"dependency={release}/deps", "--crate-name", "app_" + name.replace("-", "_"),
                         scripts / (name + ".rs") if name in ("dltest", "proctest", "execprobe") else
                         HERE / f"../../programs/src/generators/{name}_main.rs" if name in ("lex", "yacc") else
                         HERE / f"../../programs/src/{name}/main.rs" if name in ("awk", "m4") else

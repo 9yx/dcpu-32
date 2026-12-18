@@ -59,6 +59,8 @@ pub mod opentype;
 pub mod vello;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_files;
+#[cfg(all(feature = "printer", any(target_arch = "dcpu32", target_os = "none")))]
+pub mod gpi_input;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 mod pmwin_abi;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]

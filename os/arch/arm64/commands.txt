@@ -35,6 +35,7 @@ fuser
 gencat
 getconf
 gettext
+gpi-spooler
 grep
 head
 iconv

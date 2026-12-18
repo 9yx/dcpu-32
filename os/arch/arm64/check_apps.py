@@ -1,5 +1,6 @@
 """Exercise guest utilities through a paired tablet with an empty /tmp."""
 import argparse
+import base64
 from pathlib import Path
 from shlex import quote
 from time import monotonic
@@ -43,6 +44,51 @@ def write_lines(run, name, script):
             run("status", "0")
             if not line:
                 break
+
+
+def check_spooler(run):
+    fixtures = Path(__file__).resolve().parents[2] / "gpi/tests/fixtures"
+
+    def decode(name, target):
+        data = base64.b64encode((fixtures / name).read_bytes()).decode()
+        run("sh -c echo begin-base64 600 file >/tmp/encoded", "")
+        for i in range(0, len(data), 64):
+            run(f"sh -c echo {data[i:i+64]} >>/tmp/encoded", "")
+        run("sh -c echo ==== >>/tmp/encoded", "")
+        run(f"uudecode -o /tmp/{target} /tmp/encoded", "")
+        run("status", "0")
+        run("rm /tmp/encoded", "")
+
+    run("mkdir /tmp/q", "")
+    run("status", "0")
+    try:
+        decode("ibm4201-std-line.met", "source")
+        decode("ibm4201-line-newframe-enddoc.bin", "expected")
+        run("cp /tmp/source /tmp/q/page.met", "")
+        run("gpi-spooler --once /tmp/q", "")
+        run("status", "0")
+        run("cmp /tmp/expected /tmp/q/page.prn", "")
+        run("status", "0")
+        run("ls /tmp/q", "page.prn")
+        # A distinct sentinel makes accidental replacement observable.
+        run("cp /tmp/source /tmp/q/page.prn", "")
+        for source in ("source", "expected"):
+            run(f"cp /tmp/{source} /tmp/q/page.met", "")
+            assert "File retained" in run("gpi-spooler --desktop-once /tmp/q")
+            run("status", "1")
+            run(f"sh -c cmp /tmp/{source} /tmp/q/.failed-*", "")
+            run("status", "0")
+            run("sh -c rm /tmp/q/.failed-*", "")
+            if source == "source":
+                run("cmp /tmp/source /tmp/q/page.prn", "")
+                run("status", "0")
+                run("rm /tmp/q/page.prn", "")
+            run("ls /tmp/q", "")
+    finally:
+        run("sh -c rm -f /tmp/q/page.met /tmp/q/page.prn /tmp/q/.failed-* /tmp/q/.printing-*")
+        run("rm -f /tmp/source /tmp/expected /tmp/encoded")
+        run("rmdir /tmp/q", "")
+        run("status", "0")
 
 
 def check_generators(run):
@@ -158,6 +204,7 @@ def check(fd, accounts=False):
 
     assert sorted(run("apps").split()) == sorted(COMMANDS)
     run("ls", "(empty)")
+    check_spooler(run)
     check_generators(run)
     check_awk(run)
     check_m4(run)

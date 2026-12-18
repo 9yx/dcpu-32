@@ -2,19 +2,8 @@
 use crate::io::read_bounded_file;
 use dcpu32_gpi::{font::ImageFont, metafile::Metafile, GpiError};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileError {
-    Posix(u32),
-    Graphics(GpiError),
-    BufferTooSmall,
-}
-
-fn load<'a>(path: &[u8], buf: &'a mut [u8]) -> Result<&'a mut [u8], FileError> {
-    let used = read_bounded_file(path, buf)
-        .map_err(FileError::Posix)?
-        .ok_or(FileError::BufferTooSmall)?;
-    Ok(&mut buf[..used])
-}
+use crate::gpi_input::load;
+pub use crate::gpi_input::{load_metafile, FileError};
 
 fn load_module<'a>(name: &[u8], libpath: &[u8], buf: &'a mut [u8]) -> Result<&'a [u8], FileError> {
     let used = crate::gpi_path::open_os2_module(name, libpath, |path| read_bounded_file(path, buf))
@@ -144,10 +133,6 @@ fn retain_public_font(id: u32) -> dcpu32_gpi::GpiResult<dcpu32_gpi::font::FontMo
     Ok(dcpu32_gpi::font::FontModuleRef::new(fd, |fd| {
         let _ = dcpu32_user::close(fd);
     }))
-}
-
-pub fn load_metafile<'a>(path: &[u8], buf: &'a mut [u8]) -> Result<Metafile<'a>, FileError> {
-    Metafile::load(load(path, buf)?).map_err(FileError::Graphics)
 }
 
 pub fn save_metafile(path: &[u8], handle: &mut Option<Metafile<'_>>) -> Result<(), FileError> {

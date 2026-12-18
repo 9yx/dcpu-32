@@ -10,28 +10,35 @@ use dcpu32_gpi::{
         IBM4201_PAGE_PELS, OD_QUEUED, PU_PELS},
     logical_font::FontCatalog,
     path::ClipPath,
-    GpiError, Point,
+    Point,
+};
+#[cfg(target_arch = "aarch64")]
+#[path = "gpi-spooler/tablet.rs"]
+mod tablet;
+#[cfg(target_arch = "aarch64")]
+use tablet::{write_lpt1, PosixPrinterQueue};
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_programs::{
+    gpi_files::visit_public_fonts,
+    gpi_printer::{write_lpt1, PosixPrinterQueue},
+    io::input,
 };
 use dcpu32_programs::{
-    gpi_files::{load_metafile, visit_public_fonts, FileError},
-    gpi_printer::{write_lpt1, PosixPrinterQueue},
-    io::{diagnostic, input},
+    gpi_input::{load_metafile, FileError},
+    io::diagnostic,
     startup::Startup,
 };
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_user::{ninep::GPI_FONT_CATALOG_PATH, read, select::{select, Timeval}, ENOMEM};
 use dcpu32_user::{
-    allocator::Allocator, chdir, close, link, lstat, open, read, read_dir, rename, unlink,
+    chdir, close, link, lstat, open, read_dir, rename, unlink,
     dirent::{DirEntry, DT_FORCE_TYPE, DT_REG},
-    ninep::GPI_FONT_CATALOG_PATH,
-    select::{select, Timeval},
     stat::{S_IFMT, S_IFREG},
     temporary::mkstemp,
-    EBUSY, EINTR, EINVAL, ENOENT, ENOMEM, O_DIRECTORY, O_RDONLY,
+    EBUSY, EINTR, EINVAL, ENOENT, O_DIRECTORY, O_RDONLY,
 };
 
-dcpu32_programs::entry!(run);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"gpi-spooler";
 
@@ -109,7 +116,11 @@ fn process_queue(once: bool, desktop: bool) -> Result<bool, u32> {
 }
 
 fn wait_for_queue() -> Result<(), u32> {
-    match select(0, None, None, None, Some(Timeval { tv_sec: 1, tv_usec: 0 })) {
+    #[cfg(target_arch = "aarch64")]
+    let result = dcpu32_user::time::nanosleep(dcpu32_user::stat::Timespec::new(1, 0), None);
+    #[cfg(target_arch = "dcpu32")]
+    let result = select(0, None, None, None, Some(Timeval { tv_sec: 1, tv_usec: 0 }));
+    match result {
         Ok(_) | Err(EINTR) => Ok(()),
         Err(error) => Err(error),
     }
@@ -149,9 +160,13 @@ fn print_job(
     let mut scratch = buffer(size)?;
     let metafile = load_metafile(path, &mut file)?;
     let mut clips = clip_storage(metafile.spool_clip_slots(&mut scratch).map_err(FileError::Graphics)?)?;
+    #[cfg(target_arch = "aarch64")]
+    let public = { debug_assert!(snapshot.is_empty()); Vec::new() };
+    #[cfg(target_arch = "dcpu32")]
     let mut public = Vec::new();
+    #[cfg(target_arch = "dcpu32")]
     visit_public_fonts(snapshot, |font| {
-        public.try_reserve(1).map_err(|_| GpiError::CAPACITY)?;
+        public.try_reserve(1).map_err(|_| dcpu32_gpi::GpiError::CAPACITY)?;
         public.push(font);
         Ok(())
     }).map_err(FileError::Graphics)?;
@@ -177,6 +192,13 @@ fn clip_storage<'a>(count: usize) -> Result<Vec<ClipPath<'a>>, FileError> {
     Ok(clips)
 }
 
+#[cfg(target_arch = "aarch64")]
+fn read_font_snapshot() -> Result<Vec<u8>, FileError> {
+    // The tablet currently has no public font service.
+    Ok(Vec::new())
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn read_font_snapshot() -> Result<Vec<u8>, FileError> {
     match input(GPI_FONT_CATALOG_PATH, |fd| {
         const CHUNK_BYTES: usize = 4096;
