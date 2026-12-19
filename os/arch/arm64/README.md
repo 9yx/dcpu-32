@@ -302,6 +302,12 @@ The trace must show two consecutive IRQs followed by an SVC on each
 worker without an intervening PSCI call. The mixed pair still tests
 cold dispatch. Timed resident dispatch is unavailable on TB128FU.
 
+A timer return preserves the full AArch64 register frame. Only the PC
+is recorded in the scheduler on interruption. Both the single migrated
+loop and the paired loops check the upper bits of x0–x4 and x8 in EL0
+before issuing a syscall. Syscall admission checks native-width arguments
+before copying them into the 32-bit IPC ABI.
+
 The same clients then call PID 2 with their saved results. An EL0
 server on CPU 2 receives PID 3 followed by PID 4. Before each reply it
 tries the other PID and checks for rejection. The scheduler must keep

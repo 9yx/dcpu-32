@@ -40,6 +40,10 @@ sum_wait_client:
 product_client:
     mul x19, x0, x1
 6:  bl 9f
+    // These are live AArch64 registers until the next SVC.
+    .irp reg, x0, x1, x2, x3, x4, x8
+    movk \reg, #0xabcd, lsl #48
+    .endr
     mov x9, #0x10000000
     .global product_spin
 product_spin:
@@ -50,7 +54,14 @@ product_spin:
     subs x9, x9, #1
     b.ne product_spin
     svc #8
-8:  svc #0
+8:  mov x13, #0xabcd
+    .irp reg, x0, x1, x2, x3, x4, x8
+    lsr x14, \reg, #48
+    cmp x14, x13
+    b.ne 5f
+    and \reg, \reg, #0xffffffff
+    .endr
+    svc #0
     .global product_end
 product_end:
     // Both clients retain their private result across yield and IPC.
@@ -247,7 +258,8 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
 
 // Yield and register-only IPC require no memory or process creation ports.
 fn dispatch_svc(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &Frame) {
-    super::capture_context(&mut ctx, frame);
+    assert_eq!(super::capture_syscall(&mut ctx, frame, kernel.in_application_group()),
+               dcpu32_arm64::paired::Admission::Dispatch);
     kernel.syscall_trap(ctx, |_, _| unreachable!(), |_| unreachable!(),
                         |_| unreachable!(), |_| unreachable!());
 }
@@ -309,11 +321,12 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0)) { return false; }
         for (i, result) in results.iter().enumerate() {
             let Some(mut ctx) = selected(kernel) else { return false; };
+            let high = if result.esr == u64::MAX { 0xabcd << 48 } else { 0 };
             if ctx.root != 2 + i as u32 || ctx.pc as u64 != inputs[i].frame.pc
                 || result.ttbr != inputs[i].ttbr || result.tp != inputs[i].tp
                 || (both && result.frame.x[12] != inputs[i].tp)
                 || result.frame.sp != inputs[i].frame.sp || result.frame.x[19] != expected[i]
-                || result.frame.x[0] != expected[i] || result.frame.x[6] != expected[1 - i]
+                || result.frame.x[0] != (expected[i] | high) || result.frame.x[6] != expected[1 - i]
                 || STACKS[ctx.root as usize].0[MARKER] != expected[i] { return false; }
             if pass == quanta && (both || i == 0) {
                 if result.esr != 0x56000000 || result.frame.pc != ends[i]
@@ -325,7 +338,9 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             } else {
                 if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
                     || result.frame.x[11] <= inputs[i].frame.x[11] { return false; }
-                super::capture_context(&mut ctx, &result.frame);
+                // Only the PC crosses the scheduler boundary on an IRQ.
+                // All GPRs stay live in the saved native frame until SVC.
+                ctx.pc = result.frame.pc as u32;
                 kernel.interrupt_trap(ctx);
             }
         }
@@ -340,9 +355,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
         let Some((4, b)) = kernel.ordinary_peer() else { return false; };
         for (i, ctx) in [a, b].iter().enumerate() {
             let frame = &mut inputs[i].frame;
-            if ctx.root != 2 + i as u32 || ctx.pc as u64 != frame.pc
-                || ctx.regs[11] != dcpu32_os_abi::process::SCHED_YIELD { return false; }
-            super::apply_reply(frame, ctx);
+            if ctx.root != 2 + i as u32 || ctx.pc as u64 != frame.pc { return false; }
             if pass + 1 == quanta {
                 STACKS[ctx.root as usize].0[MARKER - 1] = 1;
             } else {
@@ -369,10 +382,8 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             // product after the scheduler has selected it again.
             STACKS[slot].0[MARKER - 1] = 1;
             let interrupted = inputs[1];
-            if ctx.pc as u64 != interrupted.frame.pc || ctx.regs[0] != expected[1] as u32
-                || ctx.regs[11] != dcpu32_os_abi::process::SCHED_YIELD { return false; }
-            let mut resume = interrupted.frame;
-            super::apply_reply(&mut resume, &ctx);
+            if ctx.pc as u64 != interrupted.frame.pc { return false; }
+            let resume = interrupted.frame;
             let pc = ctx.pc as usize;
             let map = Mapping { text: (pc, pc),
                 stack: (ctx.regs[15] as usize, &raw const STACKS[slot].0[MARKER] as usize) };

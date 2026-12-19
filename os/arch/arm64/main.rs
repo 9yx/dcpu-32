@@ -173,12 +173,20 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     frame
 }
 
-fn capture_context(context: &mut Context, saved: &Frame) {
+// Decode the native-width operation before projecting any arguments into
+// the 32-bit ABI. A timer interrupt has no syscall arguments or reply.
+fn capture_syscall(context: &mut Context, saved: &Frame, application_group: bool)
+    -> dcpu32_arm64::paired::Admission
+{
+    use dcpu32_arm64::paired::{admit, Admission};
+    let admission = admit(context.root, saved.x[8], saved.x[0], saved.x[1], application_group);
+    if admission != Admission::Dispatch { return admission; }
     context.pc = saved.pc as u32;
     for i in 0..5 {
         context.regs[i] = saved.x[i] as u32;
     }
     context.regs[11] = saved.x[8] as u32;
+    Admission::Dispatch
 }
 
 fn apply_reply(frame: &mut Frame, context: &Context) {
@@ -301,8 +309,8 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
     if esr & 0xffff != 0 {
         fault();
     }
-    use dcpu32_arm64::paired::{admit, Admission};
-    match admit(context.root as u32, saved.x[8], saved.x[0], saved.x[1], kernel.in_application_group()) {
+    use dcpu32_arm64::paired::Admission;
+    match capture_syscall(&mut context, saved, kernel.in_application_group()) {
         Admission::Dispatch => (),
         Admission::InvalidBootCall => fault(),
         Admission::Deny(errno) => {
@@ -315,7 +323,6 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
-    capture_context(&mut context, saved);
     kernel.account_trap(entered as u32, true);
     kernel.sample_clock(entered);
     kernel.syscall_trap(
