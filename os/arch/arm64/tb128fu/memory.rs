@@ -22,6 +22,7 @@ extern "C" {
 }
 
 pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
+    init_idle();
     let tables = &mut *(&raw mut TABLES);
     let mut next = 1;
     let mut map = |a, b, attr| tables.map(&mut next, a, b, attr);
@@ -228,8 +229,7 @@ pub unsafe fn activate(slot: usize) {
     // Private mappings are non-global. Keep a distinct 8-bit ASID per slot,
     // and invalidate locally even on slot reuse after exit or exec.
     let ttbr = process_tables::ttbr(root, slot as u8);
-    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1",
-         "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
+    crate::mmu::switch(ttbr);
     ACTIVE = slot;
 }
 

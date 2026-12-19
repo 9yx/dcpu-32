@@ -161,6 +161,7 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
     asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
          out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
     mmu::enable(&raw const TREES[cpu] as usize, false);
+    let attached = mmu::user_readable((*lane).pc) && mmu::user_readable(STACK as u64);
     // Resume only from the two deliberate L3 permission faults. Validate
     // both the faulting instruction and the actual address on each CPU.
     let denied = timer.is_none() && [
@@ -185,17 +186,19 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
              in(reg) delay, in(reg) 1u64);
         round_enter(lane)
     } else if denied { round_enter(lane) } else { 0 };
+    asm!("mrs {}, tpidr_el0", out(reg) tp);
+    let detached = mmu::detach((*lane).pc, STACK as u64);
     asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
          "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
          in(reg) control, in(reg) tcr, in(reg) mair, in(reg) ttbr);
-    asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) tp, in(reg) original);
+    asm!("msr tpidr_el0, {}", in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
     if let Some(sgi) = timer {
         if receiver { crate::gic::write(sgi, 0x180, 1 << crate::irq::RESCHEDULE); }
         crate::gic::disable_timer(sgi);
-        return esr == u64::MAX - u64::from(receiver);
+        return attached && detached && esr == u64::MAX - u64::from(receiver);
     }
-    esr == (0x15 << 26 | 1 << 25 | 7)
+    attached && detached && esr == (0x15 << 26 | 1 << 25 | 7)
 }
 
 // These fixtures use the same register ABI as a normal sched_yield call.
@@ -249,7 +252,7 @@ unsafe fn independent(count: usize) -> bool {
         };
         Slice::new(frame, ctx.regs[13].into(), &raw const TREES[cpus[i]] as u64, Some(mapping))
     });
-    let Ok(results) = run_pair(cpus, inputs) else { return false; };
+    let Ok(results) = run_pair(cpus, inputs, false) else { return false; };
     for (i, result) in results.iter().enumerate() {
         let Some(mut ctx) = selected(kernel) else { return false; };
         if ctx.root != 2 + i as u32 || ctx.pc != entries[i]
@@ -310,6 +313,7 @@ unsafe fn independent(count: usize) -> bool {
 
 pub unsafe fn check(count: usize) -> bool {
     extern "C" { fn round_client(); }
+    mmu::init_idle();
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.
@@ -356,6 +360,12 @@ pub unsafe fn check(count: usize) -> bool {
             || ARRIVED.0[0].load(Ordering::Acquire) != 0
             || super::handoff::pair(cpus, roots, sp, SHARED, markers) != 0
             || markers.iter().any(|p| p.read_volatile() != 0x1234)
+            || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
+        for flag in &ARRIVED.0[..2] { flag.store(0, Ordering::Release); }
+        if super::handoff::pair(cpus, [roots[1], roots[0]], sp, SHARED,
+            [markers[1], markers[0]]) != 0 { return false; }
+        super::handoff::stop_pair();
+        if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1)
             || !independent(count) { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);

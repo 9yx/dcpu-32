@@ -1,5 +1,5 @@
-//! Synchronous EL0 slices. The boot CPU keeps exclusive scheduler
-//! ownership and does not touch the frame until the secondary is offline.
+//! Synchronous EL0 slices. CPU 0 consumes a frame only after its worker
+//! drops the process translation root and publishes completion.
 use crate::{Frame, psci, mmu};
 use core::arch::{global_asm, asm};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -121,6 +121,41 @@ const GO: u32 = 2;
 const ABORT: u32 = 3;
 const READY: u32 = 5;
 const REJECTED: u32 = 6;
+const FINISHED: u32 = 3;
+const DETACH_FAILED: u32 = 7;
+const NEXT: u32 = 8;
+const STOP: u32 = 9;
+
+// CPU 0 owns this mask. Workers only consume commands from their own slots.
+static mut PARKED: u32 = 0;
+
+unsafe fn signal(mask: u32, command: u32) {
+    for cpu in 1..8 {
+        if mask & (1 << cpu) != 0 {
+            MAIL[cpu - 1].stage.store(command, Ordering::Release);
+        }
+    }
+    asm!("dsb sy", "sev");
+}
+
+pub unsafe fn pair_parked() -> bool {
+    PARKED.count_ones() == 2
+}
+
+pub unsafe fn stop_pair() {
+    let mask = PARKED;
+    if mask == 0 { return; }
+    signal(mask, STOP);
+    let start = crate::micros();
+    for cpu in 1..8 {
+        if mask & (1 << cpu) == 0 { continue; }
+        while psci::affinity(cpu) != 1 {
+            if crate::micros().wrapping_sub(start) >= 2_000_000 { failed(cpu, STOP); }
+            core::hint::spin_loop();
+        }
+    }
+    PARKED = 0;
+}
 
 unsafe fn ticks() -> u64 {
     let count;
@@ -136,9 +171,8 @@ struct Mailbox {
     slice: core::cell::UnsafeCell<core::mem::MaybeUninit<Slice>>,
 }
 
-// CPU 0 initializes the slice before release, and consumes it only after
-// acquiring completion and observing CPU_OFF. The worker is the sole writer
-// between those points.
+// CPU 0 publishes the slice before launch or NEXT. After FINISHED the
+// worker is detached and can only read its command until the next release.
 unsafe impl Sync for Mailbox {}
 
 #[link_section = ".cpu_mail"]
@@ -162,7 +196,9 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     let slot = &MAIL[cpu - 1];
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
-    let mode = ROUND_ACTIVE.load(Ordering::Acquire);
+    let request = ROUND_ACTIVE.load(Ordering::Acquire);
+    let resident = request == RESIDENT;
+    let mode = if resident { ENTER } else { request };
     if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST | IRQ_ONCE) {
         slot.stage.store(1, Ordering::Release);
         let mail = slot.slice.get().cast::<Slice>();
@@ -180,51 +216,77 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             slot.stage.store(3, Ordering::Release);
             power_off();
         }
-        #[cfg(feature = "irq-test")]
-        let timer = if (*mail).frame.pstate & 0x80 == 0 {
-            let control: u64;
-            asm!("mrs {}, sctlr_el1", out(reg) control);
-            crate::gic::enable_timer(cpu).map(|sgi| (sgi, control))
-        } else { None };
-        // Mail and the secondary stack remain identity mapped throughout.
-        mmu::enable((*mail).ttbr as usize, cfg!(feature = "tb128fu"));
-        asm!("msr cntkctl_el1, {}", "msr tpidr_el0, {}", "isb",
-             in(reg) 2u64, in(reg) (*mail).tp);
-        slot.stage.store(2, Ordering::Release);
-        if let Some(mapping) = (*mail).mapping {
-            (*mail).rc = mapping.check();
-        }
-        #[cfg(feature = "irq-test")]
-        if (*mail).frame.pstate & 0x80 == 0 && timer.is_none() { (*mail).rc = 18; }
-        if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
-            let state = if (*mail).rc == 0 { READY } else { REJECTED };
-            slot.stage.store(state, Ordering::Release);
-            while GATE.load(Ordering::Acquire) == HOLD { core::hint::spin_loop(); }
-            if GATE.load(Ordering::Acquire) != GO { (*mail).rc = 14; }
-        }
-        if mode == ENTER && (*mail).rc == 0 {
-            (*mail).start = ticks();
-            #[cfg(feature = "irq-test")]
-            if timer.is_some() {
-                asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                     in(reg) 625000u64, in(reg) 1u64);
+        let mut warm = false;
+        loop {
+            execute(cpu, slot, mail, mode, warm);
+            slot.stage.store(FINISHED, Ordering::Release);
+            if !resident { break; }
+            loop {
+                match slot.stage.load(Ordering::Acquire) {
+                    NEXT => break,
+                    STOP => power_off(),
+                    _ => asm!("wfe"),
+                }
             }
-            (*mail).esr = round_enter(&raw mut (*mail).frame);
-            (*mail).end = ticks();
+            warm = true;
         }
-        asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
-             out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
-        #[cfg(feature = "irq-test")]
-        if let Some((sgi, control)) = timer {
-            // An SVC can win the race with the timer.
-            asm!("msr cntv_ctl_el0, xzr", "isb", "dsb sy", "msr sctlr_el1, {}", "isb",
-                 in(reg) control);
-            crate::gic::disable_timer(sgi);
-            (*mail).frame.pstate |= 0x80;
-        }
-        slot.stage.store(3, Ordering::Release);
     }
     power_off();
+}
+
+unsafe fn execute(_cpu: usize, slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool) {
+    #[cfg(feature = "irq-test")]
+    let timer = if (*mail).frame.pstate & 0x80 == 0 {
+        let control: u64;
+        asm!("mrs {}, sctlr_el1", out(reg) control);
+        crate::gic::enable_timer(_cpu).map(|sgi| (sgi, control))
+    } else { None };
+    // Mail and the secondary stack remain identity mapped throughout.
+    if warm {
+        mmu::switch((*mail).ttbr);
+    } else {
+        mmu::enable((*mail).ttbr as usize, cfg!(feature = "tb128fu"));
+    }
+    asm!("msr cntkctl_el1, {}", "msr tpidr_el0, {}", "isb",
+         in(reg) 2u64, in(reg) (*mail).tp);
+    slot.stage.store(2, Ordering::Release);
+    if let Some(mapping) = (*mail).mapping {
+        (*mail).rc = mapping.check();
+    }
+    #[cfg(feature = "irq-test")]
+    if (*mail).frame.pstate & 0x80 == 0 && timer.is_none() { (*mail).rc = 18; }
+    if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
+        let state = if (*mail).rc == 0 { READY } else { REJECTED };
+        slot.stage.store(state, Ordering::Release);
+        while GATE.load(Ordering::Acquire) == HOLD { core::hint::spin_loop(); }
+        if GATE.load(Ordering::Acquire) != GO { (*mail).rc = 14; }
+    }
+    if mode == ENTER && (*mail).rc == 0 {
+        (*mail).start = ticks();
+        #[cfg(feature = "irq-test")]
+        if timer.is_some() {
+            asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                 in(reg) 625000u64, in(reg) 1u64);
+        }
+        (*mail).esr = round_enter(&raw mut (*mail).frame);
+        (*mail).end = ticks();
+    }
+    asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
+         out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
+    // The coordinator may replace the process root after completion.
+    // Never replay an already executed frame on a failed detach.
+    if !mmu::detach((*mail).frame.pc, (*mail).frame.sp) {
+        slot.stage.store(DETACH_FAILED, Ordering::Release);
+        power_off();
+    }
+    #[cfg(feature = "irq-test")]
+    if let Some((sgi, control)) = timer {
+        // An SVC can win the race with the timer.
+        asm!("msr cntv_ctl_el0, xzr", "isb", "dsb sy", "msr sctlr_el1, {}", "isb",
+             in(reg) control);
+        crate::gic::disable_timer(sgi);
+        (*mail).frame.pstate |= 0x80;
+    }
 }
 
 unsafe fn power_off() -> ! {
@@ -242,6 +304,7 @@ pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64,
     if result.rc == 0 { Ok(result) } else { Err(result.rc) }
 }
 
+const RESIDENT: u32 = 6;
 const ENTER: u32 = 1;
 const TRANSLATE: u32 = 2;
 const IRQ_INFO: u32 = 3;
@@ -278,22 +341,39 @@ unsafe fn dispatch_lanes<const N: usize>(
 ) -> Option<[Slice; N]> {
     extern "C" { fn slice_secondary(); }
     assert!(N == 1 || N == 2);
-    for (lane, &cpu) in cpus.iter().enumerate() {
-        if !(1..8).contains(&cpu) || cpus[..lane].contains(&cpu) || psci::affinity(cpu) != 1 {
+    let resident = mode == RESIDENT;
+    let mut mask = 0;
+    for &cpu in &cpus {
+        if !(1..8).contains(&cpu) || mask & (1 << cpu) != 0 { return None; }
+        mask |= 1 << cpu;
+    }
+    if !resident || PARKED != mask { stop_pair(); }
+    let warm = pair_parked();
+    for &cpu in &cpus {
+        if psci::affinity(cpu) != i64::from(!warm) {
+            if warm { failed(cpu, FINISHED); }
             return None;
         }
+    }
+    for (lane, &cpu) in cpus.iter().enumerate() {
         let slot = &MAIL[cpu - 1];
         slot.slice.get().cast::<Slice>().write(slices[lane]);
-        slot.stage.store(0, Ordering::Relaxed);
+        if !warm { slot.stage.store(0, Ordering::Relaxed); }
     }
     GATE.store(if N == 2 { HOLD } else { 0 }, Ordering::Relaxed);
     ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let mut started = 0;
-    for &cpu in &cpus {
-        if psci::call(0xc4000003, psci::BOARD.affinity(cpu), slice_secondary as *const () as u64,
-                      cpu as u64) != 0 { break; }
-        started += 1;
+    if warm {
+        signal(mask, NEXT);
+        started = N;
+    } else {
+        for &cpu in &cpus {
+            if psci::call(0xc4000003, psci::BOARD.affinity(cpu), slice_secondary as *const () as u64,
+                          cpu as u64) != 0 { break; }
+            started += 1;
+            if resident { PARKED |= 1 << cpu; }
+        }
     }
     let start = crate::micros();
     if N == 2 {
@@ -313,7 +393,8 @@ unsafe fn dispatch_lanes<const N: usize>(
     }
     for (lane, &cpu) in cpus[..started].iter().enumerate() {
         let slot = &MAIL[cpu - 1];
-        while slot.stage.load(Ordering::Acquire) != 3 || psci::affinity(cpu) != 1 {
+        while slot.stage.load(Ordering::Acquire) != FINISHED || psci::affinity(cpu) != i64::from(!resident) {
+            if slot.stage.load(Ordering::Acquire) == DETACH_FAILED { failed(cpu, DETACH_FAILED); }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 failed(cpu, slot.stage.load(Ordering::Acquire));
             }
@@ -324,14 +405,20 @@ unsafe fn dispatch_lanes<const N: usize>(
         slices[lane] = result;
     }
     ROUND_ACTIVE.store(0, Ordering::Release);
-    (started == N).then_some(slices)
+    if started != N { stop_pair(); return None; }
+    Some(slices)
 }
 
-pub unsafe fn run_pair(cpus: [usize; 2], inputs: [Slice; 2]) -> Result<[Slice; 2], u32> {
+pub unsafe fn run_pair(cpus: [usize; 2], inputs: [Slice; 2], resident: bool) -> Result<[Slice; 2], u32> {
     const BASE: u64 = (1 << 48) - 1;
     if inputs[0].ttbr & BASE == inputs[1].ttbr & BASE { return Err(1); }
-    let results = dispatch_lanes(cpus, inputs, ENTER).ok_or(2u32)?;
-    if let Some(failed) = results.iter().find(|r| r.rc != 0) { return Err(10 + failed.rc); }
+    if resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
+    let mode = if resident { RESIDENT } else { ENTER };
+    let results = dispatch_lanes(cpus, inputs, mode).ok_or(2u32)?;
+    if let Some(failed) = results.iter().find(|r| r.rc != 0) {
+        stop_pair();
+        return Err(10 + failed.rc);
+    }
     Ok(results)
 }
 
@@ -352,7 +439,7 @@ pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
         Slice::new(frame, 0x1000 * cpus[i] as u64, roots[i],
                    Some(Mapping { text: fixture(), stack: (sp, markers[i] as usize) }))
     });
-    let results = run_pair(cpus, inputs);
+    let results = run_pair(cpus, inputs, cfg!(feature = "irq-test"));
     let observed = markers.map(|p| p.read_volatile());
     for i in 0..2 { markers[i].write_volatile(saved[i]); }
     let results = match results { Ok(results) => results, Err(rc) => return rc };

@@ -62,3 +62,52 @@ pub(crate) unsafe fn enable(root: usize, caches: bool) {
         cache=in(reg) if caches { 0x1004u64 } else { 0 }, tmp=out(reg) _,
     );
 }
+
+// Unlike Zircon's split TTBR0/TTBR1 layout our EL1 identity mappings
+// also use TTBR0. Keep them live when detaching the previous process.
+static mut IDLE: Tables<16> = Tables::empty();
+
+/// Boot CPU only, before any worker can use this immutable root.
+pub(crate) unsafe fn init_idle() {
+    extern "C" {
+        static text_end: u8;
+        static bss_start: u8;
+        static cpu_mail_start: u8;
+        static shared_start: u8;
+        static kernel_sp: u8;
+    }
+    let tree = &mut *(&raw mut IDLE);
+    let mut next = 1;
+    let text = &raw const text_end as usize;
+    let mail = &raw const cpu_mail_start as usize;
+    let shared = &raw const shared_start as usize;
+    tree.map(&mut next, 0x40080000, text, RAM | UXN | RO);
+    tree.map(&mut next, text, 0x404ff000, RAM | XN);
+    tree.map(&mut next, &raw const bss_start as usize, mail, RAM | XN);
+    #[cfg(feature = "tb128fu")]
+    let attributes = UNCACHED;
+    #[cfg(not(feature = "tb128fu"))]
+    let attributes = RAM | XN;
+    tree.map(&mut next, mail, shared, attributes);
+    tree.map(&mut next, shared, &raw const kernel_sp as usize, RAM | XN);
+}
+
+/// Interrupts masked, same EL1 code and stack in both trees. Flush after
+/// installing the root because slot ASIDs can be reused on exit or exec.
+pub(crate) unsafe fn switch(ttbr: u64) {
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1",
+         "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
+}
+
+pub(crate) unsafe fn user_readable(va: u64) -> bool {
+    let par: u64;
+    asm!("at s1e0r, {}", "isb", "mrs {}, par_el1", in(reg) va, out(reg) par);
+    par & 1 == 0
+}
+
+/// Detach before publishing completion. No EL0 return is legal on this root.
+pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
+    switch(&raw const IDLE as u64);
+    asm!("msr tpidr_el0, xzr", "isb");
+    !user_readable(pc) && !user_readable(sp)
+}

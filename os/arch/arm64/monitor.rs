@@ -53,6 +53,7 @@ static mut RETURNED: Option<Returned> = None;
 
 pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
     if (&*(&raw const RETURNED)).is_some() { return false; }
+    crate::handoff::stop_pair();
     RESULT = [0; 6];
     REQUEST = if count == 8 { Handoff::Armed(mode) } else { Handoff::Idle };
     count == 8
@@ -66,9 +67,11 @@ pub unsafe fn forked(parent: u32, slot: usize) {
 pub unsafe fn replaced(slot: usize) {
     if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) { RETURNED = None; }
     REQUEST = REQUEST.replaced(slot);
+    if !matches!(REQUEST, Handoff::Family { .. }) { crate::handoff::stop_pair(); }
 }
 
 pub unsafe fn process_result() -> [u32; 6] {
+    crate::handoff::stop_pair();
     REQUEST = Handoff::Idle;
     RESULT
 }
@@ -184,14 +187,16 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     let preferred = if peer == leader { [secondary, primary] } else { [primary, secondary] };
     let cpus = CpuAffinity::pair(hard, preferred.map(|preferred| CpuAffinity { hard, preferred }))
         .ok_or(16u32)?;
-    let [a, b] = crate::handoff::run_pair(cpus, [first, second])?;
+    let family = matches!(REQUEST, Handoff::Family { .. });
+    if family && RESULT[1] != 0 && !crate::handoff::pair_parked() { return Err(18); }
+    let [a, b] = crate::handoff::run_pair(cpus, [first, second], family)?;
     // Once either context ran, both actual returns must be dispatched.
     // Diagnostic mismatches below can never retry a pre-fork frame.
     let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
     let rc = if [a, b].iter().any(|r| r.esr != 0x56000000
         || !(0x42001004..=0x42200000).contains(&r.frame.pc)
         || !tablet::memory::child_stack(r.frame.sp)) || a.tp != first.tp || b.tp != second.tp { 17 } else { 0 };
-    if matches!(REQUEST, Handoff::Family { .. }) {
+    if family {
         RESULT[0] |= (1 << slot) | (1 << peer);
         RESULT[1] += 1;
         RESULT[2] += u32::from(frame.pc != other.pc);

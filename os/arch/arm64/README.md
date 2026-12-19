@@ -26,8 +26,8 @@ The test counts IRQs by CPU and vector across QEMU traces for 1, 4 and
 8 CPUs. Trace lines from different cores may interleave. Each CPU runs
 three more [cooperative EL0 rounds](user_round.rs) and
 issues one SVC per round. Each secondary also issues one SVC in an
-individual handoff test. On 4 and 8 CPUs, CPU 1 issues two additional
-SVCs, the last CPU issues one and CPU 2 issues one after migration. CPU 0 takes four more SVCs for the IPC test.
+individual handoff test. On 4 and 8 CPUs, CPU 1 issues three additional
+SVCs, the last CPU issues two and CPU 2 issues one after migration. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. On 4 and 8 CPUs a single [worker session](smp.rs)
@@ -227,7 +227,9 @@ reader can receive a terminal `DCHF` packet with the CPU, stage and PSCI
 affinity state. Other requests stall. Stage 0 precedes worker admission,
 1 precedes MMU activation, 2 begins mapping checks, 5 and 6 indicate
 ready and rejected, 3 means the result was published and 4 indicates a
-translation root mismatch. The report is best effort if USB is offline.
+translation root mismatch. Stage 7 means the worker could still read a
+user address after detaching, 8 requests the next assignment and 9 requests
+shutdown. The report is best effort if USB is offline.
 
 ### Multiple POSIX processes on Lenovo
 
@@ -239,6 +241,15 @@ Only the published leader and its direct children can participate.
 Exec, republication and slot reuse remove membership. CPU 0 checks
 the next eligible process in queue order and dispatches at most 64
 pairs to their next exception. A pending return blocks another pair.
+
+CPU 1 and CPU 4 stay online between these pairs. After saving the trap and
+TLS, each switches to a shared EL1-only identity map, clears TPIDR_EL0 and
+checks that the former PC and stack are inaccessible to EL0. Only then
+can CPU 0 reuse the process root. The next assignment installs its TTBR0
+and invalidates local translations even when reusing an ASID. RC 18 means
+the parked pair was lost. Replacing the leader or collecting the result
+stops both workers and waits for PSCI OFF. The QEMU check swaps the two
+roots at the same virtual stack address while both workers remain on.
 
 M is the participating slot mask, N the pair count, X counts pairs
 with distinct starting PCs, S counts pairs of siblings and D counts
