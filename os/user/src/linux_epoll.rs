@@ -287,6 +287,16 @@ impl Epolls {
             .any(|entry| !entry.disarmed && check(entry.file, entry.events))
     }
 
+    /// Return interests that can still rise without a change to the file.
+    /// Use the last observation, never a new clock sample: a timer may have
+    /// expired since observe(), in which case we still need its wakeup.
+    pub(crate) fn wake_interests(&self, ep: usize) -> impl Iterator<Item = (OpenFile, i16)> + '_ {
+        self.instances[ep].entries.iter().flatten().filter(|r| !r.disarmed).map(|r| {
+            let observed = if r.last_ready == u32::MAX { 0 } else { r.last_ready };
+            (r.file, (r.events & !observed) as i16)
+        })
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.instances.iter().any(|instance| instance.open)
     }

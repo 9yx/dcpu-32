@@ -58,11 +58,11 @@ impl Rings {
     pub(super) fn contains(&self, file: OpenFile) -> bool {
         self.count != 0 && self.index(file).is_some()
     }
-    pub(super) fn poll_files(&self) -> impl Iterator<Item = OpenFile> + '_ {
+    pub(super) fn poll_files(&self) -> impl Iterator<Item = (OpenFile, i16)> + '_ {
         self.slots
             .iter()
             .flatten()
-            .flat_map(|r| r.pending.iter().flatten().filter_map(|p| p.file))
+            .flat_map(|r| r.pending.iter().flatten().filter_map(|p| p.file.map(|file| (file, p.events))))
     }
     pub(super) fn readiness<D: BlockDevice>(
         &self,
@@ -210,7 +210,7 @@ impl<D: BlockDevice> Server<'_, D> {
             && self
                 .rings
                 .poll_files()
-                .any(|f| self.files.terminal_access(f).is_some_and(|(r, _)| r))
+                .any(|(f, _)| self.files.terminal_access(f).is_some_and(|(r, _)| r))
     }
     pub(super) fn ring_network_deadline(&self) -> Option<u64> {
         if self.rings.count == 0 {
@@ -220,7 +220,7 @@ impl<D: BlockDevice> Server<'_, D> {
         let watching = self
             .rings
             .poll_files()
-            .any(|f| matches!(f,OpenFile::Socket(i) if files.internet_handle(i).is_some()));
+            .any(|(f, _)| matches!(f,OpenFile::Socket(i) if files.internet_handle(i).is_some()));
         if watching {
             (self.poll_clock)()
                 .ok()

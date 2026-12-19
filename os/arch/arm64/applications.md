@@ -122,8 +122,10 @@ tablet, idle deadline waits still spin with IRQs masked.
 
 Run `python3 -B usb_debug.py run eventtest` on a paired tablet with a working
 RTC. This console command opens four temporary descriptors, checks eventfd
-read/write, a one-shot epoll watch, timer disarm and an absolute realtime
-poll, then closes the descriptors. It needs no package installation. The
+read/write, one-shot and edge-triggered epoll watches, timer disarm and an
+absolute realtime poll, then closes the descriptors. It leaves one timer
+unread across two waits to check that neither a consumed edge nor a
+write-only poll reports it again. It needs no package installation. The
 scripted QEMU profile uses an already expired absolute timer without a PMIC.
 The broker sends both clock deadlines through the same receive operation.
 A timer can wake a waiter before the enclosing poll timeout. Relative timers

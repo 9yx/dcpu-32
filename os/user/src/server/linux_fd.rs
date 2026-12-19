@@ -998,7 +998,19 @@ impl<D: BlockDevice> Server<'_, D> {
             return None;
         }
         let mut wanted = [false; OBJECTS];
-        for file in self.rings.poll_files(){if let Some(id)=self.files.linux_id(file){wanted[id]=true;}}
+        let interested = |file, events| {
+            let id = self.files.linux_id(file)?;
+            let kind = self.linux.objects[id]?.kind;
+            if events & POLLIN == 0 && matches!(kind, Kind::Counter(Counter::Timer { .. }) | Kind::Epoll(_)) {
+                return None;
+            }
+            Some(id)
+        };
+        for (file, events) in self.rings.poll_files() {
+            if let Some(id) = interested(file, events) {
+                wanted[id] = true;
+            }
+        }
         for io in self.linux.waits.iter().flatten() {
             wanted[io.id] = true;
         }
@@ -1016,7 +1028,7 @@ impl<D: BlockDevice> Server<'_, D> {
             let table = self.fd_groups.storage(poll.caller, poll.process);
             for item in poll.entries() {
                 if let Ok(file) = self.processes[table].descriptors.get(item.fd as u32) {
-                    if let Some(id) = self.files.linux_id(file) {
+                    if let Some(id) = interested(file, item.events) {
                         wanted[id] = true;
                     }
                 }
@@ -1033,24 +1045,15 @@ impl<D: BlockDevice> Server<'_, D> {
                 let Some(obj) = o else { continue };
                 let d = match obj.kind {
                     Kind::Epoll(ep) => {
-                        for (i, t) in self.linux.objects.iter().enumerate() {
-                            if !wanted[i]
-                                && t.is_some_and(|t| {
-                                    self.linux.epolls.any_watch(ep, |f, _| f == t.file)
-                                })
-                            {
+                        let mut socket = false;
+                        for (file, events) in self.linux.epolls.wake_interests(ep) {
+                            socket |= matches!(file, OpenFile::Socket(_));
+                            if let Some(i) = interested(file, events) {
+                                changed |= !wanted[i];
                                 wanted[i] = true;
-                                changed = true;
                             }
                         }
-                        if self
-                            .linux
-                            .epolls
-                            .any_watch(ep, |f, _| matches!(f, OpenFile::Socket(_)))
-                        {
-                            if realtime {
-                                continue;
-                            }
+                        if socket && !realtime {
                             *probe_time.get_or_insert_with(|| {
                                 (self.poll_clock)().unwrap_or(0).saturating_add(1000)
                             })
@@ -1086,6 +1089,56 @@ impl<D: BlockDevice> Server<'_, D> {
 mod tests {
     use super::*;
     use crate::linux_inotify::IN_CLOSE_WRITE;
+    #[test]
+    fn unread_timer_only_wakes_interested_waiters_on_a_new_edge() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static NOW: AtomicU32 = AtomicU32::new(1);
+        let mut s = Server::<NoDisk>::new()
+            .with_poll_clock(|| Ok(NOW.load(Relaxed).into()))
+            .with_buffer_copy(|_, _| Ok(()))
+            .with_input_copy(|_, packet| {
+                let timeout = u64::from(NOW.load(Relaxed)) + 99;
+                packet[..8].copy_from_slice(&timeout.to_le_bytes());
+                if packet.len() == 12 {
+                    packet[8..].copy_from_slice(&4u32.to_le_bytes());
+                } else {
+                    packet[8..12].copy_from_slice(&3u32.to_le_bytes());
+                    packet[12..14].copy_from_slice(&POLLOUT.to_le_bytes());
+                }
+                Ok(())
+            });
+        let mut call = |r| s.request(1, r, |_| {}, |_| Ok(None));
+        assert_eq!(call([LINUX_TIMERFD, 1, 0, 0]), Some([0, 3, 0, 0]));
+        assert_eq!(call([LINUX_EPOLL_CREATE, 0, 0, 0]), Some([0, 4, 0, 0]));
+        let timer = s.linux_id(0, 3).unwrap();
+        let ep = s.ep_index(0, 4).unwrap();
+        let obj = s.linux.objects[timer].as_mut().unwrap();
+        let Kind::Counter(counter) = &mut obj.kind else { panic!() };
+        counter.set_time(1, (1, 0), TFD_TIMER_ABSTIME, 10, 10).unwrap();
+        s.linux.epolls.control(ep, EPOLL_CTL_ADD, 3, obj.file, EPOLLIN | EPOLLET, 42).unwrap();
+        assert_eq!(s.request(1, [POLL, 16, 0, 16], |_| {}, |_| Ok(None)), None);
+        assert_eq!(s.io_deadline(), Some(100), "timerfd never signals POLLOUT");
+        assert!(s.cancel_io(1));
+        let wait = [POLL | POLL_EPOLL, 12, 0, 12];
+        assert_eq!(s.request(1, wait, |_| {}, |_| Ok(None)), None);
+        // Expiry after the readiness sample must still wake the broker.
+        NOW.store(10, Relaxed);
+        assert_eq!(s.io_deadline(), Some(10));
+        assert_eq!(s.next_poll_reply(|_| {}), Some((1, [0, 1, 0, 0])));
+        assert_eq!(s.request(1, wait, |_| {}, |_| Ok(None)), None);
+        assert_eq!(s.io_deadline(), Some(109));
+        NOW.store(109, Relaxed);
+        assert_eq!(s.next_poll_reply(|_| {}), Some((1, [0; 4])));
+        // One edge, ten expirations. Consuming them enables the next edge.
+        let read = [READ | 8 << 16, 3, 0, 0];
+        assert_eq!(s.request(1, read, |_| {}, |_| Ok(None)), Some([0, 8, 10, 0]));
+        assert_eq!(s.request(1, wait, |_| {}, |_| Ok(None)), None);
+        assert_eq!(s.io_deadline(), Some(110));
+        NOW.store(110, Relaxed);
+        assert_eq!(s.next_poll_reply(|_| {}), Some((1, [0, 1, 0, 0])));
+        assert_eq!(s.request(1, read, |_| {}, |_| Ok(None)), Some([0, 8, 1, 0]));
+    }
+
     #[test]
     fn closing_last_duplicate_reports_the_writable_tmp_inode_and_name() {
         let mut ram = [0; 0x10000];

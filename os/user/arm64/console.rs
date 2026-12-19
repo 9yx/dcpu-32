@@ -776,7 +776,20 @@ fn event_test() -> Result<(), u32> {
         if epoll_wait(ep, &mut output, 500)? != 1
             || output[0] != (EpollEvent { events: EPOLLIN, data: tag })
             || !(20_000..500_000).contains(&(monotonic_micros()? - before))
-            || epoll_wait(ep, &mut output, 0)? != 0
+            || epoll_wait(ep, &mut output, 0)? != 0 {
+            return Err(os::EIO);
+        }
+        // MOD reports the still-readable timer once. Leaving its count unread
+        // must not produce another edge or complete a write-only poll.
+        epoll_ctl(ep, EPOLL_CTL_MOD, timer, Some(EpollEvent {
+            events: EPOLLIN | EPOLLET, data: tag,
+        }))?;
+        let mut write_only = [PollFd::new(timer, os::poll::POLLOUT)];
+        let start = monotonic_micros()?;
+        if epoll_wait(ep, &mut output, 0)? != 1
+            || epoll_wait(ep, &mut output, 5)? != 0
+            || poll(&mut write_only, 5)? != 0
+            || monotonic_micros()? - start < 10_000
             || os::read(timer, &mut bytes)? != 8 || u64::from_le_bytes(bytes) != 1
             || timerfd_gettime(timer)? != Itimerspec::default() {
             return Err(os::EIO);
