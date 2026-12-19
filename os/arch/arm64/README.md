@@ -39,8 +39,18 @@ computing. The [scheduler](../../kernel/src/scheduler/clock.rs) reports
 the earlier of the client quantum and the receive deadline. The adapter
 rounds up to the first counter tick at or after that absolute deadline
 and verifies the compare register. The sixth IRQ wakes the server,
-which checks EVENT_DEADLINE before the ordinary four-SVC IPC exchange.
-This exercise leaves the tablet interrupt policy unchanged.
+which checks EVENT_DEADLINE.
+
+Next the server defers a client reply and waits for 25 ms. Both tasks
+are blocked. The [idle path](irq.rs) programs the nearest deadline
+without a dispatch quantum, then executes DSB and WFI with IRQs masked.
+It unmasks IRQs after waking and checks that the EL1 handler stopped
+the timer. The server receives EVENT_DEADLINE and completes the deferred
+reply before the ordinary four-SVC IPC exchange. The trace must include
+just two extra EL1 IRQs on CPU 0, one for an already pending timer at
+startup and one for the entire 25 ms wait. The tablet retains its masked
+interrupt policy and polling fallback.
+
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. On 4 and 8 CPUs a single [worker session](smp.rs)

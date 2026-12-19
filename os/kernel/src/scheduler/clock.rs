@@ -191,8 +191,18 @@ impl Kernel {
         self.clock_raw.wrapping_add(u64::from(self.timer_delay()))
     }
 
+    /// No running thread needs a quantum in idle. Bound the interval to
+    /// the same 32-bit microsecond range as the active timer.
+    pub fn idle_deadline(&self) -> u64 {
+        self.clock_raw.wrapping_add(u64::from(self.next_delay(u32::MAX)))
+    }
+
     pub fn timer_delay(&self) -> u32 {
-        let mut delay=u64::from(self.dispatch_quantum());
+        self.next_delay(self.dispatch_quantum())
+    }
+
+    fn next_delay(&self, limit: u32) -> u32 {
+        let mut delay = u64::from(limit);
         if let Some(replenishment) = self.sporadic_delay() {
             delay = delay.min(replenishment);
         }

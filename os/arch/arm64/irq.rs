@@ -141,7 +141,9 @@ static RECEIVE_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) unsafe fn start_scheduler() {
     extern "C" { fn timed_client(); fn timed_server(); }
+    // Already pending before WFI: the masked IRQ must still wake the CPU.
     TIMER = enable_timer(0).unwrap();
+    wait_for_timer(0);
     crate::FRAMES[0].pc = timed_client as *const () as u64;
     crate::FRAMES[1].pc = timed_server as *const () as u64;
 }
@@ -149,6 +151,7 @@ pub(super) unsafe fn start_scheduler() {
 pub(super) unsafe fn dispatch(kernel: &crate::Kernel, slot: usize, frame: &mut crate::Frame) {
     let ticks = TICKS.load(Ordering::Relaxed);
     if ticks > QUANTA {
+        if slot == 1 { RECEIVE_AT.store(crate::micros() + 25_000, Ordering::Relaxed); }
         frame.pstate |= 0x80;
         return;
     }
@@ -165,15 +168,41 @@ pub(super) unsafe fn dispatch(kernel: &crate::Kernel, slot: usize, frame: &mut c
     } else {
         assert_eq!(slot, ticks as usize % 2);
     }
+    frame.pstate &= !0x80;
+    arm_timer(deadline);
+}
+
+unsafe fn arm_timer(deadline: u64) {
     let hz: u64;
     asm!("mrs {}, cntfrq_el0", out(reg) hz);
     let compare = dcpu32_arm64::compare_ticks(deadline, hz as u32);
-    frame.pstate &= !0x80;
     asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
          in(reg) compare, in(reg) 1u64);
     let (control, programmed) = crate::gic::timer_state();
     assert_eq!(control & 3, 1);
     assert_eq!(programmed, compare);
+}
+
+// CPU 0 is the only scheduler writer. Keep IRQs masked through WFI so a
+// pending timer cannot be consumed between checking for work and sleeping.
+// A spurious wake leaves the source armed. The EL1 handler stops it on EOI.
+unsafe fn wait_for_timer(deadline: u64) {
+    arm_timer(deadline);
+    loop {
+        asm!("dsb sy", "wfi", "msr daifclr, #2", "isb", "msr daifset, #2", "isb");
+        if crate::gic::timer_state().0 & 1 == 0 { break; }
+    }
+    assert!(crate::micros() >= deadline);
+}
+
+pub(super) unsafe fn idle(deadline: u64) {
+    assert_eq!(deadline, RECEIVE_AT.load(Ordering::Relaxed));
+    wait_for_timer(deadline);
+}
+
+pub(super) unsafe fn finish_scheduler() {
+    disable_timer(TIMER);
+    crate::virt::stage(b"EL1 idle WFI + deferred IPC OK");
 }
 
 pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
@@ -190,7 +219,6 @@ pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
     }
     if ticks == QUANTA {
         assert!(crate::micros() >= RECEIVE_AT.load(Ordering::Relaxed));
-        disable_timer(TIMER);
         crate::virt::stage(b"EL0 scheduler timer x5 + IPC deadline OK");
     }
 }
@@ -202,11 +230,37 @@ timed_client:
     mov x19, #0x41
     mov x11, #{done}
     bl timed_wait
+    mov x0, #2
+    mov x1, #17
+    mov x8, #1
+    svc #0
+    cbnz x8, 2f
+    cmp x1, #18
+    b.ne 2f
     b client
 timed_server:
     mov x19, #0x42
     mov x11, #{quanta}
     bl timed_wait
+    bl timed_receive
+    mov x8, #2
+    svc #0
+    cmp x0, #1
+    b.ne 2f
+    cmp x1, #17
+    b.ne 2f
+    mov x1, #0
+    mov x8, #{defer}
+    svc #0
+    cbnz x8, 2f
+    bl timed_receive
+    mov x0, #1
+    mov x1, #18
+    mov x8, #3
+    svc #0
+    cbnz x8, 2f
+    b server
+timed_receive:
     ldr x9, ={deadline}
     ldr x2, [x9]
     lsr x3, x2, #32
@@ -224,7 +278,7 @@ timed_server:
     ldr x10, [x9]
     cmp x10, #{done}
     b.ne 2f
-    b server
+    ret
 timed_wait:
     movk x19, #0xabcd, lsl #48
     msr tpidr_el0, x19
@@ -252,5 +306,6 @@ timed_wait:
 .ltorg
 .text
 "#, ticks = sym TICKS, quanta = const QUANTA, done = const QUANTA + 1,
+    defer = const dcpu32_os_abi::DEFER_REPLY,
     deadline = sym RECEIVE_AT, receive = const dcpu32_os_abi::RECEIVE_EVENT,
     interest = const dcpu32_os_abi::RECEIVE_DEADLINE, event = const dcpu32_os_abi::EVENT_DEADLINE);

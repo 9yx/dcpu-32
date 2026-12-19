@@ -3333,6 +3333,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_skips_dispatch_quanta_and_tracks_the_earliest_wait() {
+        let mut k = boot();
+        k.sample_clock(100);
+        run(&mut k, CLIENT, dcpu32_os_abi::CLOCK_SLEEP_US, 0, [40_000, 0, 0, 0]);
+        assert_eq!(k.timer_deadline(), 100 + u64::from(k.dispatch_quantum()));
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 25_100, 0, 0]);
+        assert!(k.selected(|_, _, _| Err(14)).is_null());
+        assert_eq!(k.idle_deadline(), 25_100);
+        k.sample_clock(25_099);
+        assert!(k.select_after_idle(|_, _, _| Err(14)).is_null());
+        assert_eq!(k.idle_deadline(), 25_100);
+        k.sample_clock(25_100);
+        assert!(!k.select_after_idle(|_, _, _| Err(14)).is_null());
+        assert_eq!(k.current, SERVER);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+        assert!(!k.tasks[CLIENT].runnable());
+    }
+
+    #[test]
     fn timed_posix_receive_wakes_at_the_deadline() {
         let mut k = boot();
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE | RECEIVE_UART, 40, 0, 0]);

@@ -148,6 +148,9 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let returned = None;
     let mut selected = kernel.select_for_dispatch(false, returned, |_, _, _| Err(14));
     while selected.is_null() && kernel.has_deadlines() {
+        #[cfg(feature = "irq-test")]
+        irq::idle(kernel.idle_deadline());
+        #[cfg(not(feature = "irq-test"))]
         core::hint::spin_loop();
         kernel.sample_clock(micros());
         selected = kernel.select_for_dispatch(true, returned, |_, _, _| Err(14));
@@ -330,6 +333,8 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         fault();
     }
     if context.root == 0 && esr & 0xffff == 1 && saved.x[8] == 0 && saved.x[1] == 42 {
+        #[cfg(feature = "irq-test")]
+        irq::finish_scheduler();
         #[cfg(not(feature = "tb128fu"))]
         finish(true);
         #[cfg(feature = "tb128fu")]
