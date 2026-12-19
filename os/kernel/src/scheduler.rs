@@ -180,6 +180,7 @@ enum JoinStatus {
 #[derive(Clone, Copy)]
 struct Task {
     last_worker: Option<u8>,
+    yielded_locally: bool,
     demand: crate::smp::Demand,
     cgroup: u8,
     join: JoinStatus,
@@ -223,6 +224,7 @@ struct Task {
 impl Task {
     const EMPTY: Self = Self {
         last_worker: None,
+        yielded_locally: false,
         demand: crate::smp::Demand::EMPTY,
         cgroup: 0,
         join: JoinStatus::Joinable,
@@ -530,6 +532,7 @@ impl Kernel {
         virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
         let slot = self.current;
+        if frame.regs[EX] != process_abi::SCHED_YIELD { self.tasks[slot].yielded_locally = false; }
         self.tasks[slot].frame = frame;
         self.syscall(copy, exec, transfer, virtual_memory);
         // A signal can arrive while a completed peer trap is queued. It
@@ -545,6 +548,7 @@ impl Kernel {
     }
 
     pub fn interrupt_trap(&mut self, frame: Context) {
+        self.tasks[self.current].yielded_locally = false;
         self.tasks[self.current].frame = frame;
         self.rotate();
     }
@@ -1157,6 +1161,7 @@ impl Kernel {
         }
         self.tasks[slot] = Task {
             last_worker: None,
+            yielded_locally: false,
             demand: crate::smp::Demand::EMPTY,
             user_namespace,
             pid_path: path,

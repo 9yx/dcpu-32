@@ -4,6 +4,16 @@
 use super::{Context, Kernel};
 
 impl Kernel {
+    /// Do not let the first CPU to drain the queue advance the same
+    /// spinning thread on every round. A different syscall or preemption
+    /// ends a sequence of voluntary yields.
+    pub fn worker_can_yield(&self, pid: u32, root: u32) -> bool {
+        let Some(slot) = super::task_slot(pid) else { return false; };
+        let task = &self.tasks[slot];
+        self.owns_trap(pid, root) && !self.is_service(slot) && task.filter.is_none()
+            && !task.yielded_locally
+    }
+
     /// A placement hint for joined workers, never a constraint. The task
     /// owns its history so a fork or a recycled slot starts without a hint.
     pub fn worker_mask(&self, pid: u32) -> u32 {
@@ -16,16 +26,24 @@ impl Kernel {
     /// Charge a completed application slice before handling either trap.
     /// This also covers a peer killed before its queued trap is consumed.
     pub fn record_worker(&mut self, pid: u32, cpu: usize, user_us: u32) {
-        self.record_worker_slice(pid, cpu, user_us, false);
+        self.record_worker_slice(pid, cpu, user_us, false, None);
     }
 
-    pub fn record_worker_slice(&mut self, pid: u32, cpu: usize, user_us: u32, interrupted: bool) {
+    pub fn record_worker_slice(&mut self, pid: u32, cpu: usize, user_us: u32, interrupted: bool,
+                               before_yield_us: Option<u32>) {
         let Some(slot) = super::task_slot(pid) else { return; };
         if self.is_service(slot) { return; }
         let task = &mut self.tasks[slot];
         if task.pid == pid && task.thread_alive() && cpu < u32::BITS as usize {
             task.last_worker = Some(cpu as u8);
-            task.demand.observe(user_us, interrupted, super::clock::quantum_us(task.nice));
+            let period = super::clock::quantum_us(task.nice);
+            if let Some(first) = before_yield_us {
+                task.yielded_locally = true;
+                task.demand.observe(first, false, period);
+                self.charge_execution(slot, slot, false, first, false);
+                self.tasks[slot].scheduling.end_ordinary_slice();
+            }
+            self.tasks[slot].demand.observe(user_us, interrupted, period);
             self.charge_execution(slot, slot, false, user_us, false);
         }
     }
@@ -221,6 +239,37 @@ mod tests {
         let local = CpuAffinity { preferred: 2, ..any };
         assert_eq!(CpuAffinity::pair(6, [any, local]), Some([2, 1]));
         assert_eq!(CpuAffinity::pair(6, [local, local]), Some([1, 2]));
+    }
+
+    #[test]
+    fn spinning_task_cannot_win_an_extra_turn_in_consecutive_rounds() {
+        use dcpu32_os_abi::process::SCHED_YIELD;
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
+        k.current = 2;
+        assert!(k.worker_can_yield(3, 2));
+        k.record_worker_slice(3, 0, 1, false, Some(1));
+        let mut frame = k.tasks[2].frame;
+        frame.regs[super::super::EX] = SCHED_YIELD;
+        k.syscall_trap(frame, |_,_| unreachable!(), |_| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        assert!(!k.worker_can_yield(3, 2));
+        k.current = 2;
+        k.interrupt_trap(frame);
+        assert!(k.worker_can_yield(3, 2));
+        k.tasks[2].filter = Some(0);
+        assert!(!k.worker_can_yield(3, 2));
+    }
+
+    #[test]
+    fn local_yield_charges_both_runs_and_only_the_second_against_the_new_slice() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
+        k.current = 2;
+        k.record_worker_slice(3, 1, 2000, true, Some(3000));
+        assert_eq!(k.tasks[2].thread_cpu_us, 5000);
+        assert_eq!(k.worker_timer(3, 2).unwrap().deadline(0), 8000);
+        k.record_worker_slice(3 + dcpu32_os_abi::MAX_TASKS as u32, 1, 4, true, Some(7));
+        assert_eq!(k.tasks[2].thread_cpu_us, 5000);
     }
 
     #[test]

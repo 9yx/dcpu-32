@@ -104,6 +104,8 @@ pub struct Slice {
     pub denials: u32,
     pub job_ids: Option<[u32; 2]>,
     pub queries: u32,
+    pub before_yield_us: Option<u32>,
+    pub can_yield: bool,
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
@@ -162,11 +164,30 @@ impl Slice {
         self.frame.pstate &= !0x80;
     }
 
+    // The first task remains exclusively owned by its lane. Requeue it
+    // behind the admitted backlog once, without republishing a live bit.
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    fn resume_yield(&mut self, ran_peer: bool) -> bool {
+        if !dcpu32_arm64::paired::local_yield(
+            self.esr, self.frame.pc, self.frame.x[8], self.can_yield, ran_peer,
+        ) { return false; }
+        let used = self.elapsed_us();
+        let Some(rest) = self.timer.and_then(|t| t.after_yield(used, crate::micros())) else {
+            return false;
+        };
+        self.before_yield_us = Some(used);
+        self.can_yield = false;
+        self.frame.x[..5].fill(0);
+        self.frame.x[8] = 0;
+        self.preempt_after(rest);
+        true
+    }
+
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
         Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None,
-            job_ids: None, queries: 0 }
+            job_ids: None, queries: 0, before_yield_us: None, can_yield: false }
     }
 }
 
@@ -316,7 +337,13 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
-                backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
+                let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
+                if (*mail).resume_yield(ran) {
+                    execute(slot, mail, ENTER, true, true);
+                    // The same root was validated before the yield. Never
+                    // allow failure after user entry to replay a batch.
+                    if (*mail).rc != 0 { failed(cpu, (*mail).rc); }
+                }
             }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
@@ -385,7 +412,7 @@ unsafe fn timed_slice(slice: &mut Slice) {
     asm!("mrs {}, cntfrq_el0", out(reg) hz);
     slice.start = ticks();
     let now = crate::ticks_to_micros(slice.start, hz);
-    crate::preemption::arm_timer(slice.timer.take().unwrap().deadline(now));
+    crate::preemption::arm_timer(slice.timer.unwrap().deadline(now));
     enter_slice(slice);
     slice.end = ticks();
     // Only the first local trap on virt consumes the live fallback timer.
@@ -587,7 +614,11 @@ unsafe fn dispatch_with(
                 first.local = true;
                 timed_slice(first);
                 asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
-                backlog::drain_local(first);
+                let ran = backlog::drain_local(first);
+                if first.resume_yield(ran) {
+                    timed_slice(first);
+                    asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
+                }
             }
         }
     }
@@ -649,18 +680,22 @@ mod backlog {
     } }; PEERS];
     static READY: RunQueues = RunQueues::EMPTY;
 
-    pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) {
+    pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) -> bool {
+        let mut ran = false;
         while let Some(index) = READY.take(cpu) {
             let job = &JOBS[index];
-            run((*job.slice.get()).assume_init_mut());
+            let slice = (*job.slice.get()).assume_init_mut();
+            run(slice);
+            ran |= slice.rc == 0;
             job.cpu.store(cpu as u32, Ordering::Release);
         }
+        ran
     }
 
     // CPU 0 returns the first trap directly. Any additional traps are
     // delayed peer returns, even when executed here. Restore the selected
     // root and its architectural state before the coordinator runs again.
-    pub(super) unsafe fn drain_local(first: &Slice) {
+    pub(super) unsafe fn drain_local(first: &Slice) -> bool {
         drain(0, |slice| {
             #[cfg(feature = "virt-process")]
             let (ctl, compare) = crate::gic::timer_state();
@@ -677,7 +712,7 @@ mod backlog {
             #[cfg(feature = "virt-process")]
             asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                  in(reg) compare, in(reg) ctl & 3);
-        });
+        })
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],

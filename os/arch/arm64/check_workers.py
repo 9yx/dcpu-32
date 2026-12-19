@@ -49,6 +49,7 @@ def check(fd, seconds):
     # cooperative kernel if its expiration is noticed at the next syscall.
     initial = counter("smpsolo", "LOCAL")
     runtime = counters("smptime", "01234567")
+    yields = counters("smpyield", "01234567")
     moved = counter("smpload", "MOVED")
     reply = run("proctest cputimer")
     code = run("status")
@@ -56,6 +57,7 @@ def check(fd, seconds):
     if reply or code != "0" or local < 2:
         raise RuntimeError(f"proctest cputimer: {reply!r}, status={code}, IRQs={local}")
     if (activity() != before or counters("smptime", "01234567") != runtime
+            or counters("smpyield", "01234567") != yields
             or pair("smppower", "ON", "OFF") != previous
             or pair("smpipi", "TX", "RX") != wake):
         raise RuntimeError("Single-process test used workers")
@@ -68,6 +70,7 @@ def check(fd, seconds):
     total_queued = 0
     totals = [0] * len(before)
     runtime_us = [0] * 8
+    resumed = [0] * 8
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -78,6 +81,14 @@ def check(fd, seconds):
         extra = (current_queued - queued) % (1 << 32)
         if mask != 0xfe or (rounds % 2 and not extra):
             raise RuntimeError(f"{command}: {mask=} {extra=}")
+        current_yields = counters("smpyield", "01234567")
+        returns = [(b - a) % (1 << 32) for a, b in zip(yields, current_yields)]
+        # The nine participants yield repeatedly before computing. None
+        # should keep winning the extra turn throughout that sequence.
+        if sum(returns) > min(9, extra) or (rounds % 2 and not any(returns)):
+            raise RuntimeError(f"{command}: {returns=} {extra=}")
+        resumed = [a + b for a, b in zip(resumed, returns)]
+        yields = current_yields
         completed, limited = pair("smpbudget", "RUN", "CAP")
         if completed != current_queued or (extra and limited == capped):
             raise RuntimeError(f"{command}: {completed=} {current_queued=} {limited=} {capped=}")
@@ -121,7 +132,7 @@ def check(fd, seconds):
     redirected = (counter("smpload", "MOVED") - moved) % (1 << 32)
     if not 0 < redirected <= total_queued:
         raise RuntimeError(f"load placement: {redirected=} {total_queued=}")
-    print(f"{runtime_us=} {redirected=}")
+    print(f"{runtime_us=} {redirected=} {resumed=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:

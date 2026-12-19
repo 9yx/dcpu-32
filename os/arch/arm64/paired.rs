@@ -46,12 +46,34 @@ pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> A
     }
 }
 
+fn application_svc(esr: u64, pc: u64) -> bool {
+    esr == 0x56000000 && (0x42001004..=0x42200000).contains(&pc)
+}
+
+/// The scheduler grants permission for one unfiltered yield. It can
+/// complete locally only after another task actually ran on this CPU.
+pub fn local_yield(esr: u64, pc: u64, call: u64, allowed: bool, ran_peer: bool) -> bool {
+    ran_peer && allowed && application_svc(esr, pc) && call == u64::from(SCHED_YIELD)
+}
+
+#[test]
+fn yield_requires_a_peer_and_an_unfiltered_native_application_call() {
+    let op = u64::from(SCHED_YIELD);
+    let check = |pc, call, allowed, ran| local_yield(0x56000000, pc, call, allowed, ran);
+    assert!(check(0x42001004, op, true, true));
+    assert!(!check(0x42001004, op, true, false));
+    assert!(!check(0x42001004, op, false, true));
+    assert!(!check(0x42001004, op | 1 << 32, true, true));
+    assert!(!check(0x40500004, op, true, true));
+    assert!(!local_yield(u64::MAX, 0x42001004, op, true, true));
+}
+
 /// A timed worker may return an unfiltered job ID or an unconditional error.
 /// All other calls need the coordinator, including queries about another PID.
 pub fn local_reply(esr: u64, pc: u64, call: u64, a: u64, b: u64, ids: Option<[u32; 2]>)
     -> Option<Result<u32, u32>>
 {
-    if esr != 0x56000000 || !(0x42001004..=0x42200000).contains(&pc) { return None; }
+    if !application_svc(esr, pc) { return None; }
     match (admit(2, call, a, b, false), admit(2, call, a, b, true)) {
         (Admission::Deny(x), Admission::Deny(y)) if x == y => Some(Err(x)),
         (Admission::Dispatch, Admission::Dispatch) if a == 0 => match call as u32 {

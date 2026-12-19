@@ -422,10 +422,22 @@ shortened by sharing (CAP). A task may yield before using its grant.
 Timed application slices complete an unsupported SVC locally if both
 application group states produce the same error in [admission](paired.rs).
 The CPU re-enters the same frame with the original timer deadline. Calls
-that require scheduler state, including `sched_yield`, still return to the
-coordinator. `proctest denials` exercises two processes issuing an unsupported
+that require scheduler state still return to the coordinator.
+`proctest denials` exercises two processes issuing an unsupported
 64-bit alias of CALL. `smpdeny` counts local rejections (DENY) and slices
 that ended on a timer IRQ after one or more such rejections (IRQ).
+
+An unfiltered ordinary task that calls `sched_yield` can resume once on
+the same CPU before the join, after that CPU has successfully run another
+queued task. The first task remains private to its lane. The CPU subtracts
+time already used from the original grant and retains the wall deadline.
+If either limit has expired, the coordinator handles the yield. Each
+execution interval is charged separately. The overlap diagnostic uses
+the last interval of a resumed task so time spent waiting never counts as
+execution. `smpyield` counts these local resumptions by CPU. Further yields
+return to the coordinator until a timer preemption or another centrally
+handled syscall ends the sequence. This prevents a spinning task on the
+fastest lane from repeatedly gaining an extra turn.
 
 For each unfiltered application the coordinator also snapshots the group
 and session IDs as visible in its PID namespace. The task table stays frozen

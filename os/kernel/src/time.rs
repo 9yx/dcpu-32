@@ -36,6 +36,30 @@ impl DispatchTimer {
         let budget = latency.saturating_add(u64::from(self.quantum));
         self.sample.wrapping_add(budget.min(u64::from(self.delay)))
     }
+
+    /// Only time spent running consumes the CPU grant. The absolute
+    /// wall deadline keeps advancing while another task owns this CPU.
+    pub fn after_yield(mut self, used: u32, now: u64) -> Option<Self> {
+        if used >= self.quantum || now.wrapping_sub(self.sample) >= u64::from(self.delay) {
+            return None;
+        }
+        self.quantum -= used;
+        Some(self)
+    }
+}
+
+#[test]
+fn yield_never_renews_a_shared_budget_or_wall_deadline() {
+    let mut timer = DispatchTimer::new(1000, 9000, 10000);
+    timer.limit(5000);
+    let rest = timer.after_yield(2000, 6000).unwrap();
+    assert_eq!(rest.deadline(6000), 9000);
+    assert_eq!(rest.deadline(8000), 10000);
+    assert!(timer.after_yield(5000, 6000).is_none());
+    assert!(timer.after_yield(1, 10000).is_none());
+    let wrapped = DispatchTimer::new(u64::MAX - 4, 8, 10);
+    assert!(wrapped.after_yield(1, 3).is_none());
+    assert_eq!(wrapped.after_yield(1, 1).unwrap().deadline(1), 3);
 }
 
 #[test]

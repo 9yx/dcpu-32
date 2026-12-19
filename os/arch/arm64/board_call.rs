@@ -76,4 +76,5 @@ calls! {
     WorkerPower = 66 => 0,
     FullStats = 67 => 0,
     WorkerRuntime = 68 => 0,
+    WorkerYields = 69 => 0,
 }

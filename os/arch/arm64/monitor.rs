@@ -84,6 +84,11 @@ static mut RUNTIME_US: [u32; 8] = [0; 8];
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn worker_runtime() -> [u32; 8] { RUNTIME_US }
 
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut YIELDS: [u32; 8] = [0; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn worker_yields() -> [u32; 8] { YIELDS }
+
 #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
 pub unsafe fn local_irq(pc: u64) {
     if (0x42001000..0x42200000).contains(&pc) {
@@ -312,6 +317,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             let kernel = &*(&raw const crate::KERNEL);
             let timer = kernel.worker_timer(pids[i], root as u32).ok_or(16u32)?;
             slices[i].job_ids = kernel.worker_job_ids(pids[i], root as u32);
+            slices[i].can_yield = kernel.worker_can_yield(pids[i], root as u32);
             slices[i].preempt_after(timer);
         }
         if full { tasks[i].hard = if i == 0 { 1 } else { available & !1 }; }
@@ -376,9 +382,14 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         let elapsed = slice.elapsed_us();
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if leader.is_none() {
-            RUNTIME_US[cpus[i]] = RUNTIME_US[cpus[i]].wrapping_add(elapsed);
+            let cpu = cpus[i];
+            let total = elapsed.wrapping_add(slice.before_yield_us.unwrap_or(0));
+            RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(total);
+            if slice.before_yield_us.is_some() { YIELDS[cpu] = YIELDS[cpu].wrapping_add(1); }
         }
-        (&mut *(&raw mut crate::KERNEL)).record_worker_slice(pids[i], cpus[i], elapsed, slice.esr == u64::MAX);
+        (&mut *(&raw mut crate::KERNEL)).record_worker_slice(
+            pids[i], cpus[i], elapsed, slice.esr == u64::MAX, slice.before_yield_us,
+        );
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }
     let Some(leader) = leader else { return Ok(slices[0]); };
