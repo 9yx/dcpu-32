@@ -257,6 +257,11 @@ The scheduler matches its full PID and consumes the trap before preparing
 a signal handler. If that syscall blocks, a signal that arrived while its
 result was queued can interrupt the wait.
 
+When the leader runs, it retains CPU 1. Siblings prefer their previous
+worker after a wait. A flexible task leaves its peer's sole preferred
+CPU free when it has an equally good alternative. A new task starts
+without a placement hint, including after reuse of a process slot.
+
 CPU 1 and CPU 4 stay online between these pairs. After saving the trap and
 TLS, each switches to a shared EL1-only identity map, clears TPIDR_EL0 and
 checks that the former PC and stack are inaccessible to EL0. Only then
@@ -311,8 +316,8 @@ before copying them into the 32-bit IPC ABI.
 The same clients then call PID 2 with their saved results. An EL0
 server on CPU 2 receives PID 3 followed by PID 4. Before each reply it
 tries the other PID and checks for rejection. The scheduler must keep
-the request pending for the original caller. Both clients migrate,
-verify their private stack and the incremented reply (13 or 36), then
+the request pending for the original caller. Both clients migrate
+before calling, return to their issuing CPUs after the wait, verify their private stack and the incremented reply (13 or 36), then
 yield. The trace counts four extra client SVCs and six server SVCs.
 This exercises the kernel register IPC contract without a filesystem.
 

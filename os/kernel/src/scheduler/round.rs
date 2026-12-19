@@ -11,10 +11,14 @@ pub struct CpuAffinity {
 }
 
 impl CpuAffinity {
-    pub fn target(self, available: u32) -> Option<usize> {
+    fn effective(self, available: u32) -> u32 {
         let allowed = available & self.hard;
         let preferred = allowed & self.preferred;
-        let mask = if preferred != 0 { preferred } else { allowed };
+        if preferred != 0 { preferred } else { allowed }
+    }
+
+    pub fn target(self, available: u32) -> Option<usize> {
+        let mask = self.effective(available);
         (mask != 0).then(|| mask.trailing_zeros() as usize)
     }
 
@@ -22,13 +26,37 @@ impl CpuAffinity {
     pub fn pair(available: u32, [a, b]: [Self; 2]) -> Option<[usize; 2]> {
         let peer = available & b.hard;
         let reserved = if peer.is_power_of_two() { peer } else { 0 };
-        let first = a.target(available & !reserved)?;
+        let choices = a.effective(available & !reserved);
+        if choices == 0 { return None; }
+        // Within the first task's best tier, leave a unique preferred CPU
+        // for its peer. Equal, conflicting preferences favor queue order.
+        let local = peer & b.preferred;
+        let first = if local.is_power_of_two() && choices & !local != 0 {
+            choices & !local
+        } else { choices }.trailing_zeros() as usize;
         let second = b.target(available & !(1 << first))?;
         Some([first, second])
     }
 }
 
 impl Kernel {
+    /// A placement hint for joined workers, never a constraint. The task
+    /// owns its history so a fork or a recycled slot starts without a hint.
+    pub fn worker_mask(&self, pid: u32) -> u32 {
+        let Some(slot) = super::task_slot(pid) else { return 0; };
+        let task = &self.tasks[slot];
+        if task.pid != pid || !task.thread_alive() { return 0; }
+        task.last_worker.map_or(0, |cpu| 1 << cpu)
+    }
+
+    pub fn record_worker(&mut self, pid: u32, cpu: usize) {
+        let Some(slot) = super::task_slot(pid) else { return; };
+        let task = &mut self.tasks[slot];
+        if task.pid == pid && task.thread_alive() && cpu < u32::BITS as usize {
+            task.last_worker = Some(cpu as u8);
+        }
+    }
+
     /// Snapshot the other side of a committed fork before either process
     /// leaves the common return site. The owner joins both CPUs before
     /// allowing another scheduler operation.
@@ -140,6 +168,48 @@ mod tests {
         assert_eq!(task.target(7), Some(2));
         assert_eq!(task.target(3), Some(1));
         assert_eq!(task.target(1), None);
+    }
+
+    #[test]
+    fn pair_honors_both_preferences_when_feasible() {
+        for active in 0..8 {
+            for hard in 0..64 {
+                for soft in 0..64 {
+                    let [a, b] = [0, 3].map(|shift| CpuAffinity {
+                        hard: (hard >> shift) & 7, preferred: (soft >> shift) & 7,
+                    });
+                    let possible = (0..3).any(|i| active & a.hard & a.preferred & (1 << i) != 0
+                        && active & b.hard & b.preferred & !(1 << i) != 0);
+                    if possible {
+                        let [x, y] = CpuAffinity::pair(active, [a, b]).unwrap();
+                        assert_ne!(a.preferred & (1 << x), 0);
+                        assert_ne!(b.preferred & (1 << y), 0);
+                    }
+                }
+            }
+        }
+        let any = CpuAffinity { hard: 6, preferred: 0 };
+        let local = CpuAffinity { preferred: 2, ..any };
+        assert_eq!(CpuAffinity::pair(6, [any, local]), Some([2, 1]));
+        assert_eq!(CpuAffinity::pair(6, [local, local]), Some([1, 2]));
+    }
+
+    #[test]
+    fn worker_history_belongs_to_one_pid_generation() {
+        let mut k = Kernel::new();
+        k.start(&[[0; 3]; 3], 0);
+        k.record_worker(3, 31);
+        assert_eq!(k.worker_mask(3), 1 << 31);
+        let next = 3 + dcpu32_os_abi::MAX_TASKS as u32;
+        k.record_worker(next, 1);
+        k.record_worker(3, 32);
+        assert_eq!(k.worker_mask(3), 1 << 31);
+        assert_eq!(k.worker_mask(next), 0);
+        k.tasks[2].release();
+        k.tasks[2].pid = next;
+        k.tasks[2].state = super::super::State::Ready;
+        k.record_worker(3, 1);
+        assert_eq!(k.worker_mask(next), 0);
     }
 
     fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }

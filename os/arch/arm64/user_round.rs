@@ -434,8 +434,22 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
             if ctx.root != 2 + i as u32 || ctx.pc as u64 != clients[i].frame.pc { return false; }
             super::apply_reply(&mut clients[i].frame, ctx);
         }
-        cpus.swap(0, 1);
+        let pids = [kernel.selected_pid(), 4];
+        if reply {
+            // After the IPC wait, prefer the CPU that issued each call.
+            use crate::scheduler::CpuAffinity;
+            let hard = (1 << cpus[0]) | (1 << cpus[1]);
+            let tasks = pids.map(|pid| CpuAffinity { hard, preferred: kernel.worker_mask(pid) });
+            let Some(chosen) = CpuAffinity::pair(hard, tasks) else { return false; };
+            if chosen != cpus { return false; }
+            cpus = chosen;
+        } else {
+            cpus.swap(0, 1);
+        }
         let Ok(results) = run_pair(cpus, clients, false) else { return false; };
+        for (pid, cpu) in pids.into_iter().zip(cpus) {
+            kernel.record_worker(pid, cpu);
+        }
         for (i, result) in results.iter().enumerate() {
             let Some(ctx) = selected(kernel) else { return false; };
             let frame = &result.frame;

@@ -192,12 +192,19 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     use crate::scheduler::CpuAffinity;
     let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
     let hard = primary | secondary;
-    let preferred = if peer == leader { [secondary, primary] } else { [primary, secondary] };
+    let kernel = &*(&raw const crate::KERNEL);
+    let pids = [kernel.selected_pid(), pid];
+    let preferred = if peer == leader { [secondary, primary] }
+        else if slot == leader { [primary, secondary] }
+        else { pids.map(|id| kernel.worker_mask(id)) };
     let cpus = CpuAffinity::pair(hard, preferred.map(|preferred| CpuAffinity { hard, preferred }))
         .ok_or(16u32)?;
     let family = matches!(REQUEST, Handoff::Family { .. });
     if family && RESULT[1] != 0 && !crate::handoff::pair_parked() { return Err(18); }
     let [a, b] = crate::handoff::run_pair(cpus, [first, second], family)?;
+    for (id, cpu) in pids.into_iter().zip(cpus) {
+        (&mut *(&raw mut crate::KERNEL)).record_worker(id, cpu);
+    }
     // Once either context ran, both actual returns must be dispatched.
     // Diagnostic mismatches below can never retry a pre-fork frame.
     let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
