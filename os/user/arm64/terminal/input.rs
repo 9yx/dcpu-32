@@ -14,6 +14,8 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
     // Scripted input starts once the boot-time application tests have finished.
     #[cfg(scripted_keys)]
     let mut script_start = None;
+    #[cfg(scripted_keys)]
+    let mut script_second = 0;
 
     let mut keys = Keys::default();
     let mut pmic = None;
@@ -61,12 +63,22 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
         while len == 0 {
             let now = ticks();
             #[cfg(scripted_keys)]
-            let start = *script_start.get_or_insert(now);
+            let sec = {
+                // A slow frame must not skip the next scripted input or
+                // consume its observation interval while the app renders.
+                if now - *script_start.get_or_insert(now) >= hz {
+                    script_second += 1;
+                    script_start = Some(now);
+                }
+                script_second
+            };
+            #[cfg(not(scripted_keys))]
             let sec = (now - start) / hz;
             if sec != last {
                 last = sec;
                 #[cfg(scripted_keys)]
                 if let Some(line) = scripted::command(sec) {
+                    script_start = None;
                     len = line.len();
                     input[..len].copy_from_slice(line);
                     break;
