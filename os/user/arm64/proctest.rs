@@ -27,7 +27,7 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(error) => error as i32,
         };
     }
-    if let Some(mode @ (b"slots" | b"ready" | b"workers")) = mode {
+    if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues")) = mode {
         return capacity(mode).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"ipc") {
@@ -348,7 +348,7 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
                     && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
                 // Let peers finish their deferred pipe reads before competing
                 // for more runnable slots than there are secondary CPUs.
-                if ok && mode == b"workers" {
+                if ok && matches!(mode, b"workers" | b"queues") {
                     // Each deferred read needs several server and client
                     // turns. Allow a full queue rotation per sibling.
                     for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
@@ -367,6 +367,11 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
     };
     os::close(reader)?;
     os::close(writer)?;
+    if mode == b"queues" {
+        // Keep the parent runnable with eight children, even on eight CPUs.
+        for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
+        compute(41)?;
+    }
     if let Some(pid) = full {
         os::waitpid(pid, 0)?;
     }

@@ -386,6 +386,16 @@ before waiting for the next batch. A smaller batch can reuse a subset of
 these workers. On return to the console the coordinator stops them one by
 one, retaining the distributor route across launches.
 
+The scheduler can admit up to nine consecutive independent applications.
+When they outnumber execution lanes, CPU 0 places the excess in
+[per-CPU queues](../../kernel/src/smp.rs) before releasing the first lanes.
+After detaching its previous address space a worker takes the oldest local
+job or steals a peer's newest job. It validates each mapping before EL0.
+The atomic job masks live in cacheable kernel memory. Each job owns a
+separate trap frame until all workers have joined. CPU 0 still serializes
+system calls and accounts each slice on the CPU that actually ran it.
+Queues expire at the end of the round, so tasks cannot survive PID reuse.
+
 On the normal tablet and QEMU process profiles, each resident worker
 tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
 the next command to its mailbox, then [targets that CPU](ipi.rs) using
@@ -396,11 +406,14 @@ priority before power-off. If the SGI was already enabled, pending, active
 or unavailable, the worker keeps the WFE/SEV path. The QEMU process check
 compares SGI targets with acknowledgements and completions per CPU.
 
-Use the matching installed `proctest` with the `workers` operand. From this
+Use the matching installed `proctest` with the `workers` and `queues` operands. From this
 directory, `python3 -B check_workers.py --seconds 60` runs the workload over
 paired USB without flashing. It first runs `proctest cputimer` alone and
 requires two or more application IRQs on CPU 0 without starting workers.
-Each subsequent `proctest workers` invocation must return zero, overlap all
+The test alternates eight children with the same children plus a runnable
+parent. `smpqueue` reports the worker mask and cumulative extra slices
+completed. Each nine-process invocation must advance that count.
+Each invocation must return zero, overlap all
 eight applications, interrupt application code on every CPU and finish with
 all seven secondary CPUs offline. The `smpstat` command reports batches with
 at least seven overlapping slices (O) and per-worker IRQ counts. `smpfull`

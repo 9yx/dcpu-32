@@ -29,9 +29,11 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         #[cfg(not(feature = "tablet-smp"))]
         WorkerStats => words(out, [0; 8]),
         #[cfg(feature = "tablet-smp")]
-        WorkerPower => words(out, crate::handoff::POWER.into_iter().chain([crate::handoff::wake_count()])),
-        #[cfg(not(feature = "tablet-smp"))]
-        WorkerPower => words(out, [0; 4]),
+        WorkerPower => words(out, crate::handoff::POWER.into_iter().chain([crate::handoff::wake_count()]).chain(crate::monitor::queue_stats())),
+        #[cfg(feature = "virt-process")]
+        WorkerPower => words(out, [0; 4].into_iter().chain(crate::monitor::queue_stats())),
+        #[cfg(not(any(feature = "tablet-smp", feature = "virt-process")))]
+        WorkerPower => words(out, [0; 6]),
         #[cfg(feature = "tablet-smp")]
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(feature = "tablet-smp"))]

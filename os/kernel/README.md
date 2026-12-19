@@ -9,7 +9,7 @@ transitions. The hardware adapter joins worker traps before changing tasks.
 | [scheduler](src/scheduler.rs) | Task lifecycle, admission, register frames, dispatch and service wakeups |
 | [ipc](src/ipc.rs) | Pending call order and ownership of outstanding replies, including nested calls |
 | [memory](src/memory.rs) | Buffer and mapping requests, coalescing released leases and writes, cancelling a release after remap |
-| [smp](src/smp.rs) | CPU assignment under hard masks and optional preferences |
+| [smp](src/smp.rs) | CPU assignment under hard masks, per-CPU ready queues and work stealing within a dispatch |
 | [time](src/time.rs) | Deadline calculation from a clock sample, wall delay and CPU budget |
 
 The four policy modules below the scheduler have no access to the task

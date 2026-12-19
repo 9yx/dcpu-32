@@ -73,3 +73,85 @@ fn relocate<const N: usize>(task: usize, allowed: &[u32; N], assigned: &mut [u32
         target = via[i];
     }
 }
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Finite ready set for one dispatch. The coordinator publishes all jobs
+/// before releasing workers and refills only after every worker has joined.
+/// Each bit names a disjoint job, never a reusable PID or a task pointer.
+pub struct RunQueues {
+    queues: [AtomicU32; 8],
+}
+
+impl RunQueues {
+    pub const EMPTY: Self = Self { queues: [const { AtomicU32::new(0) }; 8] };
+
+    /// All jobs have the same hard mask. Keep the last CPU when possible,
+    /// balancing new jobs across the shortest queues.
+    pub fn publish(&self, active: u8, preferences: &[u32]) {
+        assert!(preferences.len() <= 32 && (active != 0 || preferences.is_empty()));
+        let mut masks = [0u32; 8];
+        for (job, &preferred) in preferences.iter().enumerate() {
+            let local = preferred & u32::from(active);
+            let allowed = if local != 0 { local } else { u32::from(active) };
+            let cpu = (0..8).filter(|i| allowed & (1 << i) != 0)
+                .min_by_key(|&i| masks[i].count_ones()).unwrap();
+            masks[cpu] |= 1 << job;
+        }
+        for (queue, mask) in self.queues.iter().zip(masks) {
+            queue.store(mask, Ordering::Release);
+        }
+    }
+
+    /// Take the oldest local job, then steal from the tail of a peer.
+    /// No bits are added during consumption, so fetch_and cannot suffer ABA.
+    pub fn take(&self, cpu: usize) -> Option<usize> {
+        for offset in 0..8 {
+            let queue = &self.queues[(cpu + offset) % 8];
+            let mut mask = queue.load(Ordering::Acquire);
+            while mask != 0 {
+                let job = if offset == 0 { mask.trailing_zeros() } else { 31 - mask.leading_zeros() };
+                let bit = 1 << job;
+                mask = queue.fetch_and(!bit, Ordering::AcqRel);
+                if mask & bit != 0 { return Some(job as usize); }
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn local_fifo_and_remote_tail_respect_the_dispatch_boundary() {
+    let ready = RunQueues::EMPTY;
+    ready.publish(6, &[2, 2, 2, 8]);
+    assert_eq!(ready.take(1), Some(0));
+    assert_eq!(ready.take(2), Some(3));
+    assert_eq!(ready.take(2), Some(2));
+    assert_eq!(ready.take(1), Some(1));
+    assert_eq!(ready.take(2), None);
+    ready.publish(6, &[4]);
+    ready.publish(0, &[]);
+    assert_eq!(ready.take(1), None);
+}
+
+#[test]
+fn concurrent_steals_assign_each_job_once() {
+    let ready = RunQueues::EMPTY;
+    let start = std::sync::Barrier::new(7);
+    for _ in 0..32 {
+        ready.publish(0xfe, &[2; 32]);
+        let mut jobs = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..8).map(|cpu| scope.spawn({
+                let (ready, start) = (&ready, &start);
+                move || {
+                    start.wait();
+                    std::iter::from_fn(|| ready.take(cpu)).collect::<Vec<_>>()
+                }
+            })).collect();
+            for worker in workers { jobs.extend(worker.join().unwrap()); }
+        });
+        jobs.sort_unstable();
+        assert_eq!(jobs, (0..32).collect::<Vec<_>>());
+    }
+}

@@ -112,7 +112,7 @@ pub struct Slice {
 
 // CPU 0 takes the first trap directly. Other workers can be selected in
 // any order, including after a stop, signal or service round trip.
-pub const PEERS: usize = MAIL.len();
+pub const PEERS: usize = MAIL.len() + 1;
 pub struct Returns([Option<(u32, u32, Slice)>; PEERS]);
 
 impl Returns {
@@ -310,6 +310,10 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         let mut warm = false;
         'worker: loop {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
+                backlog::drain(cpu, slot);
+            }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
@@ -593,6 +597,74 @@ pub unsafe fn run_group<const N: usize>(
 ) -> Result<[Slice; N], u32> {
     run_batch(&cpus, &mut inputs, resident)?;
     Ok(inputs)
+}
+
+// Cached kernel BSS is mapped in both idle and user roots. The uncached
+// PSCI mailbox is unsuitable for exclusive read-modify-write instructions.
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+mod backlog {
+    use super::*;
+    use dcpu32_microkernel::smp::RunQueues;
+    use core::cell::UnsafeCell;
+    use core::mem::MaybeUninit;
+
+    struct Job {
+        slice: UnsafeCell<MaybeUninit<Slice>>,
+        cpu: AtomicU32,
+    }
+
+    // CPU 0 initializes the frame before publishing its unique bit. Only
+    // the winner mutates it. All workers join before CPU 0 reads it again.
+    unsafe impl Sync for Job {}
+    static JOBS: [Job; PEERS] = [const { Job {
+        slice: UnsafeCell::new(MaybeUninit::uninit()), cpu: AtomicU32::new(0),
+    } }; PEERS];
+    static READY: RunQueues = RunQueues::EMPTY;
+
+    pub(super) unsafe fn drain(cpu: usize, slot: &Mailbox) {
+        while let Some(index) = READY.take(cpu) {
+            let job = &JOBS[index];
+            execute(slot, job.slice.get().cast(), ENTER, true, true);
+            job.cpu.store(cpu as u32, Ordering::Release);
+        }
+    }
+
+    pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],
+                             hints: &[u32], owners: &mut [usize]) -> Result<(), u32> {
+        let mask = cpus.iter().fold(0u8, |mask, &cpu| mask | (1 << cpu)) & !1;
+        if extra.len() > JOBS.len() || extra.len() != hints.len() || owners.len() != extra.len()
+            || mask.count_ones() < 2 { return Err(1); }
+        for (i, slice) in extra.iter().enumerate() {
+            if slice.timer.is_none() || slice.frame.pstate & 0x80 != 0
+                || first.iter().chain(&extra[..i]).any(|other| other.ttbr << 16 == slice.ttbr << 16)
+            { return Err(1); }
+            JOBS[i].slice.get().cast::<Slice>().write(*slice);
+            JOBS[i].cpu.store(0, Ordering::Relaxed);
+        }
+        READY.publish(mask, hints);
+        let result = run_batch(cpus, first, true);
+        READY.publish(0, &[]);
+        result?;
+        for (i, slice) in extra.iter_mut().enumerate() {
+            let cpu = JOBS[i].cpu.load(Ordering::Acquire) as usize;
+            assert!(cpus.contains(&cpu) && cpu != 0);
+            let out = JOBS[i].slice.get().cast::<Slice>().read();
+            if out.ttbr != slice.ttbr { failed(cpu, 4); }
+            // A rejected mapping did not enter EL0. Leave that task ready
+            // without discarding the other tasks' already executed traps.
+            owners[i] = if out.rc == 0 { cpu } else { usize::MAX };
+            *slice = out;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn run_queued(cpus: &mut [usize], inputs: &mut [Slice], lanes: usize,
+                         hints: &[u32]) -> Result<(), u32> {
+    let (active, owners) = cpus.split_at_mut(lanes);
+    let (first, extra) = inputs.split_at_mut(lanes);
+    backlog::run(active, first, extra, hints, owners)
 }
 
 pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) -> Result<(), u32> {

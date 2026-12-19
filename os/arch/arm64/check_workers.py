@@ -58,12 +58,21 @@ def check(fd, seconds):
     print(f"CPU 0 local IRQs={local}", flush=True)
     start = time.monotonic()
     rounds = 0
+    _, queued = pair("smpqueue", "MASK", "RUN")
+    total_queued = 0
     totals = [0] * len(before)
     while rounds < 2 or time.monotonic() - start < seconds:
-        reply = run("proctest workers")
+        command = "proctest queues" if rounds % 2 else "proctest workers"
+        reply = run(command)
         code = run("status")
         if reply or code != "0":
-            raise RuntimeError(f"proctest workers: {reply!r}, status={code}")
+            raise RuntimeError(f"{command}: {reply!r}, status={code}")
+        mask, current_queued = pair("smpqueue", "MASK", "RUN")
+        extra = (current_queued - queued) % (1 << 32)
+        if mask != 0xfe or (rounds % 2 and not extra):
+            raise RuntimeError(f"{command}: {mask=} {extra=}")
+        queued = current_queued
+        total_queued += extra
         after = activity()
         delta = [(b - a) % (1 << 32) for a, b in zip(before, after)]
         if not all(delta):
@@ -88,7 +97,7 @@ def check(fd, seconds):
         before = after
         if rounds <= 2 or rounds % 25 == 0:
             print(f"{rounds=} {delta=} {transitions=} {sent=} {received=} {run('health')}", flush=True)
-    print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} IRQs={totals[1:]}")
+    print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} {total_queued=} IRQs={totals[1:]}")
 
 
 if __name__ == "__main__":

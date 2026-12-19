@@ -47,6 +47,11 @@ static mut RETURNED: Returns = Returns::EMPTY;
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 static mut WORKERS: u32 = 0;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut QUEUED: u32 = 0;
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn queue_stats() -> [u32; 2] { [WORKERS, QUEUED] }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn set_workers(count: usize) {
@@ -147,7 +152,7 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         && (*next).pc == u64::from(crate::CURRENT.unwrap().pc)
         && (&*(&raw const RETURNED)).is_empty() {
         let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
-        let limit = WORKERS.count_ones() as usize + usize::from(WORKERS == 0xfe);
+        let limit = if cfg!(feature = "worker-probe") { 2 } else { batch.len() };
         let width = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..limit]);
         #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
         {
@@ -171,7 +176,7 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         if !(&*(&raw const RETURNED)).is_empty() || RESULT[4] != 0 || RESULT[1] >= 64
             || slot >= 32 || members & (1 << slot) == 0 { return None; }
         let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
-        let count = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..PEERS]);
+        let count = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..7]);
         let width = batch[..count].iter().take_while(|(_, ctx)|
             ctx.root < 32 && members & (1 << ctx.root) != 0).count();
         if width < 2 { return None; }
@@ -288,7 +293,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let available = if family { 0xfe } else { primary | secondary };
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     let available = if leader.is_none() { WORKERS } else { available };
-    let full = leader.is_none() && count == 8;
+    let full = leader.is_none() && available == 0xfe && count >= 8;
     let available = if full { available | 1 } else { available };
     let mut tasks = [CpuAffinity { hard: available, preferred: 0 }; PEERS + 1];
     for (i, &root) in roots.iter().enumerate() {
@@ -301,9 +306,24 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         if Some(root) == leader { tasks[i].hard = primary; }
         else { tasks[i].preferred = (&*(&raw const crate::KERNEL)).worker_mask(pids[i]); }
     }
-    let cpus = CpuAffinity::place::<{ PEERS + 1 }>(available, &tasks[..count]).ok_or(16u32)?;
+    let lanes = count.min(available.count_ones() as usize);
+    let mut cpus = CpuAffinity::place::<{ PEERS + 1 }>(available, &tasks[..lanes]).ok_or(16u32)?;
     if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
-    crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none())?;
+    if lanes == count {
+        crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none())?;
+    } else {
+        if leader.is_some() { return Err(16); }
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        {
+            let hints = tasks.map(|task| task.preferred);
+            crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
+            for &cpu in &cpus[lanes..count] {
+                if cpu != usize::MAX { QUEUED = QUEUED.wrapping_add(1); }
+            }
+        }
+        #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
+        return Err(16);
+    }
 
     #[cfg(feature = "tablet-smp")]
     if leader.is_none() {
@@ -327,6 +347,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     }
     // All workers detached. Queue every peer before reporting diagnostics.
     for (i, slice) in slices.iter().enumerate() {
+        if cpus[i] == usize::MAX { continue; }
         (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }
