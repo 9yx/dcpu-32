@@ -287,8 +287,14 @@ intersects the hard CPU mask with available CPUs and honors preferences
 when possible. With both original CPUs withdrawn, the product migrates
 to CPU 2. Its own sched_yield must complete once, with both
 replies visible on the next rotation. The kernel checks the private
-stacks, register values and TLS. Timer arming for these paired slices
-is compiled only into the IRQ test.
+stacks, register values and TLS.
+
+A second pair stays in EL0 for two timer expiries per task. CPU 0
+rotates the queue, reselects both tasks and swaps the worker assignments
+after each expiry round. Each task must make progress in both slices,
+read back its own TPIDR_EL0 and yield exactly once on the final masked
+resume. This adds four EL0 IRQs and two SVCs to the 4- and 8-CPU traces.
+These timed pairs use cold workers in the QEMU IRQ test only.
 
 ### Concurrent EL0 check after fork
 

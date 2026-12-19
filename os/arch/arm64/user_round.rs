@@ -32,13 +32,18 @@ sum_client:
     .global sum_end
 sum_end:
     brk #0
+    .global sum_wait_client
+sum_wait_client:
+    add x19, x0, x1
+    b 6f
     .global product_client
 product_client:
     mul x19, x0, x1
-    bl 9f
+6:  bl 9f
     mov x9, #0x10000000
     .global product_spin
 product_spin:
+    mrs x12, tpidr_el0
     add x11, x11, #1
     ldur x10, [sp, #-8]
     cbnz x10, 8f
@@ -211,17 +216,19 @@ fn dispatch_yield(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &F
 
 // Independent boot tasks, with neither a common fork site nor a parent
 // relationship. The real scheduler chooses the peer before CPU_ON.
-unsafe fn independent(count: usize) -> bool {
+unsafe fn independent(count: usize, both: bool) -> bool {
     use crate::scheduler::CpuAffinity;
     let hard = (1u32 << count) - 2; // CPU 0 owns the queue
     let tasks = [2, 1 << (count - 1)].map(|preferred| CpuAffinity { hard, preferred });
-    let Some(cpus) = CpuAffinity::pair(hard, tasks) else { return false; };
+    let Some(mut cpus) = CpuAffinity::pair(hard, tasks) else { return false; };
     use super::handoff::{run_pair, Mapping, Slice};
-    extern "C" { fn sum_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
+    extern "C" { fn sum_client(); fn sum_wait_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
     let kernel = &mut *(&raw mut KERNEL);
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
-    let entries = [sum_client as *const () as u32, product_client as *const () as u32];
-    let ends = [sum_end as *const () as u64, product_end as *const () as u64];
+    let sum = if both { sum_wait_client } else { sum_client };
+    let entries = [sum as *const () as u32, product_client as *const () as u32];
+    let end = product_end as *const () as u64;
+    let ends = [if both { end } else { sum_end as *const () as u64 }, end];
     kernel.start(&[[0, 0, 0], [1, 0, 0], [2, entries[0], SHARED as u32],
                   [3, entries[1], SHARED as u32]], 0);
     for _ in 0..2 {
@@ -232,7 +239,7 @@ unsafe fn independent(count: usize) -> bool {
     let Some((pid, second)) = kernel.ordinary_peer() else { return false; };
     if first.root != 2 || second.root != 3 || pid != 4 { return false; }
     let expected = [12, 35];
-    let inputs = core::array::from_fn(|i| {
+    let mut inputs = core::array::from_fn(|i| {
         let ctx = [first, second][i];
         let root = ctx.root as usize;
         prepare(cpus[i], root);
@@ -250,37 +257,74 @@ unsafe fn independent(count: usize) -> bool {
             text: (frame.pc as usize, frame.pc as usize),
             stack: (frame.sp as usize, &raw const STACKS[root].0[MARKER] as usize),
         };
-        Slice::new(frame, ctx.regs[13].into(), &raw const TREES[cpus[i]] as u64, Some(mapping))
+        // Use distinct mapped TLS addresses even though the stacks share a VA.
+        let tp = if both { frame.x[2] } else { ctx.regs[13].into() };
+        Slice::new(frame, tp, &raw const TREES[cpus[i]] as u64, Some(mapping))
     });
-    let Ok(results) = run_pair(cpus, inputs, false) else { return false; };
-    for (i, result) in results.iter().enumerate() {
-        let Some(mut ctx) = selected(kernel) else { return false; };
-        if ctx.root != 2 + i as u32 || ctx.pc != entries[i]
-            || result.frame.x[0] != expected[i] || result.frame.x[6] != expected[1 - i]
-            || STACKS[ctx.root as usize].0[MARKER] != expected[i] { return false; }
-        if i == 0 {
-            if result.esr != 0x56000000 || result.frame.pc != ends[0] { return false; }
-            dispatch_yield(kernel, ctx, &result.frame);
-        } else {
-            let spin = product_spin as *const () as u64;
-            if result.esr != u64::MAX || !(spin..spin + 20).contains(&result.frame.pc)
-                || result.frame.x[11] == 0 || result.tp != inputs[i].tp { return false; }
-            super::capture_context(&mut ctx, &result.frame);
+    let spin = product_spin as *const () as u64;
+    // In the dual-expiry case neither task may issue a syscall until
+    // both have been preempted twice and selected again by the scheduler.
+    let quanta = if both { 2 } else { 0 };
+    for pass in 0..=quanta {
+        let Ok(results) = run_pair(cpus, inputs, false) else { return false; };
+        for (i, result) in results.iter().enumerate() {
+            let Some(mut ctx) = selected(kernel) else { return false; };
+            if ctx.root != 2 + i as u32 || ctx.pc as u64 != inputs[i].frame.pc
+                || result.ttbr != inputs[i].ttbr || result.tp != inputs[i].tp
+                || (both && result.frame.x[12] != inputs[i].tp)
+                || result.frame.sp != inputs[i].frame.sp || result.frame.x[19] != expected[i]
+                || result.frame.x[0] != expected[i] || result.frame.x[6] != expected[1 - i]
+                || STACKS[ctx.root as usize].0[MARKER] != expected[i] { return false; }
+            if pass == quanta && (both || i == 0) {
+                if result.esr != 0x56000000 || result.frame.pc != ends[i]
+                    || (both && (result.frame.x[11] < inputs[i].frame.x[11]
+                        || result.frame.x[9].wrapping_add(result.frame.x[11]) != 0x10000001)) {
+                    return false;
+                }
+                dispatch_yield(kernel, ctx, &result.frame);
+            } else {
+                if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
+                    || result.frame.x[11] <= inputs[i].frame.x[11] { return false; }
+                super::capture_context(&mut ctx, &result.frame);
+                kernel.interrupt_trap(ctx);
+            }
+        }
+        inputs = results;
+        if pass == quanta { break; }
+        for root in 0..2 {
+            let Some(ctx) = selected(kernel) else { return false; };
+            if ctx.root != root { return false; }
             kernel.interrupt_trap(ctx);
         }
+        let Some(a) = selected(kernel) else { return false; };
+        let Some((4, b)) = kernel.ordinary_peer() else { return false; };
+        for (i, ctx) in [a, b].iter().enumerate() {
+            let frame = &mut inputs[i].frame;
+            if ctx.root != 2 + i as u32 || ctx.pc as u64 != frame.pc
+                || ctx.regs[11] != dcpu32_os_abi::process::SCHED_YIELD { return false; }
+            super::apply_reply(frame, ctx);
+            if pass + 1 == quanta {
+                STACKS[ctx.root as usize].0[MARKER - 1] = 1;
+            } else {
+                frame.x[12] = 0; // require a new EL0 TLS read on the other CPU
+                frame.pstate &= !0x80;
+            }
+        }
+        cpus.swap(0, 1);
     }
     // Rotate back through both boot tasks and verify the saved contexts.
     for slot in 0..4 {
         let Some(ctx) = selected(kernel) else { return false; };
         if ctx.root != slot as u32 { return false; }
-        if slot == 2 && (ctx.pc != ends[0] as u32 || ctx.regs[0] != 0 || ctx.regs[11] != 0) {
+        if slot >= 2 && (both || slot == 2) && (ctx.pc != ends[slot - 2] as u32
+            || ctx.regs[0] != 0 || ctx.regs[11] != 0) {
             return false;
         }
-        if slot == 3 {
+        if slot == 3 && !both {
             // Sum has already issued its SVC. Resume only the interrupted
             // product after the scheduler has selected it again.
             STACKS[slot].0[MARKER - 1] = 1;
-            let interrupted = results[1];
+            let interrupted = inputs[1];
             if ctx.pc as u64 != interrupted.frame.pc || ctx.regs[0] != expected[1] as u32
                 || ctx.regs[11] != dcpu32_os_abi::process::SCHED_YIELD { return false; }
             let mut resume = interrupted.frame;
@@ -302,6 +346,7 @@ unsafe fn independent(count: usize) -> bool {
             kernel.interrupt_trap(ctx);
         }
     }
+    if both { return true; }
     for slot in 0..4 {
         let Some(ctx) = selected(kernel) else { return false; };
         if ctx.root != slot as u32 || (slot >= 2 && (ctx.pc != ends[slot - 2] as u32
@@ -366,7 +411,7 @@ pub unsafe fn check(count: usize) -> bool {
             [markers[1], markers[0]]) != 0 { return false; }
         super::handoff::stop_pair();
         if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1)
-            || !independent(count) { return false; }
+            || !independent(count, false) || !independent(count, true) { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);
