@@ -222,10 +222,12 @@ extern "C" fn console_main() -> ! {
                 let moves = migrated[i].wrapping_sub(steals[i]);
                 assert!(drained[i].wrapping_sub(repeats[i]) <= moves.saturating_sub(1));
             }
-            assert_eq!(extra[0], backlog[0]);
             assert_eq!(migrated != steals, before[4] != 0);
             if before[4] == 0 { assert_eq!(board_call!(WorkerYields), yields); }
             let after = board_call!(WorkerPower);
+            let queued = after[5].wrapping_sub(before[5]);
+            let local = after[7].wrapping_sub(before[7]);
+            assert!(local <= queued && extra[0].wrapping_sub(backlog[0]) <= queued - local);
             let elapsed = board_call!(WorkerRuntime);
             for i in 0..8 {
                 let active = if i == 0 { before[4] != 0 } else { before[4] & (1 << i) != 0 };

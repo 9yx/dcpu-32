@@ -30,7 +30,7 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(error) => error as i32,
         };
     }
-    if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues" | b"calls")) = mode {
+    if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues" | b"calls" | b"refill")) = mode {
         return capacity(mode).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"duo") {
@@ -438,6 +438,27 @@ fn call_rounds(tag: u32) -> Result<(), u32> {
     Ok(())
 }
 
+fn compete(mode: &[u8], tag: u32) -> Result<(), u32> {
+    if mode == b"calls" { return call_rounds(tag); }
+    if mode != b"refill" { return compute(tag).map(|_| ()); }
+    // Explicit PID queries end a yield sequence without blocking on the
+    // POSIX server. Keep nine contenders runnable and vary the slow lane.
+    let pid = os::getpid()? as i32;
+    let group = os::getpgid(pid)?;
+    for round in 0..96 {
+        if (tag + round) % 4 == 0 {
+            let start = os::time::monotonic_micros()?;
+            while os::time::monotonic_micros()?.wrapping_sub(start) < 120 { core::hint::spin_loop(); }
+        }
+        os::process::sched_yield()?;
+        if os::getpgid(pid)? != group || os::getpgid(0)? != group
+            || unsafe { core::ptr::read_volatile(&raw const MARK) } != tag {
+            return Err(os::EIO);
+        }
+    }
+    Ok(())
+}
+
 // Keep every child live until fork reports exhaustion. The last writer
 // belongs to the parent, so closing it releases all readers together.
 fn capacity(mode: &[u8]) -> Result<(), u32> {
@@ -457,11 +478,11 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
                     && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
                 // Let peers finish their deferred pipe reads before competing
                 // for more runnable slots than there are secondary CPUs.
-                if ok && matches!(mode, b"workers" | b"queues" | b"calls") {
+                if ok && matches!(mode, b"workers" | b"queues" | b"calls" | b"refill") {
                     // Each deferred read needs several server and client
                     // turns. Allow a full queue rotation per sibling.
                     for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
-                    if mode == b"calls" { call_rounds(tag)?; } else { compute(tag)?; }
+                    compete(mode, tag)?;
                 }
                 os::exit(if ok { tag as i32 } else { 1 });
             }
@@ -476,10 +497,10 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
     };
     os::close(reader)?;
     os::close(writer)?;
-    if matches!(mode, b"queues" | b"calls") {
+    if matches!(mode, b"queues" | b"calls" | b"refill") {
         // Keep the parent runnable with eight children, even on eight CPUs.
         for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
-        if mode == b"calls" { call_rounds(41)?; } else { compute(41)?; }
+        compete(mode, 41)?;
     }
     if let Some(pid) = full {
         os::waitpid(pid, 0)?;

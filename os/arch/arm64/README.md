@@ -455,12 +455,17 @@ terminates even when a resumed process yields again. `smprepeat` counts
 successful migrations beyond the first per destination CPU per dispatch.
 `smpextra` counts migrations from the backlog by destination CPU.
 In an independent full batch CPU 0 can take a detached worker yield while
-waiting for other CPUs. It claims at most one mailbox per progress check,
-never offers the selected task and never claims a backlog yield. It checks
+waiting for other CPUs. Like each worker, it tries backlog jobs before
+mailboxes and excludes every job it already ran. It claims at most one
+frame per progress check and never offers the selected task. It checks
 the borrowed mapping before consuming the yield, then restores the selected
 root, thread pointer, fault address and any live fallback timer before
 publishing the result. A failed mapping check leaves the original trap
 intact. The CPU 0 field of `smpsteal` counts successful resumptions here.
+Run `proctest refill` to keep nine processes runnable across successive
+yields and explicit process-group queries. Over several runs, the CPU 0
+increase in `smpextra` must not exceed the number of jobs started elsewhere
+(the increase in RUN minus the increase in CPU0 from `smplocal`).
 During independent launches and after GO in all-remote process batches,
 CPU 0 can account and queue completed peers while other tasks run.
 It polls the return bits independently of worker completion. The last

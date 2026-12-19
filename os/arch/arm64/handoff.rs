@@ -388,10 +388,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                         resume(other);
                     }
                 };
-                backlog::drain_yields(ran, migrate);
-                YIELDED.drain_except(1 << cpu, |source| {
-                    migrate(MAIL[source - 1].slice.get().cast::<Slice>());
-                });
+                while backlog::migrate_one(cpu, ran, migrate) {}
             }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
@@ -673,6 +670,8 @@ unsafe fn dispatch_with(
         }
     }
     let start = crate::micros();
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    let mut local_jobs = 0;
     if count > 1 {
         let mut ready = started == count;
         if !independent {
@@ -695,8 +694,8 @@ unsafe fn dispatch_with(
                 first.local = true;
                 timed_slice(first);
                 asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
-                let ran = backlog::drain_local(first);
-                if first.resume_yield(ran) {
+                local_jobs = backlog::drain(0, |slice| backlog::run_local(first, slice, false));
+                if first.resume_yield(local_jobs != 0) {
                     timed_slice(first);
                     asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
                 }
@@ -745,11 +744,7 @@ unsafe fn dispatch_with(
                 backlog::collect_returns(count + offset, &mut queued, returned);
                 // CPU 0 ran the selected task. Claim at most one detached
                 // peer before checking worker progress and the watchdog again.
-                if let Some(source) = YIELDED.steal(0) {
-                    let other = (*MAIL[source - 1].slice.get()).assume_init_mut();
-                    backlog::run_local(first, other, true);
-                    YIELDED.publish_return(source);
-                }
+                backlog::migrate_one(0, local_jobs, |other| backlog::run_local(first, &mut *other, true));
             }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
@@ -831,8 +826,11 @@ mod backlog {
     use dcpu32_microkernel::smp::YieldQueue;
     pub(super) static YIELDED_JOBS: YieldQueue = YieldQueue::EMPTY;
 
-    pub(super) fn drain_yields(ran: u8, mut run: impl FnMut(*mut Slice)) {
-        YIELDED_JOBS.drain_except(ran, |i| run(JOBS[i].slice.get().cast::<Slice>()));
+    // Job indices and mailbox CPU numbers are independent namespaces.
+    // Skip every job run here and the worker's own first frame.
+    pub(super) fn migrate_one(cpu: usize, ran: u8, mut run: impl FnMut(*mut Slice)) -> bool {
+        YIELDED_JOBS.run_one_except(ran, |i| run(JOBS[i].slice.get().cast::<Slice>()))
+            || YIELDED.run_one_except(1 << cpu, |source| run(MAIL[source - 1].slice.get().cast::<Slice>()))
     }
 
     pub(super) unsafe fn collect_returns(base: usize, copied: &mut u8, returned: &mut ReturnFrame<'_>) {
@@ -868,10 +866,6 @@ mod backlog {
     // CPU 0 returns the first trap directly. Any additional traps are
     // delayed peer returns, even when executed here. Restore the selected
     // root and its architectural state before the coordinator runs again.
-    pub(super) unsafe fn drain_local(first: &Slice) -> bool {
-        drain(0, |slice| run_local(first, slice, false)) != 0
-    }
-
     pub(super) unsafe fn run_local(first: &Slice, slice: &mut Slice, resume: bool) {
         #[cfg(feature = "virt-process")]
         let (ctl, compare) = crate::gic::timer_state();

@@ -175,7 +175,7 @@ def check(fd, seconds):
         raise RuntimeError(f"multiple steals: {repeats=} {migrated=}")
     # A short smoke test may miss this race. Require coverage in a full run.
     if ((seconds >= 60 and not (any(backlog) and migrated[0] and any(migrated[1:])))
-            or backlog[0] or sum(backlog) > total_queued
+            or backlog[0] > total_queued - cpu0_queued or sum(backlog) > total_queued
             or any(b > m for b, m in zip(backlog, migrated))):
         raise RuntimeError(f"backlog migration: {backlog=} {migrated=} {total_queued=}")
     print(f"{runtime_us=} {redirected=} {resumed=} {migrated=} {backlog=} {repeats=}")
@@ -201,6 +201,21 @@ def check(fd, seconds):
         if reply or code != "0" or not submitted or counters("cores", "01234567") != [0] + [1] * 7:
             raise RuntimeError(f"proctest {mode}: {reply!r} {code=} {submitted=}")
         print(f"IPC {mode} {submitted=}")
+
+    # A worker may take the last job before CPU 0 polls. Check the
+    # aggregate over multiple rounds, never demand a particular winner.
+    initial = counters("smpextra", "01234567")
+    local, total = pair("smplocal", "CPU0", "RUN")
+    for _ in range(12):
+        reply = run("proctest refill")
+        code = run("status")
+        if reply or code != "0" or counters("cores", "01234567") != [0] + [1] * 7:
+            raise RuntimeError(f"proctest refill: {reply!r} {code=}")
+    moves = [(b - a) % (1 << 32) for a, b in zip(initial, counters("smpextra", "01234567"))]
+    here, jobs = [(b - a) % (1 << 32) for a, b in zip((local, total), pair("smplocal", "CPU0", "RUN"))]
+    if not 0 < moves[0] <= jobs - here or not any(moves[1:]) or sum(moves) > jobs:
+        raise RuntimeError(f"backlog ownership: {moves=} {here=} {jobs=}")
+    print(f"refill {moves=} {here=} {jobs=}")
 
 
 if __name__ == "__main__":
