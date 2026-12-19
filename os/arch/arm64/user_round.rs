@@ -590,9 +590,28 @@ unsafe fn check_asids() -> bool {
             break;
         }
     }
+    // Park after using ASID zero. The common fixture, rendezvous page
+    // and private stack must all be inaccessible in idle.
+    let saved_tp: u64;
+    asm!("mrs {}, tpidr_el0", out(reg) saved_tp);
+    asm!("msr tpidr_el0, {}", in(reg) 0x1234u64);
+    ok &= mmu::user_readable(SHARED as u64);
+    ok &= mmu::detach(asid_client as *const () as u64, STACK as u64);
+    let (idle, tp): (u64, u64);
+    asm!("mrs {}, ttbr0_el1", "mrs {}, tpidr_el0", out(reg) idle, out(reg) tp);
+    ok &= idle >> 48 == 255 && tp == 0 && !mmu::user_readable(SHARED as u64);
+    // Recycle ASID zero immediately, without an extra invalidation.
+    mmu::resume_worker(mmu::ttbr(&raw const TREES[1] as usize, 0));
+    let mut resumed = BLANK;
+    resumed.pc = asid_client as *const () as u64;
+    resumed.sp = (STACK + MARKER * 8) as u64;
+    ok &= !mmu::user_readable(PORT as u64)
+        && round_enter(&mut resumed) == 0x56000007 && resumed.x[0] == 103;
+    ok &= mmu::detach(resumed.pc, resumed.sp);
+    asm!("msr tpidr_el0, {}", in(reg) saved_tp);
     translation.restore();
     ROUND_ACTIVE.store(0, Ordering::Release);
-    ok && [0, 1, 2].map(|i| STACKS[i].0[MARKER]) == [4, 102, 201]
+    ok && [0, 1, 2].map(|i| STACKS[i].0[MARKER]) == [4, 103, 201]
 }
 
 pub unsafe fn check(count: usize) -> bool {

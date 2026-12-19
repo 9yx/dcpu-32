@@ -73,8 +73,11 @@ CPU 0 switches TTBR0 with an eight-bit ASID per slot. The boot tree
 checks that all private pages are non-global. Fork invalidates the
 inactive child's ASID before reusing its root. Publication invalidates
 the current ASID on both permission changes. Both paths synchronize
-copied instructions before execution. Workers still flush locally on
-each switch because their idle root omits shared user mappings.
+copied instructions before execution. All EL0 mappings, including
+shared text, are non-global. Workers retire just the outgoing local ASID
+after switching to the idle root on ASID 255. That root omits user
+stacks and the shared rendezvous page. Full local TLB invalidation
+is still required for temporary changes to global GIC mappings.
 
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
 Execution is cooperative. The console and POSIX server retain access to

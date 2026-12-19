@@ -262,7 +262,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
     let timed = (*mail).frame.pstate & 0x80 == 0;
     // Mail and the secondary stack remain identity mapped throughout.
     if warm {
-        mmu::switch((*mail).ttbr);
+        mmu::resume_worker((*mail).ttbr);
     } else {
         mmu::enable((*mail).ttbr as usize, cfg!(feature = "tb128fu"));
     }

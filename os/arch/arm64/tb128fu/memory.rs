@@ -222,7 +222,7 @@ use dcpu32_arm64::exec_layout::EXEC as SCRATCH;
 static mut ACTIVE: usize = 0;
 static mut ACTIVE_ASID: u8 = 0;
 // Service ASIDs are disjoint from all application ASIDs, even on 8-bit CPUs.
-const _: () = assert!(2 * SLOTS <= 256);
+const _: () = assert!(2 * SLOTS <= IDLE_ASID as usize);
 
 fn service_ranges() -> [(usize, usize); 5] {
     let top = &raw const crate::client_sp as usize;

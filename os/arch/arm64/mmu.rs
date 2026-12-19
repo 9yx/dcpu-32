@@ -15,6 +15,7 @@ pub(crate) const UNCACHED: u64 = (0b10 << 8) | (1 << 2) | XN;
 pub(crate) const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 pub(crate) const AF: u64 = 1 << 10;
 pub(crate) const NG: u64 = 1 << 11;
+pub(crate) const IDLE_ASID: u8 = u8::MAX;
 
 // Stage-1 table descriptor APTable[0], with TCR_EL1.HPD0 clear.
 // Retain EL1 access to the low device subtree for kernel drivers.
@@ -57,6 +58,8 @@ impl<const N: usize> Tables<N> {
     pub fn map_range(&mut self, next: &mut usize, start: usize, end: usize, pa: usize, attr: u64) {
         assert_eq!((start | end | pa) % PAGE, 0);
         assert!(start <= end && end <= 1 << 39 && pa.checked_add(end - start).is_some_and(|p| p <= 1 << 32));
+        // Even shared EL0 text must disappear on the EL1-only idle ASID.
+        let attr = if attr & USER != 0 { attr | NG } else { attr };
         let base = self.0.as_ptr() as usize;
         for addr in (start..end).step_by(PAGE) {
             let mut table = 0;
@@ -128,6 +131,7 @@ pub(crate) unsafe fn init_idle() {
         static bss_start: u8;
         static cpu_mail_start: u8;
         static shared_start: u8;
+        static monitor_sp: u8;
         static kernel_sp: u8;
     }
     let tree = &mut *(&raw mut IDLE);
@@ -143,12 +147,13 @@ pub(crate) unsafe fn init_idle() {
     #[cfg(not(feature = "tb128fu"))]
     let attributes = RAM | XN;
     tree.map(&mut next, mail, shared, attributes);
-    tree.map(&mut next, shared, &raw const kernel_sp as usize, RAM | XN);
+    // Omit the rendezvous, snapshot and EL0 stacks. A global identity
+    // mapping here could shadow a private stack after reattachment.
+    tree.map(&mut next, &raw const monitor_sp as usize, &raw const kernel_sp as usize, RAM | XN);
 }
 
-/// Interrupts masked, same EL1 code and stack in both trees. Flush after
-/// installing the root because slot ASIDs can be reused on exit or exec.
-pub(crate) unsafe fn switch(ttbr: u64) {
+/// Temporary GIC roots change global device mappings, unlike workers.
+unsafe fn switch(ttbr: u64) {
     asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1",
          "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
 }
@@ -180,10 +185,20 @@ pub(crate) unsafe fn user_readable(va: u64) -> bool {
     user_page(va).is_some()
 }
 
-/// Detach before publishing completion. No EL0 return is legal on this root.
+/// A parked worker retired its previous ASID before reporting completion.
+/// The coordinator may have published new instructions while we waited.
+pub(crate) unsafe fn resume_worker(root: u64) {
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "ic iallu", "dsb ish", "isb", in(reg) root);
+}
+
+/// Stop walks on the old root before invalidating its local translations.
+/// Complete the invalidation before CPU 0 can recycle the root or its ASID.
 pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
-    switch(&raw const IDLE as u64);
-    asm!("msr tpidr_el0, xzr", "isb");
+    let old: u64;
+    asm!("mrs {}, ttbr0_el1", out(reg) old);
+    activate_user(&raw const IDLE as usize, IDLE_ASID);
+    asm!("msr tpidr_el0, xzr", "tlbi aside1, {}", "dsb ish", "isb",
+         in(reg) old & (0xff << 48));
     !user_readable(pc) && !user_readable(sp)
 }
 

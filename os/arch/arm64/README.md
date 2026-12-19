@@ -511,10 +511,12 @@ handling either trap. Processing a queued return adds only kernel time.
 Waiting for the other CPU or the POSIX server adds no client user time.
 
 CPU 1 and CPU 4 stay online between these pairs. After saving the trap and
-TLS, each switches to a shared EL1-only identity map, clears TPIDR_EL0 and
-checks that the former PC and stack are inaccessible to EL0. Only then
-can CPU 0 reuse the process root. The next assignment installs its TTBR0
-and invalidates local translations even when reusing an ASID. RC 18 means
+TLS, each switches to an EL1-only identity map on reserved ASID 255,
+clears TPIDR_EL0 and invalidates the previous ASID locally. It checks
+that the former PC and stack are inaccessible to EL0 before reporting
+completion. Only then can CPU 0 reuse the process root. The next
+assignment installs its TTBR0 and clears the local instruction cache
+in case CPU 0 published new code. RC 18 means
 the parked pair was lost. Replacing the leader or collecting the result
 stops both workers and waits for PSCI OFF. The QEMU check swaps the two
 roots at the same virtual stack address while both workers remain on.
@@ -556,9 +558,10 @@ worker without an intervening PSCI call. The mixed pair still tests
 cold dispatch. Timed resident dispatch is unavailable on TB128FU.
 
 On CPU 0 the IRQ check also switches between ASIDs 0 and 2 at one
-virtual stack address, then reuses ASID 2 for a third root. Seven EL0
-read-modify-write operations must leave the three backing words at
-4, 102 and 201. See [process mappings](applications.md) for the boot
+virtual stack address, then reuses ASID 2 for a third root. After
+parking it reassigns ASID 0 to the second root without an extra flush.
+Eight EL0 read-modify-write operations must leave the backing words at
+4, 103 and 201. See [process mappings](applications.md) for the boot
 root checks and the separate worker invalidation rules.
 
 A timer return preserves the full AArch64 register frame. Only the PC
