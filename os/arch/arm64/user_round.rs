@@ -19,7 +19,7 @@ const SHARED: usize = STACK + PAGE;
 struct Stack([u64; PAGE / 8]);
 static mut STACKS: [Stack; 8] = [const { Stack([0; PAGE / 8]) }; 8];
 static mut TREES: [Tables<13>; 8] = [const { Tables::empty() }; 8];
-const BLANK: Frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
+const BLANK: Frame = Frame::EMPTY;
 static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"

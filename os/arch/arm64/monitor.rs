@@ -7,18 +7,15 @@ extern "C" {
     static monitor_sp: u8;
 }
 static mut STOP: Option<u64> = None;
-static mut HANDLER: Frame = Frame {
-    x: [0; 31],
-    sp: 0,
-    pc: 0,
-    pstate: 0x3c0,
-};
+static mut HANDLER: Frame = Frame::EMPTY;
 // Only expose a copy to the debug service. Trap return always uses FRAMES.
 #[link_section = ".snapshot"]
 static mut SNAPSHOT: [u64; 34] = [0; 34];
 unsafe fn snapshot() -> u64 {
     let dst = &raw mut SNAPSHOT;
-    dst.cast::<Frame>().write(FRAMES[0]);
+    // Export only x0..x30, sp, pc and pstate. Never overwrite the snapshot
+    // with an extended frame or expose vector contents to the monitor.
+    core::ptr::copy_nonoverlapping((&raw const FRAMES[0]).cast::<u64>(), dst.cast::<u64>(), 34);
     dst as u64
 }
 const SS: u64 = 1 << 21;
@@ -295,10 +292,9 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
     let far: u64;
     asm!("mrs {}, far_el1",out(reg)far);
     HANDLER = Frame {
-        x: [0; 31],
         sp: (&raw const monitor_sp) as u64,
         pc: 0x40500008,
-        pstate: 0x3c0,
+        ..Frame::EMPTY
     };
     HANDLER.x[0] = snapshot();
     HANDLER.x[1] = esr;

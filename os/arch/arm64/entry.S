@@ -26,6 +26,9 @@ start:
     // Enter EL1h with the MMU off and interrupts masked.
     mov x1, #0x80000000
     msr hcr_el2, x1
+    // Non-VHE CPTR_EL2 RES1 bits, with FP traps to EL2 disabled.
+    mov x1, #0x33ff
+    msr cptr_el2, x1
     msr cntvoff_el2, xzr
     mov x1, #0x3c5
     msr spsr_el2, x1
@@ -82,9 +85,31 @@ vectors:
     .balign 128
 .endr
 
+// Rust stays soft-float. Every user return (including a worker round)
+// installs the complete FP/Advanced SIMD bank before executing EL0.
+.arch_extension fp
+.macro vector_bank op, base
+    \op q0, q1, [\base, #({vectors_offset} + 0)]
+    \op q2, q3, [\base, #({vectors_offset} + 32)]
+    \op q4, q5, [\base, #({vectors_offset} + 64)]
+    \op q6, q7, [\base, #({vectors_offset} + 96)]
+    \op q8, q9, [\base, #({vectors_offset} + 128)]
+    \op q10, q11, [\base, #({vectors_offset} + 160)]
+    \op q12, q13, [\base, #({vectors_offset} + 192)]
+    \op q14, q15, [\base, #({vectors_offset} + 224)]
+    \op q16, q17, [\base, #({vectors_offset} + 256)]
+    \op q18, q19, [\base, #({vectors_offset} + 288)]
+    \op q20, q21, [\base, #({vectors_offset} + 320)]
+    \op q22, q23, [\base, #({vectors_offset} + 352)]
+    \op q24, q25, [\base, #({vectors_offset} + 384)]
+    \op q26, q27, [\base, #({vectors_offset} + 416)]
+    \op q28, q29, [\base, #({vectors_offset} + 448)]
+    \op q30, q31, [\base, #({vectors_offset} + 480)]
+.endm
+
 // Save the integer context before using scratch registers.
 sync_el0:
-    sub sp, sp, #272
+    sub sp, sp, #{frame_size}
     stp x0, x1, [sp, #0]
     mrs x1, esr_el1
 .global save_el0
@@ -108,6 +133,11 @@ save_el0:
     mrs x0, elr_el1
     mrs x2, spsr_el1
     stp x0, x2, [sp, #256]
+    vector_bank stp, sp
+    mrs x0, fpcr
+    mrs x2, fpsr
+    add x3, sp, #{control_offset}
+    stp x0, x2, [x3]
     mov x0, sp
     .if {round}
     ldr x2, =ROUND_ACTIVE
@@ -115,10 +145,19 @@ save_el0:
     cbnz w2, round_return
     .endif
     bl trap
-    add sp, sp, #272
+    add sp, sp, #{frame_size}
 .global restore
 restore:
     mov x30, x0
+    // Enable FPEN on this CPU. SVE/SME have no backing state here.
+    mov x0, #0x300000
+    msr cpacr_el1, x0
+    isb
+    vector_bank ldp, x30
+    add x2, x30, #{control_offset}
+    ldp x0, x1, [x2]
+    msr fpcr, x0
+    msr fpsr, x1
     ldp x0, x1, [x30, #256]
     msr elr_el1, x0
     msr spsr_el1, x1

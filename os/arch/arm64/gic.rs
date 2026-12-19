@@ -90,7 +90,7 @@ local_irq:
 
 .global user_irq
 user_irq:
-    sub sp, sp, #272
+    sub sp, sp, #{frame_size}
     stp x0, x1, [sp]
     mrs x0, ICC_IAR1_EL1
     cmp x0, #1020
@@ -126,7 +126,7 @@ user_irq:
 5:  msr ICC_EOIR1_EL1, x0
     b fault
 4:  ldp x0, x1, [sp]
-    add sp, sp, #272
+    add sp, sp, #{frame_size}
     eret
     .ltorg
 
@@ -145,7 +145,7 @@ irq_resumed:
     brk #0
 .text
     .endif
-"#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
+"#, frame_size = const size_of::<crate::Frame>(), user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
     ipi = const cfg!(feature = "irq-test") as usize,
     test = const cfg!(any(feature = "irq-test", feature = "virt-process")) as usize);
@@ -594,7 +594,7 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     extern "C" { fn irq_loop(); fn irq_resumed(); }
     const LIMIT: u64 = 0x1000000;
     let entry = irq_loop as *const () as u64;
-    let mut frame = crate::Frame { x: [0; 31], sp: 0, pc: entry, pstate: 0x340 };
+    let mut frame = crate::Frame { pc: entry, pstate: 0x340, ..crate::Frame::EMPTY };
     frame.x[10] = LIMIT;
     let translation = crate::mmu::Translation::save();
     crate::mmu::enable_irq_probe();

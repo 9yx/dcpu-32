@@ -48,6 +48,9 @@ mod mmu;
 mod smp;
 extern "C" { fn local_irq(); fn user_irq(); }
 global_asm!(include_str!("entry.S"),
+    frame_size = const size_of::<Frame>(),
+    vectors_offset = const core::mem::offset_of!(Frame, fp),
+    control_offset = const core::mem::offset_of!(Frame, fpcr),
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
     irq_handler = sym local_irq, user_irq = sym user_irq);
 const _: &str = include_str!("virt.ld");
@@ -71,8 +74,19 @@ struct Frame {
     sp: u64,
     pc: u64,
     pstate: u64,
+    // Keep the 34-word USB register prefix stable. The rest stays EL1-only.
+    fp: [u128; 32],
+    fpcr: u64,
+    fpsr: u64,
 }
-const _: () = assert!(size_of::<Frame>() == 272);
+
+impl Frame {
+    const EMPTY: Self = Self {
+        x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0,
+        fp: [0; 32], fpcr: 0, fpsr: 0,
+    };
+}
+const _: () = assert!(core::mem::offset_of!(Frame, fp) == 272 && size_of::<Frame>() == 800);
 
 // An IRQ resumes the native frame without an IPC reply.
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
@@ -85,12 +99,7 @@ const SLOTS: usize = tablet::memory::SLOTS;
 const SLOTS: usize = 2;
 static mut TP: [u64; SLOTS] = [0; SLOTS];
 static mut OWNER: usize = 0;
-static mut FRAMES: [Frame; SLOTS] = [Frame {
-    x: [0; 31],
-    sp: 0,
-    pc: 0,
-    pstate: 0x3c0,
-}; SLOTS];
+static mut FRAMES: [Frame; SLOTS] = [Frame::EMPTY; SLOTS];
 
 unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
     #[cfg(feature = "tb128fu")]
@@ -196,10 +205,9 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         #[cfg(feature = "tb128fu")]
         monitor::replaced(slot);
         *frame = Frame {
-            x: [0; 31],
             pc: context.pc as u64,
             sp: &raw const client_sp as u64,
-            pstate: 0x3c0,
+            ..Frame::EMPTY
         };
         TP[slot] = 0;
     }

@@ -91,6 +91,20 @@ requires a scheduling switch during the computation. The host checks
 for EL0 timer interrupts in application code. The same run covers exec,
 shared libraries, process slot reuse and GPI.
 
+The kernel and applications still build with the soft-float ABI. Explicit
+FP and Advanced SIMD instructions in EL0 have per-task state. The common
+[exception entry](entry.S) saves Q0–Q31, FPCR and FPSR on every synchronous
+trap and user IRQ. The 800-byte [frame](main.rs) travels through the same
+worker mailbox as the integer state. Fork copies it and successful exec
+starts with a clean register bank. The USB register snapshot remains the
+original 34 words. SVE and SME are outside this context format.
+
+Run `python3 -B usb_debug.py run fptest` on a paired tablet to compare all
+32 vectors and both control registers across a POSIX call. In QEMU,
+`make check-process` also tests fork inheritance, child isolation, failed
+exec preservation and successful exec reset. The IRQ test uses distinct
+vector and rounding markers in the two preempted tasks.
+
 From the repository root, `make -C os irq-check` builds an isolated image under
 `target/arm64/irq`. The [topology reader](topology.rs) checks PSCI, CPU affinities,
 GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other

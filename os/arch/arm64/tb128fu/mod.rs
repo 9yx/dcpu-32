@@ -134,7 +134,7 @@ pub unsafe fn handoff_fault(cpu: usize, stage: u32) -> ! {
     // leaving the possibly live worker stacks and mailboxes untouched.
     extern "C" { static monitor_sp: u8; }
     let mut report = crate::Frame {
-        x: [0; 31], sp: &raw const monitor_sp as u64, pc: 0x40500010, pstate: 0x3c0,
+        sp: &raw const monitor_sp as u64, pc: 0x40500010, ..crate::Frame::EMPTY
     };
     report.x[0] = cpu as u64;
     report.x[1] = stage as u64;

@@ -23,6 +23,10 @@ slice_end:
     brk #0
     .global pair_client
 pair_client:
+    .arch_extension simd
+    umov x7, v31.d[1]
+    dup v0.2d, x19
+    msr fpsr, x19
     // Same VA in both roots. Publish only after the private store.
     str x19, [sp]
     stlr x19, [x0]
@@ -61,13 +65,13 @@ round_enter:
     .global round_return
 round_return:
     // x0 points at the frame saved by sync_el0. x1 is ESR_EL1.
-    ldr x2, [sp, #272]
-    mov x3, #17
+    ldr x2, [sp, #{frame_size}]
+    mov x3, #{frame_pairs}
 1:  ldp x4, x5, [x0], #16
     stp x4, x5, [x2], #16
     subs x3, x3, #1
     b.ne 1b
-    add sp, sp, #272
+    add sp, sp, #{frame_size}
     mov x0, x1
     ldr x1, [sp, #112]
     msr vbar_el1, x1
@@ -93,7 +97,7 @@ slice_secondary:
 1:  wfe
     b 1b
     .ltorg
-"#);
+"#, frame_size = const size_of::<Frame>(), frame_pairs = const size_of::<Frame>() / 16);
 
 #[derive(Clone, Copy)]
 pub struct Slice {
@@ -349,7 +353,7 @@ pub unsafe fn irq_once(count: usize, user: bool) -> [u32; 8] {
 }
 
 unsafe fn inspect(mode: u32) -> [u32; 8] {
-    let frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
+    let frame = Frame::EMPTY;
     let input = Slice::new(frame, 0, 0, None);
     match dispatch_lanes([1], [input], mode) {
         Some([out]) => core::array::from_fn(|i| out.frame.x[i] as u32),
@@ -453,12 +457,12 @@ pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
     if markers[0] == markers[1] { return 1; }
     let saved = markers.map(|p| p.read_volatile());
     let inputs = core::array::from_fn(|i| {
-        let mut frame = Frame { x: [0; 31], sp: sp as u64, pstate: 0x3c0,
-                                pc: pair_client as *const () as u64 };
+        let mut frame = Frame { sp: sp as u64, pc: pair_client as *const () as u64, ..Frame::EMPTY };
         frame.x[0] = (flags + i * 8) as u64;
         frame.x[1] = (flags + (1 - i) * 8) as u64;
         frame.x[2] = cpus[1 - i] as u64;
         frame.x[19] = cpus[i] as u64;
+        frame.fp[31] = u128::from(frame.x[19] + 42) << 64;
         Slice::new(frame, 0x1000 * cpus[i] as u64, roots[i],
                    Some(Mapping { text: fixture(), stack: (sp, markers[i] as usize) }))
     });
@@ -472,6 +476,9 @@ pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
             || x[4] != cpus[1 - i] as u64 { return 3; }
         if x[5] != cpus[i] as u64 || observed[i] != x[5] { return 4; }
         if result.tp != inputs[i].tp || x[6] != result.tp { return 5; }
+        let marker = cpus[i] as u64;
+        if x[7] != marker + 42 || result.frame.fpsr != marker
+            || result.frame.fp[0] != (u128::from(marker) << 64 | u128::from(marker)) { return 10; }
     }
     0
 }
@@ -504,7 +511,7 @@ impl Mapping {
 }
 
 pub unsafe fn translate(cpu: usize, ttbr: u64, text: (usize, usize), stack: (usize, usize)) -> u32 {
-    let frame = Frame { x: [0; 31], sp: stack.0 as u64, pc: text.0 as u64, pstate: 0x3c0 };
+    let frame = Frame { sp: stack.0 as u64, pc: text.0 as u64, ..Frame::EMPTY };
     let input = Slice::new(frame, 0, ttbr, Some(Mapping { text, stack }));
     dispatch_lanes([cpu], [input], TRANSLATE).map_or(1, |[result]| result.rc)
 }
@@ -519,7 +526,7 @@ pub fn fixture() -> (usize, usize) {
 /// sp must map the aligned scratch word seen by CPU 0 at marker.
 pub unsafe fn probe(cpu: usize, ttbr: u64, mapping: Mapping, marker: *mut u64) -> u32 {
     let sp = mapping.stack.0;
-    let mut frame = Frame { x: [0; 31], sp: sp as u64, pc: fixture().0 as u64, pstate: 0x3c0 };
+    let mut frame = Frame { sp: sp as u64, pc: fixture().0 as u64, ..Frame::EMPTY };
     frame.x[19] = cpu as u64;
     let original = marker.read_volatile();
     let result = run(cpu, frame, 0, ttbr, Some(mapping));

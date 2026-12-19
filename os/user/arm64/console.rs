@@ -90,6 +90,7 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        assert!(fp_test());
         assert_eq!(event_test(), Ok(()));
         {
             use dcpu32_user::{self as os, termios::{ICANON, TCSANOW, VMIN, VTIME}};
@@ -370,6 +371,11 @@ extern "C" fn console_main() -> ! {
                     write(&out[..len]);
                     last_status = u64::from(result != Some(0) || !ok);
                 }
+            }
+            b"fptest" => {
+                let ok = fp_test();
+                last_status = u64::from(!ok);
+                write(if ok { b"FP SIMD IPC OK" } else { b"FP SIMD IPC FAIL" });
             }
             b"eventtest" => {
                 match event_test() {
@@ -746,6 +752,45 @@ impl Screen {
             _ => (),
         }
     }
+}
+
+// The console and POSIX library use the soft-float ABI. Explicit assembly
+// owns the entire vector bank across this ordinary blocking IPC call.
+fn fp_test() -> bool {
+    let markers: [u128; 32] = core::array::from_fn(|i| (i as u128 + 1) << 64 | (32 - i) as u128);
+    let mut previous = [0u128; 32];
+    let mut result = [0u128; 32];
+    let (old_cr, old_sr, cr, sr): (u64, u64, u64, u64);
+    unsafe {
+        asm!(
+            ".arch_extension simd",
+            "mrs {old_cr}, fpcr", "mrs {old_sr}, fpsr",
+            "msr fpcr, {cr}", "msr fpsr, {sr}",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+            r"str q\n, [{previous}, #(\n * 16)]",
+            r"ldr q\n, [{markers}, #(\n * 16)]",
+            ".endr",
+            old_cr = out(reg) old_cr, old_sr = out(reg) old_sr,
+            cr = in(reg) 0x400000u64, sr = in(reg) 0x10u64,
+            previous = in(reg) previous.as_mut_ptr(), markers = in(reg) markers.as_ptr(),
+        );
+    }
+    let pid = dcpu32_user::getpid();
+    unsafe {
+        asm!(
+            ".arch_extension simd",
+            "mrs {cr}, fpcr", "mrs {sr}, fpsr",
+            "msr fpcr, {old_cr}", "msr fpsr, {old_sr}",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+            r"str q\n, [{result}, #(\n * 16)]",
+            r"ldr q\n, [{previous}, #(\n * 16)]",
+            ".endr",
+            old_cr = in(reg) old_cr, old_sr = in(reg) old_sr,
+            cr = out(reg) cr, sr = out(reg) sr,
+            previous = in(reg) previous.as_ptr(), result = in(reg) result.as_mut_ptr(),
+        );
+    }
+    pid == Ok(1) && result == markers && cr == 0x400000 && sr == 0x10
 }
 
 // Exercise the real service without installing an application or touching storage.

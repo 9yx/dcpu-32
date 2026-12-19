@@ -389,6 +389,10 @@ pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
         let marker = 0xabcd_0000_0000_0041 + slot as u64;
         assert_eq!(saved.x[19], marker);
         assert_eq!(saved.x[8], marker);
+        let lane = u128::from(marker);
+        assert!(saved.fp.iter().all(|&q| q == (lane << 64 | lane)));
+        assert_eq!(saved.fpcr, (marker & 3) << 22);
+        assert_eq!(saved.fpsr, marker & 3);
         assert_eq!(saved.sp, crate::FRAMES[slot].sp);
     }
     if ticks == QUANTA {
@@ -458,8 +462,16 @@ timed_receive:
     cmp x10, #{done}
     b.ne 2f
     ret
+.arch_extension simd
 timed_wait:
     movk x19, #0xabcd, lsl #48
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    dup v\n\().2d, x19
+    .endr
+    and x10, x19, #3
+    msr fpsr, x10
+    lsl x10, x10, #22
+    msr fpcr, x10
     msr tpidr_el0, x19
     mov x0, x19
     mov x1, x19
@@ -471,6 +483,9 @@ timed_wait:
 1:  ldr x10, [x9]
     cmp x10, x11
     b.lo 1b
+    umov x10, v31.d[1]
+    cmp x10, x19
+    b.ne 2f
     mrs x10, tpidr_el0
     cmp x10, x19
     ccmp x0, x19, #0, eq

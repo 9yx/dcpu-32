@@ -30,6 +30,12 @@ unsafe extern "C" fn app_main(
     if argv != b"\0\x03\0\x01\0alias\0a b\0\0K=v\0" {
         return 80;
     }
+    // proctest leaves both values nonzero before successful exec.
+    let (lane, status): (u64, u64);
+    unsafe {
+        core::arch::asm!(".arch_extension fp", "fmov {0}, d31", "mrs {1}, fpsr", out(reg) lane, out(reg) status);
+    }
+    if (lane, status) != (0, 0) { return 83; }
     if os::fcntl(9, os::F_GETFD, 0) != Err(os::EBADF) || os::fcntl(10, os::F_GETFD, 0) != Ok(0) {
         return 81;
     }

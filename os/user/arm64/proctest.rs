@@ -53,6 +53,21 @@ fn run(start: &Startup<'_>) -> i32 {
         Err(e) => e as i32,
     }
 }
+// These probes use only explicit FP instructions in the soft-float image.
+fn set_fp_marker(value: u64) {
+    unsafe {
+        core::arch::asm!(".arch_extension fp", "fmov d31, {0}", "msr fpsr, {0}", in(reg) value);
+    }
+}
+
+fn fp_marker_is(value: u64) -> bool {
+    let (lane, status): (u64, u64);
+    unsafe {
+        core::arch::asm!(".arch_extension fp", "fmov {0}, d31", "mrs {1}, fpsr", out(reg) lane, out(reg) status);
+    }
+    (lane, status) == (value, value)
+}
+
 fn exercise() -> Result<(), u32> {
     let me = os::getpid()?;
     let mut tasks = [os::process::ProcessStatus::EMPTY; os::process::MAX_TASKS];
@@ -78,8 +93,11 @@ fn exercise() -> Result<(), u32> {
     write_all(fd, b"ab")?;
     os::lseek(fd, 0, 0)?;
     let mut byte = [0];
+    set_fp_marker(17);
     let child = os::fork()?;
     if child == 0 {
+        if !fp_marker_is(17) { os::exit(97); }
+        set_fp_marker(2);
         unsafe {
             core::ptr::write_volatile(&raw mut MARK, 42);
         }
@@ -93,7 +111,7 @@ fn exercise() -> Result<(), u32> {
         (0, 0) => os::waitpid(child, 0)?,
         done => done,
     };
-    if status != (child, 37 << 8)
+    if !fp_marker_is(17) || status != (child, 37 << 8)
         || os::waitpid(child, 0) != Err(os::ECHILD)
         || unsafe { core::ptr::read_volatile(&raw const MARK) } != 41
         || byte != [0]
@@ -138,7 +156,8 @@ fn exercise() -> Result<(), u32> {
     };
     let child = os::fork()?;
     if child == 0 {
-        if os::execve(b"/tmp/no-such-command", &[b"x"], &[]) != Err(os::ENOENT) {
+        if os::execve(b"/tmp/no-such-command", &[b"x"], &[]) != Err(os::ENOENT)
+            || !fp_marker_is(17) {
             os::exit(81);
         }
         if os::dup2(fd, 9).is_err()
