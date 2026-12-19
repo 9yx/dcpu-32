@@ -12,6 +12,8 @@ SECTIONS {
     .ufs_dma 0x40801000 : { KEEP(*(.ufs_dma)) . = 0x40804000; }
     ASSERT(SIZEOF(.dma) == 4096, "DWC3 needs one uncached page")
     .process 0x40804000 : { *(.process) . = 0x40904000; }
+    .service_key : { KEEP(*(.service_key)) }
+    ASSERT(ADDR(.service_key) == 0x40904000 && SIZEOF(.service_key) == 32, "invalid service key layout")
     .data : { *(.data .data.*) }
     .bss : { *(.bss .bss.*) }
     /* Force objcopy to include zero-initialized storage in the flat image. */

@@ -24,13 +24,22 @@ The [build tool](apps.py) compiles the original Rust sources listed in
 trailer binding the command name and build timestamp to its contents.
 Use the paired host and a clock newer than the installed build.
 The USB receiver accepts ordered 2048-byte blocks only in a paired session.
-[PID 1](../../user/arm64/apps/loader.rs) checks the HMAC before writing a temporary
-file, syncs it through POSIX, reads it back and verifies it again. The old
+[PID 1](../../user/arm64/apps/loader.rs) asks the POSIX server to check the HMAC
+before writing a temporary file, syncs it through POSIX, reads it back and
+requests verification again. The old
 version moves to `/data/previous/NAME` before the new file takes its place in
 `/data/bin/NAME`. A missing primary falls back to the previous copy. An
 interrupted write can leave a `.new` file which blocks replacement until cleaned up.
 The two renames are separate operations. This is a lab deployment mechanism
 with a shared key, without crash consistency guarantees for the whole volume.
+
+The [server](../../user/arm64/posix.rs) selects the verification buffer
+from the IPC sender. PID 1 uses the start of its staging window. A child
+uses a bounded, page-aligned offset in its private library cache. The sender
+stays blocked until the server returns a status. During exec the server
+verifies the image directly. The USB monitor and verifier use one key in
+service data. The build checks its placement in the flat image. Protect
+the boot image and host artifacts, which still contain this key.
 
 Each invocation reads the executable via POSIX and 9P. The [ELF reader](../../user/arm64/apps/executable.rs)
 accepts a fixed two-segment AArch64 layout. The [linker script](../../user/arm64/apps.ld)

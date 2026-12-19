@@ -141,7 +141,7 @@ impl Console {
         {
             nonce[8..].copy_from_slice(&super::pm6125::ticks().to_le_bytes());
             self.proof = Some(super::request::proof(
-                include_bytes!(concat!(env!("ARM64_PAIR"), "/monitor.key")),
+                super::service_key(),
                 &nonce,
             ));
         }

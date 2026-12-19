@@ -3,6 +3,14 @@
 use core::arch::{asm, global_asm};
 use dcpu32_user::console_requests as request;
 
+// Only used by the server and USB monitor. Never inline key bytes into EL0 text.
+#[link_section = ".service_key"]
+static SERVICE_KEY: [u8; 32] = *include_bytes!(concat!(env!("ARM64_PAIR"), "/monitor.key"));
+
+fn service_key() -> &'static [u8; 32] {
+    core::hint::black_box(&SERVICE_KEY)
+}
+
 #[macro_use]
 mod board;
 #[path = "terminal/browser.rs"]

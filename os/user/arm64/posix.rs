@@ -40,6 +40,11 @@ pub(super) fn serve<const N: usize>(
             server.process_exited(req[0]);
             continue;
         }
+        if req[0] == request::VERIFY_PACKAGE {
+            let status = super::loader::verify_package(caller, req[1], req[2], req[3]);
+            ipc(3, caller, [status.err().unwrap_or(0), 0, 0, 0]);
+            continue;
+        }
         trace(req[0], req[1]);
         let (input, len) = if caller == 1 && req == request::READ_KEY {
             read_key()

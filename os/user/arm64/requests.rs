@@ -9,6 +9,12 @@ use crate::{
 };
 pub const READ_KEY: Message = [READ | 8 << 16, 0, 0, 0];
 
+// Board-local request, handled before decoding ordinary POSIX operations.
+pub const VERIFY_PACKAGE: u32 = 0x1fff;
+pub fn verify_package(offset: u32, size: u32) -> Result<(), u32> {
+    call_words([VERIFY_PACKAGE, offset, size, 0]).map(|_| ())
+}
+
 pub fn no_echo() -> Result<(), u32> {
     use crate::termios::{Termios, ECHO, TCSANOW};
     let mut term = Termios::INITIAL;

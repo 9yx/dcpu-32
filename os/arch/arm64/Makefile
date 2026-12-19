@@ -15,6 +15,7 @@ check: build
 
 tablet: console
 	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=tb128fu OUT=$(OUT)/tablet
+	python3 pairing.py $(OUT) --check-image
 
 check-tablet: tablet
 	cargo test --locked --manifest-path ../../Cargo.toml -p dcpu32-khaje

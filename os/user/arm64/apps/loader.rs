@@ -2,7 +2,6 @@
 use super::executable::{self, Image, BLOCK, ENTRY, LIMIT, SPLIT};
 use dcpu32_user::{self as os, console_requests as request, ffi::Environment};
 const STAGING: usize = 0x42400000;
-const KEY: &[u8; 32] = include_bytes!(concat!(env!("ARM64_PAIR"), "/monitor.key"));
 const BIN: &[u8] = b"/data/bin";
 const LIB: &[u8] = b"/data/lib";
 fn directory(name: &[u8]) -> &'static [u8] {
@@ -27,11 +26,39 @@ pub unsafe fn receive(index: usize, data: *const u8) {
 }
 fn check(bytes: &[u8]) -> Result<Image<'_>, u32> {
     let image = executable::parse(bytes).ok_or(os::EINVAL)?;
+    let address = bytes.as_ptr() as usize;
+    let offset = if address == STAGING {
+        0
+    } else {
+        address.checked_sub(&raw const CACHE as usize).ok_or(os::EINVAL)?
+    };
+    request::verify_package(offset as u32, bytes.len() as u32)?;
+    Ok(image)
+}
+
+// Server only. The caller stays blocked with its bank mapped until reply.
+// No address supplied by the caller is ever dereferenced.
+pub(super) fn verify_package(caller: u32, offset: u32, size: u32, reserved: u32) -> Result<(), u32> {
+    let (offset, size) = (offset as usize, size as usize);
+    let (base, limit) = if caller == 1 {
+        (STAGING as *const u8, LIMIT)
+    } else {
+        ((&raw const CACHE).cast::<u8>(), CAP)
+    };
+    if reserved != 0 || size <= 4096 || size % BLOCK != 0 || size > limit
+        || offset > limit - size || offset % 4096 != 0 || (caller == 1 && offset != 0)
+    {
+        return Err(os::EINVAL);
+    }
+    authenticate(unsafe { core::slice::from_raw_parts(base.add(offset), size) })
+}
+
+fn authenticate(bytes: &[u8]) -> Result<(), u32> {
     let (body, tag) = bytes.split_at(bytes.len() - 32);
-    if !request::authentic(KEY, body, tag) {
+    if !request::authentic(super::service_key(), body, tag) {
         return Err(os::EACCES);
     }
-    Ok(image)
+    Ok(())
 }
 fn path<'a>(dir: &[u8], name: &[u8], buf: &'a mut [u8; 40]) -> &'a [u8] {
     buf[..dir.len()].copy_from_slice(dir);
@@ -282,6 +309,14 @@ impl Loader {
     pub fn install_probe(&mut self) {
         let buf = self.buffer().unwrap();
         let size = Self::load(buf, b"execprobe").unwrap().size;
+        // Exercise the real service with malformed ranges and a bad tag.
+        for (offset, len) in [(0, 0), (0, u32::MAX), (1, size as u32), (u32::MAX, size as u32)] {
+            assert_eq!(request::verify_package(offset, len), Err(os::EINVAL));
+        }
+        buf[size - 1] ^= 1;
+        assert_eq!(request::verify_package(0, size as u32), Err(os::EACCES));
+        buf[size - 1] ^= 1;
+        request::verify_package(0, size as u32).unwrap();
         let fd = os::open_mode(
             b"/tmp/execprobe",
             os::O_WRONLY | os::O_CREAT | os::O_EXCL,
@@ -418,7 +453,9 @@ pub fn stage_exec(
 }
 
 pub fn prepare_exec(pid: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
-    let parsed = check(image).map_err(|e| if e == os::EINVAL { os::ENOEXEC } else { e })?;
+    // Already serving exec. Do not send an IPC request to ourselves.
+    let parsed = executable::parse(image).ok_or(os::ENOEXEC)?;
+    authenticate(image)?;
     if !executable::valid_name(parsed.name) || image.as_ptr() as usize != EXEC {
         return Err(os::ENOEXEC);
     }
