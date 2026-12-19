@@ -24,8 +24,17 @@ pub(super) unsafe fn check_virt(dtb: usize) {
             fault()
         };
         if !crate::smp::interrupted_start(count) { fault(); }
-        for _ in 0..2 {
-            if crate::smp::test(count)[2] != 0 { stage(b"batch"); fault(); }
+        for pass in 0..2 {
+            if pass == 0 {
+                // A caller can abandon a session between assignments.
+                // The next probe needs every stack and CPU released.
+                let mut ran = false;
+                let success = crate::smp::with_workers(count, |dispatch| {
+                    ran = dispatch();
+                    false
+                });
+                if success || !ran { stage(b"worker shutdown"); fault(); }
+            } else if crate::smp::test(count)[2] != 0 { stage(b"batch"); fault(); }
             let ids = crate::psci::probe(count);
             let states = crate::psci::states(count);
             for cpu in 0..count {

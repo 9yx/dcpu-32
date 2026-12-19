@@ -41,7 +41,7 @@ static mut OUTSTANDING: usize = 1;
 
 unsafe fn joined() -> bool {
     (1..OUTSTANDING).all(|cpu| {
-        STATE[cpu].load(Acquire) >= DONE && psci::affinity(cpu) == 1
+        STATE[cpu].load(Acquire) == ABORT && psci::affinity(cpu) == 1
     })
 }
 
@@ -92,10 +92,10 @@ unsafe extern "C" fn batch_worker(context: usize) {
     let count = context >> 8;
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
-    let result = if cpu < count && count <= 8 && here & 0xff00ffffff == BOARD.affinity(cpu) {
-        run(cpu, count)
-    } else { ABORT };
-    STATE[cpu].store(result, Release);
+    if cpu < count && count <= 8 && here & 0xff00ffffff == BOARD.affinity(cpu) {
+        serve(cpu, count);
+    }
+    STATE[cpu].store(ABORT, Release);
     asm!("dsb sy");
     psci::call(0x84000002, 0, 0, 0);
 }
@@ -103,13 +103,14 @@ unsafe extern "C" fn batch_worker(context: usize) {
 /// Returns successful lane mask, verified checksum, and a failure code.
 /// CPU0 is the sole coordinator. Never reuse live worker stacks or slots.
 pub unsafe fn test(count: usize) -> [u32; 3] {
-    dispatch(count, |cpu| start(cpu, count))
+    dispatch(count, |cpu| start(cpu, count), |step| (0..5).all(|_| step()))
 }
 
 unsafe fn start(cpu: usize, count: usize) -> bool {
+    let context = (count << 8) | cpu;
     extern "C" { fn batch_secondary(); }
     psci::call(0xc4000003, BOARD.affinity(cpu), batch_secondary as *const () as u64,
-               ((count << 8) | cpu) as u64) == 0
+               context as u64) == 0
 }
 
 #[cfg(feature = "irq-test")]
@@ -119,7 +120,7 @@ pub unsafe fn interrupted_start(count: usize) -> bool {
     // Even a smaller next batch must not clear its slot.
     STATE[1].store(READY, Release);
     OUTSTANDING = 2;
-    if dispatch(1, |_| false) != [0, 0, 3] || STATE[1].load(Acquire) != READY {
+    if dispatch(1, |_| false, |_| unreachable!()) != [0, 0, 3] || STATE[1].load(Acquire) != READY {
         crate::virt::stage(b"premature reuse");
         return false;
     }
@@ -130,7 +131,7 @@ pub unsafe fn interrupted_start(count: usize) -> bool {
             if cpu == count - 1 || !start(cpu, count) { return false; }
             accepted += 1;
             true
-        });
+        }, |_| unreachable!());
         if accepted != count - 1 { crate::virt::stage(b"early CPU_ON failure"); return false; }
         if result != [0, 0, 2] {
             crate::virt::stage(b"partial startup status");
@@ -144,14 +145,25 @@ pub unsafe fn interrupted_start(count: usize) -> bool {
     true
 }
 
-unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32; 3] {
+/// Keep the same workers for the whole callback. CPU 0 is the only owner
+/// of the scheduler between calls to the round runner.
+#[cfg(feature = "irq-test")]
+pub unsafe fn with_workers(count: usize, work: impl FnOnce(&mut dyn FnMut() -> bool) -> bool) -> bool {
+    dispatch(count, |cpu| start(cpu, count), work)[2] == 0
+}
+
+unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool,
+                   work: impl FnOnce(&mut dyn FnMut() -> bool) -> bool) -> [u32; 3] {
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
     if !(1..=8).contains(&count) || here & 0xff00ffffff != 0 || psci::affinity(0) != 0
         || (1..count).any(|cpu| psci::affinity(cpu) != 1) {
         return [0, 0, 1];
     }
+    // A previous timeout leaves the stop command in place until the last
+    // delayed CPU has actually left its wait loop.
     if !joined() { return [0, 0, 3]; }
+    COMMAND.store(0, Relaxed);
     for slot in &STATE { slot.store(0, Relaxed); }
     asm!("dsb sy");
     let mut started = 1;
@@ -159,14 +171,36 @@ unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32;
         if !launch(cpu) { break; }
         started += 1;
     }
-    let mine = if started == count { run(0, count) } else { ABORT };
-    STATE[0].store(mine, Release);
-    // OFF alone can still describe the interval before a worker checks in.
-    // Join every accepted CPU even when a later CPU_ON failed.
     OUTSTANDING = started;
+    let mut epoch = 0;
+    let mut result = [0; 3];
+    let completed = started == count && work(&mut || {
+        if result[2] != 0 { return false; }
+        if epoch != 0 {
+            for slot in &STATE[..count] { slot.store(0, Relaxed); }
+        }
+        epoch += 1;
+        publish(epoch);
+        STATE[0].store(run(0, count), Release);
+        result = if !wait(|| STATE[1..count].iter().all(|s| s.load(Acquire) >= DONE)) {
+            [0, 0, 3]
+        } else if (1..count).any(|cpu| psci::affinity(cpu) != 0) {
+            [0, 0, 4]
+        } else {
+            report(count)
+        };
+        result[2] == 0
+    });
+    // Join all accepted CPUs on partial startup, failure and normal return.
+    publish(ABORT);
     if !wait(|| joined()) { return [0, 0, 3]; }
     OUTSTANDING = 1;
     if started != count { return [0, 0, 2]; }
+    if (!completed || epoch == 0) && result[2] == 0 { return [0, 0, 4]; }
+    result
+}
+
+fn report(count: usize) -> [u32; 3] {
     let mut mask = 0;
     let mut sum = 0u32;
     for (cpu, slot) in STATE[..count].iter().enumerate() {
@@ -179,4 +213,28 @@ unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32;
     let rc = if mask != (1 << count) - 1 { 4 }
         else if sum != batch::reference() { 5 } else { 0 };
     [mask, sum, rc]
+}
+
+#[link_section = ".cpu_mail"]
+static COMMAND: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn serve(cpu: usize, count: usize) {
+    let mut last = 0;
+    loop {
+        let next = COMMAND.load(Acquire);
+        if next == ABORT { break; }
+        if next == last {
+            asm!("wfe");
+            continue;
+        }
+        last = next;
+        let result = run(cpu, count);
+        // All accesses to this assignment end before CPU 0 sees completion.
+        STATE[cpu].store(result, Release);
+    }
+}
+
+unsafe fn publish(command: u64) {
+    COMMAND.store(command, Release);
+    asm!("dsb sy", "sev");
 }

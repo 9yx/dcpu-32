@@ -309,7 +309,7 @@ unsafe fn independent(count: usize) -> bool {
 }
 
 pub unsafe fn check(count: usize) -> bool {
-    extern "C" { fn round_client(); fn spin_begin(); fn spin_end(); fn yield_return(); }
+    extern "C" { fn round_client(); }
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.
@@ -360,6 +360,12 @@ pub unsafe fn check(count: usize) -> bool {
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);
+    crate::smp::with_workers(count, |dispatch| rounds(kernel, count, pc, dispatch))
+}
+
+unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
+                 dispatch: &mut dyn FnMut() -> bool) -> bool {
+    extern "C" { fn spin_begin(); fn spin_end(); fn yield_return(); }
     let mut saved = [BLANK; 8];
     for (i, f) in saved.iter_mut().enumerate() {
         f.x[19] = 100 * i as u64 + 1;
@@ -392,9 +398,9 @@ pub unsafe fn check(count: usize) -> bool {
                 ARRIVED.0[cpu].store(0, Ordering::Relaxed);
             }
             ROUND_ACTIVE.store(if ipi { IPI_ROUND } else { 1 }, Ordering::Release);
-            let result = crate::smp::test(count);
+            let result = dispatch();
             ROUND_ACTIVE.store(0, Ordering::Release);
-            if result[2] != 0 { return false; }
+            if !result { return false; }
             for (cpu, ctx) in contexts.iter_mut().enumerate() {
                 let f = LANES[cpu];
                 let root = ctx.root as usize;

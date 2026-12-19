@@ -30,7 +30,12 @@ individual handoff test. On 4 and 8 CPUs, CPU 1 issues two additional
 SVCs, the last CPU issues one and CPU 2 issues one after migration. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
-the first task. The guest checks the resume PC, stack, registers and thread
+the first task. On 4 and 8 CPUs a single [worker session](smp.rs)
+covers all five EL0 rounds. Secondaries wait in WFE between assignments.
+CPU 0 publishes a new generation and wakes them with SEV only after
+collecting the previous results. Each round checks that every secondary
+is still on. Normal exit and an injected early return both require
+shutdown and a successful join before another launch. The tablet uses the same loop for the bounded EL1 test. The guest checks the resume PC, stack, registers and thread
 pointer across migrations. Each CPU installs its own [stage 1 translation tree](mmu.rs) before entering
 EL0. All tasks use the same virtual stack address. A distinct marker follows
 each task across CPUs. Every round checks that EL0 cannot read a stack via
@@ -147,7 +152,9 @@ this interface. The QEMU IRQ test repeats this cycle twice.
 ### Parallel CPU batch
 
 Run `python3 -B os/arch/arm64/usb_debug.py run smptest`. The [coordinator](smp.rs)
-starts all admitted secondary CPUs with private EL1 stacks. CPU 0 participates.
+starts all admitted secondary CPUs once with private EL1 stacks. CPU 0
+participates in all five rounds. Each round must pass the checksum and
+CPU power checks before another assignment. The last result is reported.
 Each CPU runs its [share of 32 integer jobs](batch.rs) and waits for every
 other CPU at the midpoint before finishing. This checks concurrent participation,
 not throughput. IRQs stay masked on the workers. Normal process scheduling
@@ -156,7 +163,7 @@ and IPC remain on CPU 0. No user address or executable is accepted.
 `CPU` is the completed CPU mask (FF on this tablet), `SUM` is the combined
 checksum and `RC` is zero only after all secondaries power off and the sum
 matches a serial calculation. Codes 1–5 indicate failed admission, incomplete
-startup, shutdown timeout, incomplete work or a checksum mismatch. The QEMU
+startup, round or shutdown timeout, incomplete work or a checksum mismatch. The QEMU
 IRQ check simulates a delayed completion and 32 failed last launches on
 4 and 8 CPUs before two full runs. CPU 0 keeps the previous batch's stacks
 and mailboxes reserved until every accepted CPU publishes a final result
