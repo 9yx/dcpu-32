@@ -66,4 +66,5 @@ calls! {
     UserIrqOnce = 56 => 0,
     BootIrq = 57 => 0,
     BootTimer = 58 => 0,
+    BootPpi = 59 => 0,
 }

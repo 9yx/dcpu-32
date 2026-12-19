@@ -360,17 +360,27 @@ def check_accounts(run):
 def check_core_probe(fd, command):
     before = status(fd)
     busy = command == "bootbusy"
-    snapshot = {"timertest": "irqinfo", "boottimer": "bootirq", "bootbusy": "bootirq"}.get(command)
+    snapshot = {"timertest": "irqinfo", "boottimer": "bootirq",
+                "bootbusy": "bootirq", "bootppi": "bootirq"}.get(command)
     if snapshot:
         initial = run_line(fd, snapshot).strip()
         affinity = int(snapshot == "irqinfo")
-        control = "5" if busy else "[02]"
+        control = "5" if busy or command == "bootppi" else "[02]"
         if not re.fullmatch(
                 rf"P=00000013 F=0124F800\nD=[0-9A-F]{{8}} A={affinity:08X}"
                 r"\nW=[0-9A-F]{8} E=[0-9A-F]{8}" rf"\nT=0000000{control} G=0000000[1-9A-F]", initial):
             raise AssertionError((snapshot, initial))
     reply = run_line(fd, "boottimer" if busy else command).strip()
-    if busy:
+    if command == "bootppi":
+        match = re.fullmatch(
+            r"P=00000013 E=00000000\nN=([0-9A-F]{8}) A=00000000"
+            r"\nC=([0-9A-F]{8}) G=[0-9A-F]{8}\nR=000000[0-9A-F]{2} T=00000005", reply)
+        if (not match or int(match[2], 16) & (2 << (2 * (19 - 16)))
+                or initial.split()[2:6] != ["D=00000000", "A=00000000", "W=00000000", "E=00000000"]
+                or run_line(fd, command).strip() != reply or run_line(fd, snapshot).strip() != initial):
+            raise AssertionError((command, initial, reply))
+        print("PPI 19 pending", bool(int(match[1], 16) & (1 << 19)))
+    elif busy:
         # Boot firmware left CNTV enabled and expired. Require refusal,
         # no programmed interval, no live SPIs and unchanged GIC state.
         if (initial.split()[2:6] != ["D=00000000", "A=00000000", "W=00000000", "E=00000000"]
@@ -680,7 +690,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy"], help="Check a cold handoff phase, an idle boot timer or refusal on an expired boot timer")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy", "bootppi"], help="Check a cold handoff phase or the boot CPU timer and local interrupt state")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")

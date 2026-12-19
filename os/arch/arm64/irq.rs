@@ -1,7 +1,7 @@
 //! Early per-CPU bring-up with the MMU off. No scheduler state is shared.
 //! A secondary must take three local timer IRQs before reporting success.
 use core::arch::{asm, global_asm};
-use crate::gic::{read, write, wait, enable_timer, disable_timer, PPI};
+use crate::gic::{BootProbe, read, write, wait, enable_timer, disable_timer, PPI};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::psci::{self, BOARD};
@@ -114,15 +114,22 @@ pub unsafe fn inherited_timer() {
     asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64);
     assert_eq!(crate::gic::timer_state(), (5, 1));
     assert!(wait(|| read(sgi, 0x200) & (1 << PPI) != 0));
+    let before = crate::gic::boot_probe(BootProbe::Ppi);
+    assert_eq!(&before[..4], &[PPI, 0, 1 << PPI, 0]);
+    assert_eq!(before[4] & (2 << (2 * (PPI - 16))), 0);
+    assert_eq!(before[7], 5);
+    assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), before);
 }
 
 pub unsafe fn run(count: usize) -> Option<usize> {
     extern "C" { fn secondary(); }
     let (dist, _, _) = BOARD.gic();
     let ctl = read(dist, 0);
-    let initial = crate::gic::boot_probe(false);
-    if initial[0] != PPI || initial[3] != 0 || crate::gic::boot_probe(true)[0] != 0
-        || crate::gic::boot_probe(false) != initial { return None; }
+    let after = crate::gic::boot_probe(BootProbe::Ppi);
+    if after[..4] != [PPI, 0, 0, 0] || after[7] != 0 { return None; }
+    let initial = crate::gic::boot_probe(BootProbe::Snapshot);
+    if initial[0] != PPI || initial[3] != 0 || crate::gic::boot_probe(BootProbe::Timer)[0] != 0
+        || crate::gic::boot_probe(BootProbe::Snapshot) != initial { return None; }
     // Only the emulated board starts with an unconfigured distributor.
     if count > 1 {
         let first = crate::handoff::irq_once(count, false);

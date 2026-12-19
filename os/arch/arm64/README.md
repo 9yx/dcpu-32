@@ -121,7 +121,7 @@ An all-FFFFFFFF reply indicates unavailable topology or launch failure.
 Use `python3 -B os/arch/arm64/usb_debug.py run bootirq` for the same
 snapshot on CPU 0 under the MMU. The validated Lenovo topology permits
 EL1 read-only mappings of the diagnostic GIC pages. The kernel checks
-their translations and denies EL0 access. Both boot probes require
+their translations and denies EL0 access. All boot probes require
 masked IRQs on CPU 0. Run
 `python3 -B os/arch/arm64/check_apps.py --core-probe boottimer`
 to compare bootirq before and after a masked one-millisecond deadline.
@@ -131,6 +131,20 @@ unmasked output, deadline passed), D=W=E=0. In that state use
 `python3 -B os/arch/arm64/check_apps.py --core-probe bootbusy`.
 It requires refusal (R=2), no programmed interval, no enabled or active
 SPIs and identical snapshots. This does not demonstrate IRQ delivery.
+
+Use `python3 -B os/arch/arm64/usb_debug.py run bootppi` to inspect the
+awake CPU 0 redistributor without acknowledging any interrupt. P is
+the virtual timer interrupt ID. E, N, A and G are the enabled, pending,
+active and group bitmaps for local interrupts. C is GICR_ICFGR1, R is
+the timer priority byte and T is CNTV_CTL. All values reflect only
+what EL1 can read. A sleeping redistributor returns all FFFFFFFF.
+`python3 -B os/arch/arm64/check_apps.py --core-probe bootppi` checks
+the observed boot profile, level configuration, and repeatability of
+both snapshots. On TB128FU with distributor forwarding disabled,
+E=N=A=C=G=R=0 and T=5 were stable across mixed CPU workloads. The
+QEMU expired-timer fixture sees a pending bit before stopping CNTV.
+Do not infer that the physical timer is idle from a zero pending bit,
+or that a nonzero bit by itself establishes the interrupt source.
 
 Use `python3 -B os/arch/arm64/check_apps.py --core-probe timertest` to
 check a one-millisecond deadline on CPU 1 with the timer output masked.

@@ -17,8 +17,9 @@ pub(super) unsafe fn claim() -> Option<(u64, u64)> {
         || gic::read(BOARD.gic().0, 0) & 0x80000007 != 0 { return None; }
     let sgi = gic::wake_local(0)?;
     let bit = 1 << gic::PPI;
-    if gic::read(sgi, 0x100) != 0 || gic::read(sgi, 0x300) & bit != 0
-        || gic::read(sgi, 0xc04) & (2 << (2 * (gic::PPI - 16))) != 0 { return None; }
+    let [enabled, _, active, config] = gic::local_state(sgi);
+    if enabled != 0 || active & bit != 0
+        || config & (2 << (2 * (gic::PPI - 16))) != 0 { return None; }
     asm!("msr cntv_ctl_el0, xzr", "isb");
     if !gic::wait(|| gic::read(sgi, 0x200) & bit == 0) {
         restore(saved);

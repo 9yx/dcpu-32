@@ -22,8 +22,13 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
         IrqOnce => words(out, crate::handoff::irq_once(CPUS, false)),
         UserIrqOnce => words(out, crate::handoff::irq_once(CPUS, true)),
-        BootIrq | BootTimer => words(out, if CPUS == 8 {
-            crate::gic::boot_probe(op == BootTimer)
+        BootIrq | BootTimer | BootPpi => words(out, if CPUS == 8 {
+            use crate::gic::BootProbe;
+            crate::gic::boot_probe(match op {
+                BootTimer => BootProbe::Timer,
+                BootPpi => BootProbe::Ppi,
+                _ => BootProbe::Snapshot,
+            })
         } else { [u32::MAX; 8] }),
         IrqInfo | TimerTest => words(out, if CPUS == 8 {
             crate::handoff::irq_info(op == TimerTest)

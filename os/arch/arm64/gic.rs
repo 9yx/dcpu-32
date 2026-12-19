@@ -209,16 +209,38 @@ pub(super) unsafe fn timer_state() -> (u64, u64) {
     (control, compare)
 }
 
+/// Read only the local SGI/PPI frame after confirming that it is awake.
+/// The second configuration word covers PPIs 16 through 31.
+pub(super) unsafe fn local_state(sgi: usize) -> [u32; 4] {
+    [read(sgi, 0x100), read(sgi, 0x200), read(sgi, 0x300), read(sgi, 0xc04)]
+}
+
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+pub enum BootProbe { Snapshot, Timer, Ppi }
+
 /// Boot CPU only, before enabling preemption. The board adapter must
 /// validate the topology and map the diagnostic registers first.
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-pub unsafe fn boot_probe(test: bool) -> [u32; 8] {
+pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
     let (mpidr, daif): (u64, u64);
     asm!("mrs {}, mpidr_el1", "mrs {}, daif", out(reg) mpidr, out(reg) daif);
     if mpidr & 0xff00_ffffff != BOARD.affinity(0) || daif & (1 << 7) == 0 {
         return [u32::MAX; 8];
     }
-    if test { timer_test() } else { snapshot(0) }
+    match probe {
+        BootProbe::Snapshot => snapshot(0),
+        BootProbe::Timer => timer_test(),
+        BootProbe::Ppi => {
+            let Some(r) = redistributor(0) else { return [u32::MAX; 8]; };
+            if read(r, 0x14) & 6 != 0 { return [u32::MAX; 8]; }
+            let sgi = r + 0x10000;
+            let [enabled, pending, active, config] = local_state(sgi);
+            let priority = read_volatile((sgi + 0x400 + PPI as usize) as *const u8);
+            let ctl = timer_state().0 as u32;
+            [PPI, enabled, pending, active, config, read(sgi, 0x80), priority as u32,
+             ctl & if ctl & 1 == 0 { 3 } else { 7 }]
+        }
+    }
 }
 
 /// Exclusive idle timer only. Test the condition while keeping its output masked.
