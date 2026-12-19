@@ -93,12 +93,13 @@ user_reschedule:
     isb
     msr ICC_EOIR1_EL1, x0
     cmp x0, #{ipi}
-    b.ne fault
-    ldr x0, =ROUND_ACTIVE
-    ldar w0, [x0]
-    sub w0, w0, #{round}
-    cmp w0, #{last}
-    b.hi fault
+    b.ne user_irq_fault
+    // Keep the acknowledged INTID in x0 on either rejection path.
+    ldr x1, =ROUND_ACTIVE
+    ldar w1, [x1]
+    sub w1, w1, #{round}
+    cmp w1, #{last}
+    b.hi user_irq_fault
     mov x1, #-2
     b save_el0
 .ltorg

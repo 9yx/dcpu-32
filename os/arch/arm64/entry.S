@@ -69,24 +69,34 @@ enter_el1:
 .balign 2048
 .global vectors
 vectors:
-.rept 5
-    b fault
-    .balign 128
-.endr
+.irp slot, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    .if \slot == 5
     b {irq_handler}
-    .balign 128
-.rept 2
-    b fault
-    .balign 128
-.endr
+    .elseif \slot == 8
     b sync_el0
-    .balign 128
+    .elseif \slot == 9
     b {user_irq}
-    .balign 128
-.rept 6
-    b fault
+    .else
+    .if \slot < 4
+    msr spsel, #1 // Never run Rust on SP_EL0.
+    .endif
+    mov x0, #\slot
+    b vector_fault
+    .endif
     .balign 128
 .endr
+
+// Rejected IRQs bypass the normal return path. Preserve the vector identity.
+.global local_irq_fault
+local_irq_fault:
+    mov x1, x0
+    mov x0, #5
+    b vector_fault
+.global user_irq_fault
+user_irq_fault:
+    mov x1, x0
+    mov x0, #9
+    b vector_fault
 
 // Rust stays soft-float. Every user return (including a worker round)
 // installs the complete FP/Advanced SIMD bank before executing EL0.

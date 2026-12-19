@@ -69,7 +69,13 @@ pub unsafe fn init(dtb: usize) -> u32 {
     draw(0, 0, b"DCPU-32   ARM64");
     #[cfg(feature = "panic-probe")]
     panic!("QEMU panic probe");
-    #[cfg(not(feature = "panic-probe"))]
+    #[cfg(feature = "fault-probe")]
+    crate::fault();
+    #[cfg(feature = "vector-probe")]
+    asm!("brk #0x321", options(noreturn));
+    #[cfg(feature = "irq-fault-probe")]
+    asm!("msr spsr_el1, xzr", "msr elr_el1, xzr", "mov x0, #57", "b user_irq_fault", options(noreturn));
+    #[cfg(not(any(feature = "panic-probe", feature = "fault-probe", feature = "vector-probe", feature = "irq-fault-probe")))]
     devices
 }
 
@@ -79,7 +85,13 @@ fn halt() -> ! {
     }
 }
 
-pub fn fault(panic: Option<&core::panic::PanicInfo>) -> ! {
+pub enum Failure<'a> {
+    Panic(Option<&'a core::panic::Location<'a>>),
+    Check(&'a core::panic::Location<'a>),
+    Vector(u8, u64),
+}
+
+pub fn fault(reason: Failure<'_>) -> ! {
     if unsafe { READY } {
         // Also works after the USB service has stopped. For software panics
         // these are the last exception registers, not the panic location.
@@ -90,11 +102,11 @@ pub fn fault(panic: Option<&core::panic::PanicInfo>) -> ! {
         }
         // Never format the panic payload here. It can call arbitrary Display
         // implementations or expose application data on screen.
-        if let Some(info) = panic {
-            draw(1, 0, b"KERNEL PANIC            ");
+        let source = |title: &[u8], location: Option<&core::panic::Location<'_>>| {
+            draw(1, 0, title);
             draw(2, 0, b"                        ");
             draw(3, 0, b"                        ");
-            if let Some(loc) = info.location() {
+            if let Some(loc) = location {
                 let file = loc.file().as_bytes();
                 draw(2, 0, &file[file.len().saturating_sub(24)..]);
                 let mut line = *b"LINE 0000000000";
@@ -106,15 +118,40 @@ pub fn fault(panic: Option<&core::panic::PanicInfo>) -> ! {
                 draw(3, 0, &line);
             }
             draw(4, 0, b"LAST EXCEPTION          ");
-        } else {
-            draw(1, 0, b"KERNEL FAULT            ");
-        }
-        let first = if panic.is_some() { 5 } else { 2 };
-        for (row, (name, value)) in [(b"MPIDR", cpu), (b"ESR  ", esr),
-                                     (b"ELR  ", pc), (b"FAR  ", far)].into_iter().enumerate() {
-            let mut line = [b' '; 22];
+            5
+        };
+        let mut syndrome = (b"ESR  ", esr);
+        let mut detail = Some((b"FAR  ", far));
+        let first = match reason {
+            Failure::Panic(loc) => source(b"KERNEL PANIC            ", loc),
+            Failure::Check(loc) => source(b"KERNEL FAULT            ", Some(loc)),
+            Failure::Vector(slot, intid) => {
+                // IRQ/FIQ do not write ESR or FAR. Only our two GIC
+                // handlers have already acknowledged an interrupt.
+                if matches!(slot & 3, 1 | 2) {
+                    let status: u64;
+                    unsafe { asm!("mrs {}, spsr_el1", out(reg) status); }
+                    syndrome = (b"SPSR ", status);
+                    detail = matches!(slot, 5 | 9).then_some((b"INTID", intid));
+                }
+                let mut title = *b"KERNEL VECTOR 00        ";
+                title[14] += slot / 10;
+                title[15] += slot % 10;
+                let kind = [b"SYNC   ", b"IRQ    ", b"FIQ    ", b"SERROR "][usize::from(slot & 3)];
+                title[17..].copy_from_slice(kind);
+                draw(1, 0, &title);
+                2
+            }
+        };
+        let registers = [Some((b"MPIDR", cpu)), Some(syndrome), Some((b"ELR  ", pc)), detail];
+        for (row, register) in registers.into_iter().enumerate() {
+            let Some((name, value)) = register else {
+                draw(row + first, 0, b"                        ");
+                continue;
+            };
+            let mut line = [b' '; 24];
             line[..5].copy_from_slice(name);
-            for (i, digit) in line[6..].iter_mut().rev().enumerate() {
+            for (i, digit) in line[6..22].iter_mut().rev().enumerate() {
                 *digit = b"0123456789ABCDEF"[((value >> (4 * i)) & 15) as usize];
             }
             draw(row + first, 0, &line);
@@ -143,7 +180,7 @@ pub unsafe fn handoff_fault(cpu: usize, stage: u32) -> ! {
     while crate::micros().wrapping_sub(start) < 5_000_000 { core::hint::spin_loop(); }
     // Normal reset, without changing the bootloader reason or slot.
     crate::psci::call(0x84000009, 0, 0, 0);
-    fault(None)
+    crate::fault()
 }
 
 pub fn ipc_ok() {

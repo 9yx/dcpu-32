@@ -67,7 +67,7 @@ local_irq:
     .if {test}
     b.ne 1f
     .else
-    b.ne fault
+    b.ne local_irq_fault
     .endif
     ldr x1, =LAST_IRQ
     str w0, [x1]
@@ -109,13 +109,13 @@ user_irq:
     .if {test}
     cbz w1, 6f // Boot CPU scheduler, outside worker rounds.
     .else
-    cbz w1, fault
+    cbz w1, user_irq_fault
     .endif
     cmp w1, #{user_once}
     .if {test}
     b.ne 6f
     .else
-    b.ne fault
+    b.ne user_irq_fault
     .endif
     ldr x1, =LAST_IRQ
     str w0, [x1]
@@ -123,7 +123,7 @@ user_irq:
 6:  mov x1, #-1
     b save_el0
 5:  msr ICC_EOIR1_EL1, x0
-    b fault
+    b user_irq_fault
 4:  ldp x0, x1, [sp], #16 // Spurious IRQ: preserve restore's return slot.
     eret
     .ltorg

@@ -425,15 +425,23 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     #[cfg(feature = "tb128fu")]
-    tablet::fault(Some(_info));
+    tablet::fault(tablet::Failure::Panic(_info.location()));
     #[cfg(not(feature = "tb128fu"))]
     fault()
 }
 
-#[no_mangle]
-extern "C" fn fault() -> ! {
+#[track_caller]
+fn fault() -> ! {
     #[cfg(feature = "tb128fu")]
-    tablet::fault(None);
+    tablet::fault(tablet::Failure::Check(core::panic::Location::caller()));
+    #[cfg(not(feature = "tb128fu"))]
+    finish(false)
+}
+
+#[no_mangle]
+extern "C" fn vector_fault(_slot: u64, _intid: u64) -> ! {
+    #[cfg(feature = "tb128fu")]
+    tablet::fault(tablet::Failure::Vector(_slot as u8, _intid));
     #[cfg(not(feature = "tb128fu"))]
     finish(false)
 }

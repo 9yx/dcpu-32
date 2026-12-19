@@ -644,12 +644,16 @@ the saved SP was misaligned or outside the private stack. Other nonzero
 preflight codes follow the child test. CPU zero means no transfer.
 Check the exit status too. A successful preflight alone cannot pass.
 
-On a kernel fault the screen shows MPIDR, ESR, ELR and FAR. A Rust
-panic shows `KERNEL PANIC`, the last 24 bytes of the source path and
-the decimal line when available. Registers under `LAST EXCEPTION`
-can refer to an earlier syscall. The QEMU-only `panic-probe` build
-in `check-process` verifies the rendered location. FAR is meaningful
-only for exceptions that provide a valid fault address.
+A failed kernel check (`KERNEL FAULT`) and a Rust panic (`KERNEL PANIC`)
+show the last 24 bytes of the source path and decimal line when available.
+Registers under `LAST EXCEPTION` can refer to an earlier syscall.
+
+`KERNEL VECTOR` shows the decimal VBAR slot and exception type, MPIDR and
+ELR. IRQ/FIQ show SPSR and, for rejected IRQs already acknowledged by the
+GIC handler, INTID. Other vectors show ESR and FAR. Interpret FAR only
+when the exception provides a valid fault address. The QEMU-only probes
+in `make check-process` compare the framebuffer for a panic, a failed
+check, an EL1 breakpoint and a synthetic rejected IRQ with INTID 57.
 
 The EL1 batch still uses both clusters. The
 [monitor](monitor.rs) binds the request to the console's direct child.
