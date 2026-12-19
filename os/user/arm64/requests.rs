@@ -133,6 +133,9 @@ pub fn exit(status: i32) -> ! {
 // Separately linked applications use the loader's staging buffers.
 // The port is installed only in the application's copy of this module.
 pub type BufferPort = unsafe extern "C" fn(u32, u32, *const u8, usize, *mut u8, usize) -> i32;
+// The console linker places its unused, null callback in read-only memory.
+// Apps keep their own writable callback in .data.
+#[link_section = ".data.app_port"]
 static mut PORT: Option<BufferPort> = None;
 
 pub unsafe fn use_port(port: BufferPort) {

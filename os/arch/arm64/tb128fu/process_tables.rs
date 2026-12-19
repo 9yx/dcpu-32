@@ -43,7 +43,7 @@ pub fn check_private<const N: usize>(boot: &Tables<N>, regions: [(usize, usize, 
 // Only modify private L3 copies. For whole shared subtrees change the
 // child's table descriptor, never the boot/service leaves. The trailing
 // partial block of each dedicated range contains no other EL0 mappings.
-pub fn restrict(tree: &mut Root, ranges: [(usize, usize); 4]) {
+pub fn restrict(tree: &mut Root, ranges: [(usize, usize); 5]) {
     crate::mmu::restrict_devices(&mut tree.0[0]);
     for (mut va, end) in ranges {
         while va < end {

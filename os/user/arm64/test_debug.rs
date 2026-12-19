@@ -33,7 +33,7 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
     // Force the stack across an L2 boundary to exercise both partial leaves.
     let ranges = [(CODE, 6*MB, 0), (0x41380000, MB, 6*MB),
                   (0x40804000, MB, 7*MB), (0x44c00000, 4*MB, 8*MB)];
-    let mut boot = Tables::<16>::empty();
+    let mut boot = Tables::<20>::empty();
     let mut next = 1;
     for (va, len, _) in ranges {
         boot.map(&mut next, va, va + len, RAM | NG | USER | XN);
@@ -42,6 +42,8 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
     let mut service = Root::empty();
     let neighbor = 0x40803000;
     boot.map(&mut next, 0x40800000, neighbor + PAGE, RAM | XN | NG | USER);
+    // Console globals span the IPC leaf, whole subtrees and the stack leaf.
+    boot.map(&mut next, 0x40904000, 0x41280000, RAM | XN | NG | USER);
     boot.map(&mut next, 0x41480000, 0x41481000, RAM | XN | NG | USER);
     boot.map(&mut next, 0x5c000000, 0x5c001000, RAM | XN | NG | USER);
     process_tables::check_private(&boot, ranges);
@@ -58,7 +60,7 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
             build(&mut tree, &boot, bank, ranges, published);
             build(&mut service, &boot, bank, ranges, false);
             process_tables::restrict(&mut tree, [(0x40800000, 0x40804000),
-                (0x41480000, 0x41481000), (0, 0), (0x5c000000, 0x5c001000)]);
+                (0x40904000, 0x41280000), (0x41480000, 0x41481000), (0, 0), (0x5c000000, 0x5c001000)]);
             assert_eq!(service.0[0][0], boot.0[0][0]);
             assert_eq!(tree.0[0][0], boot.0[0][0] | (1 << 61));
             for grant in [true, false] {
@@ -68,13 +70,19 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
             }
             let fb = (0x5c000000 >> 21) & 511;
             assert_eq!(tree.0[1][fb], service.0[1][fb] | (1 << 61));
-            for va in [neighbor, 0x41480000, 0x40804000] {
+            for va in (0x40a00000usize..0x41200000).step_by(2*MB) {
+                let i = (va >> 21) & 511;
+                assert_eq!(service.0[1][i], boot.0[leaf(&boot, boot.0[0][1])][i]);
+                assert_eq!(tree.0[1][i], service.0[1][i] | (1 << 61));
+            }
+            for va in [neighbor, 0x41480000, 0x40804000, 0x40903000,
+                       0x40904000, 0x409ff000, 0x41200000, 0x4127f000] {
                 let read = |root: &Root| {
                     let table = leaf(root, root.0[1][(va >> 21) & 511]);
                     root.0[table][(va >> 12) & 511]
                 };
                 assert_ne!(read(&service) & USER, 0);
-                assert_eq!(read(&tree) & USER != 0, va == 0x40804000);
+                assert_eq!(read(&tree) & USER != 0, (0x40804000..0x40904000).contains(&va));
                 assert_eq!(read(&tree) | USER, read(&service));
             }
             let l2 = leaf(&tree, tree.0[0][1]);

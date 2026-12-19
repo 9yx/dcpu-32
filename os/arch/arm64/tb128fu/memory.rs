@@ -201,10 +201,11 @@ static mut ACTIVE_ASID: u8 = 0;
 const SERVICE: u8 = 1;
 static mut SERVICE_OWNER: usize = 0;
 
-fn service_ranges() -> [(usize, usize); 4] {
+fn service_ranges() -> [(usize, usize); 5] {
     let top = &raw const crate::client_sp as usize;
     [
         (0x40800000, 0x40804000),
+        (0x40904000, &raw const user_end as usize),
         (&raw const shared_start as usize, top - MB),
         (top, &raw const monitor_sp as usize),
         (super::BASE, (super::BASE + super::WIDTH * super::HEIGHT * 4).next_multiple_of(PAGE)),
@@ -222,7 +223,7 @@ fn physical(slot: usize, va: usize, offset: usize) -> usize {
 }
 
 // Only private ranges change. The server sees the current IPC owner's
-// staging buffers. Sysmem grants, devices and the server heap stay shared.
+// staging buffers. The service root also retains the console globals and heap.
 fn regions() -> [(usize, usize, usize); 4] {
     [
         (CODE, 6 * MB, 0),

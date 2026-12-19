@@ -4,6 +4,7 @@ SECTIONS {
     .text : { KEEP(*(.entry)) *(.text .text.*) }
     /* Use the gap before DMA for immutable data, never for writable state. */
     .rodata 0x40760000 : { KEEP(*(.build_id)) *(.rodata .rodata.*) }
+    .app_port : { *(.data.app_port) }
     .eh_frame_hdr : { *(.eh_frame_hdr) }
     .eh_frame : { *(.eh_frame) }
     ASSERT(. <= 0x40800000, "console constants overlap DMA")

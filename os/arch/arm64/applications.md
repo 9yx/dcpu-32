@@ -70,8 +70,9 @@ each switch because their idle root omits shared user mappings.
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
 Execution is cooperative. The console and POSIX server retain access to
 device registers, DMA pages, the framebuffer, the debug snapshot and
-service stacks. Child roots restrict these ranges at EL0. Private leaf
-tables keep the neighboring IPC buffers accessible. CPU 0 checks the
+service stacks, console globals and the service heap. Child roots restrict
+these ranges at EL0. Private leaf tables keep the neighboring IPC buffers
+accessible. CPU 0 checks the
 permissions at each range boundary and at the UFS register page when
 present, using AT S1E0R without touching the device.
 
@@ -86,8 +87,11 @@ Only their child roots receive temporary access. CPU 0 revokes it on
 return, including diagnostic failures, and checks that the snapshot
 page stays inaccessible throughout.
 
-Some service globals and the service heap remain shared. Only run
-trusted builds. Linux binaries are unsupported.
+The console linker keeps its null buffer callback read-only so the loader
+can use IPC from a child without access to service data. Each application
+installs its callback in its own writable data. Console code and constants
+remain readable by children. Only run trusted builds. Linux binaries are
+unsupported.
 
 Install the new monitor and rebuild all commands before using exec.
 The console still passes a text line to the program. execve and execvp
