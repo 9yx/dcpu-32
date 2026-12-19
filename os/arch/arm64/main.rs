@@ -406,14 +406,17 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    #[cfg(feature = "tb128fu")]
+    tablet::fault(Some(_info));
+    #[cfg(not(feature = "tb128fu"))]
     fault()
 }
 
 #[no_mangle]
 extern "C" fn fault() -> ! {
     #[cfg(feature = "tb128fu")]
-    tablet::fault();
+    tablet::fault(None);
     #[cfg(not(feature = "tb128fu"))]
     finish(false)
 }

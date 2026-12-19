@@ -40,6 +40,8 @@ check-process:
 	python3 pairing.py $(OUT)/process --check-image
 	python3 -B apps.py fixture $(OUT)/process
 	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process
+	ARM64_USER=$(OUT)/process/user/$(TARGET)/release/console.bin $(MAKE) build FEATURE=panic-probe OUT=$(OUT)/process/panic
+	python3 check_tablet.py $(QEMU) $(OUT)/process/panic/Image --panic
 
 .PHONY: boot-test
 boot-test: tablet

@@ -448,8 +448,11 @@ the saved SP was misaligned or outside the private stack. Other nonzero
 preflight codes follow the child test. CPU zero means no transfer.
 Check the exit status too. A successful preflight alone cannot pass.
 
-On a kernel fault the screen shows MPIDR, ESR, ELR and FAR. On a
-software panic these describe the last exception. FAR is meaningful
+On a kernel fault the screen shows MPIDR, ESR, ELR and FAR. A Rust
+panic shows `KERNEL PANIC`, the last 24 bytes of the source path and
+the decimal line when available. Registers under `LAST EXCEPTION`
+can refer to an earlier syscall. The QEMU-only `panic-probe` build
+in `check-process` verifies the rendered location. FAR is meaningful
 only for exceptions that provide a valid fault address.
 
 The EL1 batch still uses both clusters. The

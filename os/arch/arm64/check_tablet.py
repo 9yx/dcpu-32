@@ -63,7 +63,7 @@ PROCESS_DTS = DTS.replace("    soc {", """
     soc {""")
 
 
-def expected(scripted, second, board=False, history=None):
+def expected(scripted, second, board=False, history=None, panic=False):
     data = bytearray(b"\x18\x18\x18\xff" * (1200 * 2000))
     data.extend(bytes(0xf00000 - len(data)))
     lines = [b"DCPU-32   ARM64", b"EL0 IPC 41 -> 42 OK", b"POSIX / 9P2000.L", b"",
@@ -79,6 +79,12 @@ def expected(scripted, second, board=False, history=None):
                       b"uname uptime help usb", b"echo TEXT ls cat rm", b"put NAME TEXT gpi files", b"> help"])
     if history is not None:
         lines[9:] = history
+    if panic:
+        path = Path("tb128fu/mod.rs")
+        line = next(i for i, s in enumerate(path.read_text().splitlines(), 1)
+                    if 'panic!("QEMU panic probe")' in s)
+        lines = [lines[0], b"KERNEL PANIC", b"arch/arm64/tb128fu/mod.rs"[-24:],
+                 b"LINE %010d" % line, b"LAST EXCEPTION"]
     for row, text in enumerate(lines):
         for i, char in enumerate(text):
             for y in range(14):
@@ -88,7 +94,7 @@ def expected(scripted, second, board=False, history=None):
                     for dy in range(5):
                         offset = ((96 + 86 * row + 5 * y + dy) * 1200 + 80 + 45 * i + 5 * x) * 4
                         data[offset:offset + 20] = pixel * 5
-    return data
+    return data[:(96 + 5 * 86) * 1200 * 4] if panic else data
 
 
 def check_panel(ram):
@@ -148,11 +154,11 @@ def check_panel(ram):
     print("GPI /tmp panel verified through create, delete, full directory, close, selection, preview and back")
 
 
-def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False):
+def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False, panic=False):
     with tempfile.TemporaryDirectory() as work:
         ram = Path(work) / "ram"
         machine = "virt,memory-backend=mem" + (",virtualization=on" if el2 else "")
-        if process:
+        if process or panic:
             machine += ",gic-version=3"
         command = [qemu, "-machine", machine, "-cpu", "cortex-a53",
                    "-object", f"memory-backend-file,id=mem,size=512M,mem-path={ram},share=on",
@@ -166,8 +172,8 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
         with subprocess.Popen(command) as proc:
             try:
                 deadline = time.monotonic() + 6
-                for second in ([0, 1] if valid else [None]):
-                    wanted = expected(scripted, second, board) if valid else bytes(0xf00000)
+                for second in ([0] if panic else [0, 1] if valid else [None]):
+                    wanted = expected(scripted, second, board, panic=panic) if valid else bytes(0xf00000)
                     while time.monotonic() < deadline:
                         if proc.poll() is not None:
                             raise RuntimeError("guest exited unexpectedly")
@@ -190,6 +196,8 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                 result = "splash untouched"
                 if valid:
                     result = "buttons and commands" if scripted else "IPC, POSIX console and uptime"
+                if panic:
+                    result = "panic source and last exception label verified"
                 print(f"{tree} EL{2 if el2 else 1}: {result}")
             finally:
                 proc.terminate()
@@ -208,9 +216,12 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         for name, source in [("valid", DTS), ("wrong", DTS.replace("0x5c000000", "0x5b000000"))]:
             tree = Path(work) / (name + ".dtb")
-            if references == ["--process"]:
+            if references in (["--process"], ["--panic"]):
                 source = PROCESS_DTS
             subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", tree], input=source.encode(), check=True)
+            if references == ["--panic"]:
+                run(qemu, image, tree, True, panic=True)
+                sys.exit(0)
             if references == ["--process"]:
                 run(qemu, image, tree, True, scripted=True, process=True)
                 sys.exit(0)
