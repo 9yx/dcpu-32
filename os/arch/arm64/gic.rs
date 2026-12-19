@@ -7,6 +7,8 @@ struct GicDistributor;
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 pub(super) unsafe fn enable_distributor() -> Route {
     let mut dist = GicDistributor;
+    #[cfg(feature = "irq-test")]
+    crate::irq::check_cold_route(&mut dist);
     let route = Route::prepare(&mut dist, Policy::UntilReset).expect("GIC affinity routing");
     assert!(route.enable(&mut dist));
     route
@@ -340,11 +342,31 @@ pub unsafe fn boot_window() -> [u32; 8] {
     let Some(r) = redistributor(0) else { return FAILED; };
     if read(r, 0x14) & 6 != 0 { return FAILED; }
     let d = BOARD.gic().0;
-    let inside = crate::mmu::with_gic_control([d, d + 0xf000, r, r + 0x10000], route);
+    let inside = crate::mmu::with_gic_control([d, d + 0xf000, r, r + 0x10000], || {
+        let typer = read(d, 4);
+        if typer != 0x7904f4 || spi_state(typer) != [0, 0]
+            || local_state(r + 0x10000) != [0; 4] {
+            return FAILED;
+        }
+        route()
+    });
     if inside != before || route() != before || !crate::mmu::user_readable(0x40500000) {
         return FAILED;
     }
     before
+}
+
+/// Count visible standard SPIs without acknowledging or clearing any state.
+/// Exclude the banked SGI/PPI word and the reserved IDs 1020..1023.
+pub(super) unsafe fn spi_state(typer: u32) -> [u32; 2] {
+    let d = BOARD.gic().0;
+    let mut counts = [0; 2];
+    for word in 1..=(typer & 31) as usize {
+        let valid = if word == 31 { 0x0fff_ffff } else { u32::MAX };
+        counts[0] += (read(d, 0x100 + word * 4) & valid).count_ones();
+        counts[1] += (read(d, 0x300 + word * 4) & valid).count_ones();
+    }
+    counts
 }
 
 /// Exclusive idle timer only. Test the condition while keeping its output masked.
@@ -361,12 +383,7 @@ unsafe fn masked_test(borrow: bool) -> [u32; 8] {
     let typer = read(d, 4);
     let mut out = [1, 0, 0, 0, pidr, typer, 0, 0];
     if !matches!((pidr >> 4) & 15, 3 | 4) { return out; }
-    // Exclude the banked SGI/PPI word and the reserved IDs 1020..1023.
-    for word in 1..=(typer & 31) as usize {
-        let valid = if word == 31 { 0x0fff_ffff } else { u32::MAX };
-        out[6] += (read(d, 0x100 + word * 4) & valid).count_ones();
-        out[7] += (read(d, 0x300 + word * 4) & valid).count_ones();
-    }
+    [out[6], out[7]] = spi_state(typer);
     let hz: u64;
     asm!("mrs {}, cntfrq_el0", out(reg) hz);
     let (ctl, cval) = timer_state();

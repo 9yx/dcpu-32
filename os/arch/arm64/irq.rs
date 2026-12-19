@@ -135,6 +135,23 @@ pub unsafe fn inherited_timer() {
     core::ptr::write_volatile((sgi + 0x400 + PPI as usize) as *mut u8, 0x60);
     asm!("dsb sy");
     check_timer_owner();
+    // An inherited SPI must prevent takeover even with forwarding off.
+    let d = BOARD.gic().0;
+    for offset in [0x104, 0x304] {
+        assert_eq!(read(d, offset), 0);
+        write(d, offset, 1);
+        asm!("dsb sy");
+        assert_eq!(read(d, offset), 1);
+        assert!(crate::preemption::claim().is_none());
+        assert_eq!(read(d, offset), 1);
+        assert_eq!(read(d, 0), 0x50);
+        assert_eq!(crate::gic::timer_state(), (5, 1));
+        check_timer_owner();
+        write(d, offset + 0x80, 1);
+        asm!("dsb sy");
+        assert!(wait(|| read(d, 0) >> 31 == 0 && read(d, offset) == 0));
+    }
+    crate::virt::stage(b"Boot CPU refused enabled and active SPI");
 }
 
 pub(super) unsafe fn check_timer_owner() {
@@ -208,6 +225,43 @@ unsafe fn check_boot_irq() {
     crate::virt::stage(b"Boot CPU IRQ timeout + delivery restored");
 }
 
+/// QEMU starts at 0x50. Model just the Lenovo view of DS and the initial
+/// ARE bit. All writes retain QEMU's DS and ARE, and Group 1 is real.
+pub(super) unsafe fn check_cold_route(port: &mut impl dcpu32_arm64::routing::Distributor) {
+    use dcpu32_arm64::routing::{Distributor, Policy, Route};
+    struct Cold<'a, D> {
+        port: &'a mut D,
+        writes: usize,
+    }
+    impl<D: Distributor> Distributor for Cold<'_, D> {
+        fn settled(&mut self) -> Option<u32> {
+            let actual = self.port.settled()?;
+            assert_eq!(actual & 0x50, 0x50);
+            Some(actual & if self.writes == 0 { !0x50 } else { !0x40 })
+        }
+        fn write(&mut self, value: u32) {
+            assert_eq!(value, [0x10, 0x12, 0x10][self.writes]);
+            self.port.write(value | 0x40);
+            self.writes += 1;
+        }
+    }
+    let mut cold = Cold { port, writes: 0 };
+    assert_eq!(cold.settled(), Some(0));
+    assert!(Route::prepare(&mut cold, Policy::Reversible).is_none());
+    assert_eq!(cold.writes, 0);
+    let route = Route::prepare(&mut cold, Policy::UntilReset).unwrap();
+    assert_eq!(cold.settled(), Some(0x10));
+    assert!(route.enable(&mut cold));
+    assert_eq!(read(BOARD.gic().0, 0), 0x52);
+    let delivered = timer_test(0);
+    assert!(route.disable(&mut cold));
+    assert_eq!(cold.writes, 3);
+    assert_eq!(cold.settled(), Some(0x10));
+    assert_eq!(read(BOARD.gic().0, 0), 0x50);
+    assert!(delivered);
+    crate::virt::stage(b"Modeled ARE=0 + CPU 0 timer x3 OK");
+}
+
 pub unsafe fn run(count: usize) -> Option<dcpu32_arm64::routing::Route> {
     extern "C" { fn secondary(); }
     let (dist, _, _) = BOARD.gic();
@@ -217,7 +271,7 @@ pub unsafe fn run(count: usize) -> Option<dcpu32_arm64::routing::Route> {
     let initial = crate::gic::boot_probe(BootProbe::Snapshot);
     if initial[0] != PPI || initial[3] != 0 || crate::gic::boot_probe(BootProbe::Timer)[0] != 0
         || crate::gic::boot_probe(BootProbe::Snapshot) != initial { return None; }
-    // Only the emulated board starts with an unconfigured distributor.
+    // The cold CPU 1 probes run before scheduler forwarding starts.
     if count > 1 {
         let first = crate::handoff::irq_once(count, false);
         if first[0] != 0 || first[3] != PPI || first[7] != ctl | 0x10

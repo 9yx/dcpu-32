@@ -40,8 +40,18 @@ then starts with a pending, expired level like the enabled timer seen
 on Lenovo. It checks GICD_CTLR=0x50 before and after scheduling and uses
 non-default EOI mode, PMR=0x40 and PPI priority 0x60 to catch lost state.
 It also checks the expired timer's pending level and original deadline.
-This virt profile already has ARE set. The transition from ARE clear
-is covered by the [distributor model tests](routing.rs).
+The fixture also sets SPI 32 enabled and active in separate trials.
+Each must leave the SPI and inherited timer untouched and reject takeover.
+Both scheduler admission and the one-shot probe inspect the visible
+standard SPI enable and active bitmaps, skipping local and reserved IDs.
+
+The [IRQ fixture](irq.rs) presents a modeled reset value of zero to the
+same [routing code](routing.rs) used by the scheduler. Reversible mode
+must refuse without writes. The until-reset sequence must write 0x10,
+0x12 and 0x10 in order. QEMU retains its real DS and ARE bits throughout.
+Group 1 forwarding, three CPU 0 timer interrupts and shutdown use the
+emulated hardware. The ordinary multicore timer rounds follow separately.
+This checks sequencing without demonstrating an ARE transition on Lenovo.
 The physical tablet image does not run this takeover sequence.
 
 Before starting secondary CPUs, the QEMU IRQ fixture exercises the
@@ -190,7 +200,9 @@ Run `python3 -B os/arch/arm64/check_apps.py --core-probe bootwindow`
 to compare two temporary CPU 0 mapping switches with ordinary `bootroute`
 readings before and after. On an idle TB128FU with B=1, D=G=0 and the
 redistributor awake, the kernel checks access with AT instructions,
-reads the interface in isolation, then restores TTBR0 including the ASID.
+checks the known distributor type, requires no enabled or active standard
+SPIs and a quiet local frame, then reads the interface in isolation and
+restores TTBR0 including the ASID.
 The console page must disappear from EL0 during the switch and be readable
 again on return. IRQs stay masked. No GIC register is written.
 

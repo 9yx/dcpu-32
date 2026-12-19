@@ -54,6 +54,9 @@ pub(super) unsafe fn claim() -> Option<BootTimer> {
     let saved = gic::timer_state();
     if daif & 0x80 == 0 || !dcpu32_arm64::boot_timer_available(saved.0)
         || gic::read(BOARD.gic().0, 0) & 0x80000007 != 0 { return None; }
+    // The scheduler has no handler for firmware-owned SPIs. Reject them
+    // before waking the redistributor or touching the inherited deadline.
+    if gic::spi_state(gic::read(BOARD.gic().0, 4)) != [0, 0] { return None; }
     let sre: u64;
     asm!("mrs {}, ICC_SRE_EL1", out(reg) sre);
     if sre & 1 == 0 { return None; }
