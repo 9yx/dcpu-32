@@ -5,6 +5,7 @@
 #[cfg(all(feature = "irq-test", feature = "tb128fu"))]
 compile_error!("irq-test requires the QEMU virt interrupt controller");
 
+mod boot_timer;
 mod exec;
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 mod preemption;

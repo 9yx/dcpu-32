@@ -13,6 +13,31 @@ import apps
 
 
 class HostTest(unittest.TestCase):
+    def test_bootonce_requires_quiet_window_and_never_retries(self):
+        import check_apps
+        route = ("B=00000001 D=00000000\nS=00000001 I=000003C0\n"
+                 "C=00000440 P=000000F0\nG=00000000 V=00000001")
+        after = route.replace("B=00000001 D=00000000", "B=00000000 D=00000010")
+        local = ("P=00000013 E=00000000\nN=00000000 A=00000000\n"
+                 "C=00000000 G=00000000\nR=00000000 T=00000005")
+        result = ("R=00000000 B=00000000\nC=00000012 I=00000013\n"
+                  "D=00004B00 E=00080000\nT=00000000 A=00000010")
+        cores = " ".join(f"{i}={int(i != 0):08X}" for i in range(8))
+        for window, reply, final, attempts in [
+            ("refused", result, after, 0), (route, "timeout", after, 1),
+            (route, result, route, 1), (route, result, after, 1),
+        ]:
+            responses = [route, window, local, reply, final, local, cores]
+            with patch.object(check_apps, "run_line", side_effect=responses) as run, \
+                 patch.object(check_apps, "status", side_effect=[(0, 0, 1, 2), (0, 0, 1, 3)]), \
+                 patch("builtins.print"):
+                if window == route and reply == result and final == after:
+                    check_apps.check_core_probe(10, "bootonce")
+                else:
+                    with self.assertRaises(AssertionError):
+                        check_apps.check_core_probe(10, "bootonce")
+                self.assertEqual(sum(call.args[1] == "bootonce" for call in run.call_args_list), attempts)
+
     def test_application_package_and_activation(self):
         image = bytes(0x2001)
         key = bytes(32)

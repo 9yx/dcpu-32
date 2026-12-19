@@ -4,6 +4,9 @@ use dcpu32_arm64::routing::{Distributor, Policy, Route};
 
 struct GicDistributor;
 
+#[cfg(feature = "irq-test")]
+pub(super) unsafe fn test_distributor() -> impl Distributor { GicDistributor }
+
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 pub(super) unsafe fn enable_distributor() -> Route {
     let mut dist = GicDistributor;
@@ -173,7 +176,8 @@ pub unsafe fn wake_local(cpu: usize) -> Option<usize> {
     let id = BOARD.affinity(cpu);
     if mpidr & 0xff00ffffff != id { return None; }
     let r = redistributor(cpu)?;
-    write(r, 0x14, read(r, 0x14) & !2);
+    let waker = read(r, 0x14);
+    if waker & 2 != 0 { write(r, 0x14, waker & !2); }
     if !wait(|| read(r, 0x14) & 4 == 0) { return None; }
     Some(r + 0x10000)
 }
@@ -327,10 +331,12 @@ pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
     }
 }
 
-/// Exercise the boot CPU translation switch without writing any GIC register.
+/// Diagnostic access only unless the caller explicitly requests the
+/// one-shot test. A lost USB reply must never cause a second attempt.
 #[cfg(feature = "tb128fu")]
-pub unsafe fn boot_window() -> [u32; 8] {
-    use core::sync::atomic::Ordering;
+pub unsafe fn boot_window(deliver: bool) -> [u32; 8] {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     const FAILED: [u32; 8] = [u32::MAX; 8];
     let route = || boot_probe(BootProbe::Route);
     let before = route();
@@ -342,18 +348,34 @@ pub unsafe fn boot_window() -> [u32; 8] {
     let Some(r) = redistributor(0) else { return FAILED; };
     if read(r, 0x14) & 6 != 0 { return FAILED; }
     let d = BOARD.gic().0;
+    // Discovery under the isolated root can only read the selected frame.
+    if deliver && (BOARD != Board::Lenovo || r != BOARD.gic().1 || timer_state().0 != 5
+        || crate::psci::states(8) != [0, 1, 1, 1, 1, 1, 1, 1]) {
+        return FAILED;
+    }
     let inside = crate::mmu::with_gic_control([d, d + 0xf000, r, r + 0x10000], || {
         let typer = read(d, 4);
         if typer != 0x7904f4 || spi_state(typer) != [0, 0]
             || local_state(r + 0x10000) != [0; 4] {
             return FAILED;
         }
-        route()
+        if !deliver { return route(); }
+        if read(d, 0xffe8) != 0x3b || snapshot(0)[1] != 19_200_000
+            || ATTEMPTED.swap(true, Ordering::AcqRel) { return FAILED; }
+        boot_irq_with(&mut GicDistributor, Policy::UntilReset, false)
     });
-    if inside != before || route() != before || !crate::mmu::user_readable(0x40500000) {
-        return FAILED;
+    if !crate::mmu::user_readable(0x40500000) { return FAILED; }
+    if !deliver {
+        return if inside == before && route() == before { before } else { FAILED };
     }
-    before
+    let mut result = inside;
+    let mut expected = before;
+    expected[0] = 0;
+    expected[1] = 0x10;
+    if result[0] == 0 && (route() != expected || result[7] != 0x10) {
+        result[0] = 6;
+    }
+    result
 }
 
 /// Count visible standard SPIs without acknowledging or clearing any state.
@@ -436,18 +458,30 @@ unsafe fn masked_test(borrow: bool) -> [u32; 8] {
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
     if cpu != 1 { return [u32::MAX; 8]; }
-    run_once(cpu, user, false)
+    run_once(cpu, user, false, &mut GicDistributor, Policy::UntilReset)
 }
 
-// The boot CPU keeps running after the probe. Require SRE and ARE to be
-// set already: neither is a reversible switch on all implementations.
 #[cfg(feature = "irq-test")]
 pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
+    boot_irq_with(&mut GicDistributor, Policy::Reversible, mask_source)
+}
+
+// Both paths leave SRE alone. A cold probe consumes the ARE transition
+// once, even if the interrupt times out or the caller loses its reply.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+pub(super) unsafe fn boot_irq_with(
+    dist: &mut impl Distributor, policy: Policy, mask_source: bool,
+) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     use crate::handoff::ROUND_ACTIVE;
     let route = boot_probe(BootProbe::Route);
     let Some(r) = redistributor(0) else { return [u32::MAX; 8]; };
-    if route[0] != 0 || read(r, 0x14) & 6 != 0
+    let Some(ctl) = dist.settled() else { return [u32::MAX; 8]; };
+    let cold = policy == Policy::UntilReset;
+    if route[0] & !1 != 0
+        || (cold && (ctl != 0 || route[6] != 0 || timer_state().0 != 5))
+        || (!cold && (route[0] != 0 || ctl != route[1]))
+        || read(r, 0x14) & 6 != 0
         || ROUND_ACTIVE.compare_exchange(0, IRQ_ONCE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return [u32::MAX; 8];
     }
@@ -455,8 +489,8 @@ pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
     let vbar: u64;
     asm!("mrs {}, vbar_el1", out(reg) vbar);
     let mut result = [u32::MAX; 8];
-    if let Some(saved) = crate::preemption::claim() {
-        result = run_once(0, false, mask_source);
+    if let Some(saved) = crate::boot_timer::claim() {
+        result = run_once(0, false, mask_source, dist, policy);
         asm!("msr vbar_el1, {}", "isb", in(reg) vbar);
         if !saved.restore() { result[0] = 6; }
     }
@@ -466,12 +500,14 @@ pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
 }
 
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
+unsafe fn run_once(
+    cpu: usize, user: bool, mask_source: bool, dist: &mut impl Distributor, policy: Policy,
+) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     extern "C" { static vectors: u8; }
     let d = BOARD.gic().0;
     let info = snapshot(cpu);
-    let ctl = info[2];
+    let Some(ctl) = dist.settled() else { return [u32::MAX; 8]; };
     let mut result = [1, ctl, ctl, u32::MAX, 0, 0, 0, ctl];
     if ctl & 0x80000007 != 0 || info[3] != BOARD.affinity(cpu) as u32 || info[7] == 0
         || info[6] & 1 != 0 { return result; }
@@ -487,9 +523,7 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
     let (old_ctl, old_cval) = timer_state();
     asm!("msr vbar_el1, {}", "isb", in(reg) &raw const vectors);
     LAST_IRQ.store(u32::MAX, Ordering::Release);
-    let mut dist = GicDistributor;
-    let policy = if cpu == 1 { Policy::UntilReset } else { Policy::Reversible };
-    let Some(route) = Route::prepare(&mut dist, policy) else {
+    let Some(route) = Route::prepare(dist, policy) else {
         result[0] = 2;
         result[7] = read(d, 0);
         return result;
@@ -498,15 +532,18 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
     let priority = (sgi + 0x400 + PPI as usize) as *mut u8;
     let saved_priority = read_volatile(priority);
     result[0] = 3;
-    if read(sgi, 0x100) != 0 || (read(sgi, 0x200) | read(sgi, 0x300)) & bit != 0
+    // Affinity routing can change the visible interrupt state. Recheck
+    // ownership before enabling the PPI or forwarding any group.
+    if spi_state(read(d, 4)) != [0, 0] || read(sgi, 0x100) != 0
+        || (read(sgi, 0x200) | read(sgi, 0x300)) & bit != 0
         || enable_timer(cpu).is_none() {
         result[7] = read(d, 0);
         return result;
     }
     result[5] = read(sgi, 0x100);
     if result[5] == bit {
-        let enabled = route.enable(&mut dist);
-        result[2] = read(d, 0);
+        let enabled = route.enable(dist);
+        result[2] = dist.settled().unwrap_or(u32::MAX);
         if enabled {
             let ticks = u64::from(check[1]);
             let (valid, elapsed) = if user {
@@ -532,14 +569,14 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
         } else { result[0] = 4; }
     }
     disable_timer(sgi);
-    let quiet = route.disable(&mut dist);
+    let quiet = route.disable(dist);
     let idle = wait(|| read(r, 0) & 8 == 0);
     write(sgi, 0x280, bit);
     write_volatile(priority, saved_priority);
     write(sgi, 0x80, group);
     asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "dsb sy", "isb",
          in(reg) old_cval, in(reg) old_ctl & 3);
-    result[7] = read(d, 0);
+    result[7] = dist.settled().unwrap_or(u32::MAX);
     let (ctl_after, cval_after) = timer_state();
     if !idle || !quiet || read(sgi, 0x100) != 0
         || (read(sgi, 0x300) | read(sgi, 0x200)) & bit != 0

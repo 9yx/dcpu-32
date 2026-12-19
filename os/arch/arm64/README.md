@@ -206,6 +206,25 @@ restores TTBR0 including the ASID.
 The console page must disappear from EL0 during the switch and be readable
 again on return. IRQs stay masked. No GIC register is written.
 
+**One-shot hardware test.** Only with explicit permission for CPU 0, run
+`python3 -B os/arch/arm64/check_apps.py --core-probe bootonce`. This
+enables affinity routing until reset and can interrupt USB service.
+The host checks the idle profile, then sends `bootonce` exactly once.
+The kernel requires the other seven CPUs offline, the expired timer,
+the expected controller and a quiet local frame. Inside the isolated
+root it claims the [boot timer](boot_timer.rs), enables ARE, rechecks
+SPI and PPI ownership, and waits up to 50 ms for one EL1 timer IRQ.
+The CPU 0 attempt is latched before takeover. Never retry a lost reply.
+Use `usb_debug.py run bootroute` and `usb_debug.py run bootppi` to inspect
+the resulting state. The original cold-profile checks require a reset.
+
+Success requires R=0, distributor B=0, C=12 during forwarding, I=13
+(PPI 19), D in [19200, 960000) counter ticks, E=00080000, T=0 and
+A=10 after shutdown. All output fields are hexadecimal. The saved
+deadline and CPU interface must be restored. The expired level can
+reassert PPI 19 while forwarding remains off. The QEMU fixture checks
+timeout, delivery and replay refusal under the modeled cold profile.
+
 Use `python3 -B os/arch/arm64/usb_debug.py run bootppi` to inspect the
 awake CPU 0 redistributor without acknowledging any interrupt. P is
 the virtual timer interrupt ID. E, N, A and G are the enabled, pending,

@@ -1,6 +1,7 @@
 //! Early per-CPU bring-up with the MMU off. No scheduler state is shared.
 //! A secondary must take three local timer IRQs before reporting success.
 use core::arch::{asm, global_asm};
+use dcpu32_arm64::routing::{Distributor, Policy};
 use crate::gic::{BootProbe, read, write, wait, enable_timer, disable_timer, PPI};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -216,36 +217,75 @@ unsafe fn check_boot_irq() {
         assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), local);
         assert_eq!(crate::handoff::ROUND_ACTIVE.load(Ordering::Acquire), 0);
     }
+    for (late_spi, masked) in [(true, false), (false, true), (false, false)] {
+        let mut port = crate::gic::test_distributor();
+        let mut cold = Cold { port: &mut port, writes: 0, late_spi };
+        let result = mmu::with_gic_control(pages, || {
+            crate::gic::boot_irq_with(&mut cold, Policy::UntilReset, masked)
+        });
+        if late_spi {
+            assert_eq!(result[0], 3);
+            assert_eq!(result[3], u32::MAX);
+            assert_eq!(cold.writes, 1);
+            assert_eq!(read(dist, 0), 0x50);
+            assert_eq!(read(dist, 0x104), 1);
+            mmu::with_gic_control(pages, || {
+                write(dist, 0x184, 1);
+                asm!("dsb sy");
+                [0; 8]
+            });
+            assert!(wait(|| read(dist, 0) == 0x50 && read(dist, 0x104) == 0));
+        } else {
+            assert_eq!(result[0], if masked { 5 } else { 0 });
+            assert_eq!(&result[1..3], &[0, 0x12]);
+            assert_eq!(result[3], if masked { u32::MAX } else { PPI });
+            assert_eq!(result[7], 0x10);
+            assert_eq!(cold.writes, 3);
+        }
+        // A second call must refuse even with read-only diagnostic pages.
+        assert_eq!(crate::gic::boot_irq_with(&mut cold, Policy::UntilReset, false), [u32::MAX; 8]);
+        assert_eq!(boot_interface(), interface);
+        assert_eq!(crate::gic::timer_state(), timer);
+        assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), local);
+        assert_eq!(crate::handoff::ROUND_ACTIVE.load(Ordering::Acquire), 0);
+    }
     asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
          in(reg) original[1], in(reg) original[2]);
     assert_eq!(boot_interface(), original);
     saved.restore();
     assert_eq!(mmu::Translation::save(), saved);
+    crate::virt::stage(b"Cold boot CPU IRQ timeout + delivery + replay refusal OK");
     crate::virt::stage(b"Boot CPU GIC EL1 permissions restored");
     crate::virt::stage(b"Boot CPU IRQ timeout + delivery restored");
 }
 
 /// QEMU starts at 0x50. Model just the Lenovo view of DS and the initial
 /// ARE bit. All writes retain QEMU's DS and ARE, and Group 1 is real.
+struct Cold<'a, D> {
+    port: &'a mut D,
+    writes: usize,
+    late_spi: bool,
+}
+impl<D: Distributor> Distributor for Cold<'_, D> {
+    fn settled(&mut self) -> Option<u32> {
+        let actual = self.port.settled()?;
+        assert_eq!(actual & 0x50, 0x50);
+        Some(actual & if self.writes == 0 { !0x50 } else { !0x40 })
+    }
+    fn write(&mut self, value: u32) {
+        assert_eq!(value, [0x10, 0x12, 0x10][self.writes]);
+        self.port.write(value | 0x40);
+        self.writes += 1;
+        if self.late_spi && self.writes == 1 {
+            // Expose an inherited SPI only after the ARE write.
+            unsafe { write(BOARD.gic().0, 0x104, 1); asm!("dsb sy"); }
+        }
+    }
+}
+
 pub(super) unsafe fn check_cold_route(port: &mut impl dcpu32_arm64::routing::Distributor) {
-    use dcpu32_arm64::routing::{Distributor, Policy, Route};
-    struct Cold<'a, D> {
-        port: &'a mut D,
-        writes: usize,
-    }
-    impl<D: Distributor> Distributor for Cold<'_, D> {
-        fn settled(&mut self) -> Option<u32> {
-            let actual = self.port.settled()?;
-            assert_eq!(actual & 0x50, 0x50);
-            Some(actual & if self.writes == 0 { !0x50 } else { !0x40 })
-        }
-        fn write(&mut self, value: u32) {
-            assert_eq!(value, [0x10, 0x12, 0x10][self.writes]);
-            self.port.write(value | 0x40);
-            self.writes += 1;
-        }
-    }
-    let mut cold = Cold { port, writes: 0 };
+    use dcpu32_arm64::routing::Route;
+    let mut cold = Cold { port, writes: 0, late_spi: false };
     assert_eq!(cold.settled(), Some(0));
     assert!(Route::prepare(&mut cold, Policy::Reversible).is_none());
     assert_eq!(cold.writes, 0);

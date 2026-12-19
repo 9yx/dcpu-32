@@ -95,6 +95,7 @@ extern "C" fn console_main() -> ! {
         assert_eq!(board_call!(BootTimer), [u32::MAX; 8]);
         assert_eq!(board_call!(BootPpi), [u32::MAX; 8]);
         assert_eq!(board_call!(BootBorrow), [u32::MAX; 8]);
+        assert_eq!(board_call!(BootOnce), [u32::MAX; 8]);
         assert_eq!(board_call!(BootWindow), [u32::MAX; 8]);
         assert_eq!(board_call!(BootRoute), [u32::MAX; 8]);
         assert_eq!(board_call!(CoreTest), [u32::MAX; 8]);
@@ -347,15 +348,15 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));
                 write(&out[..len]);
             }
-            b"bootwindow" | b"bootroute" | b"bootborrow" | b"bootppi" | b"bootirq" | b"boottimer" | b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
+            b"bootonce" | b"bootwindow" | b"bootroute" | b"bootborrow" | b"bootppi" | b"bootirq" | b"boottimer" | b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = match command {
                     b"irqel0" => debug::hex_reply(&mut out,
                         b"R=00000000 P=00000000\nC=00000000 I=00000000\nD=00000000 N=00000000\nT=00000000 A=00000000",
                         board_call!(UserIrqOnce)),
-                    b"irqonce" => debug::hex_reply(&mut out,
+                    b"bootonce" | b"irqonce" => debug::hex_reply(&mut out,
                         b"R=00000000 B=00000000\nC=00000000 I=00000000\nD=00000000 E=00000000\nT=00000000 A=00000000",
-                        board_call!(IrqOnce)),
+                        if command == b"bootonce" { board_call!(BootOnce) } else { board_call!(IrqOnce) }),
                     b"timertest" | b"boottimer" | b"bootborrow" => debug::hex_reply(&mut out,
                         b"R=00000000 N=00000000\nD=00000000 T=00000000\nP=00000000 Y=00000000\nE=00000000 A=00000000",
                         match command {

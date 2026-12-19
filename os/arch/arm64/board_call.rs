@@ -70,4 +70,5 @@ calls! {
     BootBorrow = 60 => 0,
     BootRoute = 61 => 0,
     BootWindow = 62 => 0,
+    BootOnce = 63 => 0,
 }
