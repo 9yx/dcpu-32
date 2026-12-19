@@ -165,7 +165,7 @@ def check_panel(ram):
 
 def check_wakes(log, cpus):
     sent, received, completed = ([0] * cpus for _ in range(3))
-    grouped = 0
+    grouped = partial = 0
     for targets in re.findall(r"gicv3_icc_generate_sgi .*generating SGI 1 IRM 0 .*targetlist (0x[0-9a-f]+)", log):
         mask = int(targets, 16)
         if not mask or mask >= 1 << cpus or mask & 1:
@@ -173,7 +173,7 @@ def check_wakes(log, cpus):
         if mask == (1 << cpus) - 2:
             grouped += 1
         elif mask & (mask - 1):
-            raise RuntimeError(f"Partial group wake {targets}")
+            partial += 1
         for cpu in range(1, cpus):
             sent[cpu] += (mask >> cpu) & 1
     for kind, cpu in re.findall(r"gicv3_icc_(iar1_read|eoir_write) .*cpu (0x[0-9a-f]+) value 0x1\b", log):
@@ -182,7 +182,9 @@ def check_wakes(log, cpus):
         raise RuntimeError(f"Worker wake mismatch: {sent=} {received=} {completed=}")
     if cpus > 1 and not grouped:
         raise RuntimeError("No independent group wake observed")
-    print(f"{cpus}-CPU worker SGI delivery and EOI verified {sent} {grouped=}")
+    if cpus >= 4 and not partial:
+        raise RuntimeError("No independent subset wake observed")
+    print(f"{cpus}-CPU worker SGI delivery and EOI verified {sent} {grouped=} {partial=}")
 
 
 def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False, probe=None, cpus=1):

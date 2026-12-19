@@ -151,7 +151,7 @@ def check(fd, seconds):
                                  zip(initial_early, pair("smpearly", "MOVE", "QUEUE"))]
     # Gated batches can now return early too. Count all non-queue peers.
     if (not 0 < early <= peers or not 0 <= early - queued_early <= peers - total_queued
-            or independent * 7 > peers - total_queued):
+            or independent > peers - total_queued):
         raise RuntimeError(f"peer completion: {early=} {independent=} {peers=}")
     if (moved_early > min(early, sum(migrated)) or queued_early > total_queued
             or (seconds >= 60 and not (moved_early and queued_early))):
@@ -194,13 +194,18 @@ def check(fd, seconds):
             raise RuntimeError(f"Workers still online after {mode} test")
         print(f"{mode} {calls=} {interrupted=}")
     for mode in ("calls", "duo"):
+        starts, skipped = pair("smpstart", "FAST", "SKIP")
         initial = counter("smpcall", "CALL")
         reply = run(f"proctest {mode}")
         code = run("status")
         submitted = (counter("smpcall", "CALL") - initial) % (1 << 32)
         if reply or code != "0" or not submitted or counters("cores", "01234567") != [0] + [1] * 7:
             raise RuntimeError(f"proctest {mode}: {reply!r} {code=} {submitted=}")
-        print(f"IPC {mode} {submitted=}")
+        final_starts, rejected = pair("smpstart", "FAST", "SKIP")
+        launches = (final_starts - starts) % (1 << 32)
+        if not launches or skipped != rejected:
+            raise RuntimeError(f"{mode}: {launches=} {skipped=} {rejected=}")
+        print(f"IPC {mode} {submitted=} {launches=}")
 
     # A worker may take the last job before CPU 0 polls. Check the
     # aggregate over multiple rounds, never demand a particular winner.

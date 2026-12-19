@@ -148,6 +148,14 @@ impl Returns {
 }
 
 impl Slice {
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    unsafe fn valid_on_boot_cpu(&self) -> bool {
+        let root: u64;
+        asm!("mrs {}, ttbr0_el1", out(reg) root);
+        root == self.ttbr && self.timer.is_some() && self.frame.pstate & 0x80 == 0
+            && self.mapping.is_some_and(|mapping| mapping.check() == 0)
+    }
+
     pub fn rejected(&self) -> bool { self.rc != 0 }
 
     // Convert both boundaries to preserve sub-microsecond rounding across
@@ -600,10 +608,7 @@ unsafe fn dispatch_with(
     let (cpus, slices, mut local) = if cpus.first() == Some(&0) {
         if mode != RESIDENT || !(3..=8).contains(&cpus.len()) || slices.len() != cpus.len() { return None; }
         let (first, rest) = slices.split_first_mut()?;
-        let root: u64;
-        asm!("mrs {}, ttbr0_el1", out(reg) root);
-        if root != first.ttbr || first.timer.is_none() || first.frame.pstate & 0x80 != 0
-            || first.mapping?.check() != 0 { return None; }
+        if !first.valid_on_boot_cpu() { return None; }
         (&cpus[1..], rest, Some(first))
     } else { (cpus, slices, None) };
     let count = cpus.len();
@@ -627,12 +632,14 @@ unsafe fn dispatch_with(
             return None;
         }
     }
-    // The local root is already validated. Only infallible NEXT sends
-    // remain for parked workers. No remote rejection can cancel this round.
+    // CPU 0 retains the original selected frame and root. Validate that
+    // fallback before allowing a remote-only batch to commit independently.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     let independent = dcpu32_arm64::batch::independent_start(
-        timed && local.as_ref().is_some_and(|s| s.run.is_some())
-            && slices.iter().all(|s| s.run.is_some()), mask, parked,
+        timed && slices.iter().all(|s| s.run.is_some()) && match local.as_deref() {
+            Some(first) => first.run.is_some(),
+            None => !cfg!(feature = "worker-probe") && slices[0].valid_on_boot_cpu(),
+        }, mask, parked,
     );
     #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
     let independent = false;
@@ -642,7 +649,7 @@ unsafe fn dispatch_with(
         mail.write(slices[lane]);
         // QEMU only. Change the expected physical page, never the translation.
         #[cfg(all(feature = "warm-reject-probe", not(feature = "tablet-smp")))]
-        if independent && STARTS[0] == 0 && lane == 0 {
+        if independent && lane == 0 && STARTS[1] == u32::from(local.is_none()) {
             (*mail).mapping.as_mut().unwrap().text.1 ^= 4096;
         }
         if parked & (1 << cpu) == 0 { slot.stage.store(0, Ordering::Relaxed); }
@@ -956,8 +963,8 @@ pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool,
     if independent {
         STARTS[0] = STARTS[0].wrapping_add(1);
         STARTS[1] = STARTS[1].wrapping_add(inputs.iter().filter(|s| s.rejected()).count() as u32);
-        // The local task ran. Returning an error would replay it and lose
-        // completed remote traps. The monitor skips only rejected frames.
+        // Other tasks may have entered EL0. Retire their traps even if
+        // the selected worker rejected its mapping before entry.
         return Ok(());
     }
     if let Some(failed) = inputs.iter().find(|r| r.rc != 0) {

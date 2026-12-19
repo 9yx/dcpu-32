@@ -207,7 +207,7 @@ extern "C" fn console_main() -> ! {
             assert_eq!(run(b"proctest queues"), Some(0));
             let starts = board_call!(WorkerStarts);
             assert_eq!(starts[0] != 0, before[4] != 0);
-            assert_eq!(starts[1], starts[2]); // One rejected mapping only in the probe.
+            assert!((starts[2]..=2 * starts[2]).contains(&starts[1]));
             assert!(starts[3] <= starts[4]);
             assert!(starts[5] <= starts[3] && starts[6] <= starts[3]);
             assert_eq!(starts[4] != 0, before[4] != 0);
@@ -249,10 +249,14 @@ extern "C" fn console_main() -> ! {
                 assert_eq!(clocks[i] != final_stats[i], before[4] != 0);
             }
             for command in [b"proctest calls".as_slice(), b"proctest duo"] {
-                let calls = board_call!(WorkerStarts)[7];
+                let initial = board_call!(WorkerStarts);
                 assert_eq!(run(command), Some(0));
-                let delivered = board_call!(WorkerStarts)[7].wrapping_sub(calls);
+                let final_counts = board_call!(WorkerStarts);
+                let delivered = final_counts[7].wrapping_sub(initial[7]);
                 assert_eq!(delivered != 0, before[4] != 0);
+                // Duo can only start independently on a remote subset.
+                assert_eq!(final_counts[0] != initial[0], before[4] != 0);
+                assert_eq!(final_counts[1], 2 * starts[2]);
             }
             assert_eq!(board_call!(WorkerSteals)[0] != steals[0], before[4] != 0);
         }

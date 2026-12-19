@@ -196,8 +196,10 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
             }
         }
         if width >= 2 {
-            // Only failures before user entry may fall back to local execution.
-            return run_users(slot, *next, &batch[1..width], None).ok();
+            // A rejected selected lane never entered EL0. Keep the original
+            // local frame and timer. run_users already saved every peer trap.
+            return run_users(slot, *next, &batch[1..width], None).ok()
+                .filter(|selected| !selected.rejected());
         }
     }
     if let Handoff::Family { leader, members } = request {

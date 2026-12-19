@@ -378,15 +378,17 @@ A single runnable application runs on CPU 0 with the scheduler timer armed.
 Fast SVC returns retain its original deadline. A scheduling trap masks the
 saved frame and stops the timer before another task can run. With two to seven eligible
 processes, CPUs 1–7 execute timed application slices. With eight, CPU 0 also
-runs the selected application on its current translation root. For a full
-ordinary batch with a validated local frame and all workers already online,
-each CPU enters EL0 as soon as its own mapping and timer checks pass.
-A rejected remote task stays ready. Completed traps are never replayed.
-Cold launches and remote-only batches still wait for every lane to pass.
+runs the selected application on its current translation root. When all
+requested workers are parked, CPU 0 validates the selected frame against
+its current root even if the whole group will run remotely. Each worker
+can then enter EL0 after its own mapping and timer checks pass. If the
+selected worker rejects the frame before entry, CPU 0 runs the original
+frame locally. Other rejected tasks stay ready. Completed traps are never
+replayed. Cold launches still wait for every lane to pass.
 `smpstart` counts independent batches (FAST) and rejected remote frames
 in those batches (SKIP). The QEMU `warm-reject-probe` changes the expected
-physical page on one remote lane once and verifies recovery through the
-same process suite.
+physical page twice, first for a peer and then for the selected remote
+task. The process suite checks both rejections and continues through IPC.
 CPU 0 saves its first trap and checks the ready queues before joining the
 remote CPUs and handling traps. Each secondary detaches from its process
 before waiting for the next batch. A smaller batch can reuse a subset of
@@ -466,7 +468,7 @@ Run `proctest refill` to keep nine processes runnable across successive
 yields and explicit process-group queries. Over several runs, the CPU 0
 increase in `smpextra` must not exceed the number of jobs started elsewhere
 (the increase in RUN minus the increase in CPU0 from `smplocal`).
-During independent launches and after GO in all-remote process batches,
+During independent launches and after GO in gated process batches,
 CPU 0 can account and queue completed peers while other tasks run.
 It polls the return bits independently of worker completion. The last
 owner publishes each bit after detaching the root and saving the frame.
@@ -499,8 +501,9 @@ cannot replay the trap. Selecting the receiver and switching address spaces
 still wait for all workers to finish. Run `proctest calls` with nine
 processes or `proctest duo` with just two. Compare `smpcall` before and
 after to count early submissions. With at least two workers, both tasks
-in the latter test run remotely when scheduled together. A partial start
-or a rejected mapping before GO cancels that launch without submitting IPC.
+in the latter test run remotely when scheduled together. In a gated launch,
+a partial start or rejected mapping before GO cancels the group without
+submitting IPC. In an independent launch only frames that ran can submit.
 
 For each unfiltered application the coordinator also snapshots the group
 and session IDs as visible in its PID namespace. These identities stay frozen
