@@ -31,11 +31,12 @@ def check(fd, seconds):
     def activity():
         return pair("smpfull", "ALL", "I0") + counters("smpstat", "O1234567")[1:]
 
-    def local_irqs():
-        reply = run("smpsolo")
-        if not re.fullmatch(r"LOCAL=[0-9A-F]{8}", reply):
-            raise RuntimeError(f"smpsolo: {reply!r}")
-        return int(reply[6:], 16)
+    def counter(command, label):
+        reply = run(command)
+        match = re.fullmatch(label + r"=([0-9A-F]{8})", reply)
+        if not match:
+            raise RuntimeError(f"{command}: {reply!r}")
+        return int(match[1], 16)
 
     state, _, build, _ = status(fd)
     if state:
@@ -46,13 +47,16 @@ def check(fd, seconds):
     wake = pair("smpipi", "TX", "RX")
     # Run before the first fork. A CPU timer can appear to work even on a
     # cooperative kernel if its expiration is noticed at the next syscall.
-    initial = local_irqs()
+    initial = counter("smpsolo", "LOCAL")
+    runtime = counters("smptime", "01234567")
+    moved = counter("smpload", "MOVED")
     reply = run("proctest cputimer")
     code = run("status")
-    local = (local_irqs() - initial) % (1 << 32)
+    local = (counter("smpsolo", "LOCAL") - initial) % (1 << 32)
     if reply or code != "0" or local < 2:
         raise RuntimeError(f"proctest cputimer: {reply!r}, status={code}, IRQs={local}")
-    if (activity() != before or pair("smppower", "ON", "OFF") != previous
+    if (activity() != before or counters("smptime", "01234567") != runtime
+            or pair("smppower", "ON", "OFF") != previous
             or pair("smpipi", "TX", "RX") != wake):
         raise RuntimeError("Single-process test used workers")
     print(f"CPU 0 local IRQs={local}", flush=True)
@@ -63,6 +67,7 @@ def check(fd, seconds):
     _, capped = pair("smpbudget", "RUN", "CAP")
     total_queued = 0
     totals = [0] * len(before)
+    runtime_us = [0] * 8
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -83,6 +88,12 @@ def check(fd, seconds):
         delta = [(b - a) % (1 << 32) for a, b in zip(before, after)]
         if not all(delta):
             raise RuntimeError(f"missing overlap or IRQs: {delta}")
+        current_runtime = counters("smptime", "01234567")
+        elapsed = [(b - a) % (1 << 32) for a, b in zip(runtime, current_runtime)]
+        if not all(elapsed):
+            raise RuntimeError(f"missing CPU runtime: {elapsed}")
+        runtime_us = [a + b for a, b in zip(runtime_us, elapsed)]
+        runtime = current_runtime
         if counters("cores", "01234567") != [0] + [1] * 7:
             raise RuntimeError("Workers still online after foreground exit")
         current_power = pair("smppower", "ON", "OFF")
@@ -107,6 +118,10 @@ def check(fd, seconds):
     cpu0_queued = (final_local - initial_local) % (1 << 32)
     if completed != queued or not 0 < cpu0_queued <= total_queued:
         raise RuntimeError(f"boot CPU queue: {cpu0_queued=} {total_queued=} {completed=} {queued=}")
+    redirected = (counter("smpload", "MOVED") - moved) % (1 << 32)
+    if not 0 < redirected <= total_queued:
+        raise RuntimeError(f"load placement: {redirected=} {total_queued=}")
+    print(f"{runtime_us=} {redirected=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:

@@ -681,7 +681,7 @@ mod backlog {
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],
-                             hints: &[u32], owners: &mut [usize]) -> Result<u32, u32> {
+                             hints: &[u32], owners: &mut [usize]) -> Result<QueuePlan, u32> {
         let mask = cpus.iter().fold(0u8, |mask, &cpu| mask | (1 << cpu)) & !1;
         if extra.len() > JOBS.len() || extra.len() != hints.len() || owners.len() != extra.len()
             || mask.count_ones() < 2 { return Err(1); }
@@ -716,13 +716,13 @@ mod backlog {
             owners[i] = if out.rc == 0 { cpu } else { usize::MAX };
             *slice = out;
         }
-        Ok(plan.limited)
+        Ok(plan)
     }
 }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn run_queued(cpus: &mut [usize], inputs: &mut [Slice], lanes: usize,
-                         hints: &[u32]) -> Result<u32, u32> {
+                         hints: &[u32]) -> Result<dcpu32_microkernel::smp::QueuePlan, u32> {
     let (active, owners) = cpus.split_at_mut(lanes);
     let (first, extra) = inputs.split_at_mut(lanes);
     backlog::run(active, first, extra, hints, owners)

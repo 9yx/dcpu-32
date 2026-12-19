@@ -76,12 +76,44 @@ fn relocate<const N: usize>(task: usize, allowed: &[u32; N], assigned: &mut [u32
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// CPU demand follows a thread across migrations. A timer may have cut
+/// a burst short for an alarm or a shared grant, so bank it until a trap
+/// closes the burst or a full nominal quantum has been observed.
+#[derive(Clone, Copy)]
+pub(crate) struct Demand {
+    peak: u32,
+    bank: u32,
+}
+
+impl Demand {
+    pub const EMPTY: Self = Self { peak: 0, bank: 0 };
+
+    pub fn estimate(self, period: u32) -> u32 {
+        if self.peak == 0 { period } else { self.peak.max(self.bank).min(period) }
+    }
+
+    pub fn observe(&mut self, elapsed: u32, interrupted: bool, period: u32) {
+        self.bank = self.bank.saturating_add(elapsed).min(period);
+        if interrupted && self.bank < period { return; }
+        let sample = core::mem::take(&mut self.bank).max(1);
+        let old = self.estimate(period);
+        // Follow peaks immediately. Decay by 1/4 of the gap, scaled
+        // by the fraction of a period observed (at least 1/16).
+        self.peak = if sample >= old { sample } else {
+            let span = sample.max(period / 16);
+            let drop = u64::from(old - sample) * u64::from(span) / (4 * u64::from(period));
+            old - (drop as u32).max(1)
+        };
+    }
+}
+
 /// Placement and CPU-time grants for ordinary jobs beyond the first wave.
 /// The dispatcher supplies one timer per job, first the running lanes in
 /// CPU assignment order and then the pending jobs in FIFO order.
 pub struct QueuePlan {
     masks: [u32; 8],
     pub limited: u32,
+    pub redirected: u32,
 }
 
 impl QueuePlan {
@@ -90,21 +122,29 @@ impl QueuePlan {
         assert!(preferences.len() <= 32);
         let mut masks = [0u32; 8];
         let mut total = [0u64; 8];
+        let mut demand = [0u64; 8];
         let mut period = [0u32; 8];
         for (&cpu, timer) in cpus.iter().zip(timers.iter()) {
             assert!(cpu < 8 && total[cpu] == 0 && timer.weight() != 0);
             total[cpu] = u64::from(timer.weight());
+            demand[cpu] = u64::from(timer.expected_us());
             period[cpu] = timer.weight();
         }
         // All participating lanes can drain work before joining.
         // Prefer locality only among equally loaded lanes.
+        let mut redirected = 0;
         for (job, &preferred) in preferences.iter().enumerate() {
             let cpu = cpus.iter().copied()
-                .min_by_key(|&cpu| (total[cpu], preferred & (1 << cpu) == 0)).unwrap();
-            let weight = timers[cpus.len() + job].weight();
+                .min_by_key(|&cpu| (demand[cpu], preferred & (1 << cpu) == 0)).unwrap();
+            if preferred & (1 << cpu) == 0 && cpus.iter().any(|&p| preferred & (1 << p) != 0) {
+                redirected += 1;
+            }
+            let timer = timers[cpus.len() + job];
+            let weight = timer.weight();
             assert!(weight != 0);
             masks[cpu] |= 1 << job;
             total[cpu] += u64::from(weight);
+            demand[cpu] += u64::from(timer.expected_us());
             period[cpu] = period[cpu].max(weight);
         }
         // One normal period per CPU, split by runnable weight. A task
@@ -120,7 +160,7 @@ impl QueuePlan {
                 limited += u32::from(timer.limit(share.max(1) as u32));
             }
         }
-        Self { masks, limited }
+        Self { masks, limited, redirected }
     }
 }
 
@@ -162,15 +202,42 @@ impl RunQueues {
 }
 
 #[test]
+fn interrupted_bursts_accumulate_and_short_calls_decay_slowly() {
+    let mut demand = Demand::EMPTY;
+    demand.observe(1, false, 10_000);
+    assert_eq!(demand.estimate(10_000), 9844);
+    demand.observe(5000, true, 10_000);
+    assert_eq!(demand.estimate(10_000), 9844);
+    demand.observe(5000, true, 10_000);
+    assert_eq!(demand.estimate(10_000), 10_000);
+    demand.observe(5000, false, 10_000);
+    assert_eq!(demand.estimate(10_000), 9375);
+    demand.observe(9900, false, 10_000);
+    assert_eq!(demand.estimate(10_000), 9900);
+    assert_eq!(demand.estimate(4000), 4000);
+}
+
+#[test]
+fn measured_load_overrides_affinity_without_changing_nice_shares() {
+    use crate::time::DispatchTimer;
+    let mut timers = [DispatchTimer::new(0, u32::MAX, 10_000); 4];
+    timers[1] = timers[1].with_demand(2000);
+    let plan = QueuePlan::balance(&[0,1], &[1,2], &mut timers);
+    assert_eq!(plan.masks[..2], [2,1]);
+    assert_eq!(plan.redirected, 2);
+    assert_eq!(timers.map(|t| t.deadline(0)), [5000; 4]);
+}
+
+#[test]
 fn local_fifo_and_remote_tail_respect_the_dispatch_boundary() {
     let ready = RunQueues::EMPTY;
-    ready.publish(&QueuePlan { masks: [0, 7, 8, 0, 0, 0, 0, 0], limited: 0 });
+    ready.publish(&QueuePlan { masks: [0, 7, 8, 0, 0, 0, 0, 0], limited: 0, redirected: 0 });
     assert_eq!(ready.take(1), Some(0));
     assert_eq!(ready.take(2), Some(3));
     assert_eq!(ready.take(2), Some(2));
     assert_eq!(ready.take(1), Some(1));
     assert_eq!(ready.take(2), None);
-    ready.publish(&QueuePlan { masks: [0, 0, 1, 0, 0, 0, 0, 0], limited: 0 });
+    ready.publish(&QueuePlan { masks: [0, 0, 1, 0, 0, 0, 0, 0], limited: 0, redirected: 0 });
     ready.clear();
     assert_eq!(ready.take(1), None);
 }
@@ -180,7 +247,7 @@ fn concurrent_steals_assign_each_job_once() {
     let ready = RunQueues::EMPTY;
     let start = std::sync::Barrier::new(8);
     for _ in 0..32 {
-        ready.publish(&QueuePlan { masks: [0, u32::MAX, 0, 0, 0, 0, 0, 0], limited: 0 });
+        ready.publish(&QueuePlan { masks: [0, u32::MAX, 0, 0, 0, 0, 0, 0], limited: 0, redirected: 0 });
         let mut jobs = Vec::new();
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8).map(|cpu| scope.spawn({

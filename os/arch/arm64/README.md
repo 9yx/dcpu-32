@@ -399,6 +399,18 @@ separate trap frame until all workers have joined. CPU 0 still serializes
 system calls and accounts each slice on the CPU that actually ran it.
 Queues expire at the end of the round, so tasks cannot survive PID reuse.
 
+The scheduler places extra jobs on the lane with the least predicted CPU
+time, breaking ties by affinity. A new task starts at its nominal quantum.
+The [per-thread estimate](../../kernel/src/smp.rs) adds interrupted slices
+until a synchronous trap or a full quantum. It follows peaks immediately
+and decays by a quarter of the gap scaled by the sample length, with a
+minimum scale of 1/16. Estimates use elapsed microseconds without adjusting
+for core speed. They affect placement only. `smptime` reports cumulative
+timed batch microseconds per CPU, including the first tasks but excluding
+solo execution. `smpload` counts placements away from an available preferred
+CPU due to higher estimated demand, before any steals. Both use wrapping
+32-bit hexadecimal counters.
+
 When multiple tasks share a worker, the scheduler divides the longest
 nominal quantum on that worker in proportion to each task's nice-derived
 quantum. Two default tasks receive at most 5 ms each. Remaining CPU budgets

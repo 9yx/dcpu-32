@@ -74,10 +74,15 @@ pub unsafe fn arm_workers() -> bool {
 #[cfg(feature = "tablet-smp")]
 static mut STATS: [u32; 8] = [0; 8];
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-static mut FULL: [u32; 7] = [0; 7];
+static mut FULL: [u32; 8] = [0; 8];
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-pub unsafe fn full_stats() -> [u32; 7] { FULL }
+pub unsafe fn full_stats() -> [u32; 8] { FULL }
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut RUNTIME_US: [u32; 8] = [0; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn worker_runtime() -> [u32; 8] { RUNTIME_US }
 
 #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
 pub unsafe fn local_irq(pc: u64) {
@@ -323,8 +328,9 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         {
             let hints = tasks.map(|task| task.preferred);
-            let limited = crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
-            LIMITED = LIMITED.wrapping_add(limited);
+            let plan = crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
+            LIMITED = LIMITED.wrapping_add(plan.limited);
+            FULL[7] = FULL[7].wrapping_add(plan.redirected);
             for &cpu in &cpus[lanes..count] {
                 if cpu != usize::MAX { QUEUED = QUEUED.wrapping_add(1); }
                 if cpu == 0 { LOCAL_QUEUED = LOCAL_QUEUED.wrapping_add(1); }
@@ -367,7 +373,12 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             FULL[5] = FULL[5].wrapping_add(slice.queries);
             FULL[6] = FULL[6].wrapping_add(u32::from(slice.esr == u64::MAX));
         }
-        (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());
+        let elapsed = slice.elapsed_us();
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if leader.is_none() {
+            RUNTIME_US[cpus[i]] = RUNTIME_US[cpus[i]].wrapping_add(elapsed);
+        }
+        (&mut *(&raw mut crate::KERNEL)).record_worker_slice(pids[i], cpus[i], elapsed, slice.esr == u64::MAX);
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }
     let Some(leader) = leader else { return Ok(slices[0]); };

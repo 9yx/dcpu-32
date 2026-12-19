@@ -198,8 +198,14 @@ extern "C" fn console_main() -> ! {
             assert_eq!(run(b"proctest preempt"), Some(0));
             assert_eq!(run(b"proctest workers"), Some(0));
             let before = board_call!(WorkerPower);
+            let runtime = board_call!(WorkerRuntime);
             assert_eq!(run(b"proctest queues"), Some(0));
             let after = board_call!(WorkerPower);
+            let elapsed = board_call!(WorkerRuntime);
+            for i in 0..8 {
+                let active = if i == 0 { before[4] != 0 } else { before[4] & (1 << i) != 0 };
+                assert_eq!(elapsed[i] != runtime[i], active);
+            }
             assert_eq!(after[5] != before[5], before[4] != 0);
             assert_eq!(after[6] != before[6], before[4] != 0);
             assert_eq!(after[7] != before[7], before[4] != 0);
@@ -415,6 +421,20 @@ extern "C" fn console_main() -> ! {
             b"smppower" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
+                write(&out[..len]);
+            }
+            b"smptime" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out,
+                    b"0=00000000 1=00000000\n2=00000000 3=00000000\n4=00000000 5=00000000\n6=00000000 7=00000000",
+                    board_call!(WorkerRuntime));
+                write(&out[..len]);
+            }
+            b"smpload" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let mut words = board_call!(FullStats);
+                words[0] = words[7];
+                let len = debug::hex_reply(&mut out, b"MOVED=00000000", words);
                 write(&out[..len]);
             }
             b"smpstat" => {

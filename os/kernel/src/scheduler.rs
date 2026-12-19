@@ -180,6 +180,7 @@ enum JoinStatus {
 #[derive(Clone, Copy)]
 struct Task {
     last_worker: Option<u8>,
+    demand: crate::smp::Demand,
     cgroup: u8,
     join: JoinStatus,
     stack_mapping: Option<(u32, u32)>,
@@ -222,6 +223,7 @@ struct Task {
 impl Task {
     const EMPTY: Self = Self {
         last_worker: None,
+        demand: crate::smp::Demand::EMPTY,
         cgroup: 0,
         join: JoinStatus::Joinable,
         stack_mapping: None,
@@ -1155,6 +1157,7 @@ impl Kernel {
         }
         self.tasks[slot] = Task {
             last_worker: None,
+            demand: crate::smp::Demand::EMPTY,
             user_namespace,
             pid_path: path,
             next_namespace_pid: 2,

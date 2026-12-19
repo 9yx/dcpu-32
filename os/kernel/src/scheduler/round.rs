@@ -16,11 +16,16 @@ impl Kernel {
     /// Charge a completed application slice before handling either trap.
     /// This also covers a peer killed before its queued trap is consumed.
     pub fn record_worker(&mut self, pid: u32, cpu: usize, user_us: u32) {
+        self.record_worker_slice(pid, cpu, user_us, false);
+    }
+
+    pub fn record_worker_slice(&mut self, pid: u32, cpu: usize, user_us: u32, interrupted: bool) {
         let Some(slot) = super::task_slot(pid) else { return; };
         if self.is_service(slot) { return; }
         let task = &mut self.tasks[slot];
         if task.pid == pid && task.thread_alive() && cpu < u32::BITS as usize {
             task.last_worker = Some(cpu as u8);
+            task.demand.observe(user_us, interrupted, super::clock::quantum_us(task.nice));
             self.charge_execution(slot, slot, false, user_us, false);
         }
     }
@@ -235,6 +240,7 @@ mod tests {
         k.tasks[2].state = super::super::State::Ready;
         k.record_worker(3, 1, 50);
         assert_eq!(k.tasks[2].thread_cpu_us, 0);
+        assert_eq!(k.tasks[2].demand.estimate(10_000), 10_000);
         assert_eq!(k.worker_mask(next), 0);
     }
 
@@ -268,6 +274,7 @@ mod tests {
         k.tasks[3].nice = -5;
         let (pid, ctx) = k.ordinary_peer().unwrap();
         k.record_worker(pid, 1, 8000);
+        assert_eq!(k.worker_timer(pid, ctx.root).unwrap().expected_us(), 11_334);
         assert_eq!(k.worker_timer(pid, ctx.root).unwrap().deadline(50000), 54000);
         assert_eq!(k.timer_deadline(50000), 60000);
         k.record_worker(pid, 3, 1000);
