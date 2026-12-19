@@ -31,13 +31,17 @@ pub fn check_private<const N: usize>(boot: &Tables<N>, regions: [(usize, usize, 
 }
 
 pub fn build<const N: usize>(
-    tree: &mut Root, boot: &Tables<N>, bank: usize,
+    tree: &mut Root, service: &mut Tables<1>, boot: &Tables<N>, bank: usize,
     regions: [(usize, usize, usize); 4], published: bool,
 ) {
     let base = tree.0.as_ptr() as usize;
     let parent = leaf(boot, boot.0[0][1]);
     tree.0[0] = boot.0[0];
     tree.0[0][1] = (base + PAGE) as u64 | 3;
+    // The POSIX service needs the caller's buffers and its own device
+    // access. Both L1 roots point at the same private L2.
+    service.0[0] = tree.0[0];
+    crate::mmu::restrict_devices(&mut tree.0[0]);
     tree.0[1] = boot.0[parent];
     let mut next = 2;
     for (start, len, offset) in regions {

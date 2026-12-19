@@ -16,6 +16,15 @@ pub(crate) const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 pub(crate) const AF: u64 = 1 << 10;
 pub(crate) const NG: u64 = 1 << 11;
 
+// Stage-1 table descriptor APTable[0], with TCR_EL1.HPD0 clear.
+// Retain EL1 access to the low device subtree for kernel drivers.
+pub(crate) fn restrict_devices(l1: &mut [u64; 512]) {
+    if l1[0] != 0 {
+        assert_eq!(l1[0] & 3, 3);
+        l1[0] |= 1 << 61;
+    }
+}
+
 // TCR_EL1.AS=0. Only the low eight ASID bits are in use.
 pub(crate) fn ttbr(root: usize, slot: u8) -> u64 {
     root as u64 | (u64::from(slot) << 48)

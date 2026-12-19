@@ -38,6 +38,8 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
     for (va, len, _) in ranges {
         boot.map(&mut next, va, va + len, RAM | NG | USER | XN);
     }
+    boot.map(&mut next, 0x4804000, 0x4805000, NG | USER | XN);
+    let mut service = Tables::<1>::empty();
     let neighbor = 0x40803000;
     boot.map(&mut next, neighbor, neighbor + PAGE, RAM | XN);
     process_tables::check_private(&boot, ranges);
@@ -51,7 +53,10 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
         assert_eq!(ttbr >> 48, slot as u64);
         assert_eq!(ttbr & 0x0000_ffff_ffff_ffff, 0x404a9000);
         for published in [true, false] {
-            build(&mut tree, &boot, bank, ranges, published);
+            build(&mut tree, &mut service, &boot, bank, ranges, published);
+            assert_eq!(service.0[0][0], boot.0[0][0]);
+            assert_eq!(tree.0[0][0], boot.0[0][0] | (1 << 61));
+            assert_eq!(tree.0[0][1..], service.0[0][1..]);
             let l2 = leaf(&tree, tree.0[0][1]);
             assert_eq!(l2, 1);
             let adjacent = leaf(&tree, tree.0[l2][(neighbor >> 21) & 511]);

@@ -68,8 +68,13 @@ copied instructions before execution. Workers still flush locally on
 each switch because their idle root omits shared user mappings.
 
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
-Execution is cooperative. Signed programs still share trusted service memory
-and device mappings. Only run trusted builds. Linux binaries are unsupported.
+Execution is cooperative. The console and POSIX server retain access to
+the low device registers. Each child has a restricted L1 device subtree.
+The server uses a second L1 and a distinct ASID for the same client data.
+Slot reuse and publication invalidate both views. On UFS boards the kernel
+checks EL0 access with AT S1E0R after each root change, without reading
+a device register. Signed programs still share service memory, DMA buffers
+and the framebuffer. Only run trusted builds. Linux binaries are unsupported.
 
 Install the new monitor and rebuild all commands before using exec.
 The console still passes a text line to the program. execve and execvp

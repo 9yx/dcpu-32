@@ -158,7 +158,7 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
     }
     #[cfg(feature = "tb128fu")]
-    tablet::memory::activate(if slot == 1 { OWNER } else { slot });
+    tablet::memory::activate(if slot == 1 { OWNER } else { slot }, slot == 1);
     // Only the scheduler's committed exec reply replaces the saved PC.
     if slot >= 2 && context.pc == exec::TRAMPOLINE && frame.pc != u64::from(context.pc) {
         #[cfg(feature = "tb128fu")]

@@ -18,7 +18,7 @@ const SHARED: usize = STACK + PAGE;
 #[repr(C, align(4096))]
 struct Stack([u64; PAGE / 8]);
 static mut STACKS: [Stack; 8] = [const { Stack([0; PAGE / 8]) }; 8];
-static mut TREES: [Tables<11>; 8] = [const { Tables::empty() }; 8];
+static mut TREES: [Tables<13>; 8] = [const { Tables::empty() }; 8];
 const BLANK: Frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
 static mut LANES: [Frame; 8] = [BLANK; 8];
 
@@ -188,7 +188,7 @@ pub fn active() -> bool {
 }
 
 // Called only between batches with every secondary offline and MMU off.
-unsafe fn prepare(cpu: usize, root: usize) {
+unsafe fn prepare(cpu: usize, root: usize) -> usize {
     extern "C" { static text_end: u8; static kernel_sp: u8; }
     let text = &raw const text_end as usize;
     let end = &raw const kernel_sp as usize;
@@ -202,6 +202,7 @@ unsafe fn prepare(cpu: usize, root: usize) {
     tables.map(&mut next, 0x40500000, end, RAM | XN);
     tables.map_range(&mut next, STACK, SHARED, &raw const STACKS[root] as usize, RAM | USER | XN | mmu::NG);
     tables.map_range(&mut next, SHARED, SHARED + PAGE, &raw const ARRIVED as usize, RAM | USER | XN);
+    next
 }
 
 pub const IPI_ROUND: u32 = 0x100;
@@ -534,8 +535,13 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
 // third root reuses ASID 2 while ASID 0 must keep its own stack.
 unsafe fn check_asids() -> bool {
     extern "C" { fn asid_client(); }
+    // Model a low device page with RAM, never touch a peripheral.
+    const PORT: usize = 0x4804000;
     for i in 0..3 {
-        prepare(i, i);
+        let mut next = prepare(i, i);
+        TREES[i].map_range(&mut next, PORT, PORT + PAGE, &raw const ARRIVED as usize,
+                           RAM | USER | XN | mmu::NG);
+        if i != 0 { mmu::restrict_devices(&mut TREES[i].0[0]); }
         STACKS[i].0[MARKER] = 100 * i as u64;
     }
     let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
@@ -548,6 +554,9 @@ unsafe fn check_asids() -> bool {
                                    (1, 2, 102), (0, 0, 3), (2, 2, 201), (0, 0, 4)] {
         if root == 2 { mmu::invalidate_user(asid); }
         mmu::activate_user(&raw const TREES[root] as usize, asid);
+        let par: u64;
+        asm!("at s1e1r, {}", "isb", "mrs {}, par_el1", in(reg) PORT, out(reg) par);
+        ok &= par & 1 == 0 && mmu::user_readable(PORT as u64) == (root == 0);
         let mut frame = BLANK;
         frame.pc = asid_client as *const () as u64;
         frame.sp = (STACK + MARKER * 8) as u64;

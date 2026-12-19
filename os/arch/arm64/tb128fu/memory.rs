@@ -10,6 +10,8 @@ use super::process_tables::{self, CODE, Root};
 // In the EL1-only gap before the fixed EL0 fixture, outside process banks.
 #[link_section = ".process_roots"]
 static mut ROOTS: [Root; SLOTS - 2] = [const { Root::empty() }; SLOTS - 2];
+#[link_section = ".process_roots"]
+static mut SERVICES: [Tables<1>; SLOTS - 2] = [const { Tables::empty() }; SLOTS - 2];
 static mut TABLES: Tables<43> = Tables::empty();
 
 extern "C" {
@@ -53,9 +55,14 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
         map(0x42200000, 0x42800000, RAM | USER | XN | NG);
         AVAILABLE = true;
     }
-    let mut port = |addr| map(addr, addr + PAGE, DEVICE | USER);
+    let mut port = |addr| {
+        assert!(addr < 1 << 30);
+        map(addr, addr + PAGE, DEVICE | USER | NG);
+        PORT_PAGES += 1;
+    };
     if devices & (1 << 24) != 0 {
-        port(0x4804000);
+        HAS_UFS = true;
+        port(UFS);
     }
     if devices & 1 != 0 {
         // PM6125 core, observer channels, owner and PON APID 141.
@@ -137,9 +144,13 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
 
 // Only the trusted console can request publication, between commands.
 // No guest-supplied addresses. The staging area is always non-executable.
+const UFS: usize = 0x4804000;
+static mut HAS_UFS: bool = false;
+static mut PORT_PAGES: u32 = 0;
 static mut USER_PAGES: u32 = 0;
 pub unsafe fn user_pages(slot: usize) -> u32 {
-    USER_PAGES + if PUBLISHED[slot] { 512 } else { 0 }
+    let pages = if slot >= 2 { USER_PAGES - PORT_PAGES } else { USER_PAGES };
+    pages + if PUBLISHED[slot] { 512 } else { 0 }
 }
 static mut AVAILABLE: bool = false;
 pub unsafe fn publish(commit: bool) -> bool {
@@ -158,7 +169,7 @@ pub unsafe fn publish(commit: bool) -> bool {
                 (physical(ACTIVE, CODE, 0) + i * PAGE) as u64 | attr | NG | AF | 3,
             );
         }
-        invalidate_user(ACTIVE as u8);
+        invalidate_views(ACTIVE);
     };
     protect(RAM | XN);
     core::ptr::copy_nonoverlapping(STAGING as *const u8, CODE as *mut u8, 0x200000);
@@ -182,6 +193,14 @@ unsafe fn sync_code(start: usize) {
 const MB: usize = 1 << 20;
 use dcpu32_arm64::exec_layout::EXEC as SCRATCH;
 static mut ACTIVE: usize = 0;
+static mut ACTIVE_ASID: u8 = 0;
+const SERVICE: u8 = 0x80;
+const _: () = assert!(SLOTS <= SERVICE as usize);
+
+unsafe fn invalidate_views(slot: usize) {
+    invalidate_user(slot as u8);
+    if slot >= 2 { invalidate_user(slot as u8 | SERVICE); }
+}
 static mut PUBLISHED: [bool; SLOTS] = [false; SLOTS];
 static mut PROCESS_END: usize = 2;
 
@@ -209,7 +228,7 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
         return Err(11);
     }
     // The slot is inactive. Workers detach before the owner can fork.
-    invalidate_user(child as u8);
+    invalidate_views(child);
     for (va, len, offset) in regions() {
         let target = physical(child, va, offset) as *mut u8;
         if va == SCRATCH {
@@ -219,24 +238,32 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
         }
     }
     if PUBLISHED[parent] { sync_code(process_ram::bank(child)); }
-    process_tables::build(&mut ROOTS[child - 2], &*(&raw const TABLES),
+    process_tables::build(&mut ROOTS[child - 2], &mut SERVICES[child - 2], &*(&raw const TABLES),
         process_ram::bank(child), regions(), PUBLISHED[parent]);
     PUBLISHED[child] = PUBLISHED[parent];
     Ok(())
 }
 
-pub unsafe fn activate(slot: usize) {
-    if ACTIVE == slot {
+pub unsafe fn activate(slot: usize, service: bool) {
+    assert!(slot == 0 || (2..PROCESS_END).contains(&slot));
+    let asid = slot as u8 | if service && slot != 0 { SERVICE } else { 0 };
+    if ACTIVE_ASID == asid {
         return;
     }
     let root = if slot == 0 {
         &raw const TABLES as usize
+    } else if service {
+        &raw const SERVICES[slot - 2] as usize
     } else {
-        assert!((2..PROCESS_END).contains(&slot));
         &raw const ROOTS[slot - 2] as usize
     };
     // Only the non-global regions differ across these roots.
-    activate_user(root, slot as u8);
+    activate_user(root, asid);
+    // Check permissions without issuing a transaction to the controller.
+    if HAS_UFS {
+        assert_eq!(user_readable(UFS as u64), slot == 0 || service);
+    }
+    ACTIVE_ASID = asid;
     ACTIVE = slot;
 }
 
