@@ -570,10 +570,14 @@ the private markers must remain unchanged and all started CPUs must
 power off before retry.
 
 Two successful rounds keep the same workers online and migrate every
-task. CPU 0 accounts for all slices before delivering their sched_yield
-calls in queue order. Each secondary contributes two SVCs to the trace.
-The test checks the saved PC, TLS and private stack marker on each
-return. The same return buffer used by slotrun receives peers in reverse
+task. CPU 0 accounts for all slices before dispatching traps in queue
+order. In the first round CPU 2 takes a timer IRQ while its peers yield.
+Only the interrupted PC crosses the scheduler ABI. The task resumes on
+CPU 3 with live 64-bit x0–x4 and x8, checks their upper bits, reads TLS
+again and yields. Applying a syscall reply on resume would destroy the
+register markers. The trace requires one IRQ and one SVC on CPU 2 for
+these rounds and two SVCs on each other secondary. The test also checks
+the private stack marker on each return. The same return buffer used by slotrun receives peers in reverse
 order. The test rejects a stale PID and checks each trap is consumed once.
 
 On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated

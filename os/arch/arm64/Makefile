@@ -133,13 +133,13 @@ check-irq:
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
 		extra=$$((n > 1)); \
-		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (2 * n + 6) + 6))"; \
+		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (2 * n + 7) + 6))"; \
 		test "$$(grep -Fc "...to EL1 PC $$el1 " $(OUT)/irq/irq-$$n.log)" = "$$((3 * n + extra + 7))"; \
 		for cpu in $$(seq 0 $$((n - 1))); do \
-			expected=$$((4 + 2 * extra + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
+			expected=$$((4 + 2 * extra + (cpu == 2) + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 10; \
-			expected=$$((6 + 2 * (cpu != 0) + 17 * (cpu == 0) + 10 * (cpu == 1) + 7 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
+			expected=$$((6 + 2 * (cpu != 0) + 17 * (cpu == 0) + 10 * (cpu == 1) + 6 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			if [ $$cpu = 1 ] || [ $$cpu = $$((n - 1)) -a $$n -gt 1 ]; then \
 				awk -v cpu=$$cpu '/Taking exception/ && $$NF == cpu { \
@@ -149,7 +149,7 @@ check-irq:
 			fi; \
 		done; \
 		if [ $$n -gt 1 ]; then \
-			grep -Fx 'EL0 resident group abort and migration OK' $$log; \
+			grep -Fx 'EL0 resident group abort, mixed IRQ/SVC and migration OK' $$log; \
 			grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; \
 			grep -Fx 'EL0 SGI and timer both pending, both priorities OK' $$log; \
 		fi; \

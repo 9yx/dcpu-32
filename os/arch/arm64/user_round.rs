@@ -42,6 +42,7 @@ group_client:
     str x19, [sp]
     msr tpidr_el0, x19
     mov x8, #{yield_op}
+    cbnz x21, timed_yield
     svc #0
     .global group_return
 group_return:
@@ -71,6 +72,7 @@ sum_wait_client:
 product_client:
     mul x19, x0, x1
 6:  bl 9f
+timed_yield:
     // These are live AArch64 registers until the next SVC.
     .irp reg, x0, x1, x2, x3, x4, x8
     movk \reg, #0xabcd, lsl #48
@@ -92,6 +94,8 @@ product_spin:
     b.ne 5f
     and \reg, \reg, #0xffffffff
     .endr
+    // Re-read TLS after migration even if the IRQ interrupted the loop after MRS.
+    mrs x12, tpidr_el0
     svc #0
     .global product_end
 product_end:
@@ -331,6 +335,18 @@ fn dispatch_svc(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &Fra
                         |_| unreachable!(), |_| unreachable!());
 }
 
+// A timer return carries no syscall reply. Preserve the native registers
+// and transfer only the interrupted PC to the scheduler.
+fn dispatch_joined(kernel: &mut super::Kernel, mut ctx: super::Context, result: &super::handoff::Slice) {
+    if result.esr == u64::MAX {
+        ctx.pc = result.frame.pc as u32;
+        kernel.interrupt_trap(ctx);
+    } else {
+        assert_eq!(result.esr, 0x56000000);
+        dispatch_svc(kernel, ctx, &result.frame);
+    }
+}
+
 // Independent boot tasks, with neither a common fork site nor a parent
 // relationship. The real scheduler chooses the peer before CPU_ON.
 unsafe fn independent(count: usize, both: bool) -> bool {
@@ -395,7 +411,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             }
         }
         for (i, result) in results.iter().enumerate() {
-            let Some(mut ctx) = selected(kernel) else { return false; };
+            let Some(ctx) = selected(kernel) else { return false; };
             let high = if result.esr == u64::MAX { 0xabcd << 48 } else { 0 };
             if ctx.root != 2 + i as u32 || ctx.pc as u64 != inputs[i].frame.pc
                 || result.ttbr != inputs[i].ttbr || result.tp != inputs[i].tp
@@ -409,15 +425,9 @@ unsafe fn independent(count: usize, both: bool) -> bool {
                         || result.frame.x[9].wrapping_add(result.frame.x[11]) != 0x10000001)) {
                     return false;
                 }
-                dispatch_svc(kernel, ctx, &result.frame);
-            } else {
-                if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
-                    || result.frame.x[11] <= inputs[i].frame.x[11] { return false; }
-                // Only the PC crosses the scheduler boundary on an IRQ.
-                // All GPRs stay live in the saved native frame until SVC.
-                ctx.pc = result.frame.pc as u32;
-                kernel.interrupt_trap(ctx);
-            }
+            } else if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
+                || result.frame.x[11] <= inputs[i].frame.x[11] { return false; }
+            dispatch_joined(kernel, ctx, result);
         }
         inputs = results;
         if pass == quanta { break; }
@@ -667,7 +677,7 @@ unsafe fn republish(cpus: [usize; 2], roots: [u64; 2]) -> bool {
 // between live CPUs. Each store identifies the task, not its worker.
 unsafe fn resident_group<const N: usize>() -> bool {
     use crate::handoff::{reject_last_launch, run_group, stop_workers, workers_parked, Mapping, Slice};
-    extern "C" { fn group_client(); fn group_return(); }
+    extern "C" { fn group_client(); fn group_return(); fn product_spin(); fn product_end(); }
     let entry = group_client as *const () as usize;
     let mut cpus: [usize; N] = core::array::from_fn(|i| i + 1);
     let sp = STACK + MARKER * 8;
@@ -694,6 +704,10 @@ unsafe fn resident_group<const N: usize>() -> bool {
     let entries: [_; 9] = core::array::from_fn(|i| [i as u32, entry as u32, sp as u32]);
     kernel.start(&entries[..N + 2], 0);
     let mut next = inputs;
+    // A queued peer consumes a quantum while all other lanes yield.
+    STACKS[2].0[MARKER - 1] = 0;
+    next[1].frame.x[21] = 1;
+    next[1].frame.pstate &= !0x80;
     for pass in 1..=2 {
         // Leave the two boot roles on CPU 0.
         for _ in 0..2 {
@@ -703,7 +717,7 @@ unsafe fn resident_group<const N: usize>() -> bool {
         let Some(batch) = kernel.ordinary_batch::<N>() else { return false; };
         for (i, (_, ctx)) in batch.iter().enumerate() {
             if ctx.root as usize != i + 2 || ctx.pc as u64 != next[i].frame.pc { return false; }
-            super::apply_reply(&mut next[i].frame, ctx);
+            if next[i].esr != u64::MAX { super::apply_reply(&mut next[i].frame, ctx); }
         }
         let Ok(results) = run_group(cpus, next, true) else { return false; };
         if !workers_parked() || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
@@ -725,17 +739,25 @@ unsafe fn resident_group<const N: usize>() -> bool {
                 if pid != kernel.selected_pid() || pending.remove(selected.root).is_some() { return false; }
                 slice
             };
-            let expected = 100 * (i as u64 + 1) + pass;
+            let expected = 100 * (i as u64 + 1) + if i == 1 { 1 } else { pass };
             let (pid, ctx) = batch[i];
             if kernel.selected_pid() != pid || kernel.worker_mask(pid) != 1 << cpus[i]
-                || result.esr != 0x56000000 || result.frame.pc != group_return as *const () as u64
-                || result.frame.x[8] != dcpu32_os_abi::process::SCHED_YIELD as u64
-                || result.frame.x[20] != next[i].tp
                 || result.frame.x[19] != expected || result.tp != expected
                 || markers[i].read_volatile() != expected { return false; }
-            dispatch_svc(kernel, ctx, &result.frame);
-            next[i].frame = result.frame;
-            next[i].tp = result.tp;
+            if i == 1 && pass == 1 {
+                let spin = product_spin as *const () as u64;
+                if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
+                    || result.frame.x[11] == 0 || result.frame.x[8] >> 48 != 0xabcd { return false; }
+                STACKS[2].0[MARKER - 1] = 1;
+            } else {
+                let pc = if i == 1 { product_end as *const () } else { group_return as *const () };
+                if result.esr != 0x56000000 || result.frame.pc != pc as u64
+                    || result.frame.x[8] != dcpu32_os_abi::process::SCHED_YIELD as u64
+                    || (i != 1 && result.frame.x[20] != next[i].tp)
+                    || (i == 1 && (cpus[i] != 3 || result.frame.x[12] != expected)) { return false; }
+            }
+            dispatch_joined(kernel, ctx, &result);
+            next[i] = result;
         }
         if !pending.is_empty() { return false; }
         cpus.rotate_left(1);
@@ -803,7 +825,7 @@ pub unsafe fn check(count: usize) -> bool {
         super::handoff::stop_workers();
         let grouped = if count == 8 { resident_group::<7>() } else { resident_group::<3>() };
         if !grouped { return false; }
-        crate::virt::stage(b"EL0 resident group abort and migration OK");
+        crate::virt::stage(b"EL0 resident group abort, mixed IRQ/SVC and migration OK");
         if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1)
             || !independent(count, false) || !independent(count, true) { return false; }
     }
