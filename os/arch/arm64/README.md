@@ -450,7 +450,8 @@ their root has been detached, including jobs run by CPU 0. Workers try
 these offers before mailbox offers and skip every job they ran themselves.
 `smpextra` reports this subset of `smpsteal` by destination CPU. CPU 0
 retains its selected root and never offers its first frame or takes a yield.
-During independent launches CPU 0 can account and queue completed peers
+During independent launches and after GO in all-remote process batches,
+CPU 0 can account and queue completed peers
 while waiting for other workers. It acquires each source's FINISHED signal
 before accepting its private frame. For a claimed frame or a queue job,
 only the final owner publishes the return bit after its last access.
@@ -469,14 +470,17 @@ return to the coordinator until a timer preemption or another centrally
 handled syscall ends the sequence. This prevents a spinning task on the
 fastest lane from repeatedly gaining an extra turn.
 
-During an independent launch CPU 0 can also submit the selected process's
+In either case CPU 0 can also submit the selected process's
 register-only CALL to the POSIX server while a peer is still running.
 The scheduler checks ownership, pending work, filters and deadlines in
 `can_submit_worker_call`. The usual syscall handler delivers or queues the
 message in FIFO order. The saved frame records submission so the coordinator
 cannot replay the trap. Selecting the receiver and switching address spaces
 still wait for all workers to finish. Run `proctest calls` with nine
-processes and compare `smpcall` before and after to count early submissions.
+processes or `proctest duo` with just two. Compare `smpcall` before and
+after to count early submissions. With at least two workers, both tasks
+in the latter test run remotely when scheduled together. A partial start
+or a rejected mapping before GO cancels that launch without submitting IPC.
 
 For each unfiltered application the coordinator also snapshots the group
 and session IDs as visible in its PID namespace. These identities stay frozen

@@ -33,6 +33,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues" | b"calls")) = mode {
         return capacity(mode).err().unwrap_or(0) as i32;
     }
+    if mode == Some(b"duo") {
+        return remote_calls().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"ipc") {
         return ipc_objects().err().unwrap_or(0) as i32;
     }
@@ -398,6 +401,26 @@ fn timer() -> Result<(), u32> {
     if !expired || status != SIGKILL || info?.si_pid != child {
         return Err(os::EIO);
     }
+    Ok(())
+}
+
+// Two runnable processes fit on remote workers alone. Let each take
+// turns making a register call while its sibling holds the other CPU.
+fn remote_calls() -> Result<(), u32> {
+    let child = os::fork()?;
+    let pid = os::getpid()?;
+    for round in 0..96 {
+        // Let the server finish the other caller's reply before the
+        // next request. A single yield can serialize the two clients.
+        for _ in 0..5 { os::process::sched_yield()?; }
+        if (round % 2 == 0) == (child == 0) {
+            let start = os::time::monotonic_micros()?;
+            while os::time::monotonic_micros()?.wrapping_sub(start) < 300 { core::hint::spin_loop(); }
+        }
+        if os::getpid()? != pid || pid == 0 { return Err(os::EIO); }
+    }
+    if child == 0 { os::exit(42); }
+    if os::waitpid(child, 0)? != (child, 42 << 8) { return Err(os::EIO); }
     Ok(())
 }
 

@@ -291,9 +291,9 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
 pub static mut FINISHES: [u32; 5] = [0; 5];
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-unsafe fn submit_local_call(pid: u32, slice: &crate::handoff::Slice, lanes: usize) -> bool {
+unsafe fn submit_selected_call(pid: u32, home: usize, slice: &crate::handoff::Slice, lanes: usize) -> bool {
     let f = &slice.frame;
-    if !slice.local || !dcpu32_arm64::paired::register_call(slice.esr, f.pc, f.x[8], f.x[0]) {
+    if !dcpu32_arm64::paired::register_call(slice.esr, f.pc, f.x[8], f.x[0]) {
         return false;
     }
     let mut context = crate::CURRENT.unwrap();
@@ -302,7 +302,7 @@ unsafe fn submit_local_call(pid: u32, slice: &crate::handoff::Slice, lanes: usiz
         != dcpu32_arm64::paired::Admission::Dispatch || !kernel.can_submit_worker_call(pid, &context) {
         return false;
     }
-    finish_frame(0, 0, slice, pid, context.root, lanes);
+    finish_frame(0, home, slice, pid, context.root, lanes);
     let kernel = &mut *(&raw mut crate::KERNEL);
     let entered = crate::micros();
     #[cfg(feature = "virt-process")]
@@ -403,7 +403,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let mut early = |i: usize, cpu: usize, slice: &crate::handoff::Slice| {
         if i == 0 {
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-            if submit_local_call(pids[0], slice, lanes) { retired |= 1; }
+            if submit_selected_call(pids[0], cpu, slice, lanes) { retired |= 1; }
             return;
         }
         finish_frame(i, cpu, slice, pids[i], roots[i] as u32, lanes);

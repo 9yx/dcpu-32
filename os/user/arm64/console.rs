@@ -238,10 +238,12 @@ extern "C" fn console_main() -> ! {
             for i in [5, 6] {
                 assert_eq!(clocks[i] != final_stats[i], before[4] != 0);
             }
-            let calls = board_call!(WorkerStarts)[7];
-            assert_eq!(run(b"proctest calls"), Some(0));
-            let delivered = board_call!(WorkerStarts)[7].wrapping_sub(calls);
-            assert_eq!(delivered != 0, before[4] != 0);
+            for command in [b"proctest calls".as_slice(), b"proctest duo"] {
+                let calls = board_call!(WorkerStarts)[7];
+                assert_eq!(run(command), Some(0));
+                let delivered = board_call!(WorkerStarts)[7].wrapping_sub(calls);
+                assert_eq!(delivered != 0, before[4] != 0);
+            }
         }
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest cputimer"), Some(0));

@@ -697,12 +697,14 @@ unsafe fn dispatch_with(
             }
         }
     }
-    // Independent launches cannot roll back. While waiting for a slow
-    // lane, stage completed peers out of order. Acquire FINISHED before
-    // sampling offers, never the other way round.
+    // GO commits a gated launch too: every remote mapping and timer passed
+    // READY. Never consume a partial startup or an aborted round. Acquire
+    // FINISHED before sampling offers, never the other way round.
     let mut copied = 0u8;
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-    if independent {
+    if independent || (timed && local.is_none() && count > 1
+        && GATE.load(Ordering::Acquire) == GO && slices.iter().all(|s| s.run.is_some())) {
+        let offset = usize::from(local.is_some());
         let mut pending = mask as u8;
         let mut queued = 0u8;
         loop {
@@ -725,11 +727,10 @@ unsafe fn dispatch_with(
                     collect(cpu, &mut slices[lane]);
                     copied |= 1 << cpu;
                     if !slices[lane].rejected() {
-                        // Independent batches always have a local lane at 0.
-                        returned(lane + 1, cpu, &slices[lane]);
+                        returned(lane + offset, cpu, &slices[lane]);
                     }
                 }
-                backlog::collect_returns(count + 1, &mut queued, returned);
+                if offset != 0 { backlog::collect_returns(count + offset, &mut queued, returned); }
             }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
