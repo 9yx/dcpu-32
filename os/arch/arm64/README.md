@@ -153,6 +153,21 @@ unmasked output, deadline passed), D=W=E=0. In that state use
 It requires refusal (R=2), no programmed interval, no enabled or active
 SPIs and identical snapshots. This does not demonstrate IRQ delivery.
 
+Use `python3 -B os/arch/arm64/usb_debug.py run bootroute` to read the
+CPU 0 interrupt interface without enabling routing or acknowledging IRQs.
+D, S and I report GICD_CTLR, ICC_SRE_EL1 and DAIF. C, P and G report
+ICC_CTLR_EL1, ICC_PMR_EL1 and ICC_IGRPEN1_EL1, or FFFFFFFF when SRE
+is off. V is 1 when VBAR matches the kernel vector table. B is a bitmap
+of conditions preventing the reversible QEMU probe. Bits 0 through 4
+mean affinity routing off, system register interface off, forwarding
+enabled or distributor busy, IRQs unmasked, and wrong vector base.
+A zero bitmap still requires separate timer, PPI and handoff checks.
+`python3 -B os/arch/arm64/check_apps.py --core-probe bootroute` verifies
+two identical readings on Lenovo with distributor forwarding disabled.
+On TB128FU the measured values were B=1, D=0, S=1, I=3C0, C=440,
+P=F0, G=0 and V=1 before and after the mixed CPU workload. Enabling
+affinity routing here would persist until reset. The probe leaves it off.
+
 Use `python3 -B os/arch/arm64/usb_debug.py run bootppi` to inspect the
 awake CPU 0 redistributor without acknowledging any interrupt. P is
 the virtual timer interrupt ID. E, N, A and G are the enabled, pending,

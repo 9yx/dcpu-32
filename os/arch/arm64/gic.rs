@@ -241,7 +241,7 @@ pub(super) unsafe fn local_state(sgi: usize) -> [u32; 4] {
 }
 
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-pub enum BootProbe { Snapshot, Timer, Ppi, Borrow }
+pub enum BootProbe { Snapshot, Timer, Ppi, Borrow, Route }
 
 /// Boot CPU only, before enabling preemption. The board adapter must
 /// validate the topology and map the diagnostic registers first.
@@ -254,6 +254,27 @@ pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
     }
     match probe {
         BootProbe::Snapshot => snapshot(0),
+        BootProbe::Route => {
+            extern "C" { static vectors: u8; }
+            let (feature, vbar): (u64, u64);
+            asm!("mrs {}, id_aa64pfr0_el1", "mrs {}, vbar_el1", out(reg) feature, out(reg) vbar);
+            if (feature >> 24) & 15 == 0 { return [u32::MAX; 8]; }
+            let sre: u64;
+            asm!("mrs {}, ICC_SRE_EL1", out(reg) sre);
+            let dist = read(BOARD.gic().0, 0);
+            let valid = vbar == &raw const vectors as u64;
+            let blocked = dcpu32_arm64::route_blockers(dist, sre as u32, daif as u32, valid);
+            let mut out = [blocked, dist, sre as u32, daif as u32,
+                           u32::MAX, u32::MAX, u32::MAX, valid as u32];
+            // Do not access ICC registers with SRE off or acknowledge an IRQ.
+            if sre & 1 != 0 {
+                let (ctl, pmr, group): (u64, u64, u64);
+                asm!("mrs {}, ICC_CTLR_EL1", "mrs {}, ICC_PMR_EL1", "mrs {}, ICC_IGRPEN1_EL1",
+                     out(reg) ctl, out(reg) pmr, out(reg) group);
+                out[4..7].copy_from_slice(&[ctl as u32, pmr as u32, group as u32]);
+            }
+            out
+        }
         BootProbe::Timer => timer_test(),
         BootProbe::Borrow => masked_test(true),
         BootProbe::Ppi => {
@@ -350,26 +371,22 @@ pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
 pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     use crate::handoff::ROUND_ACTIVE;
-    let (sre, daif, mpidr): (u64, u64, u64);
-    asm!("mrs {}, ICC_SRE_EL1", "mrs {}, daif", "mrs {}, mpidr_el1",
-         out(reg) sre, out(reg) daif, out(reg) mpidr);
+    let route = boot_probe(BootProbe::Route);
     let Some(r) = redistributor(0) else { return [u32::MAX; 8]; };
-    if sre & 1 == 0 || daif & 0x80 == 0 || mpidr & 0xff00ffffff != BOARD.affinity(0)
-        || read(r, 0x14) & 6 != 0
-        || read(BOARD.gic().0, 0) & 0x80000017 != 0x10
+    if route[0] != 0 || read(r, 0x14) & 6 != 0
         || ROUND_ACTIVE.compare_exchange(0, IRQ_ONCE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return [u32::MAX; 8];
     }
     let previous = LAST_IRQ.load(Ordering::Acquire);
-    let (vbar, ctl, pmr, group): (u64, u64, u64, u64);
-    asm!("mrs {}, vbar_el1", "mrs {}, ICC_CTLR_EL1", "mrs {}, ICC_PMR_EL1",
-         "mrs {}, ICC_IGRPEN1_EL1", out(reg) vbar, out(reg) ctl, out(reg) pmr, out(reg) group);
+    let vbar: u64;
+    asm!("mrs {}, vbar_el1", out(reg) vbar);
+    let [_, _, _, _, ctl, pmr, group, _] = route;
     let mut result = [u32::MAX; 8];
     if let Some(saved) = crate::preemption::claim() {
         result = run_once(0, false, mask_source);
         asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb", "dsb sy",
              "msr ICC_IGRPEN1_EL1, {}", "msr vbar_el1, {}", "isb",
-             in(reg) ctl, in(reg) pmr, in(reg) group, in(reg) vbar);
+             in(reg) ctl as u64, in(reg) pmr as u64, in(reg) group as u64, in(reg) vbar);
         if !restore_timer(saved) { result[0] = 6; }
     }
     LAST_IRQ.store(previous, Ordering::Release);

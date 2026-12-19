@@ -9,6 +9,27 @@ pub mod exec_layout;
 pub mod paired;
 pub mod topology;
 
+/// Reversible probes cannot turn on affinity routing or the system
+/// register interface. Local interrupt and timer checks are separate.
+pub fn route_blockers(dist: u32, sre: u32, daif: u32, vectors: bool) -> u32 {
+    u32::from(dist & 0x10 == 0)
+        | (u32::from(sre & 1 == 0) << 1)
+        | (u32::from(dist & 0x80000007 != 0) << 2)
+        | (u32::from(daif & 0x80 == 0) << 3)
+        | (u32::from(!vectors) << 4)
+}
+
+#[test]
+fn reversible_route_requires_quiet_forwarding_and_existing_interfaces() {
+    assert_eq!(route_blockers(0x50, 7, 0x3c0, true), 0);
+    assert_eq!(route_blockers(0, 1, 0x80, true), 1);
+    assert_eq!(route_blockers(0, 0, 0x80, true), 3);
+    for bit in [1, 2, 4, 1 << 31] {
+        assert_eq!(route_blockers(0x10 | bit, 1, 0x80, true), 4);
+    }
+    assert_eq!(route_blockers(0x10, 1, 0, false), 24);
+}
+
 /// Before the scheduler owns the timer, a live deadline belongs to the
 /// previous owner. ISTATUS is unspecified when ENABLE is clear.
 pub fn boot_timer_available(control: u64) -> bool {

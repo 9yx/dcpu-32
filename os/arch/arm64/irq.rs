@@ -162,6 +162,9 @@ unsafe fn check_boot_irq() {
     let interface = boot_interface();
     assert_eq!(interface[1] & 2, 2);
     assert_eq!(interface[2], 0x40);
+    let route = crate::gic::boot_probe(BootProbe::Route);
+    assert_eq!(route, [0, read(dist, 0), interface[5] as u32, interface[4] as u32,
+                       interface[1] as u32, 0x40, interface[3] as u32, 1]);
     let before = crate::gic::boot_probe(BootProbe::Snapshot);
     let local = crate::gic::boot_probe(BootProbe::Ppi);
     let timer = crate::gic::timer_state();
@@ -183,6 +186,7 @@ unsafe fn check_boot_irq() {
             assert_eq!(result[6], 3);
         }
         assert_eq!(boot_interface(), interface);
+        assert_eq!(crate::gic::boot_probe(BootProbe::Route), route);
         assert_eq!(crate::gic::timer_state(), timer);
         assert_eq!(crate::gic::boot_probe(BootProbe::Snapshot), before);
         assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), local);

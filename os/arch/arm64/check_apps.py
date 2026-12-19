@@ -378,7 +378,21 @@ def check_core_probe(fd, command):
                              "C=00000000 G=00000000\nR=00000000 T=00000005")):
             raise AssertionError((command, initial, local))
     reply = run_line(fd, "boottimer" if busy else command).strip()
-    if command == "bootppi":
+    if command == "bootroute":
+        match = re.fullmatch(
+            r"B=0000000([13]) D=00000000\nS=0000000([0-7]) I=([0-9A-F]{8})"
+            r"\nC=([0-9A-F]{8}) P=([0-9A-F]{8})\nG=([0-9A-F]{8}) V=00000001", reply)
+        if not match or run_line(fd, command).strip() != reply:
+            raise AssertionError((command, reply))
+        blocked, sre, daif, ctl, pmr, group = (int(word, 16) for word in match.groups())
+        if not daif & 0x80 or daif & ~0x3c0:
+            raise AssertionError((command, reply))
+        if sre & 1:
+            if blocked != 1 or ctl == 0xffffffff or pmr > 255 or group > 1:
+                raise AssertionError((command, reply))
+        elif blocked != 3 or (ctl, pmr, group) != (0xffffffff,) * 3:
+            raise AssertionError((command, reply))
+    elif command == "bootppi":
         match = re.fullmatch(
             r"P=00000013 E=00000000\nN=([0-9A-F]{8}) A=00000000"
             r"\nC=([0-9A-F]{8}) G=[0-9A-F]{8}\nR=000000[0-9A-F]{2} T=00000005", reply)
@@ -700,7 +714,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy", "bootppi", "bootborrow"], help="Check a cold handoff phase or the boot CPU timer and local interrupt state")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy", "bootppi", "bootborrow", "bootroute"], help="Check a cold handoff phase or the boot CPU timer and local interrupt state")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
