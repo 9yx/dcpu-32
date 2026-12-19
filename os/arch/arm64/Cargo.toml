@@ -16,6 +16,7 @@ path = "lib.rs"
 arm64-virt = []
 irq-test = ["arm64-virt"]
 virt-process = ["tb128fu"]
+warm-reject-probe = ["virt-process"]
 tablet-smp = ["tb128fu"]
 worker-probe = ["tablet-smp"]
 panic-probe = ["virt-process"]

@@ -2,6 +2,21 @@
 //! Each job owns a disjoint stream, so no shared counter or lock is required.
 pub const JOBS: usize = 32;
 
+/// Only a validated local application can guarantee a first trap when
+/// a remote translation fails. Cold launches still need all-or-nothing entry.
+pub fn independent_start(local_app: bool, remote: u32, parked: u32) -> bool {
+    local_app && remote.count_ones() >= 2 && remote & !parked == 0
+}
+
+#[test]
+fn independent_start_requires_a_local_return_and_every_remote_online() {
+    assert!(independent_start(true, 0x86, 0xfe));
+    assert!(!independent_start(true, 0x86, 0x7e));
+    assert!(!independent_start(false, 0x86, 0xfe));
+    assert!(!independent_start(true, 0, 0xfe));
+    assert!(!independent_start(true, 2, 0xfe));
+}
+
 pub fn jobs(cpu: usize, count: usize) -> impl Iterator<Item = usize> {
     (cpu..JOBS).step_by(count)
 }

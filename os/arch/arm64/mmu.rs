@@ -256,7 +256,10 @@ pub(crate) unsafe fn with_gic_control(
 
 // Dedicated to the one-shot CPU 1 test. Only the fixture page is readable
 // at EL0. The loop uses registers only, with no mapped user stack.
-#[link_section = ".process_roots"]
+// Keep the tablet probe in the reserved EL1 table area. The gap below
+// the fixed user fixture must also fit the application translation roots.
+#[cfg_attr(feature = "tb128fu", link_section = ".service_roots")]
+#[cfg_attr(not(feature = "tb128fu"), link_section = ".process_roots")]
 static mut IRQ_PROBE: Tables<6> = Tables::empty();
 
 pub(crate) unsafe fn init_irq_probe() {

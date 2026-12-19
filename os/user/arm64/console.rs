@@ -203,6 +203,9 @@ extern "C" fn console_main() -> ! {
             let steals = board_call!(WorkerSteals);
             let backlog = board_call!(BacklogSteals);
             assert_eq!(run(b"proctest queues"), Some(0));
+            let starts = board_call!(WorkerStarts);
+            assert_eq!(starts[0] != 0, before[4] != 0);
+            assert_eq!(starts[1], starts[2]); // One rejected mapping only in the probe.
             let migrated = board_call!(WorkerSteals);
             let extra = board_call!(BacklogSteals);
             for i in 0..8 {
@@ -410,6 +413,11 @@ extern "C" fn console_main() -> ! {
                 let mut words = board_call!(WorkerPower);
                 words.copy_within(5..7, 0);
                 let len = debug::hex_reply(&mut out, b"RUN=00000000 CAP=00000000", words);
+                write(&out[..len]);
+            }
+            b"smpstart" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out, b"FAST=00000000 SKIP=00000000", board_call!(WorkerStarts));
                 write(&out[..len]);
             }
             b"smplocal" => {

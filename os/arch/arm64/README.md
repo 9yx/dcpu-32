@@ -378,8 +378,15 @@ A single runnable application runs on CPU 0 with the scheduler timer armed.
 Fast SVC returns retain its original deadline. A scheduling trap masks the
 saved frame and stops the timer before another task can run. With two to seven eligible
 processes, CPUs 1–7 execute timed application slices. With eight, CPU 0 also
-runs the selected application on its current translation root. It unmasks IRQs
-in the eight-way EL0 slice after the seven remote lanes have passed admission.
+runs the selected application on its current translation root. For a full
+ordinary batch with a validated local frame and all workers already online,
+each CPU enters EL0 as soon as its own mapping and timer checks pass.
+A rejected remote task stays ready. Completed traps are never replayed.
+Cold launches and remote-only batches still wait for every lane to pass.
+`smpstart` counts independent batches (FAST) and rejected remote frames
+in those batches (SKIP). The QEMU `warm-reject-probe` changes the expected
+physical page on one remote lane once and verifies recovery through the
+same process suite.
 CPU 0 saves its first trap and checks the ready queues before joining the
 remote CPUs and changing scheduler state. Each secondary detaches from its process
 before waiting for the next batch. A smaller batch can reuse a subset of
@@ -470,8 +477,10 @@ local reply. Elapsed time in these slices is charged as application time.
 
 On the normal tablet and QEMU process profiles, each resident worker
 tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
-the next command to its mailbox, then [targets that CPU](ipi.rs) using
-the board affinity map. The detached worker waits in WFI with IRQs masked.
+the next command to each mailbox, then [targets the workers](ipi.rs) using
+the board affinity map. Independent launches send one SGI per cluster.
+`smpipi` counts target CPUs, so each send can be matched against the
+individual acknowledgements. The detached worker waits in WFI with IRQs masked.
 It acknowledges and completes the SGI before reading NEXT or STOP, even
 when the command was already visible. STOP restores the saved group and
 priority before power-off. If the SGI was already enabled, pending, active

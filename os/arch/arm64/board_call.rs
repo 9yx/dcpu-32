@@ -79,4 +79,5 @@ calls! {
     WorkerYields = 69 => 0,
     WorkerSteals = 70 => 0,
     BacklogSteals = 71 => 0,
+    WorkerStarts = 72 => 0,
 }

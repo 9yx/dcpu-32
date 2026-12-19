@@ -147,6 +147,8 @@ impl Returns {
 }
 
 impl Slice {
+    pub fn rejected(&self) -> bool { self.rc != 0 }
+
     // Convert both boundaries to preserve sub-microsecond rounding across
     // adjacent intervals. The worker watchdog bounds a slice to seconds.
     pub fn elapsed_us(&self) -> u32 {
@@ -208,20 +210,32 @@ const STOP: u32 = 9;
 
 // CPU 0 owns this mask. Workers only consume commands from their own slots.
 static mut PARKED: u32 = 0;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static mut STARTS: [u32; 2] = [0; 2];
 #[cfg(feature = "tablet-smp")]
 pub static mut POWER: [u32; 3] = [0; 3];
 
-unsafe fn signal(cpu: usize, command: u32) {
-    let slot = &MAIL[cpu - 1];
-    slot.stage.store(command, Ordering::Release);
+unsafe fn signal(cpus: &[usize], command: u32) {
+    let mut event = false;
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-    if slot.targeted.load(Ordering::Relaxed) != 0 {
-        #[cfg(feature = "tablet-smp")]
-        { POWER[2] = POWER[2].wrapping_add(1); }
-        crate::ipi::reschedule(0, PARKED as u8 | 1, 1 << cpu);
-        return;
+    let mut targets = 0u8;
+    for &cpu in cpus {
+        let slot = &MAIL[cpu - 1];
+        slot.stage.store(command, Ordering::Release);
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if slot.targeted.load(Ordering::Relaxed) != 0 {
+            targets |= 1 << cpu;
+            continue;
+        }
+        event = true;
     }
-    asm!("dsb sy", "sev");
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if targets != 0 {
+        #[cfg(feature = "tablet-smp")]
+        { POWER[2] = POWER[2].wrapping_add(targets.count_ones()); }
+        crate::ipi::reschedule(0, PARKED as u8 | 1, targets);
+    }
+    if event { asm!("dsb sy", "sev"); }
 }
 
 pub unsafe fn workers_parked() -> bool {
@@ -235,7 +249,7 @@ pub unsafe fn stop_workers() {
     for cpu in 1..8 {
         if mask & (1 << cpu) == 0 { continue; }
         // Serialize power transitions, including the last CPU in a cluster.
-        signal(cpu, STOP);
+        signal(&[cpu], STOP);
         let start = crate::micros();
         while psci::affinity(cpu) != 1 {
             if crate::micros().wrapping_sub(start) >= 2_000_000 { failed(cpu, STOP); }
@@ -342,7 +356,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         'worker: loop {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-            if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
+            if resident && timer.is_some() && (*mail).rc == 0 && GATE.load(Ordering::Acquire) == GO {
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
                 let next = if (*mail).resume_yield(ran != 0) {
                     Some(mail)
@@ -469,7 +483,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
     }
     #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
     if timed && (!timer_ready || (*mail).timer.is_none()) { (*mail).rc = 18; }
-    if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
+    if mode == ENTER && matches!(GATE.load(Ordering::Acquire), HOLD | ABORT) {
         let state = if (*mail).rc == 0 { READY } else { REJECTED };
         slot.stage.store(state, Ordering::Release);
         while GATE.load(Ordering::Acquire) == HOLD { core::hint::spin_loop(); }
@@ -564,7 +578,7 @@ unsafe fn dispatch_lanes<const N: usize>(
 // accepted lane before letting CPU 0 reuse any stack, root or mailbox.
 unsafe fn dispatch_with(
     cpus: &[usize], slices: &mut [Slice], mode: u32, mut launch: impl FnMut(usize) -> bool,
-) -> Option<()> {
+) -> Option<bool> {
     // A full process batch keeps its first task on the current CPU.
     // Only remote lanes use PSCI and mailboxes.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
@@ -598,43 +612,64 @@ unsafe fn dispatch_with(
             return None;
         }
     }
+    // The local root is already validated. Only infallible NEXT sends
+    // remain for parked workers. No remote rejection can cancel this round.
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    let independent = dcpu32_arm64::batch::independent_start(
+        timed && local.as_ref().is_some_and(|s| s.run.is_some())
+            && slices.iter().all(|s| s.run.is_some()), mask, parked,
+    );
+    #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
+    let independent = false;
     for (lane, &cpu) in cpus.iter().enumerate() {
         let slot = &MAIL[cpu - 1];
-        slot.slice.get().cast::<Slice>().write(slices[lane]);
+        let mail = slot.slice.get().cast::<Slice>();
+        mail.write(slices[lane]);
+        // QEMU only. Change the expected physical page, never the translation.
+        #[cfg(all(feature = "warm-reject-probe", not(feature = "tablet-smp")))]
+        if independent && STARTS[0] == 0 && lane == 0 {
+            (*mail).mapping.as_mut().unwrap().text.1 ^= 4096;
+        }
         if parked & (1 << cpu) == 0 { slot.stage.store(0, Ordering::Relaxed); }
     }
-    GATE.store(if count > 1 { HOLD } else { 0 }, Ordering::Relaxed);
+    GATE.store(if independent { GO } else if count > 1 { HOLD } else { 0 }, Ordering::Relaxed);
     ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let mut started = 0;
-    for &cpu in cpus {
-        let bit = 1 << cpu;
-        if parked & bit != 0 {
-            signal(cpu, NEXT);
-        } else {
-            if !launch(cpu) { break; }
-            #[cfg(feature = "tablet-smp")]
-            if resident { POWER[0] = POWER[0].wrapping_add(1); }
-            if resident { PARKED |= bit; }
+    if independent {
+        signal(cpus, NEXT);
+        started = count;
+    } else {
+        for &cpu in cpus {
+            let bit = 1 << cpu;
+            if parked & bit != 0 {
+                signal(&[cpu], NEXT);
+            } else {
+                if !launch(cpu) { break; }
+                #[cfg(feature = "tablet-smp")]
+                if resident { POWER[0] = POWER[0].wrapping_add(1); }
+                if resident { PARKED |= bit; }
+            }
+            // Keep the accepted lanes a prefix, even on partial cold startup.
+            started += 1;
         }
-        // Keep the accepted lanes a prefix, even on partial cold startup.
-        started += 1;
     }
     let start = crate::micros();
     if count > 1 {
-        // No process may run on a partial launch or a failed translation.
         let mut ready = started == count;
-        for &cpu in &cpus[..started] {
-            while ready {
-                match MAIL[cpu - 1].stage.load(Ordering::Acquire) {
-                    READY => break,
-                    REJECTED => ready = false,
-                    _ if crate::micros().wrapping_sub(start) >= 1_000_000 => ready = false,
-                    _ => core::hint::spin_loop(),
+        if !independent {
+            for &cpu in &cpus[..started] {
+                while ready {
+                    match MAIL[cpu - 1].stage.load(Ordering::Acquire) {
+                        READY => break,
+                        REJECTED => ready = false,
+                        _ if crate::micros().wrapping_sub(start) >= 1_000_000 => ready = false,
+                        _ => core::hint::spin_loop(),
+                    }
                 }
             }
+            GATE.store(if ready { GO } else { ABORT }, Ordering::Release);
         }
-        GATE.store(if ready { GO } else { ABORT }, Ordering::Release);
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if ready {
             if let Some(first) = local {
@@ -673,7 +708,7 @@ unsafe fn dispatch_with(
     }
     ROUND_ACTIVE.store(0, Ordering::Release);
     if started != count { stop_workers(); return None; }
-    Some(())
+    Some(independent)
 }
 
 #[cfg(feature = "irq-test")]
@@ -817,7 +852,15 @@ pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) ->
     }
     if !cfg!(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp")) && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
-    dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu)).ok_or(2u32)?;
+    let independent = dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu)).ok_or(2u32)?;
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if independent {
+        STARTS[0] = STARTS[0].wrapping_add(1);
+        STARTS[1] = STARTS[1].wrapping_add(inputs.iter().filter(|s| s.rejected()).count() as u32);
+        // The local task ran. Returning an error would replay it and lose
+        // completed remote traps. The monitor skips only rejected frames.
+        return Ok(());
+    }
     if let Some(failed) = inputs.iter().find(|r| r.rc != 0) {
         stop_workers();
         return Err(10 + failed.rc);

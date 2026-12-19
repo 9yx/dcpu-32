@@ -191,8 +191,7 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
             }
         }
         if width >= 2 {
-            // Mapping and admission failures occur before any user entry.
-            // In that case the selected frame can still run locally.
+            // Only failures before user entry may fall back to local execution.
             return run_users(slot, *next, &batch[1..width], None).ok();
         }
     }
@@ -355,6 +354,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         return Err(16);
     }
 
+    // A warm independent launch can reject a remote mapping after other
+    // tasks entered EL0. Leave that task ready, just like a rejected queue job.
+    for (cpu, slice) in cpus[..lanes].iter_mut().zip(slices.iter()) {
+        if slice.rejected() { *cpu = usize::MAX; }
+    }
     #[cfg(feature = "tablet-smp")]
     if leader.is_none() {
         let peak = dcpu32_arm64::batch::peak_overlap(slices, |s| (s.start, s.end));
@@ -366,7 +370,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             RESULT[3] += u32::from(peak == 2);
         }
         for (i, slice) in slices.iter().enumerate() {
-            if slice.esr == u64::MAX && (0x42001000..0x42200000).contains(&slice.frame.pc) {
+            if cpus[i] != usize::MAX && slice.esr == u64::MAX && (0x42001000..0x42200000).contains(&slice.frame.pc) {
                 let cpu = slice.migrated_to.map_or(cpus[i], usize::from);
                 let counter = if cpu == 0 { &mut FULL[1] } else { &mut STATS[cpu] };
                 *counter = counter.wrapping_add(1);

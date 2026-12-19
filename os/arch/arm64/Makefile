@@ -48,6 +48,8 @@ check-process:
 	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process
 	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process-smp
 	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process-eight
+	ARM64_USER=$(OUT)/process/user/$(TARGET)/release/console.bin $(MAKE) build FEATURE=warm-reject-probe OUT=$(OUT)/process/reject
+	python3 check_tablet.py $(QEMU) $(OUT)/process/reject/Image --process-smp
 	@set -e; for mode in panic fault vector irq-fault; do \
 		ARM64_USER=$(OUT)/process/user/$(TARGET)/release/console.bin $(MAKE) build FEATURE=$$mode-probe OUT=$(OUT)/process/$$mode; \
 		python3 check_tablet.py $(QEMU) $(OUT)/process/$$mode/Image --$$mode; \

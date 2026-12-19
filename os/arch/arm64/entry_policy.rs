@@ -18,9 +18,9 @@ mod tests {
 
     #[test]
     fn board_calls_require_both_role_and_boot_code() {
-        for op in 0..=72 {
+        for op in 0..=73 {
             for root in [0, 1, 2, u32::MAX] {
-                let allowed = (root == 0 && (25..=71).contains(&op))
+                let allowed = (root == 0 && (25..=72).contains(&op))
                     || (root == 1 && (12..=24).contains(&op));
                 for pc in [0x40500000, 0x407fffff] {
                     assert_eq!(board_call(root, pc, op).map(|call| call as u64), allowed.then_some(op));
