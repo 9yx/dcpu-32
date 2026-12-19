@@ -404,6 +404,14 @@ so this bounds individual slices, not the total elapsed time of a round.
 `smpbudget` reports cumulative extra slices completed (RUN) and grants
 shortened by sharing (CAP). A task may yield before using its grant.
 
+Timed application slices complete an unsupported SVC locally if both
+application group states produce the same error in [admission](paired.rs).
+The CPU re-enters the same frame with the original timer deadline. Calls
+that require scheduler state, including `sched_yield`, still return to the
+coordinator. `proctest denials` exercises two processes issuing an unsupported
+64-bit alias of CALL. `smpdeny` counts local rejections (DENY) and slices
+that ended on a timer IRQ after one or more such rejections (IRQ).
+
 On the normal tablet and QEMU process profiles, each resident worker
 tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
 the next command to its mailbox, then [targets that CPU](ipi.rs) using

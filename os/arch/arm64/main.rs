@@ -245,6 +245,11 @@ fn capture_syscall(context: &mut Context, saved: &Frame, application_group: bool
     Admission::Dispatch
 }
 
+fn deny(frame: &mut Frame, errno: u32) {
+    frame.x[8] = u32::MAX as u64;
+    frame.x[1] = errno as u64;
+}
+
 fn apply_reply(frame: &mut Frame, context: &Context) {
     for i in 0..5 {
         frame.x[i] = context.regs[i] as u64;
@@ -413,8 +418,7 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
         Admission::InvalidBootCall => fault(),
         Admission::Deny(errno) => {
             let f = &mut *frame;
-            f.x[8] = u32::MAX as u64;
-            f.x[1] = errno as u64;
+            deny(f, errno);
             return f;
         }
     }

@@ -46,6 +46,30 @@ pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> A
     }
 }
 
+/// Only errors independent of the application group can be returned
+/// without consulting the task table. Never complete an admitted call here.
+pub fn local_denial(esr: u64, pc: u64, call: u64, a: u64, b: u64) -> Option<u32> {
+    if esr != 0x56000000 || !(0x42001004..=0x42200000).contains(&pc) { return None; }
+    match (admit(2, call, a, b, false), admit(2, call, a, b, true)) {
+        (Admission::Deny(x), Admission::Deny(y)) if x == y => Some(x),
+        _ => None,
+    }
+}
+
+#[test]
+fn worker_denials_require_an_unambiguous_application_svc() {
+    let check = |op, a, b| local_denial(0x56000000, 0x42001004, op, a, b);
+    assert_eq!(check(1 << 32 | 1, 0, 0), Some(38));
+    assert_eq!(check(KILL_GROUP_OTHERS as u64, 0, 0), None);
+    assert_eq!(check(SETPGID as u64, 1, 0), Some(1));
+    assert_eq!(check(SCHED_YIELD as u64, 0, 0), None);
+    assert_eq!(check(1, 0, 0), None);
+    for esr in [u64::MAX, 0x56000001, 0x92000000] {
+        assert_eq!(local_denial(esr, 0x42001004, u64::MAX, 0, 0), None);
+    }
+    assert_eq!(local_denial(0x56000000, 0x40500004, u64::MAX, 0, 0), None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{admit, Admission::*};

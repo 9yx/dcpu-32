@@ -71,11 +71,11 @@ pub unsafe fn arm_workers() -> bool {
 
 #[cfg(feature = "tablet-smp")]
 static mut STATS: [u32; 8] = [0; 8];
-#[cfg(feature = "tablet-smp")]
-static mut FULL: [u32; 3] = [0; 3];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut FULL: [u32; 5] = [0; 5];
 
-#[cfg(feature = "tablet-smp")]
-pub unsafe fn full_stats() -> [u32; 3] { FULL }
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn full_stats() -> [u32; 5] { FULL }
 
 #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
 pub unsafe fn local_irq(pc: u64) {
@@ -351,6 +351,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     // All workers detached. Queue every peer before reporting diagnostics.
     for (i, slice) in slices.iter().enumerate() {
         if cpus[i] == usize::MAX { continue; }
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if slice.denials != 0 {
+            FULL[3] = FULL[3].wrapping_add(slice.denials);
+            FULL[4] = FULL[4].wrapping_add(u32::from(slice.esr == u64::MAX));
+        }
         (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }

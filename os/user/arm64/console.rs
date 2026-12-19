@@ -202,6 +202,12 @@ extern "C" fn console_main() -> ! {
             let after = board_call!(WorkerPower);
             assert_eq!(after[5] != before[5], before[4] != 0);
             assert_eq!(after[6] != before[6], before[4] != 0);
+            let initial = board_call!(FullStats);
+            assert_eq!(run(b"proctest denials"), Some(0));
+            let final_stats = board_call!(FullStats);
+            for i in [3, 4] {
+                assert_eq!(final_stats[i] != initial[i], before[4] != 0);
+            }
         }
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest cputimer"), Some(0));
@@ -353,6 +359,13 @@ extern "C" fn console_main() -> ! {
             b"smpfull" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"ALL=00000000 I0=00000000", board_call!(FullStats));
+                write(&out[..len]);
+            }
+            b"smpdeny" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let mut words = board_call!(FullStats);
+                words.copy_within(3..5, 0);
+                let len = debug::hex_reply(&mut out, b"DENY=00000000 IRQ=00000000", words);
                 write(&out[..len]);
             }
             b"smpsolo" => {

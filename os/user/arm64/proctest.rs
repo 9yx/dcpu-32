@@ -10,6 +10,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if mode == Some(b"faults") {
         return faults().err().unwrap_or(0) as i32;
     }
+    if mode == Some(b"denials") {
+        return denials().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"preempt") {
         return preempt().err().unwrap_or(0) as i32;
     }
@@ -228,6 +231,29 @@ fn compute(tag: u32) -> Result<(u64, u64), u32> {
         if current - start >= 80_000_000 { break current; }
     };
     Ok((start, end))
+}
+
+// Both sides of fork issue an unsupported 64-bit alias of CALL. A
+// rejection must preserve x0 and return ENOSYS without renewing the slice.
+fn denials() -> Result<(), u32> {
+    let child = os::fork()?;
+    let tag = if child == 0 { 42u64 } else { 43 };
+    let start = os::time::monotonic_micros()?;
+    loop {
+        let (actual, status, errno): (u64, u64, u64);
+        unsafe {
+            core::arch::asm!("svc #0",
+                inout("x8") 0x1_0000_0001u64 => status,
+                inout("x0") tag => actual,
+                inout("x1") 0u64 => errno,
+            );
+        }
+        if (actual, status, errno) != (tag, u64::from(u32::MAX), 38) { return Err(os::EIO); }
+        if os::time::monotonic_micros()?.wrapping_sub(start) >= 40_000 { break; }
+    }
+    if child == 0 { os::exit(0); }
+    if os::waitpid(child, 0)? != (child, 0) { return Err(os::EIO); }
+    Ok(())
 }
 
 fn preempt() -> Result<(), u32> {

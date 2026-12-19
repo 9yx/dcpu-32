@@ -34,10 +34,10 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         WorkerPower => words(out, [0; 4].into_iter().chain(crate::monitor::queue_stats())),
         #[cfg(not(any(feature = "tablet-smp", feature = "virt-process")))]
         WorkerPower => words(out, [0; 7]),
-        #[cfg(feature = "tablet-smp")]
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         FullStats => words(out, crate::monitor::full_stats()),
-        #[cfg(not(feature = "tablet-smp"))]
-        FullStats => words(out, [0; 3]),
+        #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
+        FullStats => words(out, [0; 5]),
         IrqOnce => words(out, crate::handoff::irq_once(CPUS, false)),
         UserIrqOnce => words(out, crate::handoff::irq_once(CPUS, true)),
         BootWindow | BootOnce => words(out, if CPUS == 8 {

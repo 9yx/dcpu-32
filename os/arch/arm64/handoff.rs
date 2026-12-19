@@ -101,6 +101,7 @@ pub struct Slice {
     pub esr: u64,
     pub far: u64,
     pub local: bool,
+    pub denials: u32,
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
@@ -160,7 +161,7 @@ impl Slice {
     }
 
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
-        Self { frame, tp, ttbr, mapping, local: false, rc: 0, esr: 0, far: 0, start: 0, end: 0,
+        Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None }
     }
@@ -346,6 +347,26 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     power_off();
 }
 
+// Re-enter only the same timed application. The original CVAL stays live
+// through every rejection, including when a timer races the SVC.
+unsafe fn enter_slice(slice: &mut Slice) {
+    loop {
+        slice.esr = round_enter(&raw mut slice.frame);
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if slice.frame.pstate & 0x80 == 0 {
+            let frame = &mut slice.frame;
+            if let Some(errno) = dcpu32_arm64::paired::local_denial(
+                slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1],
+            ) {
+                crate::deny(frame, errno);
+                slice.denials = slice.denials.wrapping_add(1);
+                continue;
+            }
+        }
+        break;
+    }
+}
+
 unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
                   #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer_ready: bool) {
     #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
@@ -380,7 +401,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
             let timer = (*mail).timer.take().unwrap();
             crate::preemption::arm_timer(timer.deadline(dispatch_at));
         }
-        (*mail).esr = round_enter(&raw mut (*mail).frame);
+        enter_slice(&mut *mail);
         (*mail).end = ticks();
         #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
         if timed {
@@ -551,7 +572,7 @@ unsafe fn dispatch_with(
                 asm!("mrs {}, cntfrq_el0", out(reg) hz);
                 let now = crate::ticks_to_micros(first.start, hz);
                 crate::preemption::arm_timer(first.timer.take().unwrap().deadline(now));
-                first.esr = round_enter(&raw mut first.frame);
+                enter_slice(first);
                 first.end = ticks();
                 asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
                 // Virt keeps its normal fallback timer until trap_once.
