@@ -54,8 +54,9 @@ pub unsafe fn init(dtb: usize) -> u32 {
     );
     #[cfg(feature = "virt-process")]
     {
-        // Only the synthetic single-CPU virt tree, never the physical GIC.
-        if topology != Some(1) { halt(); }
+        // Only validated synthetic virt topologies, never the physical GIC.
+        let Some(count @ (1 | 4)) = topology else { halt(); };
+        crate::monitor::set_workers(count);
         let saved = crate::preemption::claim().unwrap();
         crate::preemption::start(saved, crate::gic::enable_distributor());
     }

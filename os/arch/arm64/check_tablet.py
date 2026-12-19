@@ -45,7 +45,7 @@ PROCESS_DTS = DTS.replace("    soc {", """
     cpus {
         #address-cells = <1>;
         #size-cells = <0>;
-        cpu@0 { device_type = "cpu"; reg = <0>; enable-method = "psci"; };
+        @CPUS@
     };
     psci { compatible = "arm,psci-0.2"; method = "hvc"; };
     intc: interrupt-controller@8000000 {
@@ -161,7 +161,7 @@ def check_panel(ram):
     print("GPI /tmp panel verified through create, delete, full directory, close, selection, preview and back")
 
 
-def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False, probe=None):
+def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False, probe=None, cpus=1):
     with tempfile.TemporaryDirectory() as work:
         ram = Path(work) / "ram"
         machine = "virt,memory-backend=mem" + (",virtualization=on" if el2 else "")
@@ -171,8 +171,8 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                    "-object", f"memory-backend-file,id=mem,size=512M,mem-path={ram},share=on",
                    "-m", "512M", "-nodefaults", "-display", "none", "-kernel", image, "-dtb", tree]
         if process:
-            trace = Path(image).parent / "process-irq.log"
-            command.extend(["-smp", "1", "-d", "int", "-D", str(trace)])
+            trace = Path(image).parent / ("process-irq.log" if cpus == 1 else "process-smp.log")
+            command.extend(["-smp", str(cpus), "-d", "int", "-D", str(trace)])
         if scripted:
             package = Path(image).parents[1] / "apps.pkg"
             command.extend(["-device", f"loader,file={package},addr=0x42600000,force-raw=on"])
@@ -210,12 +210,17 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                 proc.terminate()
         if process:
             interrupts = re.findall(
-                r"Taking exception 5 \[IRQ\] on CPU 0\n.*from EL0 to EL1\n.*\n.*with ELR (0x[0-9a-f]+)",
+                r"Taking exception 5 \[IRQ\] on CPU (\d+)\n.*from EL0 to EL1\n.*\n.*with ELR (0x[0-9a-f]+)",
                 trace.read_text())
-            hits = sum(0x42000000 <= int(pc, 16) < 0x42200000 for pc in interrupts)
-            if hits < 2:
+            hits = [0] * cpus
+            for cpu, pc in interrupts:
+                if 0x42000000 <= int(pc, 16) < 0x42200000:
+                    hits[int(cpu)] += 1
+            if cpus == 1 and hits[0] < 2:
                 raise RuntimeError(f"Expected timer preemption in application code, got {hits} IRQs")
-            print(f"Single-CPU fork overlap and private data verified with {hits} application IRQs")
+            if cpus > 1 and sum(n > 0 for n in hits[1:]) < 2:
+                raise RuntimeError(f"Expected application IRQs on two workers, got {hits}")
+            print(f"{cpus}-CPU fork overlap and private data verified with application IRQs {hits}")
 
 
 if __name__ == "__main__":
@@ -224,14 +229,17 @@ if __name__ == "__main__":
         for name, source in [("valid", DTS), ("wrong", DTS.replace("0x5c000000", "0x5b000000"))]:
             tree = Path(work) / (name + ".dtb")
             diagnostic = references in (["--panic"], ["--fault"], ["--vector"], ["--irq-fault"])
-            if diagnostic or references == ["--process"]:
-                source = PROCESS_DTS
+            cpus = 4 if references == ["--process-smp"] else 1
+            if diagnostic or references in (["--process"], ["--process-smp"]):
+                nodes = [f'cpu@{cpu} {{ device_type = "cpu"; reg = <{cpu}>; enable-method = "psci"; }};'
+                         for cpu in range(cpus)]
+                source = PROCESS_DTS.replace("@CPUS@", "\n".join(nodes))
             subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", tree], input=source.encode(), check=True)
             if diagnostic:
                 run(qemu, image, tree, True, probe=references[0])
                 sys.exit(0)
-            if references == ["--process"]:
-                run(qemu, image, tree, True, scripted=True, process=True)
+            if references in (["--process"], ["--process-smp"]):
+                run(qemu, image, tree, True, scripted=True, process=True, cpus=cpus)
                 sys.exit(0)
             if references == ["--scripted"]:
                 run(qemu, image, tree, True, scripted=True)

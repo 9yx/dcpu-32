@@ -76,7 +76,7 @@ boot and service roots keep the diagnostic pages read-only. Only the
 explicit `bootwindow` check enters the temporary control root on Lenovo.
 
 Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
-applications on a single QEMU CPU. This uses the tablet user environment,
+applications on one and four QEMU CPUs. This uses the tablet user environment,
 the normal process page tables and a synthetic virt GICv3 device tree.
 The `virt-process` image and its exception trace stay under
 `target/arm64/process`. This image is for QEMU only. The boot console and
@@ -88,7 +88,14 @@ write different markers at the same virtual address. Each checks its
 marker against a stack value for 80 ms using the architectural clock.
 They exchange timestamps through a pipe afterwards. Overlap on one CPU
 requires a scheduling switch during the computation. The host checks
-for EL0 timer interrupts in application code. The same run covers exec,
+for EL0 timer interrupts in application code. On four CPUs the same
+image automatically dispatches eligible processes to secondary CPUs.
+CPU 0 owns the scheduler and consumes their traps after all workers
+detach. A pending return prevents a new batch. A remote IRQ stops the
+worker timer, so CPU 0 cancels its own fallback timer when consuming
+that return. The host requires application IRQs on at least two workers
+in `process-smp.log`. This path is restricted to virtual hardware.
+Both runs cover exec,
 shared libraries, process slot reuse and GPI.
 
 The kernel and applications still build with the soft-float ABI. Explicit

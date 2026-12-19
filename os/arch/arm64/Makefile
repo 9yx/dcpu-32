@@ -40,6 +40,7 @@ check-process:
 	python3 pairing.py $(OUT)/process --check-image
 	python3 -B apps.py fixture $(OUT)/process
 	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process
+	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process-smp
 	@set -e; for mode in panic fault vector irq-fault; do \
 		ARM64_USER=$(OUT)/process/user/$(TARGET)/release/console.bin $(MAKE) build FEATURE=$$mode-probe OUT=$(OUT)/process/$$mode; \
 		python3 check_tablet.py $(QEMU) $(OUT)/process/$$mode/Image --$$mode; \

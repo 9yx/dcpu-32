@@ -45,6 +45,14 @@ static mut EXPECTED_TRAPS: u32 = 0;
 use crate::handoff::{Returns, PEERS};
 static mut RETURNED: Returns = Returns::EMPTY;
 
+#[cfg(feature = "virt-process")]
+static mut WORKERS: u32 = 0;
+
+#[cfg(feature = "virt-process")]
+pub unsafe fn set_workers(count: usize) {
+    WORKERS = (1 << count) - 2;
+}
+
 pub unsafe fn returned_owners(kernel: &crate::Kernel) -> [(u32, u32); PEERS] {
     (&mut *(&raw mut RETURNED)).owners(kernel)
 }
@@ -83,10 +91,23 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
     if let Some((pid, slice)) = (&mut *(&raw mut RETURNED)).remove(slot as u32) {
         if pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
         if matches!(REQUEST, Handoff::Family { .. }) { RESULT[5] += 1; }
-        else { RESULT[5] |= 2; }
+        else if !cfg!(feature = "virt-process") { RESULT[5] |= 2; }
         return Some(slice);
     }
     let request = REQUEST;
+    #[cfg(feature = "virt-process")]
+    if WORKERS != 0 && slot >= 2 && matches!(request, Handoff::Idle)
+        && (*next).pc == u64::from(crate::CURRENT.unwrap().pc)
+        && (&*(&raw const RETURNED)).is_empty() {
+        let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
+        let limit = WORKERS.count_ones() as usize;
+        let width = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..limit]);
+        if width >= 2 {
+            // Mapping and admission failures occur before any user entry.
+            // In that case the selected frame can still run locally.
+            return run_users(slot, *next, &batch[1..width], None).ok();
+        }
+    }
     if let Handoff::Family { leader, members } = request {
         if !(&*(&raw const RETURNED)).is_empty() || RESULT[4] != 0 || RESULT[1] >= 64
             || slot >= 32 || members & (1 << slot) == 0 { return None; }
@@ -95,7 +116,7 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         let width = batch[..count].iter().take_while(|(_, ctx)|
             ctx.root < 32 && members & (1 << ctx.root) != 0).count();
         if width < 2 { return None; }
-        return match run_users(slot, *next, &batch[1..width], leader) {
+        return match run_users(slot, *next, &batch[1..width], Some(leader)) {
             Ok(slice) => Some(slice),
             Err(rc) => { RESULT[4] = rc; None }
         };
@@ -175,10 +196,10 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
     let peer = if slot == parent { child } else { parent };
     if context.root as usize != peer || context.pc as u64 != frame.pc
         || crate::TP[peer] != crate::TP[slot] { return Err(16); }
-    run_users(slot, frame, &[(pid, context)], parent)
+    run_users(slot, frame, &[(pid, context)], Some(parent))
 }
 
-unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], leader: usize)
+unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], leader: Option<usize>)
     -> Result<crate::handoff::Slice, u32>
 {
     use crate::scheduler::CpuAffinity;
@@ -192,7 +213,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         let peer = context.root as usize;
         if peer >= crate::SLOTS || FRAMES[peer].pc != context.pc as u64 { return Err(16); }
         let mut other = FRAMES[peer];
-        crate::apply_reply(&mut other, &context);
+        #[cfg(feature = "virt-process")]
+        let reply = !crate::INTERRUPTED[peer];
+        #[cfg(not(feature = "virt-process"))]
+        let reply = true;
+        if reply { crate::apply_reply(&mut other, &context); }
         slices[i + 1] = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
         pids[i + 1] = pid;
         roots[i + 1] = peer;
@@ -202,20 +227,28 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let different = slices.iter().any(|s| s.frame.pc != frame.pc);
     let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
     let available = if family { 0xfe } else { primary | secondary };
+    #[cfg(feature = "virt-process")]
+    let available = if leader.is_none() { WORKERS } else { available };
     let mut tasks = [CpuAffinity { hard: available, preferred: 0 }; PEERS + 1];
     for (i, &root) in roots.iter().enumerate() {
-        if root == leader { tasks[i].hard = primary; }
+        #[cfg(feature = "virt-process")]
+        if leader.is_none() {
+            let timer = (&*(&raw const crate::KERNEL)).worker_timer(pids[i], root as u32).ok_or(16u32)?;
+            slices[i].preempt_after(timer);
+        }
+        if Some(root) == leader { tasks[i].hard = primary; }
         else { tasks[i].preferred = (&*(&raw const crate::KERNEL)).worker_mask(pids[i]); }
     }
     let cpus = CpuAffinity::place::<{ PEERS + 1 }>(available, &tasks[..count]).ok_or(16u32)?;
     if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
-    crate::handoff::run_batch(&cpus[..count], slices, family)?;
+    crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none())?;
 
     // All workers detached. Queue every peer before reporting diagnostics.
     for (i, slice) in slices.iter().enumerate() {
         (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }
+    let Some(leader) = leader else { return Ok(slices[0]); };
     let rc = if slices.iter().zip(roots).any(|(r, &root)| r.esr != 0x56000000
         || !(0x42001004..=0x42200000).contains(&r.frame.pc)
         || !tablet::memory::child_stack(r.frame.sp) || r.tp != crate::TP[root]) { 17 } else { 0 };

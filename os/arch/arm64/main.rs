@@ -331,7 +331,9 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
         #[cfg(feature = "virt-process")]
         {
             assert!(slot >= 2);
-            preemption::enter_kernel(true);
+            // The remote IRQ stopped its own timer. CPU 0 still owns
+            // the local fallback timer armed when it selected this slot.
+            preemption::enter_kernel(!joined);
         }
         context.pc = saved.pc as u32;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);

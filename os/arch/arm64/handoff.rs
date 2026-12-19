@@ -105,7 +105,7 @@ pub struct Slice {
     rc: u32,
     pub start: u64,
     pub end: u64,
-    #[cfg(feature = "irq-test")]
+    #[cfg(any(feature = "irq-test", feature = "virt-process"))]
     timer: Option<crate::scheduler::DispatchTimer>,
 }
 
@@ -152,7 +152,7 @@ impl Slice {
         end.saturating_sub(start).min(u32::MAX as u64) as u32
     }
 
-    #[cfg(feature = "irq-test")]
+    #[cfg(any(feature = "irq-test", feature = "virt-process"))]
     pub fn preempt_after(&mut self, timer: crate::scheduler::DispatchTimer) {
         self.timer = Some(timer);
         self.frame.pstate &= !0x80;
@@ -160,7 +160,7 @@ impl Slice {
 
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
         Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0,
-            #[cfg(feature = "irq-test")]
+            #[cfg(any(feature = "irq-test", feature = "virt-process"))]
             timer: None }
     }
 }
@@ -269,7 +269,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         }
         // The redistributor is only accessible before translation is enabled
         // and after it is torn down. Keep the PPI local to this worker lifetime.
-        #[cfg(feature = "irq-test")]
+        #[cfg(any(feature = "irq-test", feature = "virt-process"))]
         let timer = if resident || (*mail).frame.pstate & 0x80 == 0 {
             let control: u64;
             asm!("mrs {}, sctlr_el1", "msr cntv_ctl_el0, xzr", "isb", out(reg) control);
@@ -277,7 +277,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         } else { None };
         let mut warm = false;
         'worker: loop {
-            execute(slot, mail, mode, warm, #[cfg(feature = "irq-test")] timer.is_some());
+            execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process"))] timer.is_some());
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
             loop {
@@ -289,7 +289,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             }
             warm = true;
         }
-        #[cfg(feature = "irq-test")]
+        #[cfg(any(feature = "irq-test", feature = "virt-process"))]
         if let Some((sgi, control)) = timer {
             asm!("dsb sy", "msr sctlr_el1, {}", "isb", in(reg) control);
             crate::gic::disable_timer(sgi);
@@ -299,8 +299,8 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
 }
 
 unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
-                  #[cfg(feature = "irq-test")] timer_ready: bool) {
-    #[cfg(feature = "irq-test")]
+                  #[cfg(any(feature = "irq-test", feature = "virt-process"))] timer_ready: bool) {
+    #[cfg(any(feature = "irq-test", feature = "virt-process"))]
     let timed = (*mail).frame.pstate & 0x80 == 0;
     // Mail and the secondary stack remain identity mapped throughout.
     if warm {
@@ -314,7 +314,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
     if let Some(mapping) = (*mail).mapping {
         (*mail).rc = mapping.check();
     }
-    #[cfg(feature = "irq-test")]
+    #[cfg(any(feature = "irq-test", feature = "virt-process"))]
     if timed && (!timer_ready || (*mail).timer.is_none()) { (*mail).rc = 18; }
     if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
         let state = if (*mail).rc == 0 { READY } else { REJECTED };
@@ -324,7 +324,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
     }
     if mode == ENTER && (*mail).rc == 0 {
         (*mail).start = ticks();
-        #[cfg(feature = "irq-test")]
+        #[cfg(any(feature = "irq-test", feature = "virt-process"))]
         if timed {
             let hz: u64;
             asm!("mrs {}, cntfrq_el0", out(reg) hz);
@@ -334,11 +334,14 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
         }
         (*mail).esr = round_enter(&raw mut (*mail).frame);
         (*mail).end = ticks();
-        #[cfg(feature = "irq-test")]
+        #[cfg(any(feature = "irq-test", feature = "virt-process"))]
         if timed {
             // An SVC can win the race with the timer. Cancel before parking.
             asm!("msr cntv_ctl_el0, xzr", "isb");
-            (*mail).frame.pstate |= 0x80;
+            // The IRQ fixture explicitly chooses which rounds to arm.
+            // A POSIX fast return keeps the local fallback timer live.
+            #[cfg(feature = "irq-test")]
+            { (*mail).frame.pstate |= 0x80; }
         }
     }
     asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
@@ -512,7 +515,7 @@ pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) ->
     for (i, input) in inputs.iter().enumerate() {
         if inputs[..i].iter().any(|other| other.ttbr & BASE == input.ttbr & BASE) { return Err(1); }
     }
-    if !cfg!(feature = "irq-test") && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
+    if !cfg!(any(feature = "irq-test", feature = "virt-process")) && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
     dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu)).ok_or(2u32)?;
     if let Some(failed) = inputs.iter().find(|r| r.rc != 0) {
