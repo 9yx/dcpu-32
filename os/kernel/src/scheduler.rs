@@ -505,10 +505,21 @@ impl Kernel {
         group != self.tasks[CLIENT].membership.group && group != self.tasks[SERVER].membership.group
     }
 
-    pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
+    pub fn selected(&mut self, write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
+        self.select_for_dispatch(false, None, write)
+    }
+
+    /// A returned peer has already left userspace. Its adapter must consume
+    /// that trap before the next user entry can deliver signals or cancellation.
+    /// Match the full PID so a replacement in the same slot cannot inherit it.
+    pub fn select_for_dispatch(&mut self, after_idle: bool, returned: Option<u32>,
+        mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
+    ) -> *mut Context {
+        if after_idle { self.rotate(); }
         if self.tasks[self.current].runnable() && !self.eligible(self.current) {self.rotate();}
         while self.eligible(self.current) {
-            if self.deliver_user_signal(&mut write) && self.prepare_async_cancellation() {
+            if returned == Some(self.selected_pid())
+                || (self.deliver_user_signal(&mut write) && self.prepare_async_cancellation()) {
                 return &mut self.tasks[self.current].frame;
             }
             self.rotate();
@@ -550,8 +561,15 @@ impl Kernel {
         transfer: impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
         virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
-        self.tasks[self.current].frame = frame;
+        let slot = self.current;
+        self.tasks[slot].frame = frame;
         self.syscall(copy, exec, transfer, virtual_memory);
+        // A signal can arrive while a completed peer trap is queued. It
+        // saw a runnable task then, but this syscall may have just blocked.
+        let caller = &self.tasks[slot];
+        if caller.thread_alive() && !caller.runnable() && caller.signals.deliverable() != 0 {
+            self.interrupt_for_signal(slot);
+        }
         self.check_profile_credentials();
         if !self.has_sporadic_syscall_charge() {
             self.rotate();

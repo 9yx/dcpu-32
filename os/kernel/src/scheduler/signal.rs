@@ -521,6 +521,10 @@ impl Signals {
         self.mask & (1 << (signal - 1)) != 0 || self.actions[signal as usize - 1].handler == SIG_IGN
     }
 
+    pub(super) fn needs_user_entry(&self) -> bool {
+        self.exchange_mask.is_some() || self.deliverable() != 0
+    }
+
     pub(super) fn deliverable(&self) -> u32 {
         self.pending() & !self.mask
     }
@@ -625,6 +629,60 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_peer_trap_precedes_signal_delivery() {
+        let mut k = Kernel::new();
+        k.start(&[[0, 0, 0], [1, 0, 0], [2, 0x4000, 0x9000], [3, 0x5000, 0x9000]], 0);
+        k.current = 3;
+        k.signal_call(SIGACTION, SIGUSR1 as u32, [0x2000, 0, 0, 0x3000]);
+        k.current = 2;
+        let (pid, peer) = k.ordinary_peer().unwrap();
+        k.queue_signal(3, SIGUSR1).unwrap();
+        k.interrupt_trap(k.tasks[2].frame);
+        assert_eq!(k.selected_pid(), pid);
+        // The peer has already executed an SVC. Its saved reply must be
+        // installed before the pending handler captures the return PC.
+        let selected = k.select_for_dispatch(false, Some(pid), super::super::no_user_write);
+        assert_eq!(selected, &raw mut k.tasks[3].frame);
+        assert_eq!(k.tasks[3].frame.pc, peer.pc);
+        assert_ne!(k.tasks[3].signals.pending(), 0);
+        let mut returned = peer;
+        returned.pc += 4;
+        returned.complete(dcpu32_os_abi::process::SCHED_YIELD, 0, [0; 4]);
+        k.trap(returned, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        k.current = 2;
+        let handler = k.select_for_dispatch(true, None, super::super::no_user_write);
+        assert_eq!(handler, &raw mut k.tasks[3].frame);
+        assert_eq!(k.tasks[3].frame.pc, 0x2000);
+        k.signal_call(SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[3].frame.pc, peer.pc + 4);
+    }
+
+    #[test]
+    fn queued_peer_sleep_observes_signal_already_waiting_at_trap() {
+        let mut k = Kernel::new();
+        k.start(&[[0, 0, 0], [1, 0, 0], [2, 0x4000, 0x9000], [3, 0x5000, 0x9000]], 0);
+        k.current = 3;
+        k.signal_call(SIGACTION, SIGUSR1 as u32, [0x2000, 0, 0, 0x3000]);
+        k.queue_signal(3, SIGUSR1).unwrap();
+        let pid = k.selected_pid();
+        k.select_for_dispatch(false, Some(pid), super::super::no_user_write);
+        let mut returned = k.tasks[3].frame;
+        returned.pc += 4;
+        returned.complete(dcpu32_os_abi::CLOCK_SLEEP_US, 0, [100, 0, 0, 0]);
+        k.trap(returned, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        assert_eq!(k.tasks[3].state, State::Ready);
+        assert!(!k.sleeping());
+        k.current = 3;
+        // An old generation in this slot may not defer a new signal.
+        let stale = pid + dcpu32_os_abi::MAX_TASKS as u32;
+        k.select_for_dispatch(false, Some(stale), super::super::no_user_write);
+        assert_eq!(k.tasks[3].frame.pc, 0x2000);
+        k.signal_call(SIGRETURN, 0, [0; 4]);
+        assert_eq!(k.tasks[3].frame.pc, 0x5004);
+        assert_eq!(k.tasks[3].frame.payload(), [EINTR, 100, 0, 0]);
+    }
 
     #[test]
     fn signal_action_and_one_shot_reset_follow_the_process() {

@@ -51,6 +51,14 @@ struct Returned {
 }
 static mut RETURNED: Option<Returned> = None;
 
+pub unsafe fn returned_pid(kernel: &crate::Kernel) -> Option<u32> {
+    let pending = &mut *(&raw mut RETURNED);
+    let r = pending.as_ref()?;
+    if kernel.owns_trap(r.pid, r.slot as u32) { return Some(r.pid); }
+    *pending = None;
+    None
+}
+
 pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
     if (&*(&raw const RETURNED)).is_some() { return false; }
     crate::handoff::stop_pair();

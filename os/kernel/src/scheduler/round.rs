@@ -53,12 +53,21 @@ impl Kernel {
         for slot in [self.current, peer] {
             let t = &self.tasks[slot];
             if self.is_service(slot) || !self.eligible(slot) || t.process_id != t.pid
-                || t.signals.deliverable() != 0 || t.cancellation.async_requested()
+                || t.state != super::State::Ready || !matches!(t.interrupted, super::InterruptedCall::None)
+                || t.signals.needs_user_entry() || t.cancellation.async_requested()
                 || self.tasks[..self.slot_end].iter().enumerate().any(|(other, task)|
                     other != slot && task.alive() && task.frame.root == t.frame.root)
             { return None; }
         }
         Some((self.tasks[peer].pid, self.tasks[peer].frame))
+    }
+
+    /// Retire an undelivered architecture frame when its task has exited
+    /// or the address space no longer belongs to this generation.
+    pub fn owns_trap(&self, pid: u32, root: u32) -> bool {
+        let Some(slot) = super::task_slot(pid) else { return false; };
+        let task = &self.tasks[slot];
+        slot < self.slot_end && task.pid == pid && task.thread_alive() && task.frame.root == root
     }
 
     pub fn selected_pid(&self) -> u32 {
@@ -145,6 +154,13 @@ mod tests {
         assert!(k.fork_peer(2, 3).is_none());
         let (pid, next) = k.ordinary_peer().unwrap();
         assert_eq!((k.current, pid, next.pc, next.root), (2, 4, 40, 4));
+        assert!(k.owns_trap(pid, next.root));
+        assert!(!k.owns_trap(pid, 3));
+        assert!(!k.owns_trap(pid + dcpu32_os_abi::MAX_TASKS as u32, next.root));
+        k.mask_exchange(3, 0);
+        assert!(k.ordinary_peer().is_none());
+        k.restore_exchange_mask(3);
+        assert!(k.ordinary_peer().is_some());
         k.tasks[0].frame.root = 4;
         assert!(k.ordinary_peer().is_none());
         k.tasks[0].frame.root = 3;

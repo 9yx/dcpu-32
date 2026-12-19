@@ -134,11 +134,15 @@ unsafe fn transfer(op: scheduler::BufferOperation<'_>) -> Result<(), u32> {
 
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
 unsafe fn select(kernel: &mut Kernel) -> *const Frame {
-    let mut selected = kernel.selected(|_, _, _| Err(14));
+    #[cfg(feature = "tb128fu")]
+    let returned = monitor::returned_pid(kernel);
+    #[cfg(not(feature = "tb128fu"))]
+    let returned = None;
+    let mut selected = kernel.select_for_dispatch(false, returned, |_, _, _| Err(14));
     while selected.is_null() && kernel.has_deadlines() {
         core::hint::spin_loop();
         kernel.sample_clock(micros());
-        selected = kernel.select_after_idle(|_, _, _| Err(14));
+        selected = kernel.select_for_dispatch(true, returned, |_, _, _| Err(14));
     }
     kernel.release_retired(|_| {});
     let context = *selected.as_ref().unwrap();
