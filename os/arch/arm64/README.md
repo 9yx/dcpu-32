@@ -146,6 +146,19 @@ QEMU expired-timer fixture sees a pending bit before stopping CNTV.
 Do not infer that the physical timer is idle from a zero pending bit,
 or that a nonzero bit by itself establishes the interrupt source.
 
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe bootborrow`
+to exercise a masked one-millisecond deadline on CPU 0 with the
+expired Lenovo boot timer. The console command `bootborrow` requires
+T=5, disabled forwarding, an awake redistributor and the observed idle
+local and SPI state. The kernel stops CNTV without writing GIC registers,
+runs the masked interval and restores the original 64-bit compare and
+control even on timeout. It reads both back and checks the pending mask.
+R=0 denotes success, 1 an unrecognized GIC, 2 refusal, 3 a timing failure,
+4 a timer restoration failure and 5 a pending-state mismatch. The host
+also compares bootirq and bootppi snapshots across the operation.
+The ordinary `boottimer` command still refuses any enabled timer.
+This probe does not unmask IRQs or enable preemption on the tablet.
+
 Use `python3 -B os/arch/arm64/check_apps.py --core-probe timertest` to
 check a one-millisecond deadline on CPU 1 with the timer output masked.
 The check compares irqinfo before and after the test. The timer must be

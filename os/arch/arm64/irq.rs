@@ -105,10 +105,12 @@ pub unsafe fn inherited_timer() {
     asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
          in(reg) future, in(reg) 1u64);
     assert!(crate::preemption::claim().is_none());
+    assert_eq!(crate::gic::boot_probe(BootProbe::Borrow)[0], 2);
     assert_eq!(crate::gic::timer_state(), (1, future));
     asm!("msr cntv_ctl_el0, {}", "isb", "msr cntv_cval_el0, {}", "isb",
          in(reg) 3u64, in(reg) 1u64);
     assert!(crate::preemption::claim().is_none());
+    assert_eq!(crate::gic::boot_probe(BootProbe::Borrow)[0], 2);
     assert_eq!(crate::gic::timer_state(), (7, 1));
     let sgi = crate::gic::wake_local(0).unwrap();
     asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64);
@@ -118,6 +120,11 @@ pub unsafe fn inherited_timer() {
     assert_eq!(&before[..4], &[PPI, 0, 1 << PPI, 0]);
     assert_eq!(before[4] & (2 << (2 * (PPI - 16))), 0);
     assert_eq!(before[7], 5);
+    let result = crate::gic::boot_probe(BootProbe::Borrow);
+    assert_eq!(result[0], 0);
+    assert_eq!(result[3], 7);
+    crate::virt::stage(b"Masked boot timer deadline OK");
+    assert_eq!(crate::gic::timer_state(), (5, 1));
     assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), before);
 }
 

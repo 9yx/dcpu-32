@@ -209,6 +209,31 @@ pub(super) unsafe fn timer_state() -> (u64, u64) {
     (control, compare)
 }
 
+#[repr(u32)]
+pub(super) enum StopError { Busy = 2, Restore = 4, Pending = 5 }
+
+/// Caller verified the boot CPU, IRQ mask, distributor and timer state.
+/// Never wake the redistributor or acknowledge an interrupt here.
+pub(super) unsafe fn stop_boot_timer(sgi: usize, saved: (u64, u64)) -> Result<(), StopError> {
+    let bit = 1 << PPI;
+    let [enabled, _, active, config] = local_state(sgi);
+    if enabled != 0 || active & bit != 0
+        || config & (2 << (2 * (PPI - 16))) != 0 { return Err(StopError::Busy); }
+    asm!("msr cntv_ctl_el0, xzr", "isb");
+    if !wait(|| read(sgi, 0x200) & bit == 0) {
+        return Err(if restore_timer(saved) { StopError::Pending } else { StopError::Restore });
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn restore_timer((ctl, compare): (u64, u64)) -> bool {
+    asm!("msr cntv_ctl_el0, xzr", "isb", "msr cntv_cval_el0, {}", "isb",
+         "msr cntv_ctl_el0, {}", "isb", in(reg) compare, in(reg) ctl & 3);
+    let (after, deadline) = timer_state();
+    let mask = if ctl & 1 == 0 { 3 } else { 7 };
+    deadline == compare && after & mask == ctl & mask
+}
+
 /// Read only the local SGI/PPI frame after confirming that it is awake.
 /// The second configuration word covers PPIs 16 through 31.
 pub(super) unsafe fn local_state(sgi: usize) -> [u32; 4] {
@@ -216,7 +241,7 @@ pub(super) unsafe fn local_state(sgi: usize) -> [u32; 4] {
 }
 
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-pub enum BootProbe { Snapshot, Timer, Ppi }
+pub enum BootProbe { Snapshot, Timer, Ppi, Borrow }
 
 /// Boot CPU only, before enabling preemption. The board adapter must
 /// validate the topology and map the diagnostic registers first.
@@ -230,6 +255,7 @@ pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
     match probe {
         BootProbe::Snapshot => snapshot(0),
         BootProbe::Timer => timer_test(),
+        BootProbe::Borrow => masked_test(true),
         BootProbe::Ppi => {
             let Some(r) = redistributor(0) else { return [u32::MAX; 8]; };
             if read(r, 0x14) & 6 != 0 { return [u32::MAX; 8]; }
@@ -247,6 +273,11 @@ pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
 /// Never change distributor or redistributor state.
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn timer_test() -> [u32; 8] {
+    masked_test(false)
+}
+
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+unsafe fn masked_test(borrow: bool) -> [u32; 8] {
     let d = BOARD.gic().0;
     let pidr = read(d, 0xffe8);
     let typer = read(d, 4);
@@ -261,7 +292,26 @@ pub unsafe fn timer_test() -> [u32; 8] {
     let hz: u64;
     asm!("mrs {}, cntfrq_el0", out(reg) hz);
     let (ctl, cval) = timer_state();
-    if hz < 1000 || ctl & 1 != 0 { out[0] = 2; return out; }
+    if hz < 1000 || (!borrow && ctl & 1 != 0) { out[0] = 2; return out; }
+    let mut pending = None;
+    if borrow {
+        // Only the expired firmware timer with forwarding disabled. Reject
+        // live deadlines, sleeping frames and unknown physical profiles.
+        out[0] = 2;
+        let dist = read(d, 0);
+        if ctl != 5 || dist & 0x80000007 != 0 || out[6] != 0 || out[7] != 0 { return out; }
+        let Some(r) = redistributor(0) else { return out; };
+        if read(r, 0x14) & 6 != 0 { return out; }
+        let sgi = r + 0x10000;
+        let bits = read(sgi, 0x200);
+        if BOARD == Board::Lenovo && (dist != 0 || hz != 19_200_000 || pidr != 0x3b
+            || typer != 0x7904f4 || local_state(sgi) != [0; 4] || bits != 0) { return out; }
+        if let Err(code) = stop_boot_timer(sgi, (ctl, cval)) {
+            out[0] = code as u32;
+            return out;
+        }
+        pending = Some((sgi, bits));
+    }
     let ticks = hz / 1000;
     let start = counter();
     asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
@@ -273,11 +323,10 @@ pub unsafe fn timer_test() -> [u32; 8] {
         elapsed = counter().wrapping_sub(start);
         if state != 3 || elapsed >= ticks * 20 { break; }
     }
-    // ISTATUS is unspecified while disabled. Restore only writable bits.
-    asm!("msr cntv_ctl_el0, xzr", "isb", "msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}",
-         "isb", in(reg) cval, in(reg) ctl & 3);
-    let (after, restored) = timer_state();
-    out[0] = if restored != cval || after & 3 != ctl & 3 { 4 }
+    // Restore before evaluating any failure, including a polling timeout.
+    let restored = restore_timer((ctl, cval));
+    out[0] = if !restored { 4 }
+        else if pending.is_some_and(|(sgi, bits)| !wait(|| read(sgi, 0x200) == bits)) { 5 }
         else if state != 7 || elapsed < ticks || elapsed >= ticks * 20 { 3 }
         else { 0 };
     out[1] = ticks as u32;

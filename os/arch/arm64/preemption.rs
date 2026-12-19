@@ -16,25 +16,11 @@ pub(super) unsafe fn claim() -> Option<(u64, u64)> {
     if daif & 0x80 == 0 || !dcpu32_arm64::boot_timer_available(saved.0)
         || gic::read(BOARD.gic().0, 0) & 0x80000007 != 0 { return None; }
     let sgi = gic::wake_local(0)?;
-    let bit = 1 << gic::PPI;
-    let [enabled, _, active, config] = gic::local_state(sgi);
-    if enabled != 0 || active & bit != 0
-        || config & (2 << (2 * (gic::PPI - 16))) != 0 { return None; }
-    asm!("msr cntv_ctl_el0, xzr", "isb");
-    if !gic::wait(|| gic::read(sgi, 0x200) & bit == 0) {
-        restore(saved);
-        return None;
+    match gic::stop_boot_timer(sgi, saved) {
+        Ok(()) => Some(saved),
+        Err(gic::StopError::Restore) => panic!("boot timer restore failed"),
+        Err(_) => None,
     }
-    Some(saved)
-}
-
-unsafe fn restore((ctl, compare): (u64, u64)) {
-    asm!("msr cntv_ctl_el0, xzr", "isb", "msr cntv_cval_el0, {}", "isb",
-         "msr cntv_ctl_el0, {}", "isb", in(reg) compare, in(reg) ctl & 3);
-    let (after, deadline) = gic::timer_state();
-    assert_eq!(deadline, compare);
-    let mask = if ctl & 1 == 0 { 3 } else { 7 };
-    assert_eq!(after & mask, ctl & mask);
 }
 
 pub(super) unsafe fn enable_distributor() {
@@ -54,7 +40,7 @@ pub(super) unsafe fn stop() {
         gic::disable_timer(sgi);
         assert!(gic::wait(|| gic::read(sgi - 0x10000, 0) & 8 == 0
             && gic::read(sgi, 0x100) & (1 << gic::PPI) == 0));
-        restore(saved);
+        assert!(gic::restore_timer(saved));
         #[cfg(feature = "irq-test")]
         {
             assert_eq!(saved, (5, 1));

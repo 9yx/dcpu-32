@@ -360,16 +360,23 @@ def check_accounts(run):
 def check_core_probe(fd, command):
     before = status(fd)
     busy = command == "bootbusy"
+    borrow = command == "bootborrow"
     snapshot = {"timertest": "irqinfo", "boottimer": "bootirq",
-                "bootbusy": "bootirq", "bootppi": "bootirq"}.get(command)
+                "bootbusy": "bootirq", "bootppi": "bootirq", "bootborrow": "bootirq"}.get(command)
     if snapshot:
         initial = run_line(fd, snapshot).strip()
         affinity = int(snapshot == "irqinfo")
-        control = "5" if busy or command == "bootppi" else "[02]"
+        control = "5" if busy or borrow or command == "bootppi" else "[02]"
         if not re.fullmatch(
                 rf"P=00000013 F=0124F800\nD=[0-9A-F]{{8}} A={affinity:08X}"
                 r"\nW=[0-9A-F]{8} E=[0-9A-F]{8}" rf"\nT=0000000{control} G=0000000[1-9A-F]", initial):
             raise AssertionError((snapshot, initial))
+    if borrow:
+        local = run_line(fd, "bootppi").strip()
+        if (initial.split()[2:6] != ["D=00000000", "A=00000000", "W=00000000", "E=00000000"]
+                or local != ("P=00000013 E=00000000\nN=00000000 A=00000000\n"
+                             "C=00000000 G=00000000\nR=00000000 T=00000005")):
+            raise AssertionError((command, initial, local))
     reply = run_line(fd, "boottimer" if busy else command).strip()
     if command == "bootppi":
         match = re.fullmatch(
@@ -395,6 +402,9 @@ def check_core_probe(fd, command):
         if not match or run_line(fd, snapshot).strip() != initial:
             raise AssertionError((command, initial, reply))
         ticks, elapsed, pidr, typer, enabled, active = (int(word, 16) for word in match.groups())
+        if borrow and ((pidr, typer, enabled, active) != (0x3b, 0x7904f4, 0, 0)
+                       or run_line(fd, "bootppi").strip() != local):
+            raise AssertionError((command, local, reply))
         if not (ticks == 19200
                 and ticks <= elapsed < 20 * ticks and (pidr >> 4) & 15 in (3, 4)
                 and max(enabled, active) <= (typer & 31) * 32):
@@ -690,7 +700,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy", "bootppi"], help="Check a cold handoff phase or the boot CPU timer and local interrupt state")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy", "bootppi", "bootborrow"], help="Check a cold handoff phase or the boot CPU timer and local interrupt state")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
