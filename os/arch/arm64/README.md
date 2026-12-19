@@ -491,6 +491,14 @@ within `smpsteal`. Its queue job subset, `smprejob`, also counts toward
 runs with `python3 check_workers.py --seconds 60`.
 The original time grant and one-resume limit still apply. The coordinator
 joins every outstanding CPU before reusing roots or starting a new group.
+After a worker detaches, CPU 0 can retire an ordinary peer's timer IRQ
+directly. It commits the CPU charge and PC against the task's dispatch
+epoch, saves the full frame and thread pointer, and suppresses syscall
+reply injection on re-entry. Other pending exceptions retain their slots.
+A new group can start before all saved exceptions have been consumed.
+Preview stops at the first pending PID and root and reserves space for
+every new peer. `smppipe` shows such launches (RUN), the sum of occupied
+slots at those launches (HELD), and directly retired interrupts (IRQ).
 An expired claim publishes the original trap. `smpfinish` counts early
 peer results (EARLY) and all timed peer results (ALL), excluding the
 selected task. `smpearly` reports the overlapping subsets of early

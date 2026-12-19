@@ -44,6 +44,8 @@ static mut EXPECTED_TRAPS: u32 = 0;
 
 use crate::handoff::{Returns, PEERS};
 static mut RETURNED: Returns = Returns::EMPTY;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static mut PIPELINED: [u32; 3] = [0; 3];
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 static mut WORKERS: u32 = 0;
@@ -178,11 +180,16 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
     let request = REQUEST;
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     if WORKERS != 0 && slot >= 2 && matches!(request, Handoff::Idle)
-        && (*next).pc == u64::from(crate::CURRENT.unwrap().pc)
-        && (&*(&raw const RETURNED)).is_empty() {
+        && (*next).pc == u64::from(crate::CURRENT.unwrap().pc) {
         let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
-        let limit = if cfg!(feature = "worker-probe") { 2 } else { batch.len() };
-        let width = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..limit]);
+        let kernel = &*(&raw const crate::KERNEL);
+        let owners = returned_owners(kernel);
+        let pending = owners.iter().filter(|&&(pid, _)| pid != 0).count();
+        if cfg!(feature = "worker-probe") && pending != 0 { return None; }
+        // The selected frame returns directly. Each new peer needs one
+        // free slot even if all old traps remain pending through this run.
+        let limit = if cfg!(feature = "worker-probe") { 2 } else { batch.len() - pending };
+        let width = kernel.ordinary_prefix(&mut batch[..limit], &owners);
         #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
         {
             // ARE survives worker power-off. Never replay a partial transition.
@@ -198,15 +205,19 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         if width >= 2 {
             // A rejected selected lane never entered EL0. Keep the original
             // local frame and timer. run_users already saved every peer trap.
-            return run_users(slot, *next, &batch[1..width], None).ok()
-                .filter(|selected| !selected.rejected());
+            let selected = run_users(slot, *next, &batch[1..width], None).ok()?;
+            if pending != 0 && !selected.rejected() {
+                PIPELINED[0] = PIPELINED[0].wrapping_add(1);
+                PIPELINED[1] = PIPELINED[1].wrapping_add(pending as u32);
+            }
+            return (!selected.rejected()).then_some(selected);
         }
     }
     if let Handoff::Family { leader, members } = request {
         if !(&*(&raw const RETURNED)).is_empty() || RESULT[4] != 0 || RESULT[1] >= 64
             || slot >= 32 || members & (1 << slot) == 0 { return None; }
         let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
-        let count = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..7]);
+        let count = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..7], &[]);
         let width = batch[..count].iter().take_while(|(_, ctx)|
             ctx.root < 32 && members & (1 << ctx.root) != 0).count();
         if width < 2 { return None; }
@@ -337,8 +348,13 @@ unsafe fn finish_frame(i: usize, home: usize, slice: &crate::handoff::Slice,
     let cpu = slice.migrated_to.map_or(home, usize::from);
     let kernel = &mut *(&raw mut crate::KERNEL);
     if let Some(run) = slice.run {
-        let (before, elapsed) = kernel.commit_worker(pid, root, cpu, run)
-            .expect("stale worker accounting");
+        let irq = i != 0 && slice.esr == u64::MAX && slice.frame.pc <= u32::MAX as u64
+            && !cfg!(feature = "worker-probe");
+        let (before, elapsed) = if irq {
+            kernel.commit_worker_irq(pid, root, cpu, run, slice.frame.pc as u32)
+        } else {
+            kernel.commit_worker(pid, root, cpu, run)
+        }.expect("stale worker accounting");
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         {
             RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
@@ -349,6 +365,16 @@ unsafe fn finish_frame(i: usize, home: usize, slice: &crate::handoff::Slice,
                 RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
                 let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
                 *count = count.wrapping_add(1);
+            }
+            if irq {
+                // The worker has detached and stopped its timer. Preserve
+                // every register on both local and remote re-entry.
+                let slot = root as usize;
+                FRAMES[slot] = slice.frame;
+                crate::TP[slot] = slice.tp;
+                crate::INTERRUPTED[slot] = true;
+                PIPELINED[2] = PIPELINED[2].wrapping_add(1);
+                return;
             }
         }
     } else {

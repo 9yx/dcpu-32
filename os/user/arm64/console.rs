@@ -447,6 +447,11 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"RUN=00000000 CAP=00000000", words);
                 write(&out[..len]);
             }
+            b"smppipe" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out, b"RUN=00000000 HELD=00000000 IRQ=00000000", board_call!(PendingDispatch));
+                write(&out[..len]);
+            }
             b"smpstart" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"FAST=00000000 SKIP=00000000", board_call!(WorkerStarts));

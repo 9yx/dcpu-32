@@ -117,6 +117,18 @@ impl Kernel {
         Some((run.first, last))
     }
 
+    /// Retire a detached timer interrupt without selecting its task just
+    /// to replay interrupt_trap. The coordinator retains the current turn.
+    pub fn commit_worker_irq(&mut self, pid: u32, root: u32, cpu: usize, run: WorkerRun, pc: u32)
+        -> Option<(Option<u32>, u32)>
+    {
+        let slot = super::task_slot(pid)?;
+        let charge = self.commit_worker(pid, root, cpu, run)?;
+        self.tasks[slot].frame.pc = pc;
+        self.tasks[slot].yielded_locally = false;
+        Some(charge)
+    }
+
     /// A placement hint for joined workers, never a constraint. The task
     /// owns its history so a fork or a recycled slot starts without a hint.
     pub fn worker_mask(&self, pid: u32) -> u32 {
@@ -165,10 +177,10 @@ impl Kernel {
     /// to fill a lane. Only the coordinator can commit the resulting traps.
     pub fn ordinary_batch<const N: usize>(&self) -> Option<[(u32, Context); N]> {
         let mut batch = [(0, Context::EMPTY); N];
-        (N > 0 && self.ordinary_prefix(&mut batch) == N).then_some(batch)
+        (N > 0 && self.ordinary_prefix(&mut batch, &[]) == N).then_some(batch)
     }
 
-    pub fn ordinary_prefix(&self, batch: &mut [(u32, Context)]) -> usize {
+    pub fn ordinary_prefix(&self, batch: &mut [(u32, Context)], returned: &[(u32, u32)]) -> usize {
         if self.current >= self.slot_end || !self.eligible(self.current)
             || self.realtime_candidates() != 0 || self.has_sporadic() || self.groups.timed() {
             return 0;
@@ -178,7 +190,10 @@ impl Kernel {
         let mut used = 0;
         for (entry, slot) in batch.iter_mut().zip(order) {
             let t = &self.tasks[slot];
-            if self.is_service(slot) || t.process_id != t.pid
+            // A saved exception still owns this process. Do not execute
+            // its old context again or bypass it to fill another lane.
+            if returned.contains(&(t.pid, t.frame.root))
+                || self.is_service(slot) || t.process_id != t.pid
                 || t.state != super::State::Ready || !matches!(t.interrupted, super::InterruptedCall::None)
                 || t.signals.needs_user_entry() || t.cancellation.async_requested()
                 || self.tasks[..self.slot_end].iter().enumerate().any(|(other, task)|
@@ -457,6 +472,25 @@ mod tests {
     }
 
     #[test]
+    fn retired_irq_preserves_selection_registers_and_exactly_one_charge() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 2;
+        k.tasks[3].frame.regs[0] = 77;
+        k.tasks[3].yielded_locally = true;
+        let (_, mut run) = k.prepare_worker(4, 3).unwrap();
+        run.finish(352, true);
+        assert_eq!(k.commit_worker_irq(4, 2, 1, run, 99), None);
+        assert_eq!(k.commit_worker_irq(4, 3, 1, run, 44), Some((None, 352)));
+        assert_eq!(k.commit_worker_irq(4, 3, 1, run, 99), None);
+        assert_eq!(k.selected_pid(), 3);
+        let (_, frame) = k.ordinary_peer().unwrap();
+        assert_eq!((frame.pc, frame.regs[0]), (44, 77));
+        assert_eq!(k.tasks[3].thread_cpu_us, 352);
+        assert!(!k.tasks[3].yielded_locally);
+    }
+
+    #[test]
     fn cancelled_dispatch_cannot_replace_the_latest_worker_state() {
         let mut k = Kernel::new();
         k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
@@ -606,13 +640,27 @@ mod tests {
         assert_eq!(k.ordinary_batch::<3>().unwrap().map(|t| t.0), [4,5,1]);
         assert!(k.ordinary_batch::<4>().is_none());
         let mut batch = [(0, Context::EMPTY); 7];
-        assert_eq!(k.ordinary_prefix(&mut batch), 3);
+        assert_eq!(k.ordinary_prefix(&mut batch, &[]), 3);
         assert_eq!(batch.map(|t| t.0), [4,5,1,0,0,0,0]);
         k.tasks[1].stopped = true;
         assert_eq!(k.ordinary_batch::<4>().unwrap().map(|t| t.0), [4,5,1,3]);
         assert!(k.ordinary_batch::<5>().is_none());
         k.tasks[2].frame.root = 4;
         assert!(k.ordinary_batch::<3>().is_none());
+        assert_eq!(k.selected_pid(), 4);
+    }
+
+    #[test]
+    fn preview_stops_at_the_first_undelivered_trap_in_scheduler_order() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0], [4,0,0]], 0);
+        k.current = 3;
+        let mut batch = [(0, Context::EMPTY); 5];
+        assert_eq!(k.ordinary_prefix(&mut batch, &[(1, 0)]), 2);
+        assert_eq!(batch.map(|t| t.0), [4,5,0,0,0]);
+        assert_eq!(k.ordinary_prefix(&mut batch, &[(1, 0), (5, 4)]), 1);
+        assert_eq!(k.ordinary_prefix(&mut batch, &[(4, 3)]), 0);
+        assert_eq!(k.ordinary_prefix(&mut batch, &[(5, 3), (4, 4)]), 3);
         assert_eq!(k.selected_pid(), 4);
     }
 

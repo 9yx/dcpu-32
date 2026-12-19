@@ -28,6 +28,13 @@ def check(fd, seconds):
             raise RuntimeError(f"{command}: {reply!r}")
         return [int(value, 16) for value in match.groups()]
 
+    def pipeline():
+        reply = run("smppipe")
+        match = re.fullmatch(r"RUN=([0-9A-F]{8}) HELD=([0-9A-F]{8}) IRQ=([0-9A-F]{8})", reply)
+        if not match:
+            raise RuntimeError(f"smppipe: {reply!r}")
+        return [int(value, 16) for value in match.groups()]
+
     def activity():
         return pair("smpfull", "ALL", "I0") + counters("smpstat", "O1234567")[1:]
 
@@ -79,6 +86,7 @@ def check(fd, seconds):
     initial_detached = counters("smpdetach", "01234567")
     initial_redis = counters("smpredis", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
+    initial_pipeline = pipeline()
     initial_returns = pair("smpfinish", "EARLY", "ALL")
     initial_early = pair("smpearly", "MOVE", "QUEUE")
     while rounds < 2 or time.monotonic() - start < seconds:
@@ -146,6 +154,11 @@ def check(fd, seconds):
     if independent < rounds or rejected != skipped:
         raise RuntimeError(f"independent launch: {independent=} {rounds=} {skipped=} {rejected=}")
     print(f"{independent=} skipped=0")
+    runs, held, retired = [(b - a) % (1 << 32) for a, b in zip(initial_pipeline, pipeline())]
+    if ((seconds >= 60 and not runs) or not runs <= held <= 7 * runs
+            or not 0 < retired <= sum(totals[1:])):
+        raise RuntimeError(f"deferred traps: {runs=} {held=} {retired=} {totals=}")
+    print(f"{runs=} {held=} {retired=}")
     redispatched = [(b - a) % (1 << 32) for a, b in zip(initial_redis, counters("smpredis", "01234567"))]
     if (redispatched[0] or any(a > b for a, b in zip(redispatched, migrated))
             or (seconds >= 60 and not any(redispatched))):

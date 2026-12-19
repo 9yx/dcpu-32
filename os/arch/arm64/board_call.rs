@@ -84,4 +84,5 @@ calls! {
     DetachedFrames = 74 => 0,
     Redispatched = 75 => 0,
     RedispatchedJobs = 76 => 0,
+    PendingDispatch = 77 => 0,
 }
