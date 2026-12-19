@@ -103,16 +103,17 @@ def check(fd, seconds):
         if rounds <= 2 or rounds % 25 == 0:
             print(f"{rounds=} {delta=} {transitions=} {sent=} {received=} {run('health')}", flush=True)
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} {total_queued=} IRQs={totals[1:]}")
-    initial = pair("smpdeny", "DENY", "IRQ")
-    reply = run("proctest denials")
-    code = run("status")
-    final = pair("smpdeny", "DENY", "IRQ")
-    denied, interrupted = [(b - a) % (1 << 32) for a, b in zip(initial, final)]
-    if reply or code != "0" or not interrupted or denied <= interrupted:
-        raise RuntimeError(f"proctest denials: {reply!r} {code=} {denied=} {interrupted=}")
-    if counters("cores", "01234567") != [0] + [1] * 7:
-        raise RuntimeError("Workers still online after denial test")
-    print(f"{denied=} {interrupted=}")
+    for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:
+        initial = pair(command, label, "IRQ")
+        reply = run(f"proctest {mode}")
+        code = run("status")
+        final = pair(command, label, "IRQ")
+        calls, interrupted = [(b - a) % (1 << 32) for a, b in zip(initial, final)]
+        if reply or code != "0" or not interrupted or calls <= interrupted:
+            raise RuntimeError(f"proctest {mode}: {reply!r} {code=} {calls=} {interrupted=}")
+        if counters("cores", "01234567") != [0] + [1] * 7:
+            raise RuntimeError(f"Workers still online after {mode} test")
+        print(f"{mode} {calls=} {interrupted=}")
 
 
 if __name__ == "__main__":

@@ -412,6 +412,15 @@ coordinator. `proctest denials` exercises two processes issuing an unsupported
 64-bit alias of CALL. `smpdeny` counts local rejections (DENY) and slices
 that ended on a timer IRQ after one or more such rejections (IRQ).
 
+For each unfiltered application the coordinator also snapshots the group
+and session IDs as visible in its PID namespace. The task table stays frozen
+until all workers join. During this interval `getpgid(0)` and `getsid(0)`
+can use that snapshot on the executing CPU without renewing its deadline.
+Filtered calls and nonzero PIDs still go through the scheduler. `proctest
+queries` compares both paths in two processes with different groups.
+`smpquery` reports local replies (READ) and slices ending on IRQ after a
+local reply. Elapsed time in these slices is charged as application time.
+
 On the normal tablet and QEMU process profiles, each resident worker
 tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
 the next command to its mailbox, then [targets that CPU](ipi.rs) using

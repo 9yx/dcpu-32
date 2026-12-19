@@ -241,6 +241,26 @@ mod tests {
     fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }
 
     #[test]
+    fn worker_job_ids_match_dispatch_and_never_skip_filters() {
+        use dcpu32_os_abi::{GETPGID, GETSID, SETPGID};
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 3;
+        k.process_call(SETPGID, 0, 0);
+        let expected = [GETPGID, GETSID].map(|op| {
+            k.process_call(op, 0, 0);
+            k.tasks[3].frame.payload()[0]
+        });
+        assert_ne!(expected[0], expected[1]);
+        k.current = 2;
+        assert_eq!(k.worker_job_ids(4, 3), Some(expected));
+        assert_eq!(k.worker_job_ids(4, 2), None);
+        assert_eq!(k.worker_job_ids(2, 1), None); // POSIX service
+        k.tasks[3].filter = Some(0);
+        assert_eq!(k.worker_job_ids(4, 3), None);
+    }
+
+    #[test]
     fn worker_timer_tracks_the_task_across_migration_and_respects_wall_time() {
         let mut k = Kernel::new();
         k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);

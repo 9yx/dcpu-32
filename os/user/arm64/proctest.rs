@@ -10,8 +10,8 @@ fn run(start: &Startup<'_>) -> i32 {
     if mode == Some(b"faults") {
         return faults().err().unwrap_or(0) as i32;
     }
-    if mode == Some(b"denials") {
-        return denials().err().unwrap_or(0) as i32;
+    if mode == Some(b"denials") || mode == Some(b"queries") {
+        return local_calls(mode == Some(b"queries")).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"preempt") {
         return preempt().err().unwrap_or(0) as i32;
@@ -235,20 +235,32 @@ fn compute(tag: u32) -> Result<(u64, u64), u32> {
 
 // Both sides of fork issue an unsupported 64-bit alias of CALL. A
 // rejection must preserve x0 and return ENOSYS without renewing the slice.
-fn denials() -> Result<(), u32> {
+fn local_calls(queries: bool) -> Result<(), u32> {
     let child = os::fork()?;
     let tag = if child == 0 { 42u64 } else { 43 };
+    // Nonzero PID forces the reference queries through the coordinator.
+    let expected = if queries {
+        if child == 0 { os::setpgid(0, 0)?; }
+        let pid = os::getpid()? as i32;
+        let group = os::getpgid(pid)?;
+        if child == 0 && group != pid { return Err(os::EIO); }
+        Some((group, os::getsid(pid)?))
+    } else { None };
     let start = os::time::monotonic_micros()?;
     loop {
-        let (actual, status, errno): (u64, u64, u64);
-        unsafe {
-            core::arch::asm!("svc #0",
-                inout("x8") 0x1_0000_0001u64 => status,
-                inout("x0") tag => actual,
-                inout("x1") 0u64 => errno,
-            );
+        if let Some(ids) = expected {
+            if (os::getpgid(0)?, os::getsid(0)?) != ids { return Err(os::EIO); }
+        } else {
+            let (actual, status, errno): (u64, u64, u64);
+            unsafe {
+                core::arch::asm!("svc #0",
+                    inout("x8") 0x1_0000_0001u64 => status,
+                    inout("x0") tag => actual,
+                    inout("x1") 0u64 => errno,
+                );
+            }
+            if (actual, status, errno) != (tag, u64::from(u32::MAX), 38) { return Err(os::EIO); }
         }
-        if (actual, status, errno) != (tag, u64::from(u32::MAX), 38) { return Err(os::EIO); }
         if os::time::monotonic_micros()?.wrapping_sub(start) >= 40_000 { break; }
     }
     if child == 0 { os::exit(0); }

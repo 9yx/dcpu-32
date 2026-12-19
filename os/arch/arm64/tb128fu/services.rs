@@ -37,7 +37,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
-        FullStats => words(out, [0; 5]),
+        FullStats => words(out, [0; 7]),
         IrqOnce => words(out, crate::handoff::irq_once(CPUS, false)),
         UserIrqOnce => words(out, crate::handoff::irq_once(CPUS, true)),
         BootWindow | BootOnce => words(out, if CPUS == 8 {

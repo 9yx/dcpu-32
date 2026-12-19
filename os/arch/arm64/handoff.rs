@@ -102,6 +102,8 @@ pub struct Slice {
     pub far: u64,
     pub local: bool,
     pub denials: u32,
+    pub job_ids: Option<[u32; 2]>,
+    pub queries: u32,
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
@@ -163,7 +165,8 @@ impl Slice {
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
         Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
-            timer: None }
+            timer: None,
+            job_ids: None, queries: 0 }
     }
 }
 
@@ -355,11 +358,20 @@ unsafe fn enter_slice(slice: &mut Slice) {
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if slice.frame.pstate & 0x80 == 0 {
             let frame = &mut slice.frame;
-            if let Some(errno) = dcpu32_arm64::paired::local_denial(
-                slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1],
+            if let Some(reply) = dcpu32_arm64::paired::local_reply(
+                slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1], slice.job_ids,
             ) {
-                crate::deny(frame, errno);
-                slice.denials = slice.denials.wrapping_add(1);
+                match reply {
+                    Ok(id) => {
+                        frame.x[..5].copy_from_slice(&[0, u64::from(id), 0, 0, 0]);
+                        frame.x[8] = 0;
+                        slice.queries = slice.queries.wrapping_add(1);
+                    }
+                    Err(errno) => {
+                        crate::deny(frame, errno);
+                        slice.denials = slice.denials.wrapping_add(1);
+                    }
+                }
                 continue;
             }
         }

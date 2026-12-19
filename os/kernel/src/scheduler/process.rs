@@ -684,11 +684,26 @@ impl Kernel {
         Ok(pid)
     }
 
+    fn job_id(&self, viewer: usize, slot: usize, op: u32) -> u32 {
+        let job = &self.tasks[slot].membership;
+        self.visible_job_id(viewer, if op == GETPGID { job.group } else { job.session })
+    }
+
+    /// Valid only until the coordinator resumes mutating the task table.
+    /// Filtered calls must pass through dispatch_trap, even for pid zero.
+    pub fn worker_job_ids(&self, pid: u32, root: u32) -> Option<[u32; 2]> {
+        let viewer = super::task_slot(pid)?;
+        if !self.owns_trap(pid, root) || self.is_service(viewer) || self.tasks[viewer].filter.is_some() {
+            return None;
+        }
+        let leader = self.tasks[viewer].leader_slot();
+        Some([GETPGID, GETSID].map(|op| self.job_id(viewer, leader, op)))
+    }
+
     pub(super) fn process_call(&mut self, op: u32, pid: u32, group: u32) {
         let result = match op {
             GETPPID => Ok(self.visible_process_id(self.current, self.tasks[self.current].parent)),
-            GETPGID => self.process_id_slot(pid).map(|slot| self.visible_job_id(self.current, self.tasks[slot].membership.group)),
-            GETSID => self.process_id_slot(pid).map(|slot| self.visible_job_id(self.current, self.tasks[slot].membership.session)),
+            GETPGID | GETSID => self.process_id_slot(pid).map(|slot| self.job_id(self.current, slot, op)),
             SETPGID => self.set_group(pid, group),
             SETSID => self.create_session().map(|id| self.visible_job_id(self.current, id)),
             _ => unreachable!(),
