@@ -2,7 +2,6 @@
 use super::fault;
 use core::arch::asm;
 
-#[cfg(feature = "irq-test")]
 pub(super) unsafe fn stage(name: &[u8]) {
     for &byte in name { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
     core::ptr::write_volatile(0x0900_0000 as *mut u32, 10);
@@ -17,9 +16,19 @@ pub(super) unsafe fn check_virt(dtb: usize) {
     if u32::from_be(header.read()) != 0xd00d_feed || !(40..=0x4800_0000 - dtb).contains(&size) {
         fault();
     }
+    let data = core::slice::from_raw_parts(dtb as *const u8, size);
+    let Some(count) = dcpu32_arm64::topology::detect(data, crate::BOARD) else {
+        if cfg!(feature = "irq-test") { fault(); }
+        return;
+    };
+    #[cfg(not(feature = "irq-test"))]
+    {
+        let _ = count;
+        crate::preemption::enable_distributor();
+    }
     #[cfg(feature = "irq-test")]
     {
-        let Some(count) = super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) else {
+        let Some(count) = super::irq::run(count) else {
             stage(b"timer");
             fault()
         };
@@ -49,6 +58,7 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
     }
+    crate::preemption::start();
 }
 
 pub(super) fn finish(ok: bool) -> ! {

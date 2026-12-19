@@ -10,8 +10,13 @@ build:
 	$(OBJCOPY) -I elf64-little -O binary $(OUT)/$(TARGET)/release/arm64-virt $(OUT)/Image
 
 check: build
-	timeout 10 $(QEMU) -machine virt -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -kernel $(OUT)/Image > $(OUT)/uart.log
-	grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $(OUT)/uart.log
+	@set -e; for gic in 2 3; do \
+		log=$(OUT)/uart-gic$$gic.log; \
+		timeout 10 $(QEMU) -machine virt,gic-version=$$gic -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -kernel $(OUT)/Image >$$log; \
+		grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $$log; \
+	done
+	! grep -F 'GICv3 scheduler timer' $(OUT)/uart-gic2.log
+	grep -Fx 'GICv3 scheduler timer OK' $(OUT)/uart-gic3.log
 
 tablet: console
 	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=tb128fu OUT=$(OUT)/tablet

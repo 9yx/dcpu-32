@@ -4,6 +4,15 @@
 
 ## Interrupt and sensor checks
 
+The ordinary virt image uses the [boot CPU timer](preemption.rs) when
+the device tree matches the GICv3, timer, PSCI and CPU topology. Run
+`make -C os arm64-check` to check this path and the GICv2 polling
+fallback. Each dispatch arms a one-shot timer. Synchronous traps stop
+it before handling IPC, while the IRQ vector stops it before EOI. Only
+a real IPC reply may change the server's client bank. The timer adapter
+also handles idle waits. The Lenovo build keeps its separate interrupt
+policy until the boot CPU routing is validated.
+
 From the repository root, `make -C os irq-check` builds an isolated image under
 `target/arm64/irq`. The [topology reader](topology.rs) checks PSCI, CPU affinities,
 GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other

@@ -6,6 +6,14 @@
 compile_error!("irq-test requires the QEMU virt interrupt controller");
 
 mod exec;
+#[cfg(not(feature = "tb128fu"))]
+mod preemption;
+
+use dcpu32_arm64::topology::Board;
+#[cfg(feature = "tb128fu")]
+const BOARD: Board = Board::Lenovo;
+#[cfg(not(feature = "tb128fu"))]
+const BOARD: Board = Board::Virt;
 
 use dcpu32_microkernel::scheduler;
 
@@ -32,20 +40,15 @@ mod user_round;
 mod psci;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod handoff;
-#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod gic;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod mmu;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod smp;
-#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-extern "C" { fn local_irq(); }
-#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-extern "C" { fn user_irq(); }
-#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
-global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq, user_irq = sym user_irq);
-#[cfg(not(any(feature = "irq-test", feature = "tb128fu")))]
-global_asm!(include_str!("entry.S"), round = const 0, irq_handler = sym fault, user_irq = sym fault);
+extern "C" { fn local_irq(); fn user_irq(); }
+global_asm!(include_str!("entry.S"),
+    round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
+    irq_handler = sym local_irq, user_irq = sym user_irq);
 const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]
@@ -71,7 +74,7 @@ struct Frame {
 const _: () = assert!(size_of::<Frame>() == 272);
 
 // An IRQ resumes the native frame without an IPC reply.
-#[cfg(feature = "irq-test")]
+#[cfg(not(feature = "tb128fu"))]
 static mut INTERRUPTED: [bool; SLOTS] = [false; SLOTS];
 static mut CURRENT: Option<Context> = None;
 static mut KERNEL: Kernel = Kernel::new();
@@ -148,9 +151,14 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let returned = None;
     let mut selected = kernel.select_for_dispatch(false, returned, |_, _, _| Err(14));
     while selected.is_null() && kernel.has_deadlines() {
-        #[cfg(feature = "irq-test")]
-        irq::idle(kernel.idle_deadline());
-        #[cfg(not(feature = "irq-test"))]
+        #[cfg(not(feature = "tb128fu"))]
+        {
+            let deadline = kernel.idle_deadline();
+            #[cfg(feature = "irq-test")]
+            irq::check_idle(deadline);
+            preemption::idle(deadline);
+        }
+        #[cfg(feature = "tb128fu")]
         core::hint::spin_loop();
         kernel.sample_clock(micros());
         selected = kernel.select_for_dispatch(true, returned, |_, _, _| Err(14));
@@ -160,7 +168,11 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     CURRENT = Some(context);
     let frame = &mut FRAMES[context.root as usize];
     let slot = context.root as usize;
-    if slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
+    #[cfg(not(feature = "tb128fu"))]
+    let reply = !core::mem::take(&mut INTERRUPTED[slot]);
+    #[cfg(feature = "tb128fu")]
+    let reply = true;
+    if reply && slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
         OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
     }
     #[cfg(feature = "tb128fu")]
@@ -178,14 +190,12 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         TP[slot] = 0;
     }
     core::arch::asm!("msr tpidr_el0, {}",in(reg) TP[slot]);
-    #[cfg(feature = "irq-test")]
-    let reply = !core::mem::take(&mut INTERRUPTED[slot]);
-    #[cfg(not(feature = "irq-test"))]
-    let reply = true;
     if reply { apply_reply(frame, &context); }
     kernel.account_dispatch(micros() as u32);
     #[cfg(feature = "irq-test")]
-    irq::dispatch(kernel, slot, frame);
+    irq::check_dispatch(kernel, slot);
+    #[cfg(not(feature = "tb128fu"))]
+    preemption::dispatch(kernel, frame);
     frame
 }
 
@@ -241,6 +251,8 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
 
 #[no_mangle]
 unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
+    #[cfg(not(feature = "tb128fu"))]
+    preemption::enter_kernel(esr == u64::MAX);
     let next = trap_once(saved, esr, false);
     #[cfg(feature = "tb128fu")]
     {
@@ -287,9 +299,10 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         if joined { kernel.account_joined_trap(syscall); }
         else { kernel.account_trap(entered as u32, syscall); }
     };
-    #[cfg(feature = "irq-test")]
+    #[cfg(not(feature = "tb128fu"))]
     if esr == u64::MAX {
         let slot = context.root as usize;
+        #[cfg(feature = "irq-test")]
         irq::tick(slot, saved);
         context.pc = saved.pc as u32;
         FRAMES[slot] = *saved;
@@ -336,7 +349,10 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         #[cfg(feature = "irq-test")]
         irq::finish_scheduler();
         #[cfg(not(feature = "tb128fu"))]
-        finish(true);
+        {
+            preemption::stop();
+            finish(true);
+        }
         #[cfg(feature = "tb128fu")]
         {
             tablet::ipc_ok();

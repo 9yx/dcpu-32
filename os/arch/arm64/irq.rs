@@ -3,7 +3,6 @@
 use core::arch::{asm, global_asm};
 use crate::gic::{read, write, wait, enable_timer, disable_timer, PPI};
 use core::sync::atomic::{AtomicU64, Ordering};
-use dcpu32_arm64::topology::{self, Board};
 
 use crate::psci::{self, BOARD};
 
@@ -97,25 +96,20 @@ unsafe extern "C" fn secondary_main(cpu: usize) {
     psci::call(0x84000002, 0, 0, 0);
 }
 
-pub unsafe fn run(data: &[u8]) -> Option<usize> {
+pub unsafe fn run(count: usize) -> Option<usize> {
     extern "C" { fn secondary(); }
-    let count = topology::detect(data, BOARD)?;
     let (dist, _, _) = BOARD.gic();
     let ctl = read(dist, 0);
     // Only the emulated board starts with an unconfigured distributor.
-    if BOARD == Board::Virt {
-        if count > 1 {
-            let first = crate::handoff::irq_once(count, false);
-            if first[0] != 0 || first[3] != PPI || first[7] != ctl | 0x10
-                || crate::handoff::irq_once(count, false) != [u32::MAX; 8] { return None; }
-            let probe = crate::handoff::irq_once(count, true);
-            if probe[0] != 0 || probe[3] != PPI || probe[7] != ctl | 0x10
-                || crate::handoff::irq_once(count, true) != [u32::MAX; 8] { return None; }
-        }
-        write(dist, 0, ctl | 0x12);
-    } else if ctl & 0x12 != 0x12 { return None; }
-    if !wait(|| read(dist, 0) >> 31 == 0) { return None; }
-    asm!("dsb sy");
+    if count > 1 {
+        let first = crate::handoff::irq_once(count, false);
+        if first[0] != 0 || first[3] != PPI || first[7] != ctl | 0x10
+            || crate::handoff::irq_once(count, false) != [u32::MAX; 8] { return None; }
+        let probe = crate::handoff::irq_once(count, true);
+        if probe[0] != 0 || probe[3] != PPI || probe[7] != ctl | 0x10
+            || crate::handoff::irq_once(count, true) != [u32::MAX; 8] { return None; }
+    }
+    crate::preemption::enable_distributor();
     for cpu in 1..count {
         if psci::call(0xc4000003, BOARD.affinity(cpu), secondary as *const () as u64, cpu as u64) != 0 {
             return None;
@@ -135,73 +129,42 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
 // Both IPC tasks start runnable. After five quanta the server blocks
 // on a timed receive and the client continues computing until the IRQ.
 static TICKS: AtomicU64 = AtomicU64::new(0);
-static mut TIMER: usize = 0;
 const QUANTA: u64 = 5;
 static RECEIVE_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) unsafe fn start_scheduler() {
     extern "C" { fn timed_client(); fn timed_server(); }
     // Already pending before WFI: the masked IRQ must still wake the CPU.
-    TIMER = enable_timer(0).unwrap();
-    wait_for_timer(0);
+    crate::preemption::idle(0);
     crate::FRAMES[0].pc = timed_client as *const () as u64;
     crate::FRAMES[1].pc = timed_server as *const () as u64;
 }
 
-pub(super) unsafe fn dispatch(kernel: &crate::Kernel, slot: usize, frame: &mut crate::Frame) {
+pub(super) unsafe fn check_dispatch(kernel: &crate::Kernel, slot: usize) {
     let ticks = TICKS.load(Ordering::Relaxed);
     if ticks > QUANTA {
         if slot == 1 { RECEIVE_AT.store(crate::micros() + 25_000, Ordering::Relaxed); }
-        frame.pstate |= 0x80;
         return;
     }
     if ticks == QUANTA && slot == 1 {
         // Let the server submit its absolute wait before timing the client.
         RECEIVE_AT.store(crate::micros() + 5_000, Ordering::Relaxed);
-        frame.pstate |= 0x80;
         return;
     }
-    let deadline = kernel.timer_deadline();
     if ticks == QUANTA {
         assert!(kernel.has_deadlines() && kernel.timer_delay() < kernel.dispatch_quantum());
-        assert_eq!(deadline, RECEIVE_AT.load(Ordering::Relaxed));
+        assert_eq!(kernel.timer_deadline(), RECEIVE_AT.load(Ordering::Relaxed));
     } else {
         assert_eq!(slot, ticks as usize % 2);
     }
-    frame.pstate &= !0x80;
-    arm_timer(deadline);
 }
 
-unsafe fn arm_timer(deadline: u64) {
-    let hz: u64;
-    asm!("mrs {}, cntfrq_el0", out(reg) hz);
-    let compare = dcpu32_arm64::compare_ticks(deadline, hz as u32);
-    asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-         in(reg) compare, in(reg) 1u64);
-    let (control, programmed) = crate::gic::timer_state();
-    assert_eq!(control & 3, 1);
-    assert_eq!(programmed, compare);
-}
-
-// CPU 0 is the only scheduler writer. Keep IRQs masked through WFI so a
-// pending timer cannot be consumed between checking for work and sleeping.
-// A spurious wake leaves the source armed. The EL1 handler stops it on EOI.
-unsafe fn wait_for_timer(deadline: u64) {
-    arm_timer(deadline);
-    loop {
-        asm!("dsb sy", "wfi", "msr daifclr, #2", "isb", "msr daifset, #2", "isb");
-        if crate::gic::timer_state().0 & 1 == 0 { break; }
-    }
-    assert!(crate::micros() >= deadline);
-}
-
-pub(super) unsafe fn idle(deadline: u64) {
+pub(super) fn check_idle(deadline: u64) {
     assert_eq!(deadline, RECEIVE_AT.load(Ordering::Relaxed));
-    wait_for_timer(deadline);
 }
 
 pub(super) unsafe fn finish_scheduler() {
-    disable_timer(TIMER);
+    assert_eq!(TICKS.load(Ordering::Relaxed), QUANTA + 1);
     crate::virt::stage(b"EL1 idle WFI + deferred IPC OK");
 }
 

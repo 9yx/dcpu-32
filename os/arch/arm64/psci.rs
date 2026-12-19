@@ -3,10 +3,7 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dcpu32_arm64::topology::Board;
 
-#[cfg(feature = "tb128fu")]
-pub const BOARD: Board = Board::Lenovo;
-#[cfg(not(feature = "tb128fu"))]
-pub const BOARD: Board = Board::Virt;
+pub(crate) use crate::BOARD;
 
 pub unsafe fn call(function: u64, target: u64, entry: u64, context: u64) -> i64 {
     let rc;

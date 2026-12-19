@@ -1,8 +1,13 @@
 //! Physical GICv3 discovery on a topology-checked CPU before MMU enable.
-use crate::psci::BOARD;
+use crate::BOARD;
+
+// Mailbox selectors also used by the assembly vectors during cold probes.
+pub const IRQ_ONCE: u32 = 5;
+pub const USER_IRQ_ONCE: u32 = 7;
 use core::{arch::{asm, global_asm}, ptr::{read_volatile, write_volatile}};
 use dcpu32_arm64::topology::Board;
 
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 #[no_mangle]
 #[link_section = ".cpu_mail"]
 static LAST_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -15,6 +20,7 @@ global_asm!(r#"
 local_irq:
     stp x0, x1, [sp, #-16]!
     mrs x0, ICC_IAR1_EL1
+    .if {round}
     ldr x1, =ROUND_ACTIVE
     ldar w1, [x1]
     cmp w1, #{once}
@@ -25,6 +31,7 @@ local_irq:
     .endif
     ldr x1, =LAST_IRQ
     str w0, [x1]
+    .endif
 1:  cmp x0, #1020
     b.hs 3f
     cmp x0, #{ppi}
@@ -57,6 +64,7 @@ user_irq:
     msr cntv_ctl_el0, xzr
     isb
     msr ICC_EOIR1_EL1, x0
+    .if {round}
     ldr x1, =ROUND_ACTIVE
     ldar w1, [x1]
     .if {test}
@@ -72,6 +80,7 @@ user_irq:
     .endif
     ldr x1, =LAST_IRQ
     str w0, [x1]
+    .endif
 6:  mov x1, #-1
     b save_el0
 5:  msr ICC_EOIR1_EL1, x0
@@ -81,6 +90,7 @@ user_irq:
     eret
     .ltorg
 
+    .if {round}
 .section .fixture, "ax"
 .global irq_loop
 irq_loop:
@@ -94,7 +104,10 @@ irq_loop:
 irq_resumed:
     brk #0
 .text
-"#, user_once = const crate::handoff::USER_IRQ_ONCE, ppi = const PPI, once = const crate::handoff::IRQ_ONCE, test = const cfg!(feature = "irq-test") as usize);
+    .endif
+"#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
+    round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
+    test = const cfg!(feature = "irq-test") as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 
@@ -163,6 +176,7 @@ pub unsafe fn redistributor(cpu: usize) -> Option<usize> {
     None
 }
 
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn snapshot(cpu: usize) -> [u32; 8] {
     let (freq, timer, features): (u64, u64, u64);
     asm!("mrs {}, cntfrq_el0", "mrs {}, cntv_ctl_el0", "mrs {}, id_aa64pfr0_el1",
@@ -192,6 +206,7 @@ pub(super) unsafe fn timer_state() -> (u64, u64) {
 
 /// Cold CPU only. Test the timer condition while keeping its output masked.
 /// Never change distributor or redistributor state.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn timer_test() -> [u32; 8] {
     let d = BOARD.gic().0;
     let pidr = read(d, 0xffe8);
@@ -235,6 +250,7 @@ pub unsafe fn timer_test() -> [u32; 8] {
 /// One cold CPU, no other workers, EL1 interrupts masked on the boot CPU.
 /// ARE is a one-way transition. Disable forwarding after the experiment
 /// without ever writing ARE back to zero.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     extern "C" { static vectors: u8; }
@@ -324,6 +340,7 @@ pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
 
 /// Run a fixed bounded loop. A valid IRQ returns its original PC, then
 /// a masked resume must reach SVC 7 without losing either loop counter.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     extern "C" { fn irq_loop(); fn irq_resumed(); }
     const LIMIT: u64 = 0x1000000;

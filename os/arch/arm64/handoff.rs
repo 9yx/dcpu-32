@@ -328,8 +328,7 @@ const TRANSLATE: u32 = 2;
 const IRQ_INFO: u32 = 3;
 const TIMER_TEST: u32 = 4;
 
-pub const IRQ_ONCE: u32 = 5;
-pub const USER_IRQ_ONCE: u32 = 7;
+use crate::gic::{IRQ_ONCE, USER_IRQ_ONCE};
 
 pub unsafe fn irq_info(test_timer: bool) -> [u32; 8] {
     inspect(if test_timer { TIMER_TEST } else { IRQ_INFO })
