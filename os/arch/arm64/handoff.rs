@@ -279,8 +279,8 @@ struct Mailbox {
 }
 
 // CPU 0 publishes before launch or NEXT. A worker stops accessing its
-// frame at offer. Only a successful thief may then write it, and CPU 0
-// waits for ALL workers before reading any potentially migrated frame.
+// frame at offer. CPU 0 waits for the thief's release or a full join
+// before reading any offered frame.
 unsafe impl Sync for Mailbox {}
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
@@ -358,6 +358,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && (*mail).rc == 0 && GATE.load(Ordering::Acquire) == GO {
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
+                let mut claim = None;
                 let next = if (*mail).resume_yield(ran != 0) {
                     Some(mail)
                 } else {
@@ -365,8 +366,11 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                     // touch mail again until the next coordinator release.
                     if (*mail).can_offer() { YIELDED.offer(cpu); }
                     backlog::steal(ran).or_else(|| {
-                        YIELDED.steal(cpu).map(|source| MAIL[source - 1].slice.get().cast::<Slice>())
-                    }).and_then(|other| {
+                        YIELDED.steal(cpu).map(|source| {
+                            (&YIELDED, source, MAIL[source - 1].slice.get().cast::<Slice>())
+                        })
+                    }).and_then(|(queue, index, other)| {
+                        claim = Some((queue, index));
                         // This CPU has run its first task. Check the
                         // remaining grant at claim time, not publication.
                         if !(*other).resume_yield(true) { return None; }
@@ -379,6 +383,8 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                     // A failed remap cannot replay an already entered batch.
                     if (*next).rc != 0 { failed(cpu, (*next).rc); }
                 }
+                // Includes an expired grant: the original SVC is still intact.
+                if let Some((queue, index)) = claim { queue.publish_return(index); }
             }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
@@ -697,6 +703,7 @@ unsafe fn dispatch_with(
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     if independent {
         let mut pending = mask as u8;
+        let mut queued = 0u8;
         loop {
             let mut finished = 0u8;
             for &cpu in cpus {
@@ -710,7 +717,7 @@ unsafe fn dispatch_with(
             pending &= !finished;
             if pending == 0 { break; }
             if finished != 0 {
-                let ready = YIELDED.private_returns(finished);
+                let ready = YIELDED.ready_returns(finished) & !copied;
                 for (lane, &cpu) in cpus.iter().enumerate() {
                     if ready & (1 << cpu) == 0 { continue; }
                     collect(cpu, &mut slices[lane]);
@@ -720,6 +727,7 @@ unsafe fn dispatch_with(
                         returned(lane + 1, cpu, &slices[lane]);
                     }
                 }
+                backlog::collect_returns(count + 1, &mut queued, returned);
             }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
@@ -792,17 +800,31 @@ mod backlog {
 
     // CPU 0 initializes the frame before publishing its unique bit. Only
     // the winner mutates it until it publishes a detached yield. Only
-    // the thief may then write it. CPU 0 reads it after all workers join.
+    // the thief may then write it. The last writer publishes the result.
     unsafe impl Sync for Job {}
     static JOBS: [Job; PEERS] = [const { Job {
         slice: UnsafeCell::new(MaybeUninit::uninit()), cpu: AtomicU32::new(0),
     } }; PEERS];
     static READY: RunQueues = RunQueues::EMPTY;
-    pub(super) static YIELDED_JOBS: dcpu32_microkernel::smp::YieldQueue =
-        dcpu32_microkernel::smp::YieldQueue::EMPTY;
+    use dcpu32_microkernel::smp::YieldQueue;
+    pub(super) static YIELDED_JOBS: YieldQueue = YieldQueue::EMPTY;
 
-    pub(super) fn steal(ran: u8) -> Option<*mut Slice> {
-        YIELDED_JOBS.steal_except(ran).map(|i| JOBS[i].slice.get().cast::<Slice>())
+    pub(super) fn steal(ran: u8) -> Option<(&'static YieldQueue, usize, *mut Slice)> {
+        YIELDED_JOBS.steal_except(ran).map(|i| (&YIELDED_JOBS, i, JOBS[i].slice.get().cast::<Slice>()))
+    }
+
+    pub(super) unsafe fn collect_returns(base: usize, copied: &mut u8, returned: &mut ReturnFrame<'_>) {
+        let mut ready = YIELDED_JOBS.ready_returns(0) & !*copied;
+        *copied |= ready;
+        while ready != 0 {
+            let i = ready.trailing_zeros() as usize;
+            ready &= ready - 1;
+            let job = &JOBS[i];
+            let slice = (*job.slice.get()).assume_init_ref();
+            if !slice.rejected() {
+                returned(base + i, job.cpu.load(Ordering::Acquire) as usize, slice);
+            }
+        }
     }
 
     pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) -> u8 {
@@ -816,6 +838,7 @@ mod backlog {
             // Both executors have restored or detached the root here.
             // Leave job.cpu unchanged so the first interval bills its owner.
             if slice.can_offer() { YIELDED_JOBS.offer(index); }
+            else { YIELDED_JOBS.publish_return(index); }
         }
         ran
     }
@@ -866,7 +889,13 @@ mod backlog {
             JOBS[i].cpu.store(u32::MAX, Ordering::Relaxed);
         }
         READY.publish(&plan);
-        let result = run_batch(cpus, first, true, returned);
+        let base = first.len();
+        let result = run_batch(cpus, first, true, &mut |i, cpu, slice| {
+            if i >= base && (extra[i - base].ttbr != slice.ttbr || !cpus.contains(&cpu)) {
+                failed(cpu, 4);
+            }
+            returned(i, cpu, slice);
+        });
         READY.clear();
         result?;
         for (i, slice) in extra.iter_mut().enumerate() {

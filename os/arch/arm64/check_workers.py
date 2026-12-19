@@ -77,6 +77,7 @@ def check(fd, seconds):
     initial_extra = counters("smpextra", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
     initial_returns = pair("smpfinish", "EARLY", "ALL")
+    initial_early = pair("smpearly", "MOVE", "QUEUE")
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -144,9 +145,14 @@ def check(fd, seconds):
     print(f"{independent=} skipped=0")
     early, peers = [(b - a) % (1 << 32) for a, b in
                     zip(initial_returns, pair("smpfinish", "EARLY", "ALL"))]
-    if not 0 < early <= independent * 7 <= peers:
+    moved_early, queued_early = [(b - a) % (1 << 32) for a, b in
+                                 zip(initial_early, pair("smpearly", "MOVE", "QUEUE"))]
+    if not 0 < early <= peers or not 0 <= early - queued_early <= independent * 7 <= peers:
         raise RuntimeError(f"peer completion: {early=} {independent=} {peers=}")
-    print(f"{early=} {peers=}")
+    if (moved_early > min(early, sum(migrated)) or queued_early > total_queued
+            or (seconds >= 60 and not (moved_early and queued_early))):
+        raise RuntimeError(f"early completion: {moved_early=} {queued_early=} {early=}")
+    print(f"{early=} {peers=} {moved_early=} {queued_early=}")
     cpu0_queued = (final_local - initial_local) % (1 << 32)
     if completed != queued or not 0 < cpu0_queued <= total_queued:
         raise RuntimeError(f"boot CPU queue: {cpu0_queued=} {total_queued=} {completed=} {queued=}")

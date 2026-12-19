@@ -288,7 +288,7 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
 
 // CPU 0 is the sole writer, including when unrelated workers are running.
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-pub static mut FINISHES: [u32; 2] = [0; 2];
+pub static mut FINISHES: [u32; 4] = [0; 4];
 
 unsafe fn finish_frame(i: usize, home: usize, slice: &crate::handoff::Slice,
                        pid: u32, root: u32, lanes: usize) {
@@ -381,7 +381,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         finish_frame(i, cpu, slice, pids[i], roots[i] as u32, lanes);
         retired |= 1 << i;
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-        { FINISHES[0] = FINISHES[0].wrapping_add(1); }
+        {
+            FINISHES[0] = FINISHES[0].wrapping_add(1);
+            FINISHES[2] = FINISHES[2].wrapping_add(u32::from(slice.migrated_to.is_some()));
+            FINISHES[3] = FINISHES[3].wrapping_add(u32::from(i >= lanes));
+        }
     };
     if lanes == count {
         crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none(), &mut early)?;
@@ -427,7 +431,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             }
         }
     }
-    // Complete the remaining frames once, including all possible migrations.
+    // Complete the remaining frames once, including any unclaimed offers.
     for (i, slice) in slices.iter().enumerate() {
         if cpus[i] == usize::MAX || retired & (1 << i) != 0 { continue; }
         finish_frame(i, cpus[i], slice, pids[i], roots[i] as u32, lanes);

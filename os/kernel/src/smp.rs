@@ -164,9 +164,8 @@ impl QueuePlan {
     }
 }
 
-/// A lane may publish a detached frame during a dispatch. Low
-/// bits mark offers, high bits mark irrevocable claims. Both sets only
-/// grow until the coordinator joins every participant, including thieves.
+/// One byte each for detached offers, irrevocable claims and final returns.
+/// All three grow monotonically until every participant has joined.
 pub struct YieldQueue(AtomicU32);
 
 impl YieldQueue {
@@ -182,11 +181,22 @@ impl YieldQueue {
         self.steal_except(1 << cpu)
     }
 
-    /// The caller acquired each source's completion *before* this load.
-    /// No new offer from those sources is possible. Even an unclaimed
-    /// offer can still migrate, so exclude both claimed and pending offers.
-    pub fn private_returns(&self, finished: u8) -> u8 {
-        finished & !(self.0.load(Ordering::Acquire) as u8)
+    /// Only the final owner may publish, after its last frame access.
+    /// A claim whose grant expired returns the unchanged yield trap.
+    pub fn publish_return(&self, index: usize) {
+        assert!(index < 8);
+        let bit = 1 << index;
+        let prev = self.0.fetch_or(bit << 16, Ordering::Release);
+        debug_assert_eq!(prev & (bit << 16), 0);
+        debug_assert!(prev & bit == 0 || prev & (bit << 8) != 0);
+    }
+
+    /// Acquire source completion before supplying its bit. Offered frames
+    /// need an explicit release by their final owner, even if the source
+    /// has finished. Queue jobs have no fixed source and pass zero.
+    pub fn ready_returns(&self, finished: u8) -> u8 {
+        let state = self.0.load(Ordering::Acquire);
+        (finished & !(state as u8)) | (state >> 16) as u8
     }
 
     /// Backlog indices name jobs, not CPUs. A lane can have executed
@@ -194,7 +204,7 @@ impl YieldQueue {
     pub fn steal_except(&self, executed: u8) -> Option<usize> {
         let mut state = self.0.load(Ordering::Acquire);
         loop {
-            let ready = state & 0xff & !(state >> 8) & !u32::from(executed);
+            let ready = state & 0xff & !(state >> 8) & !(state >> 16) & !u32::from(executed);
             if ready == 0 { return None; }
             let source = ready.trailing_zeros();
             let claim = 1 << (source + 8);
@@ -208,17 +218,48 @@ impl YieldQueue {
 }
 
 #[test]
-fn early_returns_exclude_pending_and_claimed_yields_until_join() {
+fn early_returns_require_the_final_owner_even_after_source_completion() {
     let queue = YieldQueue::EMPTY;
     queue.offer(3);
     queue.offer(7);
-    assert_eq!(queue.private_returns(0x0e), 0x06);
+    assert_eq!(queue.ready_returns(0x0e), 0x06);
     assert_eq!(queue.steal(1), Some(3));
-    assert_eq!(queue.private_returns(0x8e), 0x06);
+    assert_eq!(queue.ready_returns(0x8e), 0x06);
     assert_eq!(queue.steal(2), Some(7));
-    assert_eq!(queue.private_returns(0x88), 0);
+    assert_eq!(queue.ready_returns(0x88), 0);
+    queue.publish_return(7);
+    assert_eq!(queue.ready_returns(0), 0x80);
+    queue.publish_return(3);
+    assert_eq!(queue.ready_returns(0x06), 0x8e);
+    assert_eq!(queue.steal(1), None);
     queue.clear();
-    assert_eq!(queue.private_returns(0x88), 0x88);
+    assert_eq!(queue.ready_returns(0), 0);
+    assert_eq!(queue.ready_returns(0x88), 0x88);
+}
+
+#[test]
+fn returned_frame_is_visible_while_its_source_is_still_busy() {
+    let queue = YieldQueue::EMPTY;
+    let data = AtomicU32::new(0);
+    let start = std::time::Instant::now();
+    let wait = || {
+        assert!(start.elapsed().as_secs() < 5, "handoff timed out");
+        std::thread::yield_now();
+    };
+    std::thread::scope(|s| {
+        let owner = s.spawn(|| {
+            data.store(41, Ordering::Relaxed);
+            queue.offer(3);
+            while queue.ready_returns(0) == 0 { wait(); }
+            assert_eq!(data.load(Ordering::Relaxed), 42);
+        });
+        while queue.steal(1).is_none() { wait(); }
+        assert_eq!(data.load(Ordering::Relaxed), 41);
+        assert_eq!(queue.ready_returns(1 << 3), 0);
+        data.store(42, Ordering::Relaxed);
+        queue.publish_return(3);
+        owner.join().unwrap();
+    });
 }
 
 #[test]

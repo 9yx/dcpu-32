@@ -342,6 +342,26 @@ mod tests {
     }
 
     #[test]
+    fn expired_claim_returns_only_the_original_interval_once() {
+        let queue = crate::smp::YieldQueue::EMPTY;
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
+        k.current = 2;
+        let (timer, mut run) = k.prepare_worker(3, 2).unwrap();
+        run.finish(10_000, false);
+        queue.offer(1);
+        let home = queue.steal(2).unwrap();
+        assert_eq!(queue.ready_returns(1 << home), 0);
+        assert!(run.resume(timer, 10_001).is_none());
+        queue.publish_return(home);
+        assert_eq!(queue.ready_returns(0), 1 << home);
+        assert_eq!(k.commit_worker(3, 2, home, run), Some((None, 10_000)));
+        assert_eq!(k.worker_mask(3), 1 << home);
+        assert!(k.commit_worker(3, 2, home, run).is_none());
+        assert_eq!(k.tasks[2].thread_cpu_us, 10_000);
+    }
+
+    #[test]
     fn local_yield_charges_both_runs_and_only_the_second_against_the_new_slice() {
         let mut k = Kernel::new();
         k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);

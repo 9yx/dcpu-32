@@ -207,6 +207,7 @@ extern "C" fn console_main() -> ! {
             assert_eq!(starts[0] != 0, before[4] != 0);
             assert_eq!(starts[1], starts[2]); // One rejected mapping only in the probe.
             assert!(starts[3] <= starts[4]);
+            assert!(starts[5] <= starts[3] && starts[6] <= starts[3]);
             assert_eq!(starts[4] != 0, before[4] != 0);
             let migrated = board_call!(WorkerSteals);
             let extra = board_call!(BacklogSteals);
@@ -420,6 +421,13 @@ extern "C" fn console_main() -> ! {
             b"smpstart" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"FAST=00000000 SKIP=00000000", board_call!(WorkerStarts));
+                write(&out[..len]);
+            }
+            b"smpearly" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let mut words = board_call!(WorkerStarts);
+                words.copy_within(5..7, 0);
+                let len = debug::hex_reply(&mut out, b"MOVE=00000000 QUEUE=00000000", words);
                 write(&out[..len]);
             }
             b"smpfinish" => {

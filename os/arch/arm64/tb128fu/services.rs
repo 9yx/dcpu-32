@@ -38,7 +38,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         WorkerStarts => words(out, crate::handoff::STARTS.into_iter()
             .chain([cfg!(feature = "warm-reject-probe") as u32]).chain(crate::monitor::FINISHES)),
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
-        WorkerStarts => words(out, [0; 5]),
+        WorkerStarts => words(out, [0; 7]),
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]

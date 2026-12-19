@@ -452,9 +452,12 @@ these offers before mailbox offers and skip every job they ran themselves.
 retains its selected root and never offers its first frame or takes a yield.
 During independent launches CPU 0 can account and queue completed peers
 while waiting for other workers. It acquires each source's FINISHED signal
-before reading the offer mask. Any offered frame, even if still unclaimed,
-must wait for the full join. `smpfinish` counts early peer results (EARLY)
-and all timed peer results (ALL), excluding the selected task. Unclaimed
+before accepting its private frame. For a claimed frame or a queue job,
+only the final owner publishes the return bit after its last access.
+An expired claim publishes the original trap. `smpfinish` counts early
+peer results (EARLY) and all timed peer results (ALL), excluding the
+selected task. `smpearly` reports the overlapping subsets of early
+migrations (MOVE) and early queue jobs (QUEUE). Unclaimed
 frames return to the scheduler with their original SVC intact. The CPU subtracts
 time already used from the original grant and retains the wall deadline.
 If either limit has expired, the coordinator handles the yield. Each
