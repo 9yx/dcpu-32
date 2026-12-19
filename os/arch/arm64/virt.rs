@@ -21,6 +21,12 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         if cfg!(feature = "irq-test") { fault(); }
         return;
     };
+    #[cfg(feature = "irq-test")]
+    crate::irq::inherited_timer();
+    let Some(saved) = crate::preemption::claim() else {
+        if cfg!(feature = "irq-test") { fault(); }
+        return;
+    };
     #[cfg(not(feature = "irq-test"))]
     {
         let _ = count;
@@ -58,7 +64,7 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
     }
-    crate::preemption::start();
+    crate::preemption::start(saved);
 }
 
 pub(super) fn finish(ok: bool) -> ! {

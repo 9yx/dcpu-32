@@ -96,6 +96,26 @@ unsafe extern "C" fn secondary_main(cpu: usize) {
     psci::call(0x84000002, 0, 0, 0);
 }
 
+// Reproduce both a still-owned deadline and the enabled, expired
+// timer observed on TB128FU. No timer PPI may escape into early boot.
+pub unsafe fn inherited_timer() {
+    let now: u64;
+    asm!("mrs {}, cntvct_el0", out(reg) now);
+    let future = now + (1 << 40);
+    asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+         in(reg) future, in(reg) 1u64);
+    assert!(crate::preemption::claim().is_none());
+    assert_eq!(crate::gic::timer_state(), (1, future));
+    asm!("msr cntv_ctl_el0, {}", "isb", "msr cntv_cval_el0, {}", "isb",
+         in(reg) 3u64, in(reg) 1u64);
+    assert!(crate::preemption::claim().is_none());
+    assert_eq!(crate::gic::timer_state(), (7, 1));
+    let sgi = crate::gic::wake_local(0).unwrap();
+    asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64);
+    assert_eq!(crate::gic::timer_state(), (5, 1));
+    assert!(wait(|| read(sgi, 0x200) & (1 << PPI) != 0));
+}
+
 pub unsafe fn run(count: usize) -> Option<usize> {
     extern "C" { fn secondary(); }
     let (dist, _, _) = BOARD.gic();

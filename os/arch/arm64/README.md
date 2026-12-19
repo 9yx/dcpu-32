@@ -13,6 +13,20 @@ a real IPC reply may change the server's client bank. The timer adapter
 also handles idle waits. The Lenovo build keeps its separate interrupt
 policy until the boot CPU routing is validated.
 
+On virt, before enabling interrupt forwarding, CPU 0 saves CNTV_CTL
+and CNTV_CVAL. A disabled timer or an expired, unmasked timer can be
+claimed with IRQs masked and the level PPI disabled and inactive.
+Stopping the source must clear its pending level without a GIC clear.
+The ordinary virt image falls back to cooperative dispatch on refusal.
+On scheduler shutdown the kernel disables the PPI before restoring the
+deadline and writable control bits. This restores the timer registers,
+not the full bootloader interrupt controller configuration.
+
+The IRQ fixture rejects a future deadline and a masked expired timer,
+then starts with a pending, expired level like the enabled timer seen
+on Lenovo. It checks the original deadline and status after scheduling.
+The physical tablet image does not run this takeover sequence.
+
 Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
 applications on a single QEMU CPU. This uses the tablet user environment,
 the normal process page tables and a synthetic virt GICv3 device tree.

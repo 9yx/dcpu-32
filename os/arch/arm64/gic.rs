@@ -130,7 +130,7 @@ pub unsafe fn wait(mut ready: impl FnMut() -> bool) -> bool {
     true
 }
 
-pub unsafe fn enable_timer(cpu: usize) -> Option<usize> {
+pub unsafe fn wake_local(cpu: usize) -> Option<usize> {
     let mpidr: u64;
     asm!("mrs {}, mpidr_el1", out(reg) mpidr);
     let id = BOARD.affinity(cpu);
@@ -138,7 +138,11 @@ pub unsafe fn enable_timer(cpu: usize) -> Option<usize> {
     let r = redistributor(cpu)?;
     write(r, 0x14, read(r, 0x14) & !2);
     if !wait(|| read(r, 0x14) & 4 == 0) { return None; }
-    let sgi = r + 0x10000;
+    Some(r + 0x10000)
+}
+
+pub unsafe fn enable_timer(cpu: usize) -> Option<usize> {
+    let sgi = wake_local(cpu)?;
     let bit = 1 << PPI;
     if read(sgi, 0x100) != 0 { return None; }
     let mut sre: u64;

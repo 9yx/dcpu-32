@@ -9,6 +9,19 @@ pub mod exec_layout;
 pub mod paired;
 pub mod topology;
 
+/// Before the scheduler owns the timer, a live deadline belongs to the
+/// previous owner. ISTATUS is unspecified when ENABLE is clear.
+pub fn boot_timer_available(control: u64) -> bool {
+    control & 1 == 0 || control & 7 == 5
+}
+
+#[test]
+fn boot_timer_preserves_live_and_masked_deadlines() {
+    for ctl in 0..8 {
+        assert_eq!(boot_timer_available(ctl), matches!(ctl, 0 | 2 | 4 | 5 | 6));
+    }
+}
+
 /// First counter tick at or after the requested instant. Split whole seconds
 /// so long uptimes do not overflow the fractional conversion.
 pub fn compare_ticks(micros: u64, hz: u32) -> u64 {

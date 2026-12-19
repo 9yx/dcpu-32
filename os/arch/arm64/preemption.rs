@@ -3,7 +3,38 @@
 use core::arch::asm;
 use crate::{gic, Frame, Kernel, BOARD};
 
-static mut TIMER: Option<usize> = None;
+// Only CPU 0 accesses this state, with IRQs masked.
+static mut TIMER: Option<(usize, (u64, u64))> = None;
+
+/// Called after topology validation, before enabling any forwarding.
+/// Do not clear a pending edge. A stale level must drop by itself when
+/// the inherited timer is stopped.
+pub(super) unsafe fn claim() -> Option<(u64, u64)> {
+    let daif: u64;
+    asm!("mrs {}, daif", out(reg) daif);
+    let saved = gic::timer_state();
+    if daif & 0x80 == 0 || !dcpu32_arm64::boot_timer_available(saved.0)
+        || gic::read(BOARD.gic().0, 0) & 0x80000007 != 0 { return None; }
+    let sgi = gic::wake_local(0)?;
+    let bit = 1 << gic::PPI;
+    if gic::read(sgi, 0x100) != 0 || gic::read(sgi, 0x300) & bit != 0
+        || gic::read(sgi, 0xc04) & (2 << (2 * (gic::PPI - 16))) != 0 { return None; }
+    asm!("msr cntv_ctl_el0, xzr", "isb");
+    if !gic::wait(|| gic::read(sgi, 0x200) & bit == 0) {
+        restore(saved);
+        return None;
+    }
+    Some(saved)
+}
+
+unsafe fn restore((ctl, compare): (u64, u64)) {
+    asm!("msr cntv_ctl_el0, xzr", "isb", "msr cntv_cval_el0, {}", "isb",
+         "msr cntv_ctl_el0, {}", "isb", in(reg) compare, in(reg) ctl & 3);
+    let (after, deadline) = gic::timer_state();
+    assert_eq!(deadline, compare);
+    let mask = if ctl & 1 == 0 { 3 } else { 7 };
+    assert_eq!(after & mask, ctl & mask);
+}
 
 pub(super) unsafe fn enable_distributor() {
     let dist = BOARD.gic().0;
@@ -12,14 +43,22 @@ pub(super) unsafe fn enable_distributor() {
     asm!("dsb sy");
 }
 
-pub(super) unsafe fn start() {
-    TIMER = Some(gic::enable_timer(0).unwrap());
+pub(super) unsafe fn start(saved: (u64, u64)) {
+    TIMER = Some((gic::enable_timer(0).unwrap(), saved));
 }
 
 #[cfg(not(feature = "tb128fu"))]
 pub(super) unsafe fn stop() {
-    if let Some(sgi) = TIMER {
+    if let Some((sgi, saved)) = TIMER {
         gic::disable_timer(sgi);
+        assert!(gic::wait(|| gic::read(sgi - 0x10000, 0) & 8 == 0
+            && gic::read(sgi, 0x100) & (1 << gic::PPI) == 0));
+        restore(saved);
+        #[cfg(feature = "irq-test")]
+        {
+            assert_eq!(saved, (5, 1));
+            crate::virt::stage(b"Expired boot timer restored");
+        }
         TIMER = None;
         crate::virt::stage(b"GICv3 scheduler timer OK");
     }
