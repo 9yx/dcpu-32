@@ -181,13 +181,17 @@ const STOP: u32 = 9;
 // CPU 0 owns this mask. Workers only consume commands from their own slots.
 static mut PARKED: u32 = 0;
 #[cfg(feature = "tablet-smp")]
-pub static mut POWER: [u32; 2] = [0; 2];
+pub static mut POWER: [u32; 3] = [0; 3];
 
-unsafe fn signal(mask: u32, command: u32) {
-    for cpu in 1..8 {
-        if mask & (1 << cpu) != 0 {
-            MAIL[cpu - 1].stage.store(command, Ordering::Release);
-        }
+unsafe fn signal(cpu: usize, command: u32) {
+    let slot = &MAIL[cpu - 1];
+    slot.stage.store(command, Ordering::Release);
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if slot.targeted.load(Ordering::Relaxed) != 0 {
+        #[cfg(feature = "tablet-smp")]
+        { POWER[2] = POWER[2].wrapping_add(1); }
+        crate::ipi::reschedule(0, PARKED as u8 | 1, 1 << cpu);
+        return;
     }
     asm!("dsb sy", "sev");
 }
@@ -203,7 +207,7 @@ pub unsafe fn stop_workers() {
     for cpu in 1..8 {
         if mask & (1 << cpu) == 0 { continue; }
         // Serialize power transitions, including the last CPU in a cluster.
-        signal(1 << cpu, STOP);
+        signal(cpu, STOP);
         let start = crate::micros();
         while psci::affinity(cpu) != 1 {
             if crate::micros().wrapping_sub(start) >= 2_000_000 { failed(cpu, STOP); }
@@ -226,6 +230,10 @@ unsafe fn ticks() -> u64 {
 #[repr(C, align(128))]
 struct Mailbox {
     stage: AtomicU32,
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    targeted: AtomicU32,
+    #[cfg(feature = "tablet-smp")]
+    received: AtomicU32,
     slice: core::cell::UnsafeCell<core::mem::MaybeUninit<Slice>>,
 }
 
@@ -236,8 +244,17 @@ unsafe impl Sync for Mailbox {}
 #[link_section = ".cpu_mail"]
 static MAIL: [Mailbox; 7] = [const { Mailbox {
     stage: AtomicU32::new(0),
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    targeted: AtomicU32::new(0),
+    #[cfg(feature = "tablet-smp")]
+    received: AtomicU32::new(0),
     slice: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
 } }; 7];
+
+#[cfg(feature = "tablet-smp")]
+pub fn wake_count() -> u32 {
+    MAIL.iter().map(|slot| slot.received.load(Ordering::Acquire)).fold(0, u32::wrapping_add)
+}
 
 unsafe fn failed(cpu: usize, stage: u32) -> ! {
     #[cfg(feature = "tb128fu")]
@@ -282,11 +299,25 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             asm!("mrs {}, sctlr_el1", "msr cntv_ctl_el0, xzr", "isb", out(reg) control);
             crate::gic::enable_timer(cpu).map(|sgi| (sgi, control))
         } else { None };
+        // A pending or already owned SGI leaves this worker on WFE/SEV.
+        // Publish the choice with FINISHED before CPU 0 can issue a command.
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        let wake = if resident && !cfg!(feature = "worker-probe") {
+            timer.and_then(|(sgi, _)| crate::ipi::enable_reschedule(sgi, 0x40))
+        } else { None };
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        slot.targeted.store(u32::from(wake.is_some()), Ordering::Relaxed);
         let mut warm = false;
         'worker: loop {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            if wake.is_some() {
+                if !crate::ipi::wait_for_command() { failed(cpu, FINISHED); }
+                #[cfg(feature = "tablet-smp")]
+                slot.received.store(slot.received.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+            }
             loop {
                 match slot.stage.load(Ordering::Acquire) {
                     NEXT => break,
@@ -302,6 +333,10 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             crate::gic::disable_timer(sgi);
             #[cfg(feature = "tablet-smp")]
             if !crate::gic::worker_timer_quiet(sgi) { failed(cpu, STOP); }
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            if let Some(old) = wake {
+                if !crate::ipi::restore_reschedule(sgi, old, false) { failed(cpu, STOP); }
+            }
         }
     }
     power_off();
@@ -476,7 +511,7 @@ unsafe fn dispatch_with(
     for &cpu in cpus {
         let bit = 1 << cpu;
         if parked & bit != 0 {
-            signal(bit, NEXT);
+            signal(cpu, NEXT);
         } else {
             if !launch(cpu) { break; }
             #[cfg(feature = "tablet-smp")]

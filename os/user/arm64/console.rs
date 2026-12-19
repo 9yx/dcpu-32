@@ -357,6 +357,13 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"LOCAL=00000000", words);
                 write(&out[..len]);
             }
+            b"smpipi" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let mut words = board_call!(WorkerPower);
+                words.copy_within(2..4, 0);
+                let len = debug::hex_reply(&mut out, b"TX=00000000 RX=00000000", words);
+                write(&out[..len]);
+            }
             b"smppower" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));

@@ -9,6 +9,8 @@ compile_error!("irq-test requires the QEMU virt interrupt controller");
 compile_error!("Physical worker probe requires the Lenovo board profile");
 
 mod boot_timer;
+#[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
+mod ipi;
 mod exec;
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process", feature = "tablet-smp"))]
 mod preemption;

@@ -386,6 +386,16 @@ before waiting for the next batch. A smaller batch can reuse a subset of
 these workers. On return to the console the coordinator stops them one by
 one, retaining the distributor route across launches.
 
+On the normal tablet and QEMU process profiles, each resident worker
+tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
+the next command to its mailbox, then [targets that CPU](ipi.rs) using
+the board affinity map. The detached worker waits in WFI with IRQs masked.
+It acknowledges and completes the SGI before reading NEXT or STOP, even
+when the command was already visible. STOP restores the saved group and
+priority before power-off. If the SGI was already enabled, pending, active
+or unavailable, the worker keeps the WFE/SEV path. The QEMU process check
+compares SGI targets with acknowledgements and completions per CPU.
+
 Use the matching installed `proctest` with the `workers` operand. From this
 directory, `python3 -B check_workers.py --seconds 60` runs the workload over
 paired USB without flashing. It first runs `proctest cputimer` alone and
@@ -396,8 +406,10 @@ all seven secondary CPUs offline. The `smpstat` command reports batches with
 at least seven overlapping slices (O) and per-worker IRQ counts. `smpfull`
 reports eight-way overlap (ALL) and CPU 0 application timer IRQs in full
 batches (I0). `smpsolo` reports CPU 0 application IRQs outside batches (LOCAL).
-`smppower` reports cumulative
-resident worker starts and stops. All counters are hexadecimal.
+`smppower` reports cumulative resident worker starts and stops. `smpipi`
+reports targeted commands sent (TX) and completed by workers (RX).
+The stress check requires matching counts and more than seven deliveries
+per run so shutdown alone cannot pass. All counters are hexadecimal.
 
 ### TB128FU two-worker preemption experiment
 

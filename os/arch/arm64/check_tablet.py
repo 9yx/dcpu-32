@@ -163,6 +163,20 @@ def check_panel(ram):
     print("GPI /tmp panel verified through create, delete, full directory, close, selection, preview and back")
 
 
+def check_wakes(log, cpus):
+    sent, received, completed = ([0] * cpus for _ in range(3))
+    for targets in re.findall(r"gicv3_icc_generate_sgi .*generating SGI 1 IRM 0 .*targetlist (0x[0-9a-f]+)", log):
+        mask = int(targets, 16)
+        if mask < 2 or mask >= 1 << cpus or mask & (mask - 1):
+            raise RuntimeError(f"Invalid worker wake mask {targets}")
+        sent[mask.bit_length() - 1] += 1
+    for kind, cpu in re.findall(r"gicv3_icc_(iar1_read|eoir_write) .*cpu (0x[0-9a-f]+) value 0x1\b", log):
+        (received if kind == "iar1_read" else completed)[int(cpu, 16)] += 1
+    if sent != received or sent != completed or any(n < 2 for n in sent[1:]):
+        raise RuntimeError(f"Worker wake mismatch: {sent=} {received=} {completed=}")
+    print(f"{cpus}-CPU worker SGI delivery and EOI verified {sent}")
+
+
 def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False, probe=None, cpus=1):
     with tempfile.TemporaryDirectory() as work:
         ram = Path(work) / "ram"
@@ -174,7 +188,7 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                    "-m", "512M", "-nodefaults", "-display", "none", "-kernel", image, "-dtb", tree]
         if process:
             trace = Path(image).parent / ("process-irq.log" if cpus == 1 else f"process-smp-{cpus}.log")
-            command.extend(["-smp", str(cpus), "-d", "int", "-D", str(trace)])
+            command.extend(["-smp", str(cpus), "-d", "int,trace:gicv3_icc_iar1_read,trace:gicv3_icc_eoir_write,trace:gicv3_icc_generate_sgi", "-D", str(trace)])
         if scripted:
             package = Path(image).parents[1] / "apps.pkg"
             command.extend(["-device", f"loader,file={package},addr=0x42600000,force-raw=on"])
@@ -213,9 +227,11 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
             finally:
                 proc.terminate()
         if process:
+            log = trace.read_text()
+            check_wakes(log, cpus)
             interrupts = re.findall(
                 r"Taking exception 5 \[IRQ\] on CPU (\d+)\n.*from EL0 to EL1\n.*\n.*with ELR (0x[0-9a-f]+)",
-                trace.read_text())
+                log)
             hits = [0] * cpus
             for cpu, pc in interrupts:
                 if 0x42000000 <= int(pc, 16) < 0x42200000:

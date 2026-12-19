@@ -43,6 +43,7 @@ def check(fd, seconds):
     print(f"build={build.hex()} {run('health')}", flush=True)
     before = activity()
     previous = pair("smppower", "ON", "OFF")
+    wake = pair("smpipi", "TX", "RX")
     # Run before the first fork. A CPU timer can appear to work even on a
     # cooperative kernel if its expiration is noticed at the next syscall.
     initial = local_irqs()
@@ -51,7 +52,8 @@ def check(fd, seconds):
     local = (local_irqs() - initial) % (1 << 32)
     if reply or code != "0" or local < 2:
         raise RuntimeError(f"proctest cputimer: {reply!r}, status={code}, IRQs={local}")
-    if activity() != before or pair("smppower", "ON", "OFF") != previous:
+    if (activity() != before or pair("smppower", "ON", "OFF") != previous
+            or pair("smpipi", "TX", "RX") != wake):
         raise RuntimeError("Single-process test used workers")
     print(f"CPU 0 local IRQs={local}", flush=True)
     start = time.monotonic()
@@ -73,6 +75,11 @@ def check(fd, seconds):
         if transitions != [7, 7]:
             raise RuntimeError(f"expected one start and stop per worker: {transitions}")
         previous = current_power
+        current_wake = pair("smpipi", "TX", "RX")
+        sent, received = [(b - a) % (1 << 32) for a, b in zip(wake, current_wake)]
+        if sent != received or sent <= 7:
+            raise RuntimeError(f"Expected targeted dispatch and shutdown: {sent=} {received=}")
+        wake = current_wake
         state, _, current, _ = status(fd)
         if state or current != build:
             raise RuntimeError("USB monitor changed")
@@ -80,7 +87,7 @@ def check(fd, seconds):
         totals = [a + b for a, b in zip(totals, delta)]
         before = after
         if rounds <= 2 or rounds % 25 == 0:
-            print(f"{rounds=} {delta=} {transitions=} {run('health')}", flush=True)
+            print(f"{rounds=} {delta=} {transitions=} {sent=} {received=} {run('health')}", flush=True)
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} IRQs={totals[1:]}")
 
 
