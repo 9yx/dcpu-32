@@ -35,6 +35,18 @@ code_versions:
     mov x0, #42
     svc #7
 
+    .global group_client
+group_client:
+    mrs x20, tpidr_el0
+    add x19, x19, #1
+    str x19, [sp]
+    msr tpidr_el0, x19
+    mov x8, #{yield_op}
+    svc #0
+    .global group_return
+group_return:
+    b group_client
+
     .global asid_client
 asid_client:
     ldr x0, [sp]
@@ -326,7 +338,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     let hard = (1u32 << count) - 2; // CPU 0 owns the queue
     let tasks = [2, 1 << (count - 1)].map(|preferred| CpuAffinity { hard, preferred });
     let Some(mut cpus) = CpuAffinity::pair(hard, tasks) else { return false; };
-    use super::handoff::{run_pair, Mapping, Slice};
+    use super::handoff::{run_group, Mapping, Slice};
     extern "C" { fn pair_server(); fn sum_client(); fn sum_wait_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
     let kernel = &mut *(&raw mut KERNEL);
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
@@ -372,8 +384,8 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     let mut spent = [0u64; 2];
     let quanta = if both { 2 } else { 0 };
     for pass in 0..=quanta {
-        let Ok(results) = run_pair(cpus, inputs, both) else { return false; };
-        if both && (!super::handoff::pair_parked()
+        let Ok(results) = run_group(cpus, inputs, both) else { return false; };
+        if both && (!super::handoff::workers_parked()
             || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0)) { return false; }
         if both {
             for (i, result) in results.iter().enumerate() {
@@ -429,7 +441,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
         cpus.swap(0, 1);
     }
     if both {
-        super::handoff::stop_pair();
+        super::handoff::stop_workers();
         if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1) { return false; }
     }
     // Rotate back through both boot tasks and verify the saved contexts.
@@ -479,7 +491,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
 unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
                     mut clients: [super::handoff::Slice; 2], expected: [u64; 2],
                     mut spent: [u64; 2]) -> bool {
-    use super::handoff::{run, run_pair, Mapping};
+    use super::handoff::{run, run_group, Mapping};
     extern "C" { fn pair_reply(); fn pair_usage(); fn pair_done(); }
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
     let rotate = |k: &mut super::Kernel, root| {
@@ -511,7 +523,7 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
         } else {
             cpus.swap(0, 1);
         }
-        let Ok(results) = run_pair(cpus, clients, false) else { return false; };
+        let Ok(results) = run_group(cpus, clients, false) else { return false; };
         for (i, slice) in results.iter().enumerate() {
             let elapsed = slice.elapsed_us();
             kernel.record_worker(pids[i], cpus[i], elapsed);
@@ -628,7 +640,7 @@ unsafe fn check_asids() -> bool {
 // Both CPUs stay parked between copies. Execute at the same RX address
 // after CPU 0 has changed the instructions through a different alias.
 unsafe fn republish(cpus: [usize; 2], roots: [u64; 2]) -> bool {
-    use crate::handoff::{pair_parked, run_pair, Mapping, Slice};
+    use crate::handoff::{workers_parked, run_group, Mapping, Slice};
     extern "C" { static code_versions: [[u8; 8]; 2]; }
     let code = (&raw mut CODE.0).cast::<u8>();
     let inputs = core::array::from_fn(|i| {
@@ -640,14 +652,81 @@ unsafe fn republish(cpus: [usize; 2], roots: [u64; 2]) -> bool {
         Slice::new(frame, 0, roots[i], Some(map))
     });
     for (i, version) in code_versions.iter().enumerate() {
-        if !pair_parked() { return false; }
+        if !workers_parked() { return false; }
         core::ptr::copy_nonoverlapping(version.as_ptr(), code, version.len());
         mmu::sync_code(code as usize, PAGE);
-        let Ok(results) = run_pair(cpus, inputs, true) else { return false; };
+        let Ok(results) = run_group(cpus, inputs, true) else { return false; };
         if results.iter().any(|r| r.esr != 0x56000007 || r.frame.pc != RX as u64 + 8
             || r.frame.x[0] != 41 + i as u64) { return false; }
     }
     true
+}
+
+// Exercise the same mailbox and join path as the tablet. Reject the
+// last lane at launch and again at the gate, then migrate every task
+// between live CPUs. Each store identifies the task, not its worker.
+unsafe fn resident_group<const N: usize>() -> bool {
+    use crate::handoff::{reject_last_launch, run_group, stop_workers, workers_parked, Mapping, Slice};
+    extern "C" { fn group_client(); fn group_return(); }
+    let entry = group_client as *const () as usize;
+    let mut cpus: [usize; N] = core::array::from_fn(|i| i + 1);
+    let sp = STACK + MARKER * 8;
+    let markers = cpus.map(|cpu| &raw mut STACKS[cpu].0[MARKER]);
+    let inputs = cpus.map(|root| {
+        let map = Mapping { text: (entry, entry), stack: (sp, markers[root - 1] as usize) };
+        let mut frame = Frame { pc: map.text.0 as u64, sp: sp as u64, ..BLANK };
+        frame.x[19] = 100 * root as u64;
+        let ttbr = mmu::ttbr(&raw const TREES[root] as usize, root as u8);
+        Slice::new(frame, 0, ttbr, Some(map))
+    });
+    let offline = || !workers_parked() && (1..=N).all(|cpu| crate::psci::affinity(cpu) == 1);
+    let untouched = || markers.iter().all(|p| p.read_volatile() == 0x1234);
+    let mut duplicate = inputs;
+    duplicate[N - 1].ttbr = inputs[0].ttbr ^ (1 << 48);
+    if !matches!(run_group(cpus, duplicate, true), Err(1)) || !offline()
+        || !reject_last_launch(cpus, inputs) || !offline() || !untouched() { return false; }
+    let mut bad = inputs;
+    let map = Mapping { text: (entry, entry), stack: (sp, markers[0] as usize) };
+    bad[N - 1] = Slice::new(inputs[N - 1].frame, 0, inputs[N - 1].ttbr, Some(map));
+    if !matches!(run_group(cpus, bad, true), Err(24)) || !offline() || !untouched() { return false; }
+
+    let kernel = &mut *(&raw mut KERNEL);
+    let entries: [_; 9] = core::array::from_fn(|i| [i as u32, entry as u32, sp as u32]);
+    kernel.start(&entries[..N + 2], 0);
+    let mut next = inputs;
+    for pass in 1..=2 {
+        // Leave the two boot roles on CPU 0.
+        for _ in 0..2 {
+            let Some(ctx) = kernel.selected(|_, _, _| Err(14)).as_ref().copied() else { return false; };
+            kernel.interrupt_trap(ctx);
+        }
+        let Some(batch) = kernel.ordinary_batch::<N>() else { return false; };
+        for (i, (_, ctx)) in batch.iter().enumerate() {
+            if ctx.root as usize != i + 2 || ctx.pc as u64 != next[i].frame.pc { return false; }
+            super::apply_reply(&mut next[i].frame, ctx);
+        }
+        let Ok(results) = run_group(cpus, next, true) else { return false; };
+        if !workers_parked() || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
+        for (i, result) in results.iter().enumerate() {
+            kernel.record_worker(batch[i].0, cpus[i], result.elapsed_us());
+        }
+        for (i, result) in results.iter().enumerate() {
+            let expected = 100 * (i as u64 + 1) + pass;
+            let (pid, ctx) = batch[i];
+            if kernel.selected_pid() != pid || kernel.worker_mask(pid) != 1 << cpus[i]
+                || result.esr != 0x56000000 || result.frame.pc != group_return as *const () as u64
+                || result.frame.x[8] != dcpu32_os_abi::process::SCHED_YIELD as u64
+                || result.frame.x[20] != next[i].tp
+                || result.frame.x[19] != expected || result.tp != expected
+                || markers[i].read_volatile() != expected { return false; }
+            dispatch_svc(kernel, ctx, &result.frame);
+            next[i].frame = result.frame;
+            next[i].tp = result.tp;
+        }
+        cpus.rotate_left(1);
+    }
+    stop_workers();
+    offline()
 }
 
 pub unsafe fn check(count: usize) -> bool {
@@ -706,7 +785,10 @@ pub unsafe fn check(count: usize) -> bool {
         for flag in &ARRIVED.0[..2] { flag.store(0, Ordering::Release); }
         if super::handoff::pair(cpus, [roots[1], roots[0]], sp, SHARED,
             [markers[1], markers[0]]) != 0 || !republish(cpus, roots) { return false; }
-        super::handoff::stop_pair();
+        super::handoff::stop_workers();
+        let grouped = if count == 8 { resident_group::<7>() } else { resident_group::<3>() };
+        if !grouped { return false; }
+        crate::virt::stage(b"EL0 resident group abort and migration OK");
         if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1)
             || !independent(count, false) || !independent(count, true) { return false; }
     }

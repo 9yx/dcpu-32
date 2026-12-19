@@ -540,6 +540,23 @@ and a successful pipe, private memory and waitpid check in the application.
 
 ### Independent processes in QEMU
 
+The [handoff adapter](handoff.rs) can start two to seven secondaries.
+In the 4- and 8-CPU QEMU tests CPU 0 asks the scheduler for three or
+seven consecutive eligible tasks. A service, shared address space or
+pending user action prevents a batch. All workers must validate their
+mappings before any enters EL0. The test rejects duplicate roots even
+with different ASIDs, simulates a refusal to start the last CPU and
+supplies a wrong stack mapping on the last lane. In both abort cases
+the private markers must remain unchanged and all started CPUs must
+power off before retry.
+
+Two successful rounds keep the same workers online and migrate every
+task. CPU 0 accounts for all slices before delivering their sched_yield
+calls in queue order. Each secondary contributes two SVCs to the trace.
+The test checks the saved PC, TLS and private stack marker on each
+return. The Lenovo console still limits slotrun to two simultaneous
+tasks and one queued return.
+
 On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated
 processes chosen by the ordinary queue. The [test](user_round.rs)
 starts separate addition and multiplication routines on CPU 1 and the

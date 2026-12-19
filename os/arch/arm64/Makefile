@@ -139,7 +139,7 @@ check-irq:
 			expected=$$((4 + 2 * extra + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 10; \
-			expected=$$((6 + 17 * (cpu == 0) + 10 * (cpu == 1) + 7 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
+			expected=$$((6 + 2 * (cpu != 0) + 17 * (cpu == 0) + 10 * (cpu == 1) + 7 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			if [ $$cpu = 1 ] || [ $$cpu = $$((n - 1)) -a $$n -gt 1 ]; then \
 				awk -v cpu=$$cpu '/Taking exception/ && $$NF == cpu { \
@@ -149,6 +149,7 @@ check-irq:
 			fi; \
 		done; \
 		if [ $$n -gt 1 ]; then \
+			grep -Fx 'EL0 resident group abort and migration OK' $$log; \
 			grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; \
 			grep -Fx 'EL0 SGI and timer both pending, both priorities OK' $$log; \
 		fi; \

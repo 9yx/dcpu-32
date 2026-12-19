@@ -147,11 +147,11 @@ unsafe fn signal(mask: u32, command: u32) {
     asm!("dsb sy", "sev");
 }
 
-pub unsafe fn pair_parked() -> bool {
-    PARKED.count_ones() == 2
+pub unsafe fn workers_parked() -> bool {
+    PARKED != 0
 }
 
-pub unsafe fn stop_pair() {
+pub unsafe fn stop_workers() {
     let mask = PARKED;
     if mask == 0 { return; }
     signal(mask, STOP);
@@ -173,7 +173,7 @@ unsafe fn ticks() -> u64 {
 }
 
 // A CPU always owns the same aligned slot, including between separate
-// serial and paired launches. No two CPUs publish into one cache line.
+// serial and group launches. No two CPUs publish into one cache line.
 #[repr(C, align(128))]
 struct Mailbox {
     stage: AtomicU32,
@@ -356,21 +356,32 @@ unsafe fn inspect(mode: u32) -> [u32; 8] {
     }
 }
 
-// Publish both inputs before CPU_ON. Even on partial startup, join every
-// accepted lane before letting CPU 0 reuse any stack, root or mailbox.
-unsafe fn dispatch_lanes<const N: usize>(
-    cpus: [usize; N], mut slices: [Slice; N], mode: u32,
-) -> Option<[Slice; N]> {
+unsafe fn start_worker(cpu: usize) -> bool {
     extern "C" { fn slice_secondary(); }
-    assert!(N == 1 || N == 2);
+    psci::call(0xc4000003, psci::BOARD.affinity(cpu), slice_secondary as *const () as u64,
+               cpu as u64) == 0
+}
+
+unsafe fn dispatch_lanes<const N: usize>(
+    cpus: [usize; N], slices: [Slice; N], mode: u32,
+) -> Option<[Slice; N]> {
+    dispatch_with(cpus, slices, mode, |cpu| start_worker(cpu))
+}
+
+// Publish all inputs before CPU_ON. Even on partial startup, join every
+// accepted lane before letting CPU 0 reuse any stack, root or mailbox.
+unsafe fn dispatch_with<const N: usize>(
+    cpus: [usize; N], mut slices: [Slice; N], mode: u32, mut launch: impl FnMut(usize) -> bool,
+) -> Option<[Slice; N]> {
+    if N == 0 || N > MAIL.len() { return None; }
     let resident = mode == RESIDENT;
     let mut mask = 0;
     for &cpu in &cpus {
         if !(1..8).contains(&cpu) || mask & (1 << cpu) != 0 { return None; }
         mask |= 1 << cpu;
     }
-    if !resident || PARKED != mask { stop_pair(); }
-    let warm = pair_parked();
+    if !resident || PARKED != mask { stop_workers(); }
+    let warm = workers_parked();
     for &cpu in &cpus {
         if psci::affinity(cpu) != i64::from(!warm) {
             if warm { failed(cpu, FINISHED); }
@@ -382,7 +393,7 @@ unsafe fn dispatch_lanes<const N: usize>(
         slot.slice.get().cast::<Slice>().write(slices[lane]);
         if !warm { slot.stage.store(0, Ordering::Relaxed); }
     }
-    GATE.store(if N == 2 { HOLD } else { 0 }, Ordering::Relaxed);
+    GATE.store(if N > 1 { HOLD } else { 0 }, Ordering::Relaxed);
     ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let mut started = 0;
@@ -391,14 +402,13 @@ unsafe fn dispatch_lanes<const N: usize>(
         started = N;
     } else {
         for &cpu in &cpus {
-            if psci::call(0xc4000003, psci::BOARD.affinity(cpu), slice_secondary as *const () as u64,
-                          cpu as u64) != 0 { break; }
+            if !launch(cpu) { break; }
             started += 1;
             if resident { PARKED |= 1 << cpu; }
         }
     }
     let start = crate::micros();
-    if N == 2 {
+    if N > 1 {
         // No process may run on a partial launch or a failed translation.
         let mut ready = started == N;
         for &cpu in &cpus[..started] {
@@ -427,18 +437,34 @@ unsafe fn dispatch_lanes<const N: usize>(
         slices[lane] = result;
     }
     ROUND_ACTIVE.store(0, Ordering::Release);
-    if started != N { stop_pair(); return None; }
+    if started != N { stop_workers(); return None; }
     Some(slices)
 }
 
-pub unsafe fn run_pair(cpus: [usize; 2], inputs: [Slice; 2], resident: bool) -> Result<[Slice; 2], u32> {
+#[cfg(feature = "irq-test")]
+pub unsafe fn reject_last_launch<const N: usize>(cpus: [usize; N], inputs: [Slice; N]) -> bool {
+    let mut started = 0;
+    let result = dispatch_with(cpus, inputs, RESIDENT, |cpu| {
+        if started + 1 == N || !start_worker(cpu) { return false; }
+        started += 1;
+        true
+    });
+    result.is_none() && started + 1 == N && !workers_parked()
+}
+
+pub unsafe fn run_group<const N: usize>(
+    cpus: [usize; N], inputs: [Slice; N], resident: bool,
+) -> Result<[Slice; N], u32> {
     const BASE: u64 = (1 << 48) - 1;
-    if inputs[0].ttbr & BASE == inputs[1].ttbr & BASE { return Err(1); }
+    if !(2..=MAIL.len()).contains(&N) { return Err(1); }
+    for (i, input) in inputs.iter().enumerate() {
+        if inputs[..i].iter().any(|other| other.ttbr & BASE == input.ttbr & BASE) { return Err(1); }
+    }
     if !cfg!(feature = "irq-test") && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
     let results = dispatch_lanes(cpus, inputs, mode).ok_or(2u32)?;
     if let Some(failed) = results.iter().find(|r| r.rc != 0) {
-        stop_pair();
+        stop_workers();
         return Err(10 + failed.rc);
     }
     Ok(results)
@@ -461,7 +487,7 @@ pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
         Slice::new(frame, 0x1000 * cpus[i] as u64, roots[i],
                    Some(Mapping { text: fixture(), stack: (sp, markers[i] as usize) }))
     });
-    let results = run_pair(cpus, inputs, cfg!(feature = "irq-test"));
+    let results = run_group(cpus, inputs, cfg!(feature = "irq-test"));
     let observed = markers.map(|p| p.read_volatile());
     for i in 0..2 { markers[i].write_volatile(saved[i]); }
     let results = match results { Ok(results) => results, Err(rc) => return rc };

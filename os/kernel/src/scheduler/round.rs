@@ -117,20 +117,32 @@ impl Kernel {
     /// Preview the next ordinary process without changing queue position.
     /// CPU 0 must join both workers before mutating the scheduler.
     pub fn ordinary_peer(&self) -> Option<(u32, Context)> {
-        if self.current >= self.slot_end || self.realtime_candidates() != 0
-            || self.has_sporadic() || self.groups.timed() { return None; }
-        let peer = self.next_ordinary()?;
-        if self.tasks[self.current].frame.root == self.tasks[peer].frame.root { return None; }
-        for slot in [self.current, peer] {
+        Some(self.ordinary_batch::<2>()?[1])
+    }
+
+    /// Preview a contiguous prefix of the eligible queue, including the
+    /// selected task. Never skip a service, shared root or pending signal
+    /// to fill a lane. Only the coordinator can commit the resulting traps.
+    pub fn ordinary_batch<const N: usize>(&self) -> Option<[(u32, Context); N]> {
+        if N == 0 || self.current >= self.slot_end || !self.eligible(self.current)
+            || self.realtime_candidates() != 0 || self.has_sporadic() || self.groups.timed() {
+            return None;
+        }
+        let mut order = (self.current..self.slot_end).chain(0..self.current)
+            .filter(|&slot| self.eligible(slot));
+        let mut batch = [(0, Context::EMPTY); N];
+        for entry in &mut batch {
+            let slot = order.next()?;
             let t = &self.tasks[slot];
-            if self.is_service(slot) || !self.eligible(slot) || t.process_id != t.pid
+            if self.is_service(slot) || t.process_id != t.pid
                 || t.state != super::State::Ready || !matches!(t.interrupted, super::InterruptedCall::None)
                 || t.signals.needs_user_entry() || t.cancellation.async_requested()
                 || self.tasks[..self.slot_end].iter().enumerate().any(|(other, task)|
                     other != slot && task.alive() && task.frame.root == t.frame.root)
             { return None; }
+            *entry = (t.pid, t.frame);
         }
-        Some((self.tasks[peer].pid, self.tasks[peer].frame))
+        Some(batch)
     }
 
     /// Retire an undelivered architecture frame when its task has exited
@@ -323,6 +335,21 @@ mod tests {
         assert_eq!(k.ordinary_peer().unwrap().1.pc, 10);
         k.rotate();
         assert_eq!(k.current, 0);
+    }
+
+    #[test]
+    fn batch_preview_never_wraps_twice_or_skips_an_eligible_service() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0], [4,0,0]], 0);
+        k.current = 3;
+        assert_eq!(k.ordinary_batch::<3>().unwrap().map(|t| t.0), [4,5,1]);
+        assert!(k.ordinary_batch::<4>().is_none());
+        k.tasks[1].stopped = true;
+        assert_eq!(k.ordinary_batch::<4>().unwrap().map(|t| t.0), [4,5,1,3]);
+        assert!(k.ordinary_batch::<5>().is_none());
+        k.tasks[2].frame.root = 4;
+        assert!(k.ordinary_batch::<3>().is_none());
+        assert_eq!(k.selected_pid(), 4);
     }
 
     #[test]

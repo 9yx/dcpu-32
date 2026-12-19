@@ -58,7 +58,7 @@ pub unsafe fn returned_pid(kernel: &crate::Kernel) -> Option<u32> {
 
 pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
     if (&*(&raw const RETURNED)).is_some() { return false; }
-    crate::handoff::stop_pair();
+    crate::handoff::stop_workers();
     RESULT = [0; 6];
     REQUEST = if count == 8 { Handoff::Armed(mode) } else { Handoff::Idle };
     count == 8
@@ -72,11 +72,11 @@ pub unsafe fn forked(parent: u32, slot: usize) {
 pub unsafe fn replaced(slot: usize) {
     if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) { RETURNED = None; }
     REQUEST = REQUEST.replaced(slot);
-    if !matches!(REQUEST, Handoff::Family { .. }) { crate::handoff::stop_pair(); }
+    if !matches!(REQUEST, Handoff::Family { .. }) { crate::handoff::stop_workers(); }
 }
 
 pub unsafe fn process_result() -> [u32; 6] {
-    crate::handoff::stop_pair();
+    crate::handoff::stop_workers();
     REQUEST = Handoff::Idle;
     RESULT
 }
@@ -199,8 +199,8 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     let cpus = CpuAffinity::pair(hard, preferred.map(|preferred| CpuAffinity { hard, preferred }))
         .ok_or(16u32)?;
     let family = matches!(REQUEST, Handoff::Family { .. });
-    if family && RESULT[1] != 0 && !crate::handoff::pair_parked() { return Err(18); }
-    let [a, b] = crate::handoff::run_pair(cpus, [first, second], family)?;
+    if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
+    let [a, b] = crate::handoff::run_group(cpus, [first, second], family)?;
     for ((id, cpu), slice) in pids.into_iter().zip(cpus).zip([&a, &b]) {
         (&mut *(&raw mut crate::KERNEL)).record_worker(id, cpu, slice.elapsed_us());
     }
