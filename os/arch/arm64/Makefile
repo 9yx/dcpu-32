@@ -151,6 +151,7 @@ check-irq:
 		grep -Fx 'Boot CPU GIC EL1 permissions restored' $$log; \
 		grep -Fx 'Boot CPU IRQ timeout + delivery restored' $$log; \
 		grep -Fx 'Masked boot timer deadline OK' $$log; \
+		grep -Fx 'Scheduler GIC forwarding stopped' $$log; \
 		grep -Fx 'Expired boot timer restored' $$log; \
 		grep -Fx 'EL1 idle WFI + deferred IPC OK' $$log; \
 		grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $$log; \

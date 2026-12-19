@@ -5,10 +5,16 @@ use dcpu32_arm64::routing::{Distributor, Policy, Route};
 struct GicDistributor;
 
 #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
-pub(super) unsafe fn enable_distributor() {
+pub(super) unsafe fn enable_distributor() -> Route {
     let mut dist = GicDistributor;
     let route = Route::prepare(&mut dist, Policy::UntilReset).expect("GIC affinity routing");
     assert!(route.enable(&mut dist));
+    route
+}
+
+#[cfg(not(feature = "tb128fu"))]
+pub(super) unsafe fn disable_distributor(route: Route) {
+    assert!(route.disable(&mut GicDistributor));
 }
 
 impl Distributor for GicDistributor {
@@ -431,14 +437,11 @@ pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
     let previous = LAST_IRQ.load(Ordering::Acquire);
     let vbar: u64;
     asm!("mrs {}, vbar_el1", out(reg) vbar);
-    let [_, _, _, _, ctl, pmr, group, _] = route;
     let mut result = [u32::MAX; 8];
     if let Some(saved) = crate::preemption::claim() {
         result = run_once(0, false, mask_source);
-        asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb", "dsb sy",
-             "msr ICC_IGRPEN1_EL1, {}", "msr vbar_el1, {}", "isb",
-             in(reg) ctl as u64, in(reg) pmr as u64, in(reg) group as u64, in(reg) vbar);
-        if !restore_timer(saved) { result[0] = 6; }
+        asm!("msr vbar_el1, {}", "isb", in(reg) vbar);
+        if !saved.restore() { result[0] = 6; }
     }
     LAST_IRQ.store(previous, Ordering::Release);
     ROUND_ACTIVE.store(0, Ordering::Release);

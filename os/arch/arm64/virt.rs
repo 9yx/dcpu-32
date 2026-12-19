@@ -28,13 +28,13 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         return;
     };
     #[cfg(not(feature = "irq-test"))]
-    {
+    let route = {
         let _ = count;
-        crate::gic::enable_distributor();
-    }
+        crate::gic::enable_distributor()
+    };
     #[cfg(feature = "irq-test")]
-    {
-        let Some(count) = super::irq::run(count) else {
+    let route = {
+        let Some(route) = super::irq::run(count) else {
             stage(b"timer");
             fault()
         };
@@ -63,8 +63,9 @@ pub(super) unsafe fn check_virt(dtb: usize) {
         let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP EL0 x3 OK\n";
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
-    }
-    crate::preemption::start(saved);
+        route
+    };
+    crate::preemption::start(saved, route);
 }
 
 pub(super) fn finish(ok: bool) -> ! {

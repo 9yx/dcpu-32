@@ -129,6 +129,20 @@ pub unsafe fn inherited_timer() {
     assert_eq!(crate::gic::timer_state(), (5, 1));
     assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), before);
     check_boot_irq();
+    // Distinguish handback from both reset defaults and scheduler settings.
+    asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
+         in(reg) boot_interface()[1] | 2, in(reg) 0x40u64);
+    core::ptr::write_volatile((sgi + 0x400 + PPI as usize) as *mut u8, 0x60);
+    asm!("dsb sy");
+    check_timer_owner();
+}
+
+pub(super) unsafe fn check_timer_owner() {
+    let interface = boot_interface();
+    assert_eq!(interface[1] & 2, 2);
+    assert_eq!(&interface[2..4], &[0x40, 0]);
+    let local = crate::gic::boot_probe(BootProbe::Ppi);
+    assert_eq!(local, [PPI, 0, 1 << PPI, 0, 0, 0, 0x60, 5]);
 }
 
 // Include the CPU interface and vector base in the independent readback.
@@ -161,6 +175,7 @@ unsafe fn check_boot_irq() {
     assert_eq!(interface[1] & 2, 2);
     assert_eq!(interface[2], 0x40);
     let route = crate::gic::boot_probe(BootProbe::Route);
+    assert_eq!(route[1], 0x50);
     assert_eq!(route, [0, read(dist, 0), interface[5] as u32, interface[4] as u32,
                        interface[1] as u32, 0x40, interface[3] as u32, 1]);
     let before = crate::gic::boot_probe(BootProbe::Snapshot);
@@ -193,7 +208,7 @@ unsafe fn check_boot_irq() {
     crate::virt::stage(b"Boot CPU IRQ timeout + delivery restored");
 }
 
-pub unsafe fn run(count: usize) -> Option<usize> {
+pub unsafe fn run(count: usize) -> Option<dcpu32_arm64::routing::Route> {
     extern "C" { fn secondary(); }
     let (dist, _, _) = BOARD.gic();
     let ctl = read(dist, 0);
@@ -211,7 +226,7 @@ pub unsafe fn run(count: usize) -> Option<usize> {
         if probe[0] != 0 || probe[3] != PPI || probe[7] != ctl | 0x10
             || crate::handoff::irq_once(count, true) != [u32::MAX; 8] { return None; }
     }
-    crate::gic::enable_distributor();
+    let route = crate::gic::enable_distributor();
     for cpu in 1..count {
         if psci::call(0xc4000003, BOARD.affinity(cpu), secondary as *const () as u64, cpu as u64) != 0 {
             return None;
@@ -225,7 +240,7 @@ pub unsafe fn run(count: usize) -> Option<usize> {
             return None;
         }
     }
-    Some(count)
+    Some(route)
 }
 
 // Both IPC tasks start runnable. After five quanta the server blocks

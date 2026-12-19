@@ -27,13 +27,21 @@ and CNTV_CVAL. A disabled timer or an expired, unmasked timer can be
 claimed with IRQs masked and the level PPI disabled and inactive.
 Stopping the source must clear its pending level without a GIC clear.
 The ordinary virt image falls back to cooperative dispatch on refusal.
-On scheduler shutdown the kernel disables the PPI before restoring the
-deadline and writable control bits. This restores the timer registers,
-not the full bootloader interrupt controller configuration.
+The scheduler requires an enabled GIC system register interface before
+claiming the timer. It retains the distributor route until all workers
+have stopped. At shutdown it disables the PPI and Group 1 forwarding,
+preserving ARE and DS as in Zircon's `gicd_ctlr_disable_value`. It waits
+for the redistributor to settle, restores the timer PPI group and priority,
+CPU interface control, priority mask and Group 1 enable, then restores
+the saved deadline and control bits. The redistributor remains awake.
 
 The IRQ fixture rejects a future deadline and a masked expired timer,
 then starts with a pending, expired level like the enabled timer seen
-on Lenovo. It checks the original deadline and status after scheduling.
+on Lenovo. It checks GICD_CTLR=0x50 before and after scheduling and uses
+non-default EOI mode, PMR=0x40 and PPI priority 0x60 to catch lost state.
+It also checks the expired timer's pending level and original deadline.
+This virt profile already has ARE set. The transition from ARE clear
+is covered by the [distributor model tests](routing.rs).
 The physical tablet image does not run this takeover sequence.
 
 Before starting secondary CPUs, the QEMU IRQ fixture exercises the
