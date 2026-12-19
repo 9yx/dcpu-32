@@ -74,6 +74,7 @@ def check(fd, seconds):
     runtime_us = [0] * 8
     resumed = [0] * 8
     migrated = [0] * 8
+    initial_extra = counters("smpextra", "01234567")
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -140,7 +141,12 @@ def check(fd, seconds):
     redirected = (counter("smpload", "MOVED") - moved) % (1 << 32)
     if not 0 < redirected <= total_queued:
         raise RuntimeError(f"load placement: {redirected=} {total_queued=}")
-    print(f"{runtime_us=} {redirected=} {resumed=} {migrated=}")
+    backlog = [(b - a) % (1 << 32) for a, b in zip(initial_extra, counters("smpextra", "01234567"))]
+    # A short smoke test may miss this race. Require coverage in a full run.
+    if ((seconds >= 60 and not any(backlog)) or sum(backlog) > total_queued
+            or any(b > m for b, m in zip(backlog, migrated))):
+        raise RuntimeError(f"backlog migration: {backlog=} {migrated=} {total_queued=}")
+    print(f"{runtime_us=} {redirected=} {resumed=} {migrated=} {backlog=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ"),

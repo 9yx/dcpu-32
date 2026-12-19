@@ -78,4 +78,5 @@ calls! {
     WorkerRuntime = 68 => 0,
     WorkerYields = 69 => 0,
     WorkerSteals = 70 => 0,
+    BacklogSteals = 71 => 0,
 }

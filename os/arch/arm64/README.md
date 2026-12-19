@@ -438,8 +438,12 @@ Otherwise a secondary can offer its first task to other secondaries after
 detaching the root. The [yield queue](../../kernel/src/smp.rs) records
 offers and claims separately. Neither bit can be reused during a dispatch.
 After running its first task a secondary can claim one other frame, validate
-the mapping and resume it. CPU 0 retains its selected root and never trades
-frames. It waits for every worker before reading any mailbox. Unclaimed
+the mapping and resume it. Additional queue jobs can also yield once
+their root has been detached, including jobs run by CPU 0. Workers try
+these offers before mailbox offers and skip every job they ran themselves.
+`smpextra` reports this subset of `smpsteal` by destination CPU. CPU 0
+retains its selected root and never offers its first frame or takes a yield.
+It waits for every worker before reading any mailbox. Unclaimed
 frames return to the scheduler with their original SVC intact. The CPU subtracts
 time already used from the original grant and retains the wall deadline.
 If either limit has expired, the coordinator handles the yield. Each

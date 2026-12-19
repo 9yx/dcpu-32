@@ -165,6 +165,13 @@ impl Slice {
 
     // The caller owns this frame, either initially or by exclusive claim.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    fn can_offer(&self) -> bool {
+        self.rc == 0 && dcpu32_arm64::paired::yield_request(
+            self.esr, self.frame.pc, self.frame.x[8], self.run.as_ref().is_some_and(|r| r.can_yield()),
+        )
+    }
+
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     fn resume_yield(&mut self, ran_peer: bool) -> bool {
         let Some(run) = &mut self.run else { return false; };
         if !dcpu32_arm64::paired::local_yield(
@@ -337,17 +344,15 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
-                let next = if (*mail).resume_yield(ran) {
+                let next = if (*mail).resume_yield(ran != 0) {
                     Some(mail)
                 } else {
                     // execute detached the root and saved TP/FAR. Do not
                     // touch mail again until the next coordinator release.
-                    let frame = &(*mail).frame;
-                    if dcpu32_arm64::paired::yield_request(
-                        (*mail).esr, frame.pc, frame.x[8], (*mail).run.as_ref().is_some_and(|r| r.can_yield()),
-                    ) { YIELDED.offer(cpu); }
-                    YIELDED.steal(cpu).and_then(|source| {
-                        let other = MAIL[source - 1].slice.get().cast::<Slice>();
+                    if (*mail).can_offer() { YIELDED.offer(cpu); }
+                    backlog::steal(ran).or_else(|| {
+                        YIELDED.steal(cpu).map(|source| MAIL[source - 1].slice.get().cast::<Slice>())
+                    }).and_then(|other| {
                         // This CPU has run its first task. Check the
                         // remaining grant at claim time, not publication.
                         if !(*other).resume_yield(true) { return None; }
@@ -657,7 +662,10 @@ unsafe fn dispatch_with(
     }
     // FINISHED retires a CPU, not necessarily its original frame.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-    YIELDED.clear();
+    {
+        YIELDED.clear();
+        backlog::YIELDED_JOBS.clear();
+    }
     for (lane, &cpu) in cpus[..started].iter().enumerate() {
         let result = MAIL[cpu - 1].slice.get().cast::<Slice>().read();
         if result.ttbr != slices[lane].ttbr { failed(cpu, 4); }
@@ -701,21 +709,31 @@ mod backlog {
     }
 
     // CPU 0 initializes the frame before publishing its unique bit. Only
-    // the winner mutates it. All workers join before CPU 0 reads it again.
+    // the winner mutates it until it publishes a detached yield. Only
+    // the thief may then write it. CPU 0 reads it after all workers join.
     unsafe impl Sync for Job {}
     static JOBS: [Job; PEERS] = [const { Job {
         slice: UnsafeCell::new(MaybeUninit::uninit()), cpu: AtomicU32::new(0),
     } }; PEERS];
     static READY: RunQueues = RunQueues::EMPTY;
+    pub(super) static YIELDED_JOBS: dcpu32_microkernel::smp::YieldQueue =
+        dcpu32_microkernel::smp::YieldQueue::EMPTY;
 
-    pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) -> bool {
-        let mut ran = false;
+    pub(super) fn steal(ran: u8) -> Option<*mut Slice> {
+        YIELDED_JOBS.steal_except(ran).map(|i| JOBS[i].slice.get().cast::<Slice>())
+    }
+
+    pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) -> u8 {
+        let mut ran = 0;
         while let Some(index) = READY.take(cpu) {
             let job = &JOBS[index];
             let slice = (*job.slice.get()).assume_init_mut();
             run(slice);
-            ran |= slice.rc == 0;
+            if slice.rc == 0 { ran |= 1 << index; }
             job.cpu.store(cpu as u32, Ordering::Release);
+            // Both executors have restored or detached the root here.
+            // Leave job.cpu unchanged so the first interval bills its owner.
+            if slice.can_offer() { YIELDED_JOBS.offer(index); }
         }
         ran
     }
@@ -740,7 +758,7 @@ mod backlog {
             #[cfg(feature = "virt-process")]
             asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                  in(reg) compare, in(reg) ctl & 3);
-        })
+        }) != 0
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],

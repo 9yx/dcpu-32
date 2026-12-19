@@ -201,8 +201,13 @@ extern "C" fn console_main() -> ! {
             let runtime = board_call!(WorkerRuntime);
             let yields = board_call!(WorkerYields);
             let steals = board_call!(WorkerSteals);
+            let backlog = board_call!(BacklogSteals);
             assert_eq!(run(b"proctest queues"), Some(0));
             let migrated = board_call!(WorkerSteals);
+            let extra = board_call!(BacklogSteals);
+            for i in 0..8 {
+                assert!(extra[i].wrapping_sub(backlog[i]) <= migrated[i].wrapping_sub(steals[i]));
+            }
             assert_eq!(migrated[0], steals[0]);
             assert_eq!(migrated != steals, before[4] != 0);
             if before[4] == 0 { assert_eq!(board_call!(WorkerYields), yields); }
@@ -434,11 +439,12 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
                 write(&out[..len]);
             }
-            b"smptime" | b"smpyield" | b"smpsteal" => {
+            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let words = match command {
                     b"smptime" => board_call!(WorkerRuntime),
                     b"smpyield" => board_call!(WorkerYields),
+                    b"smpextra" => board_call!(BacklogSteals),
                     _ => board_call!(WorkerSteals),
                 };
                 let len = debug::hex_reply(&mut out,

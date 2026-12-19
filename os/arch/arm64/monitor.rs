@@ -94,6 +94,11 @@ static mut STEALS: [u32; 8] = [0; 8];
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn worker_steals() -> [u32; 8] { STEALS }
 
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut BACKLOG_STEALS: [u32; 8] = [0; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn backlog_steals() -> [u32; 8] { BACKLOG_STEALS }
+
 #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
 pub unsafe fn local_irq(pc: u64) {
     if (0x42001000..0x42200000).contains(&pc) {
@@ -393,6 +398,9 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
                 RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
                 if let Some(first) = before {
                     let home = cpus[i];
+                    if i >= lanes && home != cpu {
+                        BACKLOG_STEALS[cpu] = BACKLOG_STEALS[cpu].wrapping_add(1);
+                    }
                     RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
                     let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
                     *count = count.wrapping_add(1);
