@@ -360,7 +360,17 @@ def check_accounts(run):
 def check_core_probe(fd, command):
     before = status(fd)
     reply = run_line(fd, command).strip()
-    if command == "pairtest":
+    if command == "forkrun":
+        match = re.fullmatch(
+            r"fork exec waitpid OK\nP=([0-9A-F]{8}) C=([0-9A-F]{8})"
+            r"\nDT=([0-9A-F]{8}) T=([0-9A-F]{8})\nRC=00000000 D=00000003", reply)
+        if not match or run_line(fd, "status").strip() != "0":
+            raise AssertionError((command, reply))
+        parent, child, overlap, tp = (int(word, 16) for word in match.groups())
+        if not (all(0x42001004 <= pc <= 0x42200000 and pc % 4 == 0 for pc in (parent, child))
+                and overlap > 0 and 0x40804000 <= tp < 0x40904000 and tp % 4096 == 0):
+            raise AssertionError((command, reply))
+    elif command == "pairtest":
         match = re.fullmatch(
             r"fork exec waitpid OK\nPARENT=([0-9A-F]{8})\nCHILD=([0-9A-F]{8})\nRC=00000000", reply)
         if not match or run_line(fd, "status").strip() != "0":
@@ -631,7 +641,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun"], help="Only check the selected cold handoff phase on CPUs 1–7")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
@@ -641,11 +651,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with connect() as device:
         if args.mixed_cores:
-            for command in ("mmutest", "el0test", "childtest", "migrtest"):
+            # Exercise cold cluster startup before the ascending CPU sweep.
+            for command in ("forkrun", "mmutest", "el0test", "childtest", "migrtest"):
                 check_core_probe(device, command)
             previous = None
             for i in range(20):
                 check_core_probe(device, "pairtest")
+                check_core_probe(device, "forkrun")
                 check_core_probe(device, "migrtest")
                 if i % 5 == 0:
                     cpu = check_core_probe(device, "apptest")

@@ -42,17 +42,29 @@ static mut NEXT_APP: usize = 4;
 static mut REQUEST: Handoff = Handoff::Idle;
 static mut RESULT: [u32; 6] = [0; 6];
 
+// A returned trap is already past its SVC. Consume it before the scheduler
+// can return this process to EL0, even when the POSIX server runs first.
+struct Returned {
+    slot: usize,
+    pid: u32,
+    slice: crate::handoff::Slice,
+}
+static mut RETURNED: Option<Returned> = None;
+
 pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
+    if (&*(&raw const RETURNED)).is_some() { return false; }
     RESULT = [0; 6];
     REQUEST = if count == 8 { Handoff::Armed(mode) } else { Handoff::Idle };
     count == 8
 }
 
 pub unsafe fn forked(parent: u32, slot: usize) {
+    replaced(slot);
     REQUEST = REQUEST.forked(parent, slot);
 }
 
 pub unsafe fn replaced(slot: usize) {
+    if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) { RETURNED = None; }
     REQUEST = REQUEST.replaced(slot);
 }
 
@@ -62,8 +74,22 @@ pub unsafe fn process_result() -> [u32; 6] {
 }
 
 pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::Slice> {
+    if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) {
+        let returned = (&mut *(&raw mut RETURNED)).take().unwrap();
+        if returned.pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
+        RESULT[5] |= 2;
+        return Some(returned.slice);
+    }
     let request = REQUEST;
-    if let Handoff::Pair(parent, child) = request {
+    if let Handoff::Pair(parent, child, mode) = request {
+        if mode == BoardCall::ArmForkRun {
+            if slot != parent && slot != child { return None; }
+            REQUEST = Handoff::Idle;
+            return match fork_run(parent, child, slot, *next) {
+                Ok(slice) => Some(slice),
+                Err(rc) => { RESULT[4] = rc; None }
+            };
+        }
         if slot == child {
             REQUEST = Handoff::Idle;
             let rc = tablet::memory::probe_pair(parent, child);
@@ -118,8 +144,33 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
             NEXT_CPU = cpu % 3 + 1;
         }
     }
-    asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) slice.tp, in(reg) slice.far);
     Some(slice)
+}
+
+unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
+    -> Result<crate::handoff::Slice, u32>
+{
+    let (pid, context) = (&*(&raw const crate::KERNEL)).fork_peer(parent, child).ok_or(15u32)?;
+    let peer = if slot == parent { child } else { parent };
+    if context.root as usize != peer || context.pc as u64 != frame.pc
+        || FRAMES[peer].pc != frame.pc || crate::TP[peer] != crate::TP[slot] { return Err(16); }
+    let mut other = FRAMES[peer];
+    crate::apply_reply(&mut other, &context);
+    let first = tablet::memory::fork_slice(slot, frame, crate::TP[slot])?;
+    let second = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
+    let mut cpus = tablet::FORK_CPUS;
+    if slot == child { cpus.swap(0, 1); }
+    let [a, b] = crate::handoff::run_pair(cpus, [first, second])?;
+    // Once either context ran, both actual returns must be dispatched.
+    // Diagnostic mismatches below can never retry a pre-fork frame.
+    let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
+    let rc = if [a, b].iter().any(|r| r.esr != 0x56000000
+        || !(0x42001004..=0x42200000).contains(&r.frame.pc)
+        || !tablet::memory::child_stack(r.frame.sp) || r.tp != first.tp) { 17 } else { 0 };
+    let (p, c) = if slot == parent { (a.frame.pc, b.frame.pc) } else { (b.frame.pc, a.frame.pc) };
+    RESULT = [p as u32, c as u32, overlap.min(u32::MAX as u64) as u32, first.tp as u32, rc, 1];
+    RETURNED = Some(Returned { slot: peer, pid, slice: b });
+    Ok(a)
 }
 
 pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame> {

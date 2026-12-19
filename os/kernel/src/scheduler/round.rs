@@ -4,6 +4,33 @@
 use super::{Context, Kernel};
 
 impl Kernel {
+    /// Snapshot the other side of a committed fork before either process
+    /// leaves the common return site. The owner joins both CPUs before
+    /// allowing another scheduler operation.
+    pub fn fork_peer(&self, parent: usize, child: usize) -> Option<(u32, Context)> {
+        if parent == child || parent >= self.slot_end || child >= self.slot_end
+            || ![parent, child].contains(&self.current) { return None; }
+        let p = &self.tasks[parent];
+        let c = &self.tasks[child];
+        if c.parent != p.pid || p.frame.root == c.frame.root || p.frame.pc != c.frame.pc {
+            return None;
+        }
+        for slot in [parent, child] {
+            let t = &self.tasks[slot];
+            if self.is_service(slot) || !self.eligible(slot) || t.process_id != t.pid
+                || t.signals.deliverable() != 0 || t.cancellation.async_requested()
+                || self.tasks[..self.slot_end].iter().enumerate().any(|(other, task)|
+                    other != slot && task.alive() && task.frame.root == t.frame.root)
+            { return None; }
+        }
+        let peer = if self.current == parent { c } else { p };
+        Some((peer.pid, peer.frame))
+    }
+
+    pub fn selected_pid(&self) -> u32 {
+        self.tasks[self.current].pid
+    }
+
     /// Each element is a CPU assignment. Tasks sharing an address space
     /// cannot run together. The adapter receives only occupied
     /// lanes, up to N. Root identity stays kernel-owned.

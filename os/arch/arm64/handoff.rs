@@ -104,6 +104,28 @@ pub struct Slice {
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl Slice {
+    pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
+        Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0 }
+    }
+}
+
+#[link_section = ".cpu_mail"]
+static GATE: AtomicU32 = AtomicU32::new(0);
+const HOLD: u32 = 1;
+const GO: u32 = 2;
+const ABORT: u32 = 3;
+const READY: u32 = 5;
+const REJECTED: u32 = 6;
+
+unsafe fn ticks() -> u64 {
+    let count;
+    asm!("isb", "mrs {}, cntvct_el0", out(reg) count);
+    count
 }
 
 // A CPU always owns the same aligned slot, including between separate
@@ -152,8 +174,16 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         if let Some(mapping) = (*mail).mapping {
             (*mail).rc = mapping.check();
         }
+        if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
+            let state = if (*mail).rc == 0 { READY } else { REJECTED };
+            slot.stage.store(state, Ordering::Release);
+            while GATE.load(Ordering::Acquire) == HOLD { core::hint::spin_loop(); }
+            if GATE.load(Ordering::Acquire) != GO { (*mail).rc = 14; }
+        }
         if mode == ENTER && (*mail).rc == 0 {
+            (*mail).start = ticks();
             (*mail).esr = round_enter(&raw mut (*mail).frame);
+            (*mail).end = ticks();
         }
         asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
              out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
@@ -167,7 +197,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
 /// accepts it, never replay the slice or reuse a possibly live stack.
 pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64,
                   mapping: Option<Mapping>) -> Result<Slice, u32> {
-    let input = Slice { frame, tp, ttbr, esr: 0, far: 0, mapping, rc: 0 };
+    let input = Slice::new(frame, tp, ttbr, mapping);
     let [result] = dispatch_lanes([cpu], [input], ENTER).ok_or(1u32)?;
     if result.rc == 0 { Ok(result) } else { Err(result.rc) }
 }
@@ -190,6 +220,7 @@ unsafe fn dispatch_lanes<const N: usize>(
         slot.slice.get().cast::<Slice>().write(slices[lane]);
         slot.stage.store(0, Ordering::Relaxed);
     }
+    GATE.store(if N == 2 { HOLD } else { 0 }, Ordering::Relaxed);
     ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let mut started = 0;
@@ -199,6 +230,21 @@ unsafe fn dispatch_lanes<const N: usize>(
         started += 1;
     }
     let start = crate::micros();
+    if N == 2 {
+        // No process may run on a partial launch or a failed translation.
+        let mut ready = started == N;
+        for &cpu in &cpus[..started] {
+            while ready {
+                match MAIL[cpu - 1].stage.load(Ordering::Acquire) {
+                    READY => break,
+                    REJECTED => ready = false,
+                    _ if crate::micros().wrapping_sub(start) >= 1_000_000 => ready = false,
+                    _ => core::hint::spin_loop(),
+                }
+            }
+        }
+        GATE.store(if ready { GO } else { ABORT }, Ordering::Release);
+    }
     for (lane, &cpu) in cpus[..started].iter().enumerate() {
         let slot = &MAIL[cpu - 1];
         while slot.stage.load(Ordering::Acquire) != 3 || psci::affinity(cpu) != 1 {
@@ -215,13 +261,20 @@ unsafe fn dispatch_lanes<const N: usize>(
     (started == N).then_some(slices)
 }
 
+pub unsafe fn run_pair(cpus: [usize; 2], inputs: [Slice; 2]) -> Result<[Slice; 2], u32> {
+    const BASE: u64 = (1 << 48) - 1;
+    if inputs[0].ttbr & BASE == inputs[1].ttbr & BASE { return Err(1); }
+    let results = dispatch_lanes(cpus, inputs, ENTER).ok_or(2u32)?;
+    if let Some(failed) = results.iter().find(|r| r.rc != 0) { return Err(10 + failed.rc); }
+    Ok(results)
+}
+
 /// The caller clears the two shared flags and owns both private marker
 /// words. Both workers must observe the peer before either can pass.
 pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
                    markers: [*mut u64; 2]) -> u32 {
     extern "C" { fn pair_client(); fn pair_end(); }
-    const BASE: u64 = (1 << 48) - 1;
-    if roots[0] & BASE == roots[1] & BASE || markers[0] == markers[1] { return 1; }
+    if markers[0] == markers[1] { return 1; }
     let saved = markers.map(|p| p.read_volatile());
     let inputs = core::array::from_fn(|i| {
         let mut frame = Frame { x: [0; 31], sp: sp as u64, pstate: 0x3c0,
@@ -230,14 +283,13 @@ pub unsafe fn pair(cpus: [usize; 2], roots: [u64; 2], sp: usize, flags: usize,
         frame.x[1] = (flags + (1 - i) * 8) as u64;
         frame.x[2] = cpus[1 - i] as u64;
         frame.x[19] = cpus[i] as u64;
-        Slice { frame, tp: 0x1000 * cpus[i] as u64, ttbr: roots[i], esr: 0, far: 0,
-                mapping: Some(Mapping { text: fixture(), stack: (sp, markers[i] as usize) }), rc: 0 }
+        Slice::new(frame, 0x1000 * cpus[i] as u64, roots[i],
+                   Some(Mapping { text: fixture(), stack: (sp, markers[i] as usize) }))
     });
-    let results = dispatch_lanes(cpus, inputs, ENTER);
+    let results = run_pair(cpus, inputs);
     let observed = markers.map(|p| p.read_volatile());
     for i in 0..2 { markers[i].write_volatile(saved[i]); }
-    let Some(results) = results else { return 2; };
-    if let Some(failed) = results.iter().find(|r| r.rc != 0) { return 10 + failed.rc; }
+    let results = match results { Ok(results) => results, Err(rc) => return rc };
     for (i, result) in results.iter().enumerate() {
         let x = result.frame.x;
         if result.esr != 0x56000007 || result.frame.pc != pair_end as *const () as u64
@@ -277,7 +329,7 @@ impl Mapping {
 
 pub unsafe fn translate(cpu: usize, ttbr: u64, text: (usize, usize), stack: (usize, usize)) -> u32 {
     let frame = Frame { x: [0; 31], sp: stack.0 as u64, pc: text.0 as u64, pstate: 0x3c0 };
-    let input = Slice { frame, tp: 0, ttbr, esr: 0, far: 0, mapping: Some(Mapping { text, stack }), rc: 0 };
+    let input = Slice::new(frame, 0, ttbr, Some(Mapping { text, stack }));
     dispatch_lanes([cpu], [input], TRANSLATE).map_or(1, |[result]| result.rc)
 }
 

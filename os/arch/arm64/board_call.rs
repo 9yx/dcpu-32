@@ -58,4 +58,5 @@ calls! {
     ArmAppTest = 48 => 0,
     ArmMigration = 49 => 0,
     ArmPairTest = 50 => 0,
+    ArmForkRun = 51 => 0,
 }

@@ -54,7 +54,8 @@ global_asm!(
     "b console_main",
     "b posix_main",
     "b monitor_main",
-    "b exec_main"
+    "b exec_main",
+    "b handoff_report"
 );
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -274,9 +275,10 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" => {
+            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" | b"forkrun" => {
                 let armed = match command {
                     b"childtest" => board_call!(ArmChildTest),
+                    b"forkrun" => board_call!(ArmForkRun),
                     b"pairtest" => board_call!(ArmPairTest),
                     b"migrtest" => board_call!(ArmMigration),
                     b"apptest" => board_call!(ArmAppTest),
@@ -289,7 +291,11 @@ extern "C" fn console_main() -> ! {
                     let result = apps.run(b"proctest", &env);
                     let words = board_call!(ProcessResult);
                     let mut out = [0; debug::LINE_BYTES];
-                    let (template, ok) = if command == b"pairtest" {
+                    let (template, ok) = if command == b"forkrun" {
+                        (b"P=00000000 C=00000000\nDT=00000000 T=00000000\nRC=00000000 D=00000000".as_slice(),
+                         words[2] > 0 && words[3] as usize == loader::tls_address()
+                         && words[4] == 0 && words[5] == 3)
+                    } else if command == b"pairtest" {
                         (b"PARENT=00000000\nCHILD=00000000\nRC=00000000".as_slice(),
                          words[0] >= 2 && words[1] >= 2 && words[0] != words[1] && words[2] == 0)
                     } else if command == b"migrtest" {
@@ -728,6 +734,20 @@ static HEAP: TabletAllocator = unsafe { TabletAllocator::new() };
 
 // Only one EL0 context owns the monitor at a time, on a single core.
 static mut SCREEN: Option<Screen> = None;
+// Terminal path only. CPU 0 has stopped scheduling and owns the USB port.
+#[no_mangle]
+unsafe extern "C" fn handoff_report(cpu: u64, stage: u64, affinity: u64) -> ! {
+    if let Some(screen) = (&mut *(&raw mut SCREEN)).as_mut() {
+        screen.debug.handoff_fault(cpu as u8, stage as u8, affinity as u8);
+        let start = ticks();
+        let limit = frequency() * 5;
+        while ticks().wrapping_sub(start) < limit && screen.port.is_some() {
+            let _ = screen.poll_usb();
+        }
+    }
+    asm!("svc #6", options(noreturn))
+}
+
 fn bootloader() {
     display::draw(8, 0, b"USB bootloader         ");
     if let Some(pmic) = pm6125::Pmic::probe(frequency()) {

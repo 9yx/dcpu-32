@@ -18,9 +18,9 @@ mod tests {
 
     #[test]
     fn board_calls_require_both_role_and_boot_code() {
-        for op in 0..=51 {
+        for op in 0..=52 {
             for root in [0, 1, 2, u32::MAX] {
-                let allowed = (root == 0 && (25..=50).contains(&op))
+                let allowed = (root == 0 && (25..=51).contains(&op))
                     || (root == 1 && (12..=24).contains(&op));
                 for pc in [0x40500000, 0x407fffff] {
                     assert_eq!(board_call(root, pc, op).map(|call| call as u64), allowed.then_some(op));
@@ -41,15 +41,15 @@ pub enum Handoff {
     Armed(BoardCall),
     Bound(usize, BoardCall),
     Ready(usize, BoardCall, u32),
-    Pair(usize, usize),
+    Pair(usize, usize, BoardCall),
 }
 
 impl Handoff {
     pub fn forked(self, parent: u32, slot: usize) -> Self {
         match self {
             Self::Armed(mode) if parent == 0 => Self::Bound(slot, mode),
-            Self::Ready(id, BoardCall::ArmPairTest, _) if id == parent as usize && id != slot =>
-                Self::Pair(id, slot),
+            Self::Ready(id, mode @ (BoardCall::ArmPairTest | BoardCall::ArmForkRun), _) if id == parent as usize && id != slot =>
+                Self::Pair(id, slot, mode),
             Self::Bound(id, _) if id == slot => Self::Idle,
             _ => self.replaced(slot),
         }
@@ -57,7 +57,7 @@ impl Handoff {
 
     pub fn replaced(self, slot: usize) -> Self {
         match self {
-            Self::Pair(a, b) if a == slot || b == slot => Self::Idle,
+            Self::Pair(a, b, _) if a == slot || b == slot => Self::Idle,
             Self::Ready(id, ..) if id == slot => Self::Idle,
             _ => self,
         }
@@ -72,7 +72,7 @@ impl Handoff {
 
     pub fn selected(self, slot: usize) -> Option<(BoardCall, u32)> {
         match self {
-            Self::Ready(_, BoardCall::ArmPairTest, _) => None,
+            Self::Ready(_, BoardCall::ArmPairTest | BoardCall::ArmForkRun, _) => None,
             Self::Ready(id, mode, completed) if id == slot => Some((mode, completed)),
             _ => None,
         }
@@ -119,7 +119,7 @@ fn pair_requires_the_published_child_to_fork() {
     assert_eq!(ready.selected(2), None);
     assert_eq!(ready.forked(4, 3), ready);
     let pair = ready.forked(2, 3);
-    assert_eq!(pair, Pair(2, 3));
+    assert_eq!(pair, Pair(2, 3, BoardCall::ArmPairTest));
     for slot in [2, 3] {
         assert_eq!(pair.replaced(slot), Idle);
         assert_eq!(pair.forked(4, slot), Idle);

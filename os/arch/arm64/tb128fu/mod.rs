@@ -13,6 +13,10 @@ mod display;
 mod process_ram;
 mod process_tables;
 pub(crate) mod memory;
+
+// Start the second cluster at its lowest affinity. On a cold boot,
+// starting CPU 5 first left a later CPU 4 launch stuck in ON_PENDING.
+pub(crate) const FORK_CPUS: [usize; 2] = [1, 4];
 use display::{draw, BASE, HEIGHT, SIZE, WIDTH};
 pub use memory::publish;
 
@@ -98,6 +102,16 @@ pub unsafe fn handoff_fault(cpu: usize, stage: u32) -> ! {
     line[12] += stage as u8;
     draw(1, 0, &line);
     let start = crate::micros();
+    // ROUND_ACTIVE is still set. Enter the dedicated monitor on CPU 0,
+    // leaving the possibly live worker stacks and mailboxes untouched.
+    extern "C" { static monitor_sp: u8; }
+    let mut report = crate::Frame {
+        x: [0; 31], sp: &raw const monitor_sp as u64, pc: 0x40500010, pstate: 0x3c0,
+    };
+    report.x[0] = cpu as u64;
+    report.x[1] = stage as u64;
+    report.x[2] = crate::psci::affinity(cpu) as u64;
+    crate::handoff::round_enter(&raw mut report);
     while crate::micros().wrapping_sub(start) < 5_000_000 { core::hint::spin_loop(); }
     // Normal reset, without changing the bootloader reason or slot.
     crate::psci::call(0x84000009, 0, 0, 0);

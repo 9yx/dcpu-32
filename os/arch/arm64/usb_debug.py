@@ -54,6 +54,9 @@ def drain(fd, cursor, capture=None, timeout=10000):
         # A command or a physical button can repaint the screen before EP0 resumes polling.
         req = Control(0xc0, 0x51, cursor & 65535, cursor >> 16, 64, timeout, ctypes.addressof(buf))
         n = transfer(fd, req)
+        if n == 8 and buf.raw[:4] == b"DCHF" and buf.raw[7] == 0:
+            cpu, stage, affinity = buf.raw[4:7]
+            raise RuntimeError(f"CPU {cpu} handoff stopped at stage {stage}, affinity {affinity}, resetting")
         if not 8 <= n <= 60 or buf.raw[:4] != b"DC32":
             raise SystemExit("Invalid DCPU-32 reply")
         start = int.from_bytes(buf.raw[4:8], "little")

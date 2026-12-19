@@ -42,7 +42,7 @@ impl Cancellation {
         Ok(previous)
     }
 
-    fn async_requested(self) -> bool {
+    pub(super) fn async_requested(self) -> bool {
         self.async_entry != 0 && self.requested()
     }
 

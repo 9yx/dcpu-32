@@ -99,6 +99,15 @@ class HostTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "interleaved"):
                     client.run_line(10, "rm a")
 
+    def test_reset_report_is_not_console_text(self):
+        def report(fd, request):
+            ctypes.memmove(request.data, b"DCHF\x05\x02\x01\0", 8)
+            return 8
+
+        with patch.object(client, "transfer", report), self.assertRaisesRegex(
+                RuntimeError, "CPU 5 handoff stopped at stage 2, affinity 1"):
+            client.drain(10, 0, bytearray())
+
     def test_follow_cursor_and_filter_controls(self):
         def fake(fd, cmd):
             self.assertEqual((cmd.type, cmd.request, cmd.length), (192, 81, 64))

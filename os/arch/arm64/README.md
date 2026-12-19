@@ -134,13 +134,40 @@ in this test. Expect `fork exec waitpid OK`, mask FE, slot at least 2,
 RC zero and exit status zero. On failure the first missing bit starting
 at bit 1 identifies the failing CPU unless the slot check failed.
 
+### Parallel return from fork
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe forkrun` with
+signed `proctest` and `execprobe` installed. Once the service commits
+the fork, the [scheduler](../../kernel/src/scheduler/round.rs) checks
+that both process leaders are ready at the same return site with separate
+roots. [CPU 0](monitor.rs) prepares the two different syscall replies.
+CPUs 1 and 4 check their own translations and wait for a common release.
+A failed launch or translation aborts both before user execution.
+
+Each CPU resumes its actual application frame until its first synchronous
+exception. CPU 0 dispatches each trap once when its process is selected.
+The second trap is tied to a generation-tagged PID. P and C are parent
+and child return PCs. DT measures overlap of the two dispatch windows
+in virtual counter ticks, including entry and exception overhead. T is
+the TLS base. D must reach 3 for both returns. RC 15 means admission
+failed, 16 a saved context mismatch and 17 an unexpected return.
+The ordinary scheduler remains serial outside this opt-in round.
+
+If a worker fails to join, CPU 0 keeps its stack and root reserved until
+reset. During the five-second countdown an already authorized USB log
+reader can receive a terminal `DCHF` packet with the CPU, stage and PSCI
+affinity state. Other requests stall. Stage 0 precedes worker admission,
+1 precedes MMU activation, 2 begins mapping checks, 5 and 6 indicate
+ready and rejected, 3 means the result was published and 4 indicates a
+translation root mismatch. The report is best effort if USB is offline.
+
 ### Concurrent EL0 check after fork
 
 Run `python3 -B os/arch/arm64/check_apps.py --core-probe pairtest` with
 signed `proctest` and `execprobe` installed. The [monitor](monitor.rs)
 waits for the published process to fork and for its child to be selected.
 The [adapter](tb128fu/memory.rs) checks the private staging translations
-and starts a bounded [EL0 routine](handoff.rs) on CPUs 1 and 5 under the
+and starts a bounded [EL0 routine](handoff.rs) on CPUs 1 and 4 under the
 parent and child page tables respectively. Both store their CPU number
 at the same virtual address, signal arrival and wait for the other CPU.
 Success requires two SVC 7 returns, distinct private values in physical
@@ -155,7 +182,11 @@ Codes above 10 are translation errors plus 10. The IRQ test also checks
 that duplicate roots are rejected and both initial words are restored.
 
 Run `python3 -B os/arch/arm64/check_apps.py --mixed-cores` for the
-regression sequence. It alternates 20 paired runs with serial migrations
+regression sequence on a fresh boot. Start with a parallel fork before
+the ascending MMU sweep. Starting CPU 5 before CPU 4 on a fresh tablet
+left CPU 4 in PSCI ON_PENDING at stage 0 on a later sweep. Both paired
+commands therefore start the second cluster on CPU 4. After the sweep
+the test alternates 20 paired checks and parallel fork returns with serial migrations
 and checks both clusters. Each secondary uses its own aligned mailbox.
 Translation checks run on the same activation as the corresponding EL0
 slice. A failed check prevents entry into EL0.

@@ -81,6 +81,7 @@ pub struct Console {
     pub authorized: bool,
     pub reset_supported: bool,
     pub stopped: u8,
+    fault: Option<[u8; 3]>,
     pub registers: [u64; 36],
     pub trace: [u64; 12],
     pub calls: u64,
@@ -105,6 +106,7 @@ impl Console {
             authorized: false,
             reset_supported: false,
             stopped: 0,
+            fault: None,
             registers: [0; 36],
             trace: [0; 12],
             calls: 0,
@@ -167,10 +169,25 @@ impl Console {
         self.end = self.end.wrapping_add(1);
         self.used = (self.used + 1).min(self.log.len() as u32);
     }
+    pub fn handoff_fault(&mut self, cpu: u8, stage: u8, affinity: u8) {
+        self.fault = Some([cpu, stage, affinity]);
+    }
+
     pub fn setup(&mut self, s: [u8; 8], out: &mut [u8; 64]) -> Reply {
         let value = u16::from_le_bytes([s[2], s[3]]);
         let index = u16::from_le_bytes([s[4], s[5]]);
         let length = u16::from_le_bytes([s[6], s[7]]) as usize;
+        // The outstanding log read is the only permitted operation during
+        // the terminal reset countdown. No saved user state can be resumed.
+        if let Some(report) = self.fault {
+            if !self.configured || !self.authorized || s[..2] != [0xc0, 0x51] || length != 64 {
+                return Reply::Stall;
+            }
+            out[..4].copy_from_slice(b"DCHF");
+            out[4..7].copy_from_slice(&report);
+            out[7] = 0;
+            return Reply::Send(8);
+        }
         let config = [self.configured as u8];
         let data: &[u8] = match (s[0], s[1], value, index, length) {
             (0, 5, a @ 0..=127, 0, 0) if !self.configured => return Reply::Address(a as u8),
@@ -421,6 +438,22 @@ mod tests {
         dev.disconnect();
         assert_eq!(dev.take_upload(), 0);
     }
+    #[test]
+    fn reset_report_allows_only_authenticated_log_reads() {
+        let mut dev = Console::new();
+        let mut out = [0; 64];
+        dev.configured = true;
+        dev.handoff_fault(5, 2, 1);
+        let read = [0xc0, 0x51, 123, 0, 0, 0, 64, 0];
+        assert_eq!(dev.setup(read, &mut out), Reply::Stall);
+        dev.authorized = true;
+        assert_eq!(dev.setup(read, &mut out), Reply::Send(8));
+        assert_eq!(&out[..8], b"DCHF\x05\x02\x01\0");
+        for request in [0x52, 0x57, 0x58] {
+            assert_eq!(dev.setup([0x40, request, 1, 0, 0, 0, 0, 0], &mut out), Reply::Stall);
+        }
+    }
+
     #[test]
     fn enumeration_and_controls() {
         let mut dev = Console::new();

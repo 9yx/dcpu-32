@@ -142,6 +142,8 @@ pub unsafe fn check(count: usize) -> bool {
         let sp = STACK + MARKER * 8;
         for flag in &ARRIVED.0[..2] { flag.store(0, Ordering::Release); }
         if super::handoff::pair(cpus, [roots[0]; 2], sp, SHARED, markers) != 1
+            || super::handoff::pair(cpus, roots, sp, SHARED, [markers[0], markers[0].add(1)]) != 24
+            || ARRIVED.0[0].load(Ordering::Acquire) != 0
             || super::handoff::pair(cpus, roots, sp, SHARED, markers) != 0
             || markers.iter().any(|p| p.read_volatile() != 0x1234) { return false; }
     }

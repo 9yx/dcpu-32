@@ -4567,6 +4567,25 @@ mod tests {
     }
 
     #[test]
+    fn fork_peer_requires_two_ready_independent_processes() {
+        let mut k = boot();
+        let (child, pid) = prepare(&mut k, CLIENT);
+        k.current = CLIENT;
+        assert!(k.fork_peer(CLIENT, child).is_none());
+        let parent = k.selected_pid();
+        run(&mut k, SERVER, 3, parent, [0, pid, 0, 0]);
+        k.current = CLIENT;
+        assert_eq!(k.fork_peer(CLIENT, child).unwrap().0, pid);
+        k.current = child;
+        assert_eq!(k.fork_peer(CLIENT, child).unwrap().0, parent);
+        k.tasks[CLIENT].stopped = true;
+        assert!(k.fork_peer(CLIENT, child).is_none());
+        k.tasks[CLIENT].stopped = false;
+        k.tasks[child].frame.root = k.tasks[CLIENT].frame.root;
+        assert!(k.fork_peer(CLIENT, child).is_none());
+    }
+
+    #[test]
     fn cpu_profile_survives_reap_and_checks_each_sample_destination() {
         use dcpu32_os_abi::profile::{Sample, ARM, READ, READ_V1, V1_BYTES};
         let mut k = boot();

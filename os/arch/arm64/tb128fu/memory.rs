@@ -249,11 +249,24 @@ pub fn child_stack(sp: u64) -> bool {
 
 pub unsafe fn entry_mapping(slot: usize, ttbr: u64, sp: u64) -> Result<crate::handoff::Mapping, u32> {
     if !published_child(slot, ttbr) { return Err(10); }
+    private_mapping(slot, sp, CODE + PAGE)
+}
+
+unsafe fn private_mapping(slot: usize, sp: u64, pc: usize) -> Result<crate::handoff::Mapping, u32> {
     if !child_stack(sp) { return Err(11); }
     let (base, _, offset) = regions()[1];
-    let entry = (CODE + PAGE, physical(slot, CODE, PAGE));
+    let entry = (pc, physical(slot, CODE, pc - CODE));
     let stack = (sp as usize, physical(slot, base, offset) + (sp as usize - base));
     Ok(crate::handoff::Mapping { text: entry, stack })
+}
+
+pub unsafe fn fork_slice(slot: usize, frame: crate::Frame, tp: u64) -> Result<crate::handoff::Slice, u32> {
+    if !(2..PROCESS_END).contains(&slot) || !PUBLISHED[slot] { return Err(10); }
+    if !(CODE + PAGE..CODE + 2 * MB).contains(&(frame.pc as usize))
+        || frame.pc & 3 != 0 || frame.pstate & 15 != 0 { return Err(13); }
+    let ttbr = process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8);
+    let mapping = private_mapping(slot, frame.sp, frame.pc as usize)?;
+    Ok(crate::handoff::Slice::new(frame, tp, ttbr, Some(mapping)))
 }
 
 pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
@@ -283,7 +296,6 @@ pub unsafe fn probe_pair(parent: usize, child: usize) -> u32 {
         (2..PROCESS_END).contains(&id) && PUBLISHED[id]) { return 1; }
     let roots = slots.map(|id| process_tables::ttbr(&raw const ROOTS[id - 2] as usize, id as u8));
     let markers = slots.map(|id| (process_ram::bank(id) + (STAGING - CODE)) as *mut u64);
-    let cpus = [1, 5];
     for flag in &FLAGS { flag.store(0, Ordering::Release); }
-    crate::handoff::pair(cpus, roots, STAGING, FLAGS.as_ptr() as usize, markers)
+    crate::handoff::pair(super::FORK_CPUS, roots, STAGING, FLAGS.as_ptr() as usize, markers)
 }

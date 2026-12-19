@@ -157,12 +157,16 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         TP[slot] = 0;
     }
     core::arch::asm!("msr tpidr_el0, {}",in(reg) TP[slot]);
+    apply_reply(frame, &context);
+    kernel.account_dispatch(micros() as u32);
+    frame
+}
+
+fn apply_reply(frame: &mut Frame, context: &Context) {
     for i in 0..5 {
         frame.x[i] = context.regs[i] as u64;
     }
     frame.x[8] = context.regs[11] as u64;
-    kernel.account_dispatch(micros() as u32);
-    frame
 }
 
 #[no_mangle]
@@ -199,6 +203,8 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
         // The scheduler and its mutable borrow are finished before each
         // handoff. A returned exception is handled once, on the boot CPU.
         while let Some(slice) = monitor::resume(CURRENT.unwrap().root as usize, next) {
+            core::arch::asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb",
+                             in(reg) slice.tp, in(reg) slice.far);
             next = trap_once(&slice.frame, slice.esr);
         }
         return next;
