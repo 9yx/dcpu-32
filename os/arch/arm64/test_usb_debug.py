@@ -176,6 +176,48 @@ class HostTest(unittest.TestCase):
             self.assertEqual(control.call_args.args[1], "bootloader")
             flash.assert_not_called()
 
+    def test_bootstrap_and_restore_only_boot_b(self):
+        port = Path("3-3")
+        writes = []
+        userspace = False
+
+        def fake(command, **kwargs):
+            nonlocal userspace
+            self.assertEqual(command[:3], [updater.sys.executable, "-s", "usb:3-3"])
+            op, *args = command[3:]
+            response = ""
+            if op == "getvar":
+                name, = args
+                values = {"product": "TB128FU" if userspace else "P89990GA1",
+                          "is-userspace": "yes" if userspace else "no",
+                          "current-slot": "b", "unlocked": "yes", "slot-successful:a": "yes",
+                          "slot-unbootable:a": "no", "slot-unbootable:b": "no",
+                          "slot-retry-count:b": "7", "snapshot-update-status": "none",
+                          "partition-size:boot_b": "0x6000000"}
+                response = f"{name}: {values[name]}\n"
+            elif op == "flash":
+                self.assertTrue(userspace)
+                self.assertEqual(args[0], "boot_b")
+                writes.append(Path(args[1]).read_bytes())
+            elif op == "reboot":
+                self.assertIn(args, ([], ["fastboot"], ["bootloader"]))
+                userspace = args == ["fastboot"]
+            else:
+                self.assertEqual([op, *args], ["--set-active=b"])
+            return subprocess.CompletedProcess(command, 0, response)
+
+        with tempfile.TemporaryDirectory() as work, patch.object(updater, "OUT", Path(work)), \
+             patch.dict(updater.os.environ, FASTBOOT=updater.sys.executable), \
+             patch.object(updater, "one_port", return_value=port), patch.object(updater, "wait"), \
+             patch.object(updater, "usb_id", side_effect=lambda _: "18d1:4ee0" if userspace else "18d1:d00d"), \
+             patch.object(updater, "connect"), patch.object(updater, "describe"), \
+             patch.object(subprocess, "run", fake):
+            for build in (b"newbuild", b"oldbuild"):
+                with patch.object(updater, "payload", return_value=(build, build)), \
+                     patch.object(updater, "status", return_value=(0, 0, build, 0)):
+                    updater.update(bootstrap=True)
+        self.assertEqual(writes, [b"newbuild", b"oldbuild"])
+
     def test_refuse_wrong_slot_and_snapshot(self):
         for fault in ("current-slot", "snapshot-update-status", "partition-size:boot_b", "product"):
             values = {"product":"TB128FU", "is-userspace":"yes", "current-slot":"b",

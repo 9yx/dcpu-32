@@ -2,6 +2,8 @@ English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) �
 
 # DCPU-32
 
+[ARM64 v0.1.0-alpha.1 · Build from source and run in QEMU](docs/alpha.md)
+
 ARM64 is the primary target of the [DCPU-32 operating system](os/README.md). Run `make -C os arm64-check` for the shared microkernel tests and a QEMU boot. The [Lenovo TB128FU](os/arch/arm64/README.md) and the DCPU-32 virtual machine use the same Rust scheduler and IPC implementation.
 
 ## Repository map
