@@ -280,6 +280,12 @@ pub unsafe fn activate(slot: usize, service: bool) {
     };
     // Only the non-global regions differ across these roots.
     activate_user(root, asid);
+    #[cfg(feature = "virt-process")]
+    {
+        let active: u64;
+        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) active);
+        assert_eq!(active, crate::mmu::ttbr(root, asid));
+    }
     // Check permissions without issuing a transaction to the controller.
     if HAS_UFS {
         assert_eq!(user_readable(UFS as u64), slot == 0 || service);

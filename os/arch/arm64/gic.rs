@@ -56,7 +56,7 @@ user_irq:
     cmp x0, #1020
     b.hs 4f
     cmp x0, #{ppi}
-    .if {test}
+    .if {ipi}
     b.ne user_reschedule
     .else
     b.ne 5f
@@ -107,7 +107,8 @@ irq_resumed:
     .endif
 "#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
-    test = const cfg!(feature = "irq-test") as usize);
+    ipi = const cfg!(feature = "irq-test") as usize,
+    test = const cfg!(any(feature = "irq-test", feature = "virt-process")) as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 

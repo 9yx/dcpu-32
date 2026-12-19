@@ -13,6 +13,22 @@ a real IPC reply may change the server's client bank. The timer adapter
 also handles idle waits. The Lenovo build keeps its separate interrupt
 policy until the boot CPU routing is validated.
 
+Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
+applications on a single QEMU CPU. This uses the tablet user environment,
+the normal process page tables and a synthetic virt GICv3 device tree.
+The `virt-process` image and its exception trace stay under
+`target/arm64/process`. This image is for QEMU only. The boot console and
+POSIX service remain cooperative. The kernel arms the timer for each
+child and checks the active TTBR0 and ASID after address space switches.
+
+In [proctest preempt](../../user/arm64/proctest.rs) the parent and child
+write different markers at the same virtual address. Each checks its
+marker against a stack value for 80 ms using the architectural clock.
+They exchange timestamps through a pipe afterwards. Overlap on one CPU
+requires a scheduling switch during the computation. The host checks
+for EL0 timer interrupts in application code. The same run covers exec,
+shared libraries, process slot reuse and GPI.
+
 From the repository root, `make -C os irq-check` builds an isolated image under
 `target/arm64/irq`. The [topology reader](topology.rs) checks PSCI, CPU affinities,
 GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other

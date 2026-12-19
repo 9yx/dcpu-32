@@ -156,6 +156,8 @@ extern "C" fn console_main() -> ! {
         assert_eq!(run(b"pmcpl get double-click"), Some(0));
         assert_eq!(run(b"pmcpl set double-click 500"), Some(0));
         assert_eq!(run(b"dltest"), Some(0));
+        #[cfg(scripted_preempt)]
+        assert_eq!(run(b"proctest preempt"), Some(0));
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest orphan"), Some(0));
         assert_eq!(run(b"true"), Some(0));

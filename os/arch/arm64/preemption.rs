@@ -16,6 +16,7 @@ pub(super) unsafe fn start() {
     TIMER = Some(gic::enable_timer(0).unwrap());
 }
 
+#[cfg(not(feature = "tb128fu"))]
 pub(super) unsafe fn stop() {
     if let Some(sgi) = TIMER {
         gic::disable_timer(sgi);
@@ -38,7 +39,7 @@ pub(super) unsafe fn enter_kernel(interrupted: bool) {
         assert!(!interrupted);
         return;
     };
-    #[cfg(feature = "irq-test")]
+    #[cfg(any(feature = "irq-test", feature = "virt-process"))]
     assert_eq!(gic::timer_state().0 & 1 != 0, !interrupted);
     if !interrupted {
         asm!("msr cntv_ctl_el0, xzr", "isb");

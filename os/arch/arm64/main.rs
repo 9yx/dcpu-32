@@ -6,13 +6,13 @@
 compile_error!("irq-test requires the QEMU virt interrupt controller");
 
 mod exec;
-#[cfg(not(feature = "tb128fu"))]
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 mod preemption;
 
 use dcpu32_arm64::topology::Board;
-#[cfg(feature = "tb128fu")]
+#[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
 const BOARD: Board = Board::Lenovo;
-#[cfg(not(feature = "tb128fu"))]
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 const BOARD: Board = Board::Virt;
 
 use dcpu32_microkernel::scheduler;
@@ -74,7 +74,7 @@ struct Frame {
 const _: () = assert!(size_of::<Frame>() == 272);
 
 // An IRQ resumes the native frame without an IPC reply.
-#[cfg(not(feature = "tb128fu"))]
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
 static mut INTERRUPTED: [bool; SLOTS] = [false; SLOTS];
 static mut CURRENT: Option<Context> = None;
 static mut KERNEL: Kernel = Kernel::new();
@@ -99,6 +99,8 @@ unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
     }
     #[cfg(feature = "tb128fu")]
     monitor::forked(parent, slot);
+    #[cfg(feature = "virt-process")]
+    { INTERRUPTED[slot] = false; }
     FRAMES[slot] = FRAMES[parent as usize];
     TP[slot] = TP[parent as usize];
     Ok(slot as u32)
@@ -151,14 +153,14 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let returned = None;
     let mut selected = kernel.select_for_dispatch(false, returned, |_, _, _| Err(14));
     while selected.is_null() && kernel.has_deadlines() {
-        #[cfg(not(feature = "tb128fu"))]
+        #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
         {
             let deadline = kernel.idle_deadline();
             #[cfg(feature = "irq-test")]
             irq::check_idle(deadline);
             preemption::idle(deadline);
         }
-        #[cfg(feature = "tb128fu")]
+        #[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
         core::hint::spin_loop();
         kernel.sample_clock(micros());
         selected = kernel.select_for_dispatch(true, returned, |_, _, _| Err(14));
@@ -168,9 +170,9 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     CURRENT = Some(context);
     let frame = &mut FRAMES[context.root as usize];
     let slot = context.root as usize;
-    #[cfg(not(feature = "tb128fu"))]
+    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
     let reply = !core::mem::take(&mut INTERRUPTED[slot]);
-    #[cfg(feature = "tb128fu")]
+    #[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
     let reply = true;
     if reply && slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
         OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
@@ -196,6 +198,9 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     irq::check_dispatch(kernel, slot);
     #[cfg(not(feature = "tb128fu"))]
     preemption::dispatch(kernel, frame);
+    // Keep the synchronous boot services and monitor cooperative.
+    #[cfg(feature = "virt-process")]
+    if slot >= 2 { preemption::dispatch(kernel, frame); }
     frame
 }
 
@@ -299,9 +304,14 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         if joined { kernel.account_joined_trap(syscall); }
         else { kernel.account_trap(entered as u32, syscall); }
     };
-    #[cfg(not(feature = "tb128fu"))]
+    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
     if esr == u64::MAX {
         let slot = context.root as usize;
+        #[cfg(feature = "virt-process")]
+        {
+            assert!(slot >= 2);
+            preemption::enter_kernel(true);
+        }
         #[cfg(feature = "irq-test")]
         irq::tick(slot, saved);
         context.pc = saved.pc as u32;
@@ -330,6 +340,8 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
             saved.pc
         };
         context.pc = saved.pc as u32;
+        #[cfg(feature = "virt-process")]
+        preemption::enter_kernel(false);
         account(kernel, false);
         kernel.fault_trap(
             context,
@@ -377,6 +389,9 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
+    // Fast SVCs returning directly to the same task retain its quantum.
+    #[cfg(feature = "virt-process")]
+    if context.root >= 2 { preemption::enter_kernel(false); }
     account(kernel, true);
     kernel.sample_clock(entered);
     kernel.syscall_trap(

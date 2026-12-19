@@ -49,13 +49,17 @@ pub unsafe fn init(dtb: usize) -> u32 {
         devices &= !adreno::RPM_LINK;
     }
     CAN_RESET = devices & 4 != 0;
-    #[cfg(feature = "irq-test")]
-    if super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) != Some(8) {
-        halt();
-    }
-    let cpus = dcpu32_arm64::topology::detect(
+    let topology = dcpu32_arm64::topology::detect(
         core::slice::from_raw_parts(dtb as *const u8, size), crate::psci::BOARD,
-    ).filter(|&n| n == 8).unwrap_or(0);
+    );
+    #[cfg(feature = "virt-process")]
+    {
+        // Only the synthetic single-CPU virt tree, never the physical GIC.
+        if topology != Some(1) { halt(); }
+        crate::preemption::enable_distributor();
+        crate::preemption::start();
+    }
+    let cpus = topology.filter(|&n| n == 8).unwrap_or(0);
     memory::enable(devices, sensors);
     services::init(devices, sensors, cpus);
     READY = true;

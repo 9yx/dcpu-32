@@ -7,6 +7,9 @@ dcpu32_programs::entry!(run; allocator);
 static mut MARK: u32 = 41;
 fn run(start: &Startup<'_>) -> i32 {
     let mode = start.operands().next();
+    if mode == Some(b"preempt") {
+        return preempt().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"timer") {
         return timer().err().unwrap_or(0) as i32;
     }
@@ -175,6 +178,45 @@ fn ipc_objects() -> Result<(), u32> {
         let _ = sem::remove(s);
     }
     result
+}
+
+// Single-CPU proof of preemption. Neither task enters the kernel between
+// its two timestamps. CLOCK_MONOTONIC reads the architectural counter.
+fn preempt() -> Result<(), u32> {
+    use os::time::{clock_gettime, CLOCK_MONOTONIC};
+    let now = || {
+        let t = clock_gettime(CLOCK_MONOTONIC).unwrap();
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    };
+    let (reader, writer) = os::pipe()?;
+    let child = os::fork()?;
+    let tag = if child == 0 { 42 } else { 43 };
+    let local = tag;
+    unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
+    let start = now();
+    let end = loop {
+        if unsafe { core::ptr::read_volatile(&raw const MARK) != core::ptr::read_volatile(&local) } {
+            return Err(os::EIO);
+        }
+        let current = now();
+        if current - start >= 80_000_000 { break current; }
+    };
+    if child == 0 {
+        os::close(reader)?;
+        write_all(writer, &start.to_le_bytes())?;
+        write_all(writer, &end.to_le_bytes())?;
+        os::exit(0);
+    }
+    os::close(writer)?;
+    let mut times = [0; 16];
+    if os::waitpid(child, 0)? != (child, 0) || os::read(reader, &mut times)? != times.len() {
+        return Err(os::EIO);
+    }
+    os::close(reader)?;
+    let other_start = u64::from_le_bytes(times[..8].try_into().unwrap());
+    let other_end = u64::from_le_bytes(times[8..].try_into().unwrap());
+    if start.max(other_start) >= end.min(other_end) { return Err(os::EAGAIN); }
+    Ok(())
 }
 
 fn timer() -> Result<(), u32> {

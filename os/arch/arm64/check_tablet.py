@@ -1,6 +1,7 @@
 """Boot the tablet Image with a synthetic FDT and inspect physical RAM."""
 from pathlib import Path
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,28 @@ DTS = """ /dts-v1/;
     };
 };
 """
+
+
+PROCESS_DTS = DTS.replace("    soc {", """
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 { device_type = "cpu"; reg = <0>; enable-method = "psci"; };
+    };
+    psci { compatible = "arm,psci-0.2"; method = "hvc"; };
+    intc: interrupt-controller@8000000 {
+        compatible = "arm,gic-v3";
+        interrupt-controller;
+        #interrupt-cells = <3>;
+        #address-cells = <0>;
+        reg = <0 0x08000000 0 0x10000 0 0x080a0000 0 0xf60000>;
+    };
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&intc>;
+        interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+    };
+    soc {""")
 
 
 def expected(scripted, second, board=False, history=None):
@@ -125,13 +148,18 @@ def check_panel(ram):
     print("GPI /tmp panel verified through create, delete, full directory, close, selection, preview and back")
 
 
-def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):
+def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, process=False):
     with tempfile.TemporaryDirectory() as work:
         ram = Path(work) / "ram"
         machine = "virt,memory-backend=mem" + (",virtualization=on" if el2 else "")
+        if process:
+            machine += ",gic-version=3"
         command = [qemu, "-machine", machine, "-cpu", "cortex-a53",
                    "-object", f"memory-backend-file,id=mem,size=512M,mem-path={ram},share=on",
                    "-m", "512M", "-nodefaults", "-display", "none", "-kernel", image, "-dtb", tree]
+        if process:
+            trace = Path(image).parent / "process-irq.log"
+            command.extend(["-smp", "1", "-d", "int", "-D", str(trace)])
         if scripted:
             package = Path(image).parents[1] / "apps.pkg"
             command.extend(["-device", f"loader,file={package},addr=0x42600000,force-raw=on"])
@@ -165,6 +193,14 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False):
                 print(f"{tree} EL{2 if el2 else 1}: {result}")
             finally:
                 proc.terminate()
+        if process:
+            interrupts = re.findall(
+                r"Taking exception 5 \[IRQ\] on CPU 0\n.*from EL0 to EL1\n.*\n.*with ELR (0x[0-9a-f]+)",
+                trace.read_text())
+            hits = sum(0x42000000 <= int(pc, 16) < 0x42200000 for pc in interrupts)
+            if hits < 2:
+                raise RuntimeError(f"Expected timer preemption in application code, got {hits} IRQs")
+            print(f"Single-CPU fork overlap and private data verified with {hits} application IRQs")
 
 
 if __name__ == "__main__":
@@ -172,7 +208,12 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         for name, source in [("valid", DTS), ("wrong", DTS.replace("0x5c000000", "0x5b000000"))]:
             tree = Path(work) / (name + ".dtb")
+            if references == ["--process"]:
+                source = PROCESS_DTS
             subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", tree], input=source.encode(), check=True)
+            if references == ["--process"]:
+                run(qemu, image, tree, True, scripted=True, process=True)
+                sys.exit(0)
             if references == ["--scripted"]:
                 run(qemu, image, tree, True, scripted=True)
                 sys.exit(0)

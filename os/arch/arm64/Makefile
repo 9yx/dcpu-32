@@ -31,6 +31,16 @@ check-tablet: tablet
 	python3 check_tablet.py $(QEMU) $(OUT)/scripted/tablet/Image --scripted
 	python3 check_tablet.py $(QEMU) $(OUT)/tablet/Image
 
+# Separate output tree. This virtual GIC profile must never be packaged
+# into the physical tablet boot image.
+.PHONY: check-process
+check-process:
+	$(MAKE) console OUT=$(OUT)/process CONSOLE_FLAGS="--cfg scripted_keys --cfg scripted_preempt"
+	ARM64_USER=$(OUT)/process/user/$(TARGET)/release/console.bin $(MAKE) build FEATURE=virt-process OUT=$(OUT)/process/tablet
+	python3 pairing.py $(OUT)/process --check-image
+	python3 -B apps.py fixture $(OUT)/process
+	python3 check_tablet.py $(QEMU) $(OUT)/process/tablet/Image --process
+
 .PHONY: boot-test
 boot-test: tablet
 	python3 $(OUT)/tools/mkbootimg.py --header_version 2 --pagesize 4096 --base 0x40000000 --kernel_offset 0x80000 --dtb_offset 0x1f00000 --kernel $(OUT)/tablet/Image --dtb $(OUT)/../../local-hardware/ZUI-15-reference/from-boot/base.dtb --output $(OUT)/tablet/boot-test.img
