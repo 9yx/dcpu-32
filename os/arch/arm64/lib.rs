@@ -7,6 +7,7 @@ pub mod board_call;
 pub mod entry_policy;
 pub mod exec_layout;
 pub mod paired;
+pub mod routing;
 pub mod topology;
 
 /// Reversible probes cannot turn on affinity routing or the system

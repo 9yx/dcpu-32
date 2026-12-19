@@ -23,13 +23,6 @@ pub(super) unsafe fn claim() -> Option<(u64, u64)> {
     }
 }
 
-pub(super) unsafe fn enable_distributor() {
-    let dist = BOARD.gic().0;
-    gic::write(dist, 0, gic::read(dist, 0) | 0x12);
-    assert!(gic::wait(|| gic::read(dist, 0) >> 31 == 0));
-    asm!("dsb sy");
-}
-
 pub(super) unsafe fn start(saved: (u64, u64)) {
     TIMER = Some((gic::enable_timer(0).unwrap(), saved));
 }

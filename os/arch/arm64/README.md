@@ -13,6 +13,15 @@ a real IPC reply may change the server's client bank. The timer adapter
 also handles idle waits. The Lenovo build keeps its separate interrupt
 policy until the boot CPU routing is validated.
 
+The [distributor sequence](routing.rs) separates affinity routing from
+Group 1 forwarding. With the distributor quiet, the scheduler and cold
+CPU 1 probe may enable ARE until reset. The reversible CPU 0 probe
+requires ARE already set. Each transition waits for RWP to clear and
+checks the entire control word, preserving DS. If forwarding cannot be
+confirmed, rollback writes only after the controller settles and reports
+the exact Group 1 configuration that the kernel requested. An unresolved
+timeout or unexpected group state precludes assuming a clean shutdown.
+
 On virt, before enabling interrupt forwarding, CPU 0 saves CNTV_CTL
 and CNTV_CVAL. A disabled timer or an expired, unmasked timer can be
 claimed with IRQs masked and the level PPI disabled and inactive.

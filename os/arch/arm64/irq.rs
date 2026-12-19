@@ -219,7 +219,7 @@ pub unsafe fn run(count: usize) -> Option<usize> {
         if probe[0] != 0 || probe[3] != PPI || probe[7] != ctl | 0x10
             || crate::handoff::irq_once(count, true) != [u32::MAX; 8] { return None; }
     }
-    crate::preemption::enable_distributor();
+    crate::gic::enable_distributor();
     for cpu in 1..count {
         if psci::call(0xc4000003, BOARD.affinity(cpu), secondary as *const () as u64, cpu as u64) != 0 {
             return None;

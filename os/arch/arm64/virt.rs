@@ -30,7 +30,7 @@ pub(super) unsafe fn check_virt(dtb: usize) {
     #[cfg(not(feature = "irq-test"))]
     {
         let _ = count;
-        crate::preemption::enable_distributor();
+        crate::gic::enable_distributor();
     }
     #[cfg(feature = "irq-test")]
     {

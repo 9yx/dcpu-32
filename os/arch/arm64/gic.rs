@@ -1,5 +1,34 @@
 //! Physical GICv3 discovery on a topology-checked CPU.
 use crate::BOARD;
+use dcpu32_arm64::routing::{Distributor, Policy, Route};
+
+struct GicDistributor;
+
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
+pub(super) unsafe fn enable_distributor() {
+    let mut dist = GicDistributor;
+    let route = Route::prepare(&mut dist, Policy::UntilReset).expect("GIC affinity routing");
+    assert!(route.enable(&mut dist));
+}
+
+impl Distributor for GicDistributor {
+    fn settled(&mut self) -> Option<u32> {
+        unsafe {
+            let mut ctl = 0;
+            wait(|| {
+                ctl = read(BOARD.gic().0, 0);
+                ctl >> 31 == 0
+            }).then_some(ctl)
+        }
+    }
+
+    fn write(&mut self, value: u32) {
+        unsafe {
+            write(BOARD.gic().0, 0, value);
+            asm!("dsb sy", "isb");
+        }
+    }
+}
 
 // Mailbox selectors also used by the assembly vectors during cold probes.
 pub const IRQ_ONCE: u32 = 5;
@@ -416,14 +445,13 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
     let (old_ctl, old_cval) = timer_state();
     asm!("msr vbar_el1, {}", "isb", in(reg) &raw const vectors);
     LAST_IRQ.store(u32::MAX, Ordering::Release);
-    let routed = ctl | 0x10;
-    write(d, 0, routed);
-    asm!("dsb sy");
-    if !wait(|| read(d, 0) & 0x80000000 == 0) || read(d, 0) != routed {
+    let mut dist = GicDistributor;
+    let policy = if cpu == 1 { Policy::UntilReset } else { Policy::Reversible };
+    let Some(route) = Route::prepare(&mut dist, policy) else {
         result[0] = 2;
         result[7] = read(d, 0);
         return result;
-    }
+    };
     let group = read(sgi, 0x80);
     let priority = (sgi + 0x400 + PPI as usize) as *mut u8;
     let saved_priority = read_volatile(priority);
@@ -435,10 +463,9 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
     }
     result[5] = read(sgi, 0x100);
     if result[5] == bit {
-        write(d, 0, routed | 2);
-        asm!("dsb sy", "isb");
+        let enabled = route.enable(&mut dist);
         result[2] = read(d, 0);
-        if result[2] == routed | 2 {
+        if enabled {
             let ticks = u64::from(check[1]);
             let (valid, elapsed) = if user {
                 let (valid, elapsed, pc, progress) = user_timer(ticks);
@@ -463,9 +490,8 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
         } else { result[0] = 4; }
     }
     disable_timer(sgi);
-    write(d, 0, routed);
-    asm!("dsb sy");
-    let idle = wait(|| read(d, 0) & 0x80000000 == 0 && read(r, 0) & 8 == 0);
+    let quiet = route.disable(&mut dist);
+    let idle = wait(|| read(r, 0) & 8 == 0);
     write(sgi, 0x280, bit);
     write_volatile(priority, saved_priority);
     write(sgi, 0x80, group);
@@ -473,7 +499,7 @@ unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
          in(reg) old_cval, in(reg) old_ctl & 3);
     result[7] = read(d, 0);
     let (ctl_after, cval_after) = timer_state();
-    if !idle || result[7] != routed || read(sgi, 0x100) != 0
+    if !idle || !quiet || read(sgi, 0x100) != 0
         || (read(sgi, 0x300) | read(sgi, 0x200)) & bit != 0
         || read(sgi, 0x80) != group || read_volatile(priority) != saved_priority
         || ctl_after & 3 != old_ctl & 3 || cval_after != old_cval {

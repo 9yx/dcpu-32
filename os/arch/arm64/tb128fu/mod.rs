@@ -57,7 +57,7 @@ pub unsafe fn init(dtb: usize) -> u32 {
         // Only the synthetic single-CPU virt tree, never the physical GIC.
         if topology != Some(1) { halt(); }
         let saved = crate::preemption::claim().unwrap();
-        crate::preemption::enable_distributor();
+        crate::gic::enable_distributor();
         crate::preemption::start(saved);
     }
     let cpus = topology.filter(|&n| n == 8).unwrap_or(0);
