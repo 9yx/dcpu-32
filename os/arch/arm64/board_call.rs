@@ -82,4 +82,5 @@ calls! {
     WorkerStarts = 72 => 0,
     RepeatSteals = 73 => 0,
     DetachedFrames = 74 => 0,
+    Redispatched = 75 => 0,
 }

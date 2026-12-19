@@ -216,6 +216,10 @@ const FINISHED: u32 = 3;
 const DETACH_FAILED: u32 = 7;
 const NEXT: u32 = 8;
 const STOP: u32 = 9;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+const RESUME_PEER: u32 = 16; // Low three bits name the claimed mailbox.
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static REDISPATCHED: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 // CPU 0 owns this mask. Workers only consume commands from their own slots.
 static mut PARKED: u32 = 0;
@@ -375,42 +379,42 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                 let yielded = (*mail).can_offer();
                 if !yielded { YIELDED.publish_return(cpu); }
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
-                let resume = |next: *mut Slice| {
-                    execute(slot, next, ENTER, true, true);
-                    // A failed remap cannot replay an already entered batch.
-                    if (*next).rc != 0 { failed(cpu, (*next).rc); }
-                };
                 if yielded {
                     if (*mail).resume_yield(ran != 0) {
-                        resume(mail);
+                        resume_worker(cpu, slot, mail);
                         YIELDED.publish_return(cpu);
                     } else {
                         YIELDED.offer(cpu);
                     }
                 }
                 // No access to mail after publication until NEXT.
-                let migrate = |other: *mut Slice| {
-                    // An expired grant returns the original SVC unchanged.
-                    if (*other).resume_yield(true) {
-                        (*other).migrated_to = Some(cpu as u8);
-                        resume(other);
+                while backlog::migrate_one(cpu, ran, |other| { migrate_worker(cpu, slot, other); }) {}
+            }
+            'idle: loop {
+                slot.stage.store(FINISHED, Ordering::Release);
+                if !resident { break 'worker; }
+                #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+                if wake.is_some() {
+                    if !crate::ipi::wait_for_command() { failed(cpu, FINISHED); }
+                    #[cfg(feature = "tablet-smp")]
+                    slot.received.store(slot.received.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+                }
+                loop {
+                    match slot.stage.load(Ordering::Acquire) {
+                        NEXT => break 'idle,
+                        STOP => break 'worker,
+                        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+                        command if command & !7 == RESUME_PEER => {
+                            let source = (command & 7) as usize;
+                            let other = MAIL[source - 1].slice.get().cast::<Slice>();
+                            if migrate_worker(cpu, slot, other) {
+                                REDISPATCHED[cpu].fetch_add(1, Ordering::Relaxed);
+                            }
+                            YIELDED.publish_return(source);
+                            continue 'idle;
+                        }
+                        _ => asm!("wfe"),
                     }
-                };
-                while backlog::migrate_one(cpu, ran, migrate) {}
-            }
-            slot.stage.store(FINISHED, Ordering::Release);
-            if !resident { break; }
-            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-            if wake.is_some() {
-                if !crate::ipi::wait_for_command() { failed(cpu, FINISHED); }
-                #[cfg(feature = "tablet-smp")]
-                slot.received.store(slot.received.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
-            }
-            loop {
-                match slot.stage.load(Ordering::Acquire) {
-                    NEXT => break,
-                    STOP => break 'worker,
-                    _ => asm!("wfe"),
                 }
             }
             warm = true;
@@ -428,6 +432,21 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         }
     }
     power_off();
+}
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+unsafe fn resume_worker(cpu: usize, slot: &Mailbox, next: *mut Slice) {
+    execute(slot, next, ENTER, true, true);
+    if (*next).rc != 0 { failed(cpu, (*next).rc); }
+}
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+unsafe fn migrate_worker(cpu: usize, slot: &Mailbox, other: *mut Slice) -> bool {
+    // An expired grant returns the original SVC unchanged.
+    if !(*other).resume_yield(true) { return false; }
+    (*other).migrated_to = Some(cpu as u8);
+    resume_worker(cpu, slot, other);
+    true
 }
 
 // Re-enter only the same timed application. The original CVAL stays live
@@ -732,6 +751,12 @@ unsafe fn dispatch_with(
             }
             pending &= !finished;
             if pending == 0 { break; }
+            // Reserve before waking. The worker must report a new FINISHED
+            // before the coordinator may clear the queue or reuse its root.
+            if let Some((target, source)) = YIELDED.redispatch(mask as u8 & !pending) {
+                pending |= 1 << target;
+                signal(&[target], RESUME_PEER | source as u32);
+            }
             if let Some(first) = selected.take() { returned(0, 0, first); }
             let ready = YIELDED.ready_returns() & !copied;
             if ready != 0 {

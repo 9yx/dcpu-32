@@ -77,6 +77,7 @@ def check(fd, seconds):
     initial_extra = counters("smpextra", "01234567")
     initial_repeats = counters("smprepeat", "01234567")
     initial_detached = counters("smpdetach", "01234567")
+    initial_redis = counters("smpredis", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
     initial_returns = pair("smpfinish", "EARLY", "ALL")
     initial_early = pair("smpearly", "MOVE", "QUEUE")
@@ -145,6 +146,11 @@ def check(fd, seconds):
     if independent < rounds or rejected != skipped:
         raise RuntimeError(f"independent launch: {independent=} {rounds=} {skipped=} {rejected=}")
     print(f"{independent=} skipped=0")
+    redispatched = [(b - a) % (1 << 32) for a, b in zip(initial_redis, counters("smpredis", "01234567"))]
+    if (redispatched[0] or any(a > b for a, b in zip(redispatched, migrated))
+            or (seconds >= 60 and not any(redispatched))):
+        raise RuntimeError(f"worker redispatch: {redispatched=} {migrated=}")
+    print(f"{redispatched=}")
     early, peers = [(b - a) % (1 << 32) for a, b in
                     zip(initial_returns, pair("smpfinish", "EARLY", "ALL"))]
     moved_early, queued_early = [(b - a) % (1 << 32) for a, b in

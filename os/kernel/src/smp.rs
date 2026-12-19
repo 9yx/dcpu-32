@@ -181,6 +181,16 @@ impl YieldQueue {
         self.steal_except(1 << cpu)
     }
 
+    /// Reserve a detached peer for a sleeping worker in the current group.
+    /// A finished worker might have rejected entry or still have a private
+    /// frame. Require a published return before reusing its execution slot.
+    pub fn redispatch(&self, idle: u8) -> Option<(usize, usize)> {
+        let eligible = idle & self.ready_returns() & !1;
+        if eligible == 0 { return None; }
+        let target = eligible.trailing_zeros() as usize;
+        self.steal_except(1 | (1 << target)).map(|source| (target, source))
+    }
+
     /// Only the final owner may publish, after its last frame access.
     /// A claim whose grant expired returns the unchanged yield trap.
     pub fn publish_return(&self, index: usize) {
@@ -222,6 +232,32 @@ impl YieldQueue {
 
     /// Only between dispatches, after acquiring every completion.
     pub fn clear(&self) { self.0.store(0, Ordering::Release); }
+}
+
+#[test]
+fn redispatch_requires_retirement_and_competes_with_live_workers() {
+    let queue = YieldQueue::EMPTY;
+    queue.offer(3);
+    assert_eq!(queue.redispatch(0xfe), None);
+    queue.publish_return(2);
+    assert_eq!(queue.redispatch(0xfa), None);
+    assert_eq!(queue.redispatch(0x04), Some((2, 3)));
+    assert_eq!(queue.steal(1), None);
+    assert_eq!(queue.ready_returns(), 4);
+    queue.publish_return(3);
+    for _ in 0..64 {
+        queue.clear();
+        queue.publish_return(2);
+        queue.offer(7);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| queue.steal(1));
+            let assigned = queue.redispatch(4);
+            assert!(matches!((assigned, worker.join().unwrap()),
+                (Some((2, 7)), None) | (None, Some(7))));
+        });
+        queue.publish_return(7);
+        assert_eq!(queue.ready_returns(), 0x84);
+    }
 }
 
 #[test]

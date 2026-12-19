@@ -492,7 +492,7 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
                 write(&out[..len]);
             }
-            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" | b"smpdetach" => {
+            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" | b"smpdetach" | b"smpredis" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let words = match command {
                     b"smptime" => board_call!(WorkerRuntime),
@@ -500,6 +500,7 @@ extern "C" fn console_main() -> ! {
                     b"smpextra" => board_call!(BacklogSteals),
                     b"smprepeat" => board_call!(RepeatSteals),
                     b"smpdetach" => board_call!(DetachedFrames),
+                    b"smpredis" => board_call!(Redispatched),
                     _ => board_call!(WorkerSteals),
                 };
                 let len = debug::hex_reply(&mut out,

@@ -477,6 +477,14 @@ offered to other CPUs stays private until the claimant releases it or all
 workers join. `smpdetach` counts mailbox results copied while the source
 CPU still had not reported FINISHED, including the selected task when
 it ran remotely. Queue jobs and CPU 0's own frame have no worker mailbox.
+While another worker is outstanding, CPU 0 can wake a finished worker
+whose original frame has been released. It claims a late peer yield in
+the same queue used by active workers, adds the destination back to the
+pending mask and sends the source mailbox number via the existing worker
+command and SGI. The destination publishes the result and reports FINISHED
+again. `smpredis` counts resumed tasks by destination CPU within `smpsteal`.
+The original time grant and one-resume limit still apply. The coordinator
+joins every outstanding CPU before reusing roots or starting a new group.
 An expired claim publishes the original trap. `smpfinish` counts early
 peer results (EARLY) and all timed peer results (ALL), excluding the
 selected task. `smpearly` reports the overlapping subsets of early
