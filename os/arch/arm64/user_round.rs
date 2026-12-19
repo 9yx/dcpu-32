@@ -15,6 +15,10 @@ const MARKER: usize = (PAGE - (dcpu32_os_abi::THREAD_CONTROL_BYTES
     + dcpu32_os_abi::ENTRY_ARGUMENT_HOME_BYTES) as usize) / 8;
 const STACK: usize = 0x41000000;
 const SHARED: usize = STACK + PAGE;
+const RX: usize = SHARED + PAGE;
+#[repr(align(4096))]
+struct Code([u8; PAGE]);
+static mut CODE: Code = Code([0; PAGE]);
 #[repr(C, align(4096))]
 struct Stack([u64; PAGE / 8]);
 static mut STACKS: [Stack; 8] = [const { Stack([0; PAGE / 8]) }; 8];
@@ -24,6 +28,13 @@ static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"
     .section .fixture, "ax"
+    .global code_versions
+code_versions:
+    mov x0, #41
+    svc #7
+    mov x0, #42
+    svc #7
+
     .global asid_client
 asid_client:
     ldr x0, [sp]
@@ -578,7 +589,7 @@ unsafe fn check_asids() -> bool {
     for (root, asid, expected) in [(0, 0, 1), (1, 2, 101), (0, 0, 2),
                                    (1, 2, 102), (0, 0, 3), (2, 2, 201), (0, 0, 4)] {
         if root == 2 { mmu::invalidate_user(asid); }
-        mmu::activate_user(&raw const TREES[root] as usize, asid);
+        mmu::activate_user(mmu::ttbr(&raw const TREES[root] as usize, asid));
         let par: u64;
         asm!("at s1e1r, {}", "isb", "mrs {}, par_el1", in(reg) PORT, out(reg) par);
         ok &= par & 1 == 0 && mmu::user_readable(PORT as u64) == (root == 0);
@@ -601,7 +612,7 @@ unsafe fn check_asids() -> bool {
     asm!("mrs {}, ttbr0_el1", "mrs {}, tpidr_el0", out(reg) idle, out(reg) tp);
     ok &= idle >> 48 == 255 && tp == 0 && !mmu::user_readable(SHARED as u64);
     // Recycle ASID zero immediately, without an extra invalidation.
-    mmu::resume_worker(mmu::ttbr(&raw const TREES[1] as usize, 0));
+    mmu::activate_user(mmu::ttbr(&raw const TREES[1] as usize, 0));
     let mut resumed = BLANK;
     resumed.pc = asid_client as *const () as u64;
     resumed.sp = (STACK + MARKER * 8) as u64;
@@ -614,6 +625,31 @@ unsafe fn check_asids() -> bool {
     ok && [0, 1, 2].map(|i| STACKS[i].0[MARKER]) == [4, 103, 201]
 }
 
+// Both CPUs stay parked between copies. Execute at the same RX address
+// after CPU 0 has changed the instructions through a different alias.
+unsafe fn republish(cpus: [usize; 2], roots: [u64; 2]) -> bool {
+    use crate::handoff::{pair_parked, run_pair, Mapping, Slice};
+    extern "C" { static code_versions: [[u8; 8]; 2]; }
+    let code = (&raw mut CODE.0).cast::<u8>();
+    let inputs = core::array::from_fn(|i| {
+        let map = Mapping {
+            text: (RX, code as usize),
+            stack: (STACK, &raw const STACKS[cpus[i]] as usize),
+        };
+        let frame = Frame { pc: RX as u64, sp: STACK as u64, ..BLANK };
+        Slice::new(frame, 0, roots[i], Some(map))
+    });
+    for (i, version) in code_versions.iter().enumerate() {
+        if !pair_parked() { return false; }
+        core::ptr::copy_nonoverlapping(version.as_ptr(), code, version.len());
+        mmu::sync_code(code as usize, PAGE);
+        let Ok(results) = run_pair(cpus, inputs, true) else { return false; };
+        if results.iter().any(|r| r.esr != 0x56000007 || r.frame.pc != RX as u64 + 8
+            || r.frame.x[0] != 41 + i as u64) { return false; }
+    }
+    true
+}
+
 pub unsafe fn check(count: usize) -> bool {
     extern "C" { fn round_client(); }
     if !check_asids() { return false; }
@@ -621,7 +657,10 @@ pub unsafe fn check(count: usize) -> bool {
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.
     for cpu in 1..count {
-        prepare(cpu, cpu);
+        let mut next = prepare(cpu, cpu);
+        if count >= 4 && (cpu == 1 || cpu == count - 1) {
+            TREES[cpu].map_range(&mut next, RX, RX + PAGE, &raw const CODE as usize, RAM | USER | RO | PXN);
+        }
         let ttbr = (&raw const TREES[cpu] as u64) | ((cpu as u64) << 48);
         use super::handoff::{fixture, translate, probe, Mapping};
         let sp = STACK + MARKER * 8;
@@ -666,7 +705,7 @@ pub unsafe fn check(count: usize) -> bool {
             || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
         for flag in &ARRIVED.0[..2] { flag.store(0, Ordering::Release); }
         if super::handoff::pair(cpus, [roots[1], roots[0]], sp, SHARED,
-            [markers[1], markers[0]]) != 0 { return false; }
+            [markers[1], markers[0]]) != 0 || !republish(cpus, roots) { return false; }
         super::handoff::stop_pair();
         if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1)
             || !independent(count, false) || !independent(count, true) { return false; }

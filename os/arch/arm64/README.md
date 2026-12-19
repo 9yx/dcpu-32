@@ -515,8 +515,10 @@ TLS, each switches to an EL1-only identity map on reserved ASID 255,
 clears TPIDR_EL0 and invalidates the previous ASID locally. It checks
 that the former PC and stack are inaccessible to EL0 before reporting
 completion. Only then can CPU 0 reuse the process root. The next
-assignment installs its TTBR0 and clears the local instruction cache
-in case CPU 0 published new code. RC 18 means
+assignment installs its TTBR0 and synchronizes instruction execution
+with ISB. CPU 0 synchronizes instruction caches across the inner-shareable
+domain when it publishes executable bytes. Cold startup still invalidates
+the local instruction cache. RC 18 means
 the parked pair was lost. Replacing the leader or collecting the result
 stops both workers and waits for PSCI OFF. The QEMU check swaps the two
 roots at the same virtual stack address while both workers remain on.
@@ -563,6 +565,12 @@ parking it reassigns ASID 0 to the second root without an extra flush.
 Eight EL0 read-modify-write operations must leave the backing words at
 4, 103 and 201. See [process mappings](applications.md) for the boot
 root checks and the separate worker invalidation rules.
+
+On four and eight CPUs the test also keeps two workers online while
+CPU 0 replaces code through a writable alias. Both must execute at the
+same read-only virtual address and return 41, then 42, without restarting.
+QEMU checks the handoff and results. It does not model physical cache
+coherence on the tablet.
 
 A timer return preserves the full AArch64 register frame. Only the PC
 is recorded in the scheduler on interruption. Both the single migrated

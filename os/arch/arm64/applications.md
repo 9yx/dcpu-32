@@ -72,8 +72,10 @@ preserve their neighbors. The POSIX server selects the IPC owner's root.
 CPU 0 switches TTBR0 with an eight-bit ASID per slot. The boot tree
 checks that all private pages are non-global. Fork invalidates the
 inactive child's ASID before reusing its root. Publication invalidates
-the current ASID on both permission changes. Both paths synchronize
-copied instructions before execution. All EL0 mappings, including
+the current ASID on both permission changes. Both paths clean the data
+cache through the alias used to copy the code, issue DSB ISH, IC IALLUIS,
+DSB ISH and ISB before making it executable. The worker's TTBR switch
+includes ISB before entering EL0. All EL0 mappings, including
 shared text, are non-global. Workers retire just the outgoing local ASID
 after switching to the idle root on ASID 255. That root omits user
 stacks and the shared rendezvous page. Full local TLB invalidation

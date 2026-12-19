@@ -1,6 +1,5 @@
 //! TB128FU boot tree and single-writer process address-space switches.
 //! Keep the two trusted clients in one address space and DMA outside the cache.
-use core::arch::asm;
 use super::process_ram::{self, BANK, BASE_SLOTS};
 pub use super::process_ram::SLOTS;
 
@@ -200,21 +199,10 @@ pub unsafe fn publish(commit: bool) -> bool {
     };
     protect(RAM | XN);
     core::ptr::copy_nonoverlapping(STAGING as *const u8, CODE as *mut u8, 0x200000);
-    sync_code(CODE);
+    sync_code(CODE, 2 * MB);
     PUBLISHED[ACTIVE] = true;
     protect(RAM | RO | USER | PXN);
     true
-}
-
-// Only publication and fork write executable bytes. Clean through the
-// alias used for the copy, then discard stale instructions on CPU 0.
-unsafe fn sync_code(start: usize) {
-    let ctr: u64;
-    asm!("mrs {}, ctr_el0",out(reg)ctr);
-    for address in (start..start + 2 * MB).step_by(4 << ((ctr >> 16) & 15)) {
-        asm!("dc cvau, {}",in(reg)address);
-    }
-    asm!("dsb ish", "ic iallu", "dsb ish", "isb");
 }
 
 const MB: usize = 1 << 20;
@@ -270,7 +258,7 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
             core::ptr::copy_nonoverlapping(va as *const u8, target, len);
         }
     }
-    if PUBLISHED[parent] { sync_code(process_ram::bank(child)); }
+    if PUBLISHED[parent] { sync_code(process_ram::bank(child), 2 * MB); }
     let root = &mut ROOTS[child - 2];
     process_tables::build(root, &*(&raw const TABLES),
         process_ram::bank(child), regions(), PUBLISHED[parent]);
@@ -293,7 +281,7 @@ pub unsafe fn activate(slot: usize, service: bool) {
         &raw const ROOTS[slot - 2] as usize
     };
     // Only the non-global regions differ across these roots.
-    activate_user(root, asid);
+    activate_user(ttbr(root, asid));
     #[cfg(feature = "virt-process")]
     {
         let active: u64;

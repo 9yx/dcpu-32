@@ -35,8 +35,8 @@ pub(crate) fn ttbr(root: usize, slot: u8) -> u64 {
 
 /// For roots with identical global mappings and unique live ASIDs only.
 /// The caller invalidates an ASID before recycling its root.
-pub(crate) unsafe fn activate_user(root: usize, slot: u8) {
-    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) ttbr(root, slot));
+pub(crate) unsafe fn activate_user(root: u64) {
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) root);
 }
 
 /// Complete permission changes or retire an inactive slot before reuse.
@@ -185,10 +185,18 @@ pub(crate) unsafe fn user_readable(va: u64) -> bool {
     user_page(va).is_some()
 }
 
-/// A parked worker retired its previous ASID before reporting completion.
-/// The coordinator may have published new instructions while we waited.
-pub(crate) unsafe fn resume_worker(root: u64) {
-    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "ic iallu", "dsb ish", "isb", in(reg) root);
+/// Publish a page-aligned executable range while no CPU can execute it.
+/// Clean through the writable alias. The executable alias can differ, so
+/// invalidate instruction caches across the inner-shareable domain.
+/// Each worker executes ISB on TTBR installation before returning to EL0.
+pub(crate) unsafe fn sync_code(start: usize, len: usize) {
+    let ctr: u64;
+    asm!("mrs {}, ctr_el0", out(reg) ctr);
+    let line = 4 << ((ctr >> 16) & 15);
+    for address in (start..start + len).step_by(line) {
+        asm!("dc cvau, {}", in(reg) address);
+    }
+    asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
 }
 
 /// Stop walks on the old root before invalidating its local translations.
@@ -196,7 +204,7 @@ pub(crate) unsafe fn resume_worker(root: u64) {
 pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
     let old: u64;
     asm!("mrs {}, ttbr0_el1", out(reg) old);
-    activate_user(&raw const IDLE as usize, IDLE_ASID);
+    activate_user(ttbr(&raw const IDLE as usize, IDLE_ASID));
     asm!("msr tpidr_el0, xzr", "tlbi aside1, {}", "dsb ish", "isb",
          in(reg) old & (0xff << 48));
     !user_readable(pc) && !user_readable(sp)
