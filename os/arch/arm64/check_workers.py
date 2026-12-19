@@ -76,6 +76,7 @@ def check(fd, seconds):
     migrated = [0] * 8
     initial_extra = counters("smpextra", "01234567")
     initial_repeats = counters("smprepeat", "01234567")
+    initial_detached = counters("smpdetach", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
     initial_returns = pair("smpfinish", "EARLY", "ALL")
     initial_early = pair("smpearly", "MOVE", "QUEUE")
@@ -155,7 +156,12 @@ def check(fd, seconds):
     if (moved_early > min(early, sum(migrated)) or queued_early > total_queued
             or (seconds >= 60 and not (moved_early and queued_early))):
         raise RuntimeError(f"early completion: {moved_early=} {queued_early=} {early=}")
-    print(f"{early=} {peers=} {moved_early=} {queued_early=}")
+    detached = [(b - a) % (1 << 32) for a, b in zip(initial_detached, counters("smpdetach", "01234567"))]
+    # Each all-remote launch includes at most one selected task in
+    # addition to at least one peer. Queue jobs have no mailbox.
+    if detached[0] or not 0 < sum(detached) <= 2 * (peers - total_queued):
+        raise RuntimeError(f"mailbox release: {detached=} {peers=} {total_queued=}")
+    print(f"{early=} {peers=} {moved_early=} {queued_early=} {detached=}")
     cpu0_queued = (final_local - initial_local) % (1 << 32)
     if completed != queued or not 0 < cpu0_queued <= total_queued:
         raise RuntimeError(f"boot CPU queue: {cpu0_queued=} {total_queued=} {completed=} {queued=}")

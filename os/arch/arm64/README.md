@@ -456,10 +456,14 @@ successful migrations beyond the first per destination CPU per dispatch.
 `smpextra` reports this subset of `smpsteal` by destination CPU. CPU 0
 retains its selected root and never offers its first frame or takes a yield.
 During independent launches and after GO in all-remote process batches,
-CPU 0 can account and queue completed peers
-while waiting for other workers. It acquires each source's FINISHED signal
-before accepting its private frame. For a claimed frame or a queue job,
-only the final owner publishes the return bit after its last access.
+CPU 0 can account and queue completed peers while other tasks run.
+It polls the return bits independently of worker completion. The last
+owner publishes each bit after detaching the root and saving the frame.
+A worker can publish its first result before draining the queue. A yield
+offered to other CPUs stays private until the claimant releases it or all
+workers join. `smpdetach` counts mailbox results copied while the source
+CPU still had not reported FINISHED, including the selected task when
+it ran remotely. Queue jobs and CPU 0's own frame have no worker mailbox.
 An expired claim publishes the original trap. `smpfinish` counts early
 peer results (EARLY) and all timed peer results (ALL), excluding the
 selected task. `smpearly` reports the overlapping subsets of early

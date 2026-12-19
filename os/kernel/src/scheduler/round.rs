@@ -400,10 +400,10 @@ mod tests {
         run.finish(10_000, false);
         queue.offer(1);
         let home = queue.steal(2).unwrap();
-        assert_eq!(queue.ready_returns(1 << home), 0);
+        assert_eq!(queue.ready_returns(), 0);
         assert!(run.resume(timer, 10_001).is_none());
         queue.publish_return(home);
-        assert_eq!(queue.ready_returns(0), 1 << home);
+        assert_eq!(queue.ready_returns(), 1 << home);
         assert_eq!(k.commit_worker(3, 2, home, run), Some((None, 10_000)));
         assert_eq!(k.worker_mask(3), 1 << home);
         assert!(k.commit_worker(3, 2, home, run).is_none());

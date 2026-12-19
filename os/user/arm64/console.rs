@@ -202,6 +202,7 @@ extern "C" fn console_main() -> ! {
             let yields = board_call!(WorkerYields);
             let steals = board_call!(WorkerSteals);
             let repeats = board_call!(RepeatSteals);
+            let detached = board_call!(DetachedFrames);
             let backlog = board_call!(BacklogSteals);
             assert_eq!(run(b"proctest queues"), Some(0));
             let starts = board_call!(WorkerStarts);
@@ -212,6 +213,9 @@ extern "C" fn console_main() -> ! {
             assert_eq!(starts[4] != 0, before[4] != 0);
             let migrated = board_call!(WorkerSteals);
             let drained = board_call!(RepeatSteals);
+            let released = board_call!(DetachedFrames);
+            assert_eq!(released[0], detached[0]);
+            assert_eq!(released != detached, before[4] != 0);
             let extra = board_call!(BacklogSteals);
             for i in 0..8 {
                 assert!(extra[i].wrapping_sub(backlog[i]) <= migrated[i].wrapping_sub(steals[i]));
@@ -481,13 +485,14 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
                 write(&out[..len]);
             }
-            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" => {
+            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" | b"smpdetach" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let words = match command {
                     b"smptime" => board_call!(WorkerRuntime),
                     b"smpyield" => board_call!(WorkerYields),
                     b"smpextra" => board_call!(BacklogSteals),
                     b"smprepeat" => board_call!(RepeatSteals),
+                    b"smpdetach" => board_call!(DetachedFrames),
                     _ => board_call!(WorkerSteals),
                 };
                 let len = debug::hex_reply(&mut out,

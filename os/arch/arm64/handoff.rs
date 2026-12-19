@@ -287,6 +287,10 @@ unsafe impl Sync for Mailbox {}
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 static YIELDED: dcpu32_microkernel::smp::YieldQueue = dcpu32_microkernel::smp::YieldQueue::EMPTY;
 
+// CPU 0 counts frames collected before the source reports FINISHED.
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static mut DETACHED: [u32; 8] = [0; 8];
+
 #[link_section = ".cpu_mail"]
 static MAIL: [Mailbox; 7] = [const { Mailbox {
     stage: AtomicU32::new(0),
@@ -358,18 +362,25 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && (*mail).rc == 0 && GATE.load(Ordering::Acquire) == GO {
+                // execute saved TP/FAR and detached the root. Only a
+                // resumable yield still needs the outcome of the drain.
+                let yielded = (*mail).can_offer();
+                if !yielded { YIELDED.publish_return(cpu); }
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
                 let resume = |next: *mut Slice| {
                     execute(slot, next, ENTER, true, true);
                     // A failed remap cannot replay an already entered batch.
                     if (*next).rc != 0 { failed(cpu, (*next).rc); }
                 };
-                if (*mail).resume_yield(ran != 0) {
-                    resume(mail);
-                } else if (*mail).can_offer() {
-                    // No access to mail after this release until NEXT.
-                    YIELDED.offer(cpu);
+                if yielded {
+                    if (*mail).resume_yield(ran != 0) {
+                        resume(mail);
+                        YIELDED.publish_return(cpu);
+                    } else {
+                        YIELDED.offer(cpu);
+                    }
                 }
+                // No access to mail after publication until NEXT.
                 let migrate = |other: *mut Slice| {
                     // An expired grant returns the original SVC unchanged.
                     if (*other).resume_yield(true) {
@@ -693,8 +704,8 @@ unsafe fn dispatch_with(
         }
     }
     // GO commits a gated launch too: every remote mapping and timer passed
-    // READY. Never consume a partial startup or an aborted round. Acquire
-    // FINISHED before sampling offers, never the other way round.
+    // READY. Never consume a partial startup or an aborted round. Poll
+    // frame ownership separately from the lifetime of each worker.
     let mut copied = 0u8;
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     if independent || (timed && local.is_none() && count > 1
@@ -715,18 +726,21 @@ unsafe fn dispatch_with(
             pending &= !finished;
             if pending == 0 { break; }
             if let Some(first) = local.take() { returned(0, 0, first); }
-            if finished != 0 {
-                let ready = YIELDED.ready_returns(finished) & !copied;
+            let ready = YIELDED.ready_returns() & !copied;
+            if ready != 0 {
                 for (lane, &cpu) in cpus.iter().enumerate() {
                     if ready & (1 << cpu) == 0 { continue; }
                     collect(cpu, &mut slices[lane]);
                     copied |= 1 << cpu;
+                    if MAIL[cpu - 1].stage.load(Ordering::Acquire) != FINISHED {
+                        DETACHED[cpu] = DETACHED[cpu].wrapping_add(1);
+                    }
                     if !slices[lane].rejected() {
                         returned(lane + offset, cpu, &slices[lane]);
                     }
                 }
-                if offset != 0 { backlog::collect_returns(count + offset, &mut queued, returned); }
             }
+            if offset != 0 { backlog::collect_returns(count + offset, &mut queued, returned); }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
                 failed(cpu, MAIL[cpu - 1].stage.load(Ordering::Acquire));
@@ -812,7 +826,7 @@ mod backlog {
     }
 
     pub(super) unsafe fn collect_returns(base: usize, copied: &mut u8, returned: &mut ReturnFrame<'_>) {
-        let mut ready = YIELDED_JOBS.ready_returns(0) & !*copied;
+        let mut ready = YIELDED_JOBS.ready_returns() & !*copied;
         *copied |= ready;
         while ready != 0 {
             let i = ready.trailing_zeros() as usize;

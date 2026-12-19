@@ -191,12 +191,10 @@ impl YieldQueue {
         debug_assert!(prev & bit == 0 || prev & (bit << 8) != 0);
     }
 
-    /// Acquire source completion before supplying its bit. Offered frames
-    /// need an explicit release by their final owner, even if the source
-    /// has finished. Queue jobs have no fixed source and pass zero.
-    pub fn ready_returns(&self, finished: u8) -> u8 {
-        let state = self.0.load(Ordering::Acquire);
-        (finished & !(state as u8)) | (state >> 16) as u8
+    /// Only a release from the final owner makes a frame readable before
+    /// join. A CPU can still be running other tasks at that point.
+    pub fn ready_returns(&self) -> u8 {
+        (self.0.load(Ordering::Acquire) >> 16) as u8
     }
 
     /// Backlog indices name jobs, not CPUs. A lane can have executed
@@ -232,35 +230,37 @@ fn draining_releases_each_claim_before_taking_the_next() {
     for i in [0, 1, 3, 5, 7] { queue.offer(i); }
     let mut done = 0u8;
     queue.drain_except(0x09, |i| {
-        assert_eq!(queue.ready_returns(0), done);
+        assert_eq!(queue.ready_returns(), done);
         assert_eq!(done & (1 << i), 0);
         done |= 1 << i;
         if i == 1 { queue.offer(6); }
     });
     assert_eq!(done, 0xe2);
-    assert_eq!(queue.ready_returns(0), done);
+    assert_eq!(queue.ready_returns(), done);
     queue.drain_except(0, |i| assert!(i == 0 || i == 3));
-    assert_eq!(queue.ready_returns(0), 0xeb);
+    assert_eq!(queue.ready_returns(), 0xeb);
 }
 
 #[test]
-fn early_returns_require_the_final_owner_even_after_source_completion() {
+fn direct_and_migrated_returns_require_separate_releases() {
     let queue = YieldQueue::EMPTY;
     queue.offer(3);
     queue.offer(7);
-    assert_eq!(queue.ready_returns(0x0e), 0x06);
+    assert_eq!(queue.ready_returns(), 0);
+    queue.publish_return(1);
+    assert_eq!(queue.ready_returns(), 0x02);
     assert_eq!(queue.steal(1), Some(3));
-    assert_eq!(queue.ready_returns(0x8e), 0x06);
+    queue.publish_return(2);
+    assert_eq!(queue.ready_returns(), 0x06);
     assert_eq!(queue.steal(2), Some(7));
-    assert_eq!(queue.ready_returns(0x88), 0);
+    assert_eq!(queue.ready_returns(), 0x06);
     queue.publish_return(7);
-    assert_eq!(queue.ready_returns(0), 0x80);
+    assert_eq!(queue.ready_returns(), 0x86);
     queue.publish_return(3);
-    assert_eq!(queue.ready_returns(0x06), 0x8e);
+    assert_eq!(queue.ready_returns(), 0x8e);
     assert_eq!(queue.steal(1), None);
     queue.clear();
-    assert_eq!(queue.ready_returns(0), 0);
-    assert_eq!(queue.ready_returns(0x88), 0x88);
+    assert_eq!(queue.ready_returns(), 0);
 }
 
 #[test]
@@ -276,12 +276,12 @@ fn returned_frame_is_visible_while_its_source_is_still_busy() {
         let owner = s.spawn(|| {
             data.store(41, Ordering::Relaxed);
             queue.offer(3);
-            while queue.ready_returns(0) == 0 { wait(); }
+        while queue.ready_returns() == 0 { wait(); }
             assert_eq!(data.load(Ordering::Relaxed), 42);
         });
         while queue.steal(1).is_none() { wait(); }
         assert_eq!(data.load(Ordering::Relaxed), 41);
-        assert_eq!(queue.ready_returns(1 << 3), 0);
+        assert_eq!(queue.ready_returns(), 0);
         data.store(42, Ordering::Relaxed);
         queue.publish_return(3);
         owner.join().unwrap();
