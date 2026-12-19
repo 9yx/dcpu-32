@@ -395,7 +395,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
 
 // Re-enter only the same timed application. The original CVAL stays live
 // through every rejection, including when a timer races the SVC.
-unsafe fn enter_slice(slice: &mut Slice) {
+unsafe fn enter_slice(slice: &mut Slice, _start_us: u64) {
     loop {
         slice.esr = round_enter(&raw mut slice.frame);
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
@@ -404,10 +404,12 @@ unsafe fn enter_slice(slice: &mut Slice) {
             if let Some(reply) = dcpu32_arm64::paired::local_reply(
                 slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1],
                 slice.run.as_ref().and_then(|run| run.job_ids()),
+                |kind| slice.run.as_ref()?.self_clock(kind, crate::micros().saturating_sub(_start_us)),
             ) {
                 match reply {
-                    Ok(id) => {
-                        frame.x[..5].copy_from_slice(&[0, u64::from(id), 0, 0, 0]);
+                    Ok(words) => {
+                        frame.x[0] = 0;
+                        frame.x[1..5].copy_from_slice(&words.map(u64::from));
                         frame.x[8] = 0;
                         slice.queries = slice.queries.wrapping_add(1);
                     }
@@ -430,7 +432,7 @@ unsafe fn timed_slice(slice: &mut Slice) {
     slice.start = ticks();
     let now = crate::ticks_to_micros(slice.start, hz);
     crate::preemption::arm_timer(slice.timer.unwrap().deadline(now));
-    enter_slice(slice);
+    enter_slice(slice, now);
     slice.end = ticks();
     // Only the first local trap on virt consumes the live fallback timer.
     if !cfg!(feature = "virt-process") || !slice.local {
@@ -473,7 +475,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
         let timed = false;
         if !timed {
             (*mail).start = ticks();
-            enter_slice(&mut *mail);
+            enter_slice(&mut *mail, 0);
             (*mail).end = ticks();
         } else {
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]

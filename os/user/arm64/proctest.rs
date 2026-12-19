@@ -10,8 +10,8 @@ fn run(start: &Startup<'_>) -> i32 {
     if mode == Some(b"faults") {
         return faults().err().unwrap_or(0) as i32;
     }
-    if mode == Some(b"denials") || mode == Some(b"queries") {
-        return local_calls(mode == Some(b"queries")).err().unwrap_or(0) as i32;
+    if let Some(mode @ (b"denials" | b"queries" | b"clocks")) = mode {
+        return local_calls(mode).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"preempt") {
         return preempt().err().unwrap_or(0) as i32;
@@ -235,8 +235,44 @@ fn compute(tag: u32) -> Result<(u64, u64), u32> {
 
 // Both sides of fork issue an unsupported 64-bit alias of CALL. A
 // rejection must preserve x0 and return ENOSYS without renewing the slice.
-fn local_calls(queries: bool) -> Result<(), u32> {
+fn clock_reads() -> Result<(), u32> {
+    use os::time::*;
+    let pid = os::getpid()? as i32;
+    let reference = clock_getcpuclockid(pid)?;
+    if clock_getcpuclockid(0)? != reference { return Err(os::EIO); }
+    let read = |clock| {
+        let t = clock_gettime(clock)?;
+        Ok::<_, u32>((t.tv_sec, t.tv_nsec))
+    };
+    let initial = [read(reference)?, read(CLOCK_THREAD_CPUTIME_ID)?];
+    let mut last = initial;
+    for _ in 0..2 {
+        let start = monotonic_micros()?;
+        while monotonic_micros()?.wrapping_sub(start) < 20_000 {
+            let now = [read(CLOCK_PROCESS_CPUTIME_ID)?, read(CLOCK_THREAD_CPUTIME_ID)?];
+            if now[0] < last[0] || now[1] < last[1] { return Err(os::EIO); }
+            last = now;
+        }
+        os::process::sched_yield()?;
+    }
+    if last[0] <= initial[0] || last[1] <= initial[1] || read(reference)? < last[0]
+        || read(CLOCK_THREAD_CPUTIME_ID)? < last[1] { return Err(os::EIO); }
+    Ok(())
+}
+
+fn local_calls(mode: &[u8]) -> Result<(), u32> {
     let child = os::fork()?;
+    if mode == b"clocks" {
+        clock_reads()?;
+    } else {
+        repeated_calls(child, mode == b"queries")?;
+    }
+    if child == 0 { os::exit(0); }
+    if os::waitpid(child, 0)? != (child, 0) { return Err(os::EIO); }
+    Ok(())
+}
+
+fn repeated_calls(child: i32, queries: bool) -> Result<(), u32> {
     let tag = if child == 0 { 42u64 } else { 43 };
     // Nonzero PID forces the reference queries through the coordinator.
     let expected = if queries {
@@ -263,8 +299,6 @@ fn local_calls(queries: bool) -> Result<(), u32> {
         }
         if os::time::monotonic_micros()?.wrapping_sub(start) >= 40_000 { break; }
     }
-    if child == 0 { os::exit(0); }
-    if os::waitpid(child, 0)? != (child, 0) { return Err(os::EIO); }
     Ok(())
 }
 

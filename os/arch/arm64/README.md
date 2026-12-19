@@ -457,6 +457,10 @@ until all workers join. During this interval `getpgid(0)` and `getsid(0)`
 can use that snapshot on the executing CPU without renewing its deadline.
 Filtered calls and nonzero PIDs still go through the scheduler. `proctest
 queries` compares both paths in two processes with different groups.
+For process and thread CPU clocks the worker adds the current running
+interval and any pre-yield interval to the snapshot. Waiting to resume
+on another CPU adds nothing. `proctest clocks` checks both clocks across
+yields and compares the process clock against an explicit PID lookup.
 `smpquery` reports local replies (READ) and slices ending on IRQ after a
 local reply. Elapsed time in these slices is charged as application time.
 

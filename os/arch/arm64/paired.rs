@@ -71,17 +71,19 @@ fn yield_requires_a_peer_and_an_unfiltered_native_application_call() {
     assert!(!local_yield(u64::MAX, 0x42001004, op, true, true));
 }
 
-/// A timed worker may return an unfiltered job ID or an unconditional error.
+/// A timed worker may return unfiltered self data or an unconditional error.
 /// All other calls need the coordinator, including queries about another PID.
-pub fn local_reply(esr: u64, pc: u64, call: u64, a: u64, b: u64, ids: Option<[u32; 2]>)
-    -> Option<Result<u32, u32>>
+pub fn local_reply(esr: u64, pc: u64, call: u64, a: u64, b: u64, ids: Option<[u32; 2]>,
+                   clock: impl FnOnce(u32) -> Option<[u32; 4]>)
+    -> Option<Result<[u32; 4], u32>>
 {
     if !application_svc(esr, pc) { return None; }
     match (admit(2, call, a, b, false), admit(2, call, a, b, true)) {
         (Admission::Deny(x), Admission::Deny(y)) if x == y => Some(Err(x)),
         (Admission::Dispatch, Admission::Dispatch) if a == 0 => match call as u32 {
-            GETPGID => Some(Ok(ids?[0])),
-            GETSID => Some(Ok(ids?[1])),
+            GETPGID => Some(Ok([ids?[0], 0, 0, 0])),
+            GETSID => Some(Ok([ids?[1], 0, 0, 0])),
+            PROCESS_CPU_CLOCK if ids.is_some() => clock(b as u32).map(Ok),
             _ => None,
         },
         _ => None,
@@ -90,22 +92,29 @@ pub fn local_reply(esr: u64, pc: u64, call: u64, a: u64, b: u64, ids: Option<[u3
 
 #[test]
 fn worker_denials_require_an_unambiguous_application_svc() {
-    let check = |op, a, b| local_reply(0x56000000, 0x42001004, op, a, b, Some([17, 8]));
+    let check = |op, a, b| local_reply(0x56000000, 0x42001004, op, a, b, Some([17, 8]),
+        |kind| Some([42, 1, 8, kind]));
     assert_eq!(check(1 << 32 | 1, 0, 0), Some(Err(38)));
-    assert_eq!(check(GETPGID as u64, 0, 0), Some(Ok(17)));
-    assert_eq!(check(GETSID as u64, 0, 0), Some(Ok(8)));
+    assert_eq!(check(GETPGID as u64, 0, 0), Some(Ok([17, 0, 0, 0])));
+    assert_eq!(check(GETSID as u64, 0, 0), Some(Ok([8, 0, 0, 0])));
+    let clock = u64::from(PROCESS_CPU_CLOCK);
+    assert_eq!(check(clock, 0, 0), Some(Ok([42, 1, 8, 0])));
+    assert_eq!(check(clock, 8, 0), None);
+    assert_eq!(check(clock, 1 << 32, 0), Some(Err(22)));
+    assert_eq!(check(clock, 0, 1 << 32), Some(Err(22)));
+    assert_eq!(local_reply(0x56000000, 0x42001004, clock, 0, 0, None, |_| unreachable!()), None);
     assert_eq!(check(GETSID as u64, 1, 0), None);
     assert_eq!(check(GETPGID as u64, 1 << 32, 0), None);
     assert_eq!(check(1 << 32 | GETPGID as u64, 0, 0), Some(Err(38)));
-    assert_eq!(local_reply(0x56000000, 0x42001004, GETSID as u64, 0, 0, None), None);
+    assert_eq!(local_reply(0x56000000, 0x42001004, GETSID as u64, 0, 0, None, |_| None), None);
     assert_eq!(check(KILL_GROUP_OTHERS as u64, 0, 0), None);
     assert_eq!(check(SETPGID as u64, 1, 0), Some(Err(1)));
     assert_eq!(check(SCHED_YIELD as u64, 0, 0), None);
     assert_eq!(check(1, 0, 0), None);
     for esr in [u64::MAX, 0x56000001, 0x92000000] {
-        assert_eq!(local_reply(esr, 0x42001004, u64::MAX, 0, 0, None), None);
+        assert_eq!(local_reply(esr, 0x42001004, u64::MAX, 0, 0, None, |_| None), None);
     }
-    assert_eq!(local_reply(0x56000000, 0x40500004, u64::MAX, 0, 0, None), None);
+    assert_eq!(local_reply(0x56000000, 0x40500004, u64::MAX, 0, 0, None, |_| None), None);
 }
 
 #[cfg(test)]

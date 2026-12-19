@@ -3,6 +3,7 @@
 //! No worker borrows the scheduler or owns a pointer into its task table.
 use super::{Context, DispatchTimer, Kernel, Scheduling};
 use dcpu32_os_abi::process::SCHED_OTHER;
+use dcpu32_os_abi::CPU_CLOCK_THREAD;
 
 /// Private ordinary scheduling state. It travels with the architecture
 /// frame and contains no references into the coordinator's task table.
@@ -17,12 +18,29 @@ pub struct WorkerRun {
     first: Option<u32>,
     last: Option<u32>,
     ids: Option<[u32; 2]>,
+    process_clock: Option<(u64, u32)>,
+    thread_us: u64,
     allow_yield: bool,
 }
 
 impl WorkerRun {
     pub fn job_ids(&self) -> Option<[u32; 2]> { self.ids }
     pub fn can_yield(&self) -> bool { self.allow_yield && self.first.is_none() }
+
+    /// Only a live interval can answer. A resumed frame carries the
+    /// previous charge, never the wall time spent waiting for a peer.
+    pub fn self_clock(&self, kind: u32, elapsed: u64) -> Option<[u32; 4]> {
+        self.ids?;
+        if self.last.is_some() { return None; }
+        let (base, id) = match kind {
+            0 => self.process_clock?,
+            CPU_CLOCK_THREAD => (self.thread_us, self.pid),
+            _ => return None,
+        };
+        let us = base.saturating_add(u64::from(self.first.unwrap_or(0)))
+            .saturating_add(elapsed.min(u64::from(u32::MAX)));
+        Some([us as u32, (us >> 32) as u32, id, 0])
+    }
 
     /// Close the interval on the executing CPU before offering the frame.
     pub fn finish(&mut self, elapsed: u32, interrupted: bool) {
@@ -48,13 +66,18 @@ impl Kernel {
     pub fn prepare_worker(&mut self, pid: u32, root: u32) -> Option<(DispatchTimer, WorkerRun)> {
         let timer = self.worker_timer(pid, root)?;
         let ids = self.worker_job_ids(pid, root);
-        let task = &mut self.tasks[super::task_slot(pid)?];
+        let slot = super::task_slot(pid)?;
+        let process_clock = ids.and_then(|_| self.cpu_clock_target(slot, 0).ok())
+            .filter(|&leader| leader == slot)
+            .map(|_| (self.tasks[slot].cpu_times.total_us(), self.visible_process_id(slot, pid)));
+        let task = &mut self.tasks[slot];
         if task.scheduling.policy != SCHED_OTHER { return None; }
         task.worker_epoch = task.worker_epoch.wrapping_add(1);
         Some((timer, WorkerRun {
             epoch: task.worker_epoch, pid, root, period: timer.weight(),
             used: task.scheduling.slice_used, demand: task.demand, first: None, last: None,
-            ids, allow_yield: ids.is_some() && !task.yielded_locally,
+            ids, process_clock, thread_us: task.thread_cpu_us,
+            allow_yield: ids.is_some() && !task.yielded_locally,
         }))
     }
 
@@ -399,6 +422,36 @@ mod tests {
         assert_eq!(k.worker_job_ids(2, 1), None); // POSIX service
         k.tasks[3].filter = Some(0);
         assert_eq!(k.worker_job_ids(4, 3), None);
+    }
+
+    #[test]
+    fn worker_clock_follows_running_intervals_through_migration() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 2;
+        k.charge_totals(3, false, u64::from(u32::MAX));
+        k.tasks[3].thread_cpu_us = 10;
+        let (timer, mut run) = k.prepare_worker(4, 3).unwrap();
+        assert_eq!(run.self_clock(0, 5), Some([4, 1, 4, 0]));
+        assert_eq!(run.self_clock(CPU_CLOCK_THREAD, 5), Some([15, 0, 4, 0]));
+        assert_eq!(run.self_clock(u32::MAX, 5), None);
+        run.finish(7, false);
+        assert_eq!(run.self_clock(0, 1), None);
+        run.resume(timer, 90_000).unwrap();
+        let process = run.self_clock(0, 6);
+        let thread = run.self_clock(CPU_CLOCK_THREAD, 6);
+        assert_eq!(process, Some([12, 1, 4, 0]));
+        assert_eq!(thread, Some([23, 0, 4, 0]));
+        run.finish(6, true);
+        k.commit_worker(4, 3, 1, run).unwrap();
+        for (kind, expected) in [(0, process), (CPU_CLOCK_THREAD, thread)] {
+            k.cpu_clock_reply(3, 0, kind);
+            assert_eq!(Some(k.tasks[3].frame.payload()), expected);
+        }
+        k.tasks[3].filter = Some(0);
+        let (_, filtered) = k.prepare_worker(4, 3).unwrap();
+        assert_eq!(filtered.self_clock(0, 1), None);
+        assert_eq!(filtered.self_clock(CPU_CLOCK_THREAD, 1), None);
     }
 
     #[test]

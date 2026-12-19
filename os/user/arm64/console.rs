@@ -222,6 +222,11 @@ extern "C" fn console_main() -> ! {
             for i in [3, 4, 5, 6] {
                 assert_eq!(final_stats[i] != initial[i], before[4] != 0);
             }
+            assert_eq!(run(b"proctest clocks"), Some(0));
+            let clocks = board_call!(FullStats);
+            for i in [5, 6] {
+                assert_eq!(clocks[i] != final_stats[i], before[4] != 0);
+            }
         }
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest cputimer"), Some(0));

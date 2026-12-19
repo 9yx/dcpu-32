@@ -143,7 +143,8 @@ def check(fd, seconds):
     print(f"{runtime_us=} {redirected=} {resumed=} {migrated=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
-    for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:
+    for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ"),
+                                 ("clocks", "smpquery", "READ")]:
         initial = pair(command, label, "IRQ")
         reply = run(f"proctest {mode}")
         code = run("status")
