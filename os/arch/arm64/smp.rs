@@ -24,6 +24,11 @@ batch_secondary:
 "#);
 
 const READY: u64 = 1;
+#[cfg(feature = "irq-test")]
+const INTERRUPTS_READY: u64 = 2;
+#[cfg(feature = "irq-test")]
+const HALF: u64 = INTERRUPTS_READY + 1;
+#[cfg(not(feature = "irq-test"))]
 const HALF: u64 = 2;
 const DONE: u64 = 1 << 32;
 const ABORT: u64 = u64::MAX;
@@ -58,11 +63,16 @@ fn barrier(cpu: usize, count: usize, phase: u64) -> bool {
         && STATE[..count].iter().all(|slot| slot.load(Acquire) != ABORT)
 }
 
+#[cfg(feature = "irq-test")]
+pub(super) fn interrupts_ready(cpu: usize, count: usize) -> bool {
+    barrier(cpu, count, INTERRUPTS_READY)
+}
+
 fn run(cpu: usize, count: usize) -> u64 {
     let mut partial = [0; batch::JOBS];
     if !barrier(cpu, count, READY) { return ABORT; }
     #[cfg(feature = "irq-test")]
-    if crate::user_round::active() && !unsafe { crate::user_round::enter(cpu) } {
+    if crate::user_round::active() && !unsafe { crate::user_round::enter(cpu, count) } {
         return ABORT;
     }
     for job in batch::jobs(cpu, count) {

@@ -133,10 +133,23 @@ unsafe fn prepare(cpu: usize, root: usize) {
     tables.map_range(&mut next, SHARED, SHARED + PAGE, &raw const ARRIVED as usize, RAM | USER | XN);
 }
 
-pub unsafe fn enter(cpu: usize) -> bool {
+pub const IPI_ROUND: u32 = 0x100;
+
+pub unsafe fn enter(cpu: usize, count: usize) -> bool {
+    let ipi = ROUND_ACTIVE.load(Ordering::Acquire) == IPI_ROUND;
+    let receiver = ipi && cpu != 0;
     let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
     let timer = if (*lane).pstate & 0x80 == 0 {
         let Some(sgi) = crate::gic::enable_timer(cpu) else { return false; };
+        if ipi {
+            if receiver { crate::irq::enable_reschedule(sgi); }
+            if !crate::smp::interrupts_ready(cpu, count) {
+                if receiver { crate::gic::write(sgi, 0x180, 1 << crate::irq::RESCHEDULE); }
+                crate::gic::disable_timer(sgi);
+                return false;
+            }
+            if cpu == 0 { crate::irq::reschedule((1 << count) - 1); }
+        }
         Some(sgi)
     } else { None };
     let original: u64;
@@ -161,7 +174,10 @@ pub unsafe fn enter(cpu: usize) -> bool {
         (*lane).pc += 4;
         true
     });
-    let esr = if timer.is_some() {
+    let esr = if receiver {
+        // Only a remote SGI can return this slice. No local timer is armed.
+        round_enter(lane)
+    } else if timer.is_some() {
         // Force one pending IRQ at ERET. A saved entry PC is valid and
         // must not implicitly arm another timer when this task migrates.
         let delay = if cpu == 0 { 0u64 } else { 625000 };
@@ -175,8 +191,9 @@ pub unsafe fn enter(cpu: usize) -> bool {
     asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) tp, in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
     if let Some(sgi) = timer {
+        if receiver { crate::gic::write(sgi, 0x180, 1 << crate::irq::RESCHEDULE); }
         crate::gic::disable_timer(sgi);
-        return esr == u64::MAX;
+        return esr == u64::MAX - u64::from(receiver);
     }
     esr == (0x15 << 26 | 1 << 25 | 7)
 }
@@ -349,14 +366,17 @@ pub unsafe fn check(count: usize) -> bool {
         STACKS[i].0[MARKER] = f.x[19];
         STACKS[i].0[MARKER - 1] = 0;
     }
-    for pass in 0..=3 {
+    let extra = usize::from(count > 1);
+    for pass in 0..=3 + extra {
+        let ipi = pass == 0 && extra != 0;
+        let preempt = pass <= extra;
         let n = kernel.cooperative_round::<8>(|_, _, _| Err(14), |contexts| {
             if contexts.len() != count { return false; }
             for (cpu, ctx) in contexts.iter().enumerate() {
                 let root = ctx.root as usize;
                 if root != (cpu + pass) % count { return false; }
                 let mut f = saved[root];
-                if pass == 0 { f.pstate &= !0x80; } else { f.pstate |= 0x80; }
+                if preempt { f.pstate &= !0x80; } else { f.pstate |= 0x80; }
                 f.pc = ctx.pc.into();
                 f.sp = ctx.regs[15].into();
                 TLS[cpu].store(ctx.regs[13].into(), Ordering::Relaxed);
@@ -371,7 +391,7 @@ pub unsafe fn check(count: usize) -> bool {
                 LANES[cpu] = f;
                 ARRIVED.0[cpu].store(0, Ordering::Relaxed);
             }
-            ROUND_ACTIVE.store(1, Ordering::Release);
+            ROUND_ACTIVE.store(if ipi { IPI_ROUND } else { 1 }, Ordering::Release);
             let result = crate::smp::test(count);
             ROUND_ACTIVE.store(0, Ordering::Release);
             if result[2] != 0 { return false; }
@@ -379,9 +399,9 @@ pub unsafe fn check(count: usize) -> bool {
                 let f = LANES[cpu];
                 let root = ctx.root as usize;
                 let tp = TLS[cpu].load(Ordering::Acquire);
-                if pass == 0 {
+                if preempt {
                     let spin = spin_begin as *const () as u64;
-                    if cpu == 0 && f.pc != u64::from(pc) { return false; }
+                    if cpu == 0 && f.pc != u64::from(ctx.pc) { return false; }
                     if !(u64::from(pc)..spin_end as *const () as u64).contains(&f.pc)
                         || f.pc & 3 != 0 || f.pstate & 0x8f != 0
                         || f.x[19] != saved[root].x[19]
@@ -394,12 +414,12 @@ pub unsafe fn check(count: usize) -> bool {
                         if f.x[16].wrapping_add(f.x[17]) != 0x10000000 + extra { return false; }
                     }
                     // Release this task only after every CPU has returned.
-                    STACKS[root].0[MARKER - 1] = 1;
+                    if !ipi { STACKS[root].0[MARKER - 1] = 1; }
                     saved[root] = f;
                     ctx.pc = f.pc as u32;
                     continue;
                 }
-                if f.x[0] != pass as u64 || f.x[19] != saved[root].x[19] + 3
+                if f.x[0] != (pass - extra) as u64 || f.x[19] != saved[root].x[19] + 3
                     || STACKS[root].0[MARKER] != f.x[19]
                     || f.sp != u64::from(ctx.regs[15]) || f.x[8] != u64::from(ctx.regs[13])
                     || tp != f.x[8] - (root as u64 + 1) * 16 || f.pstate & 15 != 0

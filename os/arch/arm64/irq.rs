@@ -11,6 +11,25 @@ use crate::psci::{self, BOARD};
 struct ResultSlot(AtomicU64);
 static RESULTS: [ResultSlot; 8] = [const { ResultSlot(AtomicU64::new(0)) }; 8];
 
+// QEMU virt has one affinity group with Aff0 equal to the CPU index.
+pub const RESCHEDULE: u32 = 1;
+
+pub unsafe fn enable_reschedule(sgi: usize) {
+    let bit = 1 << RESCHEDULE;
+    write(sgi, 0x80, read(sgi, 0x80) | bit);
+    core::ptr::write_volatile((sgi + 0x400 + RESCHEDULE as usize) as *mut u8, 0x80);
+    write(sgi, 0x280, bit);
+    write(sgi, 0x100, bit);
+    asm!("dsb sy", "isb");
+}
+
+pub unsafe fn reschedule(active: u32) {
+    let targets = active & 0xfe; // exclude the coordinator and absent CPUs
+    if targets == 0 { return; }
+    asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb",
+         in(reg) (u64::from(RESCHEDULE) << 24) | u64::from(targets));
+}
+
 global_asm!(r#"
 .section .text
 .balign 16
@@ -31,7 +50,7 @@ secondary:
 1:  wfe
     b 1b
 
-// EL0 timer yields the interrupted PC, never the stale synchronous ESR.
+// An EL0 timer or reschedule IPI yields the interrupted PC, never the stale synchronous ESR.
 // Only a running test round can return to the saved EL1 stack.
 .global user_irq
 user_irq:
@@ -40,6 +59,8 @@ user_irq:
     mrs x0, ICC_IAR1_EL1
     cmp x0, #1020
     b.hs 4f
+    cmp x0, #{ipi}
+    b.eq 6f
     cmp x0, #{ppi}
     b.ne 5f
     msr cntv_ctl_el0, xzr
@@ -49,6 +70,13 @@ user_irq:
     ldar w0, [x0]
     cbz w0, fault
     mov x1, #-1
+    b save_el0
+6:  msr ICC_EOIR1_EL1, x0
+    ldr x0, =ROUND_ACTIVE
+    ldar w0, [x0]
+    cmp w0, #{round}
+    b.ne fault
+    mov x1, #-2
     b save_el0
 5:  msr ICC_EOIR1_EL1, x0
     b fault
@@ -61,7 +89,7 @@ user_irq:
 secondary_stacks:
     .skip 7 * 16384
 .text
-"#, ppi = const PPI);
+"#, ppi = const PPI, ipi = const RESCHEDULE, round = const crate::user_round::IPI_ROUND);
 
 unsafe fn timer_test(cpu: usize) -> bool {
     let Some(sgi) = enable_timer(cpu) else { return false; };
