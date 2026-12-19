@@ -37,3 +37,25 @@ fn assignments_cover_each_job_exactly_once() {
         assert_eq!(sum, reference());
     }
 }
+
+/// Maximum simultaneous nonempty [start, end) intervals on one timebase.
+/// With at most seven workers, checking each start avoids sorting or storage.
+pub fn peak_overlap<T>(workers: &[T], interval: impl Fn(&T) -> (u64, u64)) -> u32 {
+    workers.iter().map(|worker| {
+        let (at, _) = interval(worker);
+        workers.iter().filter(|other| {
+            let (start, end) = interval(other);
+            start <= at && at < end
+        }).count() as u32
+    }).max().unwrap_or(0)
+}
+
+#[test]
+fn peak_distinguishes_assignment_from_concurrency() {
+    let peak = |spans: &[(u64, u64)]| peak_overlap(spans, |&span| span);
+    assert_eq!(peak(&[]), 0);
+    assert_eq!(peak(&[(4, 4), (7, 5)]), 0);
+    assert_eq!(peak(&[(5, 9), (1, 5), (9, 12)]), 1);
+    assert_eq!(peak(&[(4, 7), (0, 9), (4, 5), (5, 6), (5, 5)]), 3);
+    assert_eq!(peak(&[(u64::MAX - 1, u64::MAX); 7]), 7);
+}

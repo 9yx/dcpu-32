@@ -38,6 +38,8 @@ static mut NEXT_CPU: usize = 1;
 static mut NEXT_APP: usize = 4;
 static mut REQUEST: Handoff = Handoff::Idle;
 static mut RESULT: [u32; 6] = [0; 6];
+static mut WIDTH: u32 = 0;
+static mut PEAK: u32 = 0;
 static mut EXPECTED_TRAPS: u32 = 0;
 
 use crate::handoff::{Returns, PEERS};
@@ -52,6 +54,8 @@ pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
     crate::handoff::stop_workers();
     RESULT = [0; 6];
     EXPECTED_TRAPS = 0;
+    WIDTH = 0;
+    PEAK = 0;
     REQUEST = if count == 8 { Handoff::Armed(mode) } else { Handoff::Idle };
     count == 8
 }
@@ -67,11 +71,12 @@ pub unsafe fn replaced(slot: usize) {
     if !matches!(REQUEST, Handoff::Family { .. }) { crate::handoff::stop_workers(); }
 }
 
-pub unsafe fn process_result() -> [u32; 6] {
+pub unsafe fn process_result() -> [u32; 8] {
     crate::handoff::stop_workers();
     REQUEST = Handoff::Idle;
     if EXPECTED_TRAPS != 0 && RESULT[4] == 0 && RESULT[5] != EXPECTED_TRAPS { RESULT[4] = 19; }
-    RESULT
+    let [a, b, c, d, e, f] = RESULT;
+    [a, b, c, d, e, f, WIDTH, PEAK]
 }
 
 pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::Slice> {
@@ -223,6 +228,8 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         RESULT[4] = rc;
         RESULT[5] += 1;
         EXPECTED_TRAPS += count as u32;
+        WIDTH = WIDTH.max(count as u32);
+        PEAK = PEAK.max(dcpu32_arm64::batch::peak_overlap(slices, |s| (s.start, s.end)));
     } else {
         let b = slices[1];
         let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));

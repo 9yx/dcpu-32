@@ -81,6 +81,7 @@ extern "C" fn console_main() -> ! {
     ];
     let mut env = dcpu32_programs::tablet::Environment::default();
     let mut last_status = 0;
+    let mut slot_stats = None;
     let mut selected = 0;
     let mut graphical = false;
     let mut browser: Option<browser::Browser> = None;
@@ -324,10 +325,21 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            b"slotstat" => {
+                if let Some(stats) = slot_stats {
+                    let mut out = [0; debug::LINE_BYTES];
+                    let len = debug::hex_reply(&mut out, b"WIDTH=00000000 PEAK=00000000", stats);
+                    write(&out[..len]);
+                    last_status = 0;
+                } else {
+                    write(b"Run slotrun first");
+                    last_status = 1;
+                }
+            }
             b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" | b"forkrun" | b"slotrun" => {
                 let armed = match command {
                     b"childtest" => board_call!(ArmChildTest),
-                    b"slotrun" => board_call!(ArmSlotRun),
+                    b"slotrun" => { slot_stats = None; board_call!(ArmSlotRun) }
                     b"forkrun" => board_call!(ArmForkRun),
                     b"pairtest" => board_call!(ArmPairTest),
                     b"migrtest" => board_call!(ArmMigration),
@@ -372,6 +384,9 @@ extern "C" fn console_main() -> ! {
                     let len = debug::hex_reply(&mut out, template, words);
                     write(&out[..len]);
                     last_status = u64::from(result != Some(0) || !ok);
+                    if command == b"slotrun" && last_status == 0 {
+                        slot_stats = Some([words[6], words[7]]);
+                    }
                 }
             }
             b"fptest" => {

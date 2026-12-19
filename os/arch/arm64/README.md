@@ -545,6 +545,18 @@ a siblings-only group, different PCs in at least one group, D greater
 than twice N (at least one group wider than a pair), RC zero
 and a successful pipe, private memory and waitpid check in the application.
 
+After a successful run, use `python3 -B os/arch/arm64/usb_debug.py run slotstat`.
+The console saves the last two ProcessResult words until the next slotrun
+attempt or reboot. WIDTH is the largest group dispatched. PEAK is the
+largest number of overlapping worker intervals within any one group.
+The maxima can come from different groups. Both values are hexadecimal.
+The host probe checks the two values against the group and delivery counts.
+
+Workers read CNTVCT around round_enter. The overlap calculation assumes
+the same counter offset on each CPU and counts intervals as [start, end).
+It includes exception entry and return overhead. It cannot establish how
+many user instructions ran simultaneously or the resulting speedup.
+
 ### Independent processes in QEMU
 
 The [handoff adapter](handoff.rs) can start two to seven secondaries.

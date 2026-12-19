@@ -455,6 +455,13 @@ def check_core_probe(fd, command):
         if not (mask & 3 == 0 and mask.bit_count() == 9 and 2 <= rounds <= 64
                 and 0 < different <= rounds and 0 < siblings <= rounds and 2 * rounds < dispatched <= 7 * rounds):
             raise AssertionError((command, reply))
+        stats = run_line(fd, "slotstat").strip()
+        match = re.fullmatch(r"WIDTH=([0-9A-F]{8}) PEAK=([0-9A-F]{8})", stats)
+        if not match or run_line(fd, "status").strip() != "0":
+            raise AssertionError((command, stats))
+        width, peak = (int(word, 16) for word in match.groups())
+        if not (2 <= peak <= width <= 7 and 2 * (rounds - 1) + width <= dispatched <= width * rounds):
+            raise AssertionError((command, reply, stats))
     elif command == "forkrun":
         match = re.fullmatch(
             r"fork exec waitpid OK\nP=([0-9A-F]{8}) C=([0-9A-F]{8})"
