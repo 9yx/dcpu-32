@@ -253,10 +253,10 @@ mod tests {
         });
         kernel.current = SERVER;
         kernel.tasks[target].state = State::AwaitingReply;
-        kernel.reply_owner[SERVER] = Some(target);
+        kernel.calls.bind(SERVER, target);
         kernel.timing_dispatch(3, true, |_| unreachable!());
         kernel.timing_enter(12, true, &frame, |_| unreachable!());
-        kernel.reply_owner[SERVER] = None;
+        kernel.calls.release(SERVER);
         kernel.tasks[target].state = State::DeferredReply { restart: true };
         kernel.current = CLIENT;
         kernel.timing_dispatch(14, true, |_| unreachable!());

@@ -44,7 +44,7 @@ impl Kernel {
     ) {
         let result = (|| {
             let slice = self.request_slice.ok_or(EPERM)?;
-            let owner = self.reply_owner[SERVER].ok_or(EPERM)?;
+            let owner = self.calls.owner(SERVER).ok_or(EPERM)?;
             if self.tasks[owner].pid != slice.owner
                 || self.tasks[owner].state != State::AwaitingReply
             {
@@ -53,7 +53,7 @@ impl Kernel {
             if recipient != SERVER
                 && !(recipient == GRAPHICS_SLOT
                     && self.services & BOOT_GRAPHICS != 0
-                    && self.reply_owner[recipient] == Some(SERVER)
+                    && self.calls.owner(recipient) == Some(SERVER)
                     && self.tasks[SERVER].state == State::AwaitingReply)
             {
                 return Err(EPERM);
@@ -96,9 +96,9 @@ mod tests {
         k.start(&[[0x1000,0,0],[0x2000,0,0],[0x3000,0,0],[0x4000,0,0]],BOOT_ARCHIVE|BOOT_GRAPHICS);
         let tid=k.tasks[CLIENT].pid;
         k.current=SERVER;k.tasks[SERVER].frame.regs[A]=tid;
-        k.tasks[CLIENT].state=State::AwaitingReply;k.reply_owner[SERVER]=Some(CLIENT);
+        k.tasks[CLIENT].state=State::AwaitingReply;k.calls.bind(SERVER, CLIENT);
         k.publish_request_slice(tid,[0x7000,64,0,0]);
-        k.tasks[SERVER].state=State::AwaitingReply;k.reply_owner[GRAPHICS_SLOT]=Some(SERVER);
+        k.tasks[SERVER].state=State::AwaitingReply;k.calls.bind(GRAPHICS_SLOT, SERVER);
         let mut transferred=false;
         k.access_request_slice(GRAPHICS_SLOT,0x8100,[0,16,5,0],&mut |op| {
             let BufferOperation::Copy(copy)=op else{unreachable!()};
@@ -109,7 +109,7 @@ mod tests {
             k.access_request_slice(recipient,0x9000,words,&mut |_|panic!("unexpected memory copy"));
             assert_eq!(k.tasks[recipient].frame.payload()[0],errno);
         }
-        k.reply_owner[SERVER]=None;
+        k.calls.release(SERVER);
         k.access_request_slice(GRAPHICS_SLOT,0x9000,[0,1,0,0],&mut |_|panic!("expired memory copy"));
         assert_eq!(k.tasks[GRAPHICS_SLOT].frame.payload()[0],EPERM);
     }

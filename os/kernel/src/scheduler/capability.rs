@@ -132,7 +132,7 @@ impl Kernel {
                 self.credential_reply_owner(tid)
                     .map(|owner| u32::from(self.tasks[owner].capable(bit))).ok_or(3),
             (ctl::CALLER_NO_NEW_PRIVS, [tid, 0, 0, 0]) if caller == super::SERVER => self
-                .reply_owner[caller]
+                .calls.owner(caller)
                 .filter(|&owner| self.tasks[owner].pid == tid)
                 .map(|owner| u32::from(self.tasks[owner].no_new_privs))
                 .ok_or(3),

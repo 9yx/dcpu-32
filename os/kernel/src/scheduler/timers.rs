@@ -623,8 +623,8 @@ mod tests {
         kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], EAGAIN);
 
-        kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
-        kernel.reply_owner[SERVER] = Some(worker);
+        kernel.calls.bind(ARCHIVE_SLOT, SERVER);
+        kernel.calls.bind(SERVER, worker);
         kernel.current = ARCHIVE_SLOT;
         assert_eq!(kernel.timer_delay(), 500);
         kernel.account_dispatch(50_500);

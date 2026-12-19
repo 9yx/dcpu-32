@@ -164,7 +164,7 @@ impl Kernel {
     pub fn billing_group(&self) -> u8 {
         let mut slot = self.current;
         for _ in 0..2 {
-            let Some(owner) = self.reply_owner[slot] else {
+            let Some(owner) = self.calls.owner(slot) else {
                 break;
             };
             slot = owner

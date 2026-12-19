@@ -319,7 +319,7 @@ impl Kernel {
                                transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         let frame = self.tasks[caller].frame;
         let reader = if frame.regs[C] == 0 { caller } else {
-            let Some(owner) = self.reply_owner[SERVER].filter(|&owner| {
+            let Some(owner) = self.calls.owner(SERVER).filter(|&owner| {
                 caller == SERVER && self.tasks[owner].pid == frame.regs[C]
             }) else { return self.tasks[caller].error(EPERM) };
             owner
@@ -361,7 +361,7 @@ impl Kernel {
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let frame = self.tasks[SERVER].frame;
-        let Some(reader) = self.reply_owner[SERVER].filter(|&owner| self.tasks[owner].pid == frame.regs[C])
+        let Some(reader) = self.calls.owner(SERVER).filter(|&owner| self.tasks[owner].pid == frame.regs[C])
             else { return self.tasks[SERVER].error(EPERM); };
         let Some(index) = self.profile.session(self.tasks[reader].process_id, frame.regs[A])
             else { return self.tasks[SERVER].error(ESRCH); };

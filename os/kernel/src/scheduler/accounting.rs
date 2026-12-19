@@ -84,7 +84,7 @@ impl Kernel {
 
     /// Resolve service CPU to the client of the POSIX server or its backend.
     pub(super) fn service_client(&self, running: usize) -> Option<usize> {
-        self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner))
+        self.calls.owner(running).map(|owner| self.calls.owner(owner).unwrap_or(owner))
     }
 
     pub fn account_trap(&mut self, now: u32, syscall: bool) {
@@ -355,8 +355,8 @@ mod tests {
         kernel.cpu_limit_call(CLIENT, CPU_LIMIT_SET, 1, 2);
         let soft_bit = signal_bit(SIGXCPU).unwrap();
         kernel.signal_call(SIGMASK, SIG_BLOCK, [soft_bit, 1, 0, 0]);
-        kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
-        kernel.reply_owner[SERVER] = Some(CLIENT);
+        kernel.calls.bind(ARCHIVE_SLOT, SERVER);
+        kernel.calls.bind(SERVER, CLIENT);
         kernel.current = ARCHIVE_SLOT;
         kernel.account_dispatch(0);
         kernel.account_trap(999_999, true);
@@ -384,8 +384,8 @@ mod tests {
     fn backend_work_is_charged_to_its_waiting_client() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0]], dcpu32_os_abi::BOOT_ARCHIVE);
-        kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
-        kernel.reply_owner[SERVER] = Some(CLIENT);
+        kernel.calls.bind(ARCHIVE_SLOT, SERVER);
+        kernel.calls.bind(SERVER, CLIENT);
         kernel.current = ARCHIVE_SLOT;
         kernel.account_dispatch(u32::MAX - 4_999);
         kernel.account_trap(5_000, true); // The low word wrapped during the slice.

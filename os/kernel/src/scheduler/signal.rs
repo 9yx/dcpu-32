@@ -1279,9 +1279,9 @@ impl Kernel {
         if !task.stopped && task.signals.deliverable() != 0 {
             match task.state {
                 State::Sending if task.signals.exchange_mask.is_some() => {
-                    let index = self.pending[..self.pending_count].iter().position(|&queued| queued == slot)
+                    let index = self.calls.pending().iter().position(|&queued| queued == slot)
                         .expect("sending task is queued");
-                    self.remove_pending(index);
+                    self.calls.remove(index);
                     self.tasks[slot].error(RESTART_DEFERRED);
                 }
                 State::WaitingJoin(_) => {

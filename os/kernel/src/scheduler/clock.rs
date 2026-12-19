@@ -1,4 +1,5 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
+use crate::time::DispatchTimer;
 use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, GRAPHICS_SLOT, SERVER};
 use dcpu32_os_abi::process::TaskMask;
 use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_SPORADIC};
@@ -15,23 +16,6 @@ const QUANTUM_US: u32 = 10_000;
 
 pub(super) fn quantum_us(nice: i8) -> u32 {
     QUANTUM_US.wrapping_add_signed(-400 * i32::from(nice))
-}
-
-/// Immutable timing decision handed to a CPU before it starts running.
-/// CPU time starts at user dispatch, wall time at the last clock sample.
-#[derive(Clone, Copy)]
-pub struct DispatchTimer {
-    sample: u64,
-    delay: u32,
-    quantum: u32,
-}
-
-impl DispatchTimer {
-    pub fn deadline(self, dispatch_at: u64) -> u64 {
-        let latency = dispatch_at.wrapping_sub(self.sample);
-        let budget = latency.saturating_add(u64::from(self.quantum));
-        self.sample.wrapping_add(budget.min(u64::from(self.delay)))
-    }
 }
 
 impl Context {
@@ -199,7 +183,7 @@ impl Kernel {
     }
 
     fn dispatch_timer(&self, quantum: u32) -> DispatchTimer {
-        DispatchTimer { sample: self.clock_raw, delay: self.next_delay(u32::MAX), quantum }
+        DispatchTimer::new(self.clock_raw, self.next_delay(u32::MAX), quantum)
     }
 
     /// The coordinator has admitted an ordinary batch. Check ownership

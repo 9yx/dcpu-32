@@ -371,8 +371,8 @@ impl Kernel {
     pub(super) fn proc_viewer(&self, caller: usize) -> Result<usize, u32> {
         if !self.is_service(caller) { return Ok(caller); }
         if caller != ARCHIVE_SLOT { return Err(EPERM); }
-        self.reply_owner[SERVER].filter(|&viewer| {
-            self.reply_owner[caller] == Some(SERVER)
+        self.calls.owner(SERVER).filter(|&viewer| {
+            self.calls.owner(caller) == Some(SERVER)
                 && self.tasks[SERVER].state == State::AwaitingReply
                 && !self.is_service(viewer)
                 && self.tasks[viewer].state == State::AwaitingReply
@@ -971,7 +971,7 @@ impl Kernel {
             let task = &self.tasks[slot];
             let bit = 1 << (slot - first);
             let pending = matches!(task.state, State::DeferredReply { .. })
-                || self.reply_owner[SERVER] == Some(slot) && task.state == State::AwaitingReply;
+                || self.calls.owner(SERVER) == Some(slot) && task.state == State::AwaitingReply;
             if !pending || task.stopped || self.deferred_interrupts & (1 << slot) != 0 {
                 continue;
             }

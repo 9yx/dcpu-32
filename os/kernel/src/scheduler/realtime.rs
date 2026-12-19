@@ -221,14 +221,14 @@ impl Kernel {
     fn queued_for_broker(&self, slot: usize) -> bool {
         let task = &self.tasks[slot];
         !task.stopped && task.state == State::Sending && task.frame.call_target() == SERVER_PID
-            && self.pending[..self.pending_count].contains(&slot)
+            && self.calls.pending().contains(&slot)
     }
 
     // Admission conveys a scheduling budget only. Reply ownership is
     // established by deliver() when the broker accepts the request.
     pub(super) fn sporadic_admission(&self) -> Option<usize> {
         self.realtime_queue.broker_admission.filter(|&slot| {
-            self.reply_owner[SERVER].is_none() && self.deferred_client().is_none() && self.queued_for_broker(slot)
+            self.calls.owner(SERVER).is_none() && self.deferred_client().is_none() && self.queued_for_broker(slot)
         })
     }
 
@@ -253,7 +253,7 @@ impl Kernel {
             self.realtime_queue.broker_deferred = None;
             return true;
         }
-        if self.reply_owner[SERVER].is_some() || self.deferred_client().is_some() {
+        if self.calls.owner(SERVER).is_some() || self.deferred_client().is_some() {
             return false;
         }
         if self.ready_deferred_slot(caller).is_none() {
@@ -273,7 +273,7 @@ impl Kernel {
     fn broker_queued_at(&self, executor: usize) -> bool {
         let broker = &self.tasks[SERVER];
         broker.state == State::Sending && broker.frame.call_target() == self.tasks[executor].pid
-            && backend_enabled(self.services, executor) && self.pending[..self.pending_count].contains(&SERVER)
+            && backend_enabled(self.services, executor) && self.calls.pending().contains(&SERVER)
     }
 
     pub(super) fn service_cpu_client(&self, executor: usize) -> Option<usize> {
@@ -281,7 +281,7 @@ impl Kernel {
             Some(SERVER) => self.deferred_cpu_client().or(Some(SERVER)),
             Some(client) => Some(client),
             None if executor == SERVER => self.deferred_cpu_client().or_else(|| self.sporadic_admission()),
-            None if self.broker_queued_at(executor) => self.reply_owner[SERVER]
+            None if self.broker_queued_at(executor) => self.calls.owner(SERVER)
                 .or_else(|| self.deferred_cpu_client())
                 .filter(|&slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC),
             None => None,
@@ -291,7 +291,7 @@ impl Kernel {
     fn sporadic_execution_ready(&self, slot: usize) -> bool {
         let task = &self.tasks[slot];
         task.runnable()
-            || (self.reply_owner[SERVER].is_none() && self.deferred_client().is_none() && self.tasks[SERVER].runnable()
+            || (self.calls.owner(SERVER).is_none() && self.deferred_client().is_none() && self.tasks[SERVER].runnable()
                 && self.queued_for_broker(slot))
             || (!task.stopped && matches!(task.state, State::AwaitingReply | State::DeferredReply { .. })
                 && backend_slots(self.services).chain([SERVER]).any(|executor| {
@@ -402,7 +402,7 @@ impl Kernel {
         let mut best = ((0, core::cmp::Reverse(0)), None);
         let mut service_rank = (0, core::cmp::Reverse(0));
         let mut admission = None;
-        let active_client = self.reply_owner[SERVER].or_else(|| self.deferred_client());
+        let active_client = self.calls.owner(SERVER).or_else(|| self.deferred_client());
         let active_sporadic = active_client.is_some_and(|slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC);
         while remaining != 0 {
             let slot = remaining.trailing_zeros() as usize;
@@ -428,7 +428,7 @@ impl Kernel {
             } else {
                 // Capture the position for IPC donation before requeuing on wake.
                 let waiting = matches!(task.state, State::DeferredReply { .. })
-                    || (task.state == State::Sending && self.pending[..self.pending_count].contains(&slot));
+                    || (task.state == State::Sending && self.calls.pending().contains(&slot));
                 // An active sporadic reservation follows the reply owner.
                 // A bystander's priority must not lift work billed to another client.
                 let different_reservation = active_client.is_some()
@@ -456,7 +456,7 @@ impl Kernel {
             // A backend receives the same rank while serving the POSIX endpoint.
             for slot in backend_slots(self.services).chain([SERVER]) {
                 if self.tasks[slot].runnable()
-                    && (slot == SERVER || self.reply_owner[slot] == Some(SERVER) || self.broker_queued_at(slot))
+                    && (slot == SERVER || self.calls.owner(slot) == Some(SERVER) || self.broker_queued_at(slot))
                 {
                     return Some(slot);
                 }
@@ -567,12 +567,11 @@ mod tests {
         k.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 10).unwrap(), false);
         k.set_scheduling(peer, Scheduling::new(SCHED_FIFO, 9).unwrap(), false);
         k.tasks[CLIENT].state = State::Sending;
-        k.pending[0] = CLIENT;
-        k.pending_count = 1;
+        k.calls.enqueue(CLIENT);
         assert_eq!(k.realtime_next(), Some(SERVER));
-        k.pending_count = 0;
+        k.calls.remove(0);
         k.tasks[CLIENT].state = State::AwaitingReply;
-        k.reply_owner[SERVER] = Some(CLIENT);
+        k.calls.bind(SERVER, CLIENT);
         k.tasks[SERVER].frame.regs[A] = k.tasks[ARCHIVE_SLOT].pid;
         k.call(ARCHIVE_SLOT, SERVER);
         assert_eq!(k.realtime_next(), Some(ARCHIVE_SLOT));
@@ -581,7 +580,7 @@ mod tests {
         k.tasks[ARCHIVE_SLOT].state = State::Receiving(super::super::Receive::Plain);
         k.tasks[SERVER].state = State::Ready;
         assert_eq!(k.realtime_next(), Some(SERVER));
-        k.reply_owner[SERVER] = None;
+        k.calls.release(SERVER);
         k.tasks[CLIENT].state = State::DeferredReply { restart: false };
         k.tasks[SERVER].state = State::Receiving(super::super::Receive::Plain);
         assert_eq!(k.realtime_next(), Some(peer));
@@ -678,7 +677,7 @@ mod tests {
         kernel.call(SERVER, earlier);
         account_ipc_trap(&mut kernel, 1, SERVER_PID, [1, 2, 3, 4], 102, 103);
         assert_eq!(kernel.current, SERVER);
-        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.calls.owner(SERVER), None);
         assert_eq!(kernel.service_client(SERVER), None);
         assert_eq!(kernel.sporadic_admission(), Some(CLIENT));
         assert_eq!(kernel.dispatch_quantum(), 12);
@@ -689,9 +688,9 @@ mod tests {
         assert_eq!(kernel.tasks[earlier].thread_cpu_us, 0);
 
         account_ipc_trap(&mut kernel, 2, 0, [0; 4], 110, 112);
-        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+        assert_eq!(kernel.calls.owner(SERVER), Some(CLIENT));
         assert_eq!(kernel.sporadic_admission(), None);
-        assert_eq!(kernel.pending[..kernel.pending_count], [earlier]);
+        assert_eq!(kernel.calls.pending(), [earlier]);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, 2, 3, 4]);
         assert_eq!(kernel.dispatch_quantum(), 3);
     }
@@ -715,10 +714,10 @@ mod tests {
         assert_eq!(kernel.current, SERVER);
         assert_eq!(kernel.sporadic_admission(), Some(CLIENT));
         assert_eq!(kernel.dispatch_quantum(), 15);
-        kernel.remove_pending(0);
+        kernel.calls.remove(0);
         assert_eq!(kernel.sporadic_admission(), None);
         assert_eq!(kernel.service_cpu_client(SERVER), None);
-        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.calls.owner(SERVER), None);
         kernel.rotate();
         assert_eq!(kernel.current, 3);
     }
@@ -762,15 +761,15 @@ mod tests {
         account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 106, 108);
         assert_eq!(kernel.current, ARCHIVE_SLOT);
         assert_eq!(kernel.tasks[SERVER].state, State::Sending);
-        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
-        assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], None);
+        assert_eq!(kernel.calls.owner(SERVER), Some(CLIENT));
+        assert_eq!(kernel.calls.owner(ARCHIVE_SLOT), None);
         assert_eq!(kernel.dispatch_quantum(), 7);
 
         account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 110, 111);
         assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 11);
         assert_eq!(kernel.dispatch_quantum(), 4);
         account_ipc_trap(&mut kernel, 2, 0, [0; 4], 112, 113);
-        assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], Some(SERVER));
+        assert_eq!(kernel.calls.owner(ARCHIVE_SLOT), Some(SERVER));
         assert_eq!(kernel.dispatch_quantum(), 2);
 
         account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 114, 115);
@@ -859,7 +858,7 @@ mod tests {
             kernel.set_scheduling(outsider, donor.inherited(), false);
             kernel.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 3).unwrap(), false);
             kernel.tasks[CLIENT].state = State::AwaitingReply;
-            kernel.reply_owner[SERVER] = Some(CLIENT);
+            kernel.calls.bind(SERVER, CLIENT);
             kernel.tasks[outsider].frame.regs[A] = dcpu32_os_abi::SERVER_PID;
             if deferred {
                 kernel.tasks[outsider].state = State::DeferredReply { restart: false };
@@ -868,7 +867,7 @@ mod tests {
             }
             assert_eq!(kernel.realtime_next(), Some(3));
 
-            kernel.reply_owner[SERVER] = None;
+            kernel.calls.release(SERVER);
             kernel.tasks[CLIENT].state = State::Sleeping;
             assert_eq!(kernel.realtime_next(), Some(SERVER));
         }
@@ -885,7 +884,7 @@ mod tests {
         assert_eq!(kernel.current, SERVER);
         let client = kernel.tasks[CLIENT].pid;
         account_ipc_trap(&mut kernel, DEFER_REPLY, client, [0; 4], 105, 107);
-        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.calls.owner(SERVER), None);
         assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 7);
         assert_eq!(kernel.sporadic_delay(), Some(33));
 
@@ -916,7 +915,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 0);
         account_ipc_trap(&mut kernel, SCHEDULING_INFO, SCHED_DEFERRED_CPU, [pid, 0, 0, 0], 110, 111);
         assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 1);
-        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.calls.owner(SERVER), None);
         assert_eq!(kernel.service_client(SERVER), None);
         assert_eq!(kernel.service_cpu_client(SERVER), Some(CLIENT));
         assert_eq!(kernel.dispatch_quantum(), 8);
@@ -988,7 +987,7 @@ mod tests {
         assert!(!kernel.set_deferred_cpu_client(pid));
         kernel.account_trap(114, false);
         assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 7);
-        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.calls.owner(SERVER), None);
     }
 
     #[test]

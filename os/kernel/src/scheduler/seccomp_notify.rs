@@ -58,7 +58,7 @@ impl Kernel {
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) -> Result<[u32; 4], u32> {
         if op == LISTENER_INSTALL {
-            let client = self.reply_owner[SERVER]
+            let client = self.calls.owner(SERVER)
                 .filter(|&s| self.tasks[s].state == State::AwaitingReply)
                 .ok_or(1u32)?;
             if self.listener_program(listener).is_some() {
