@@ -38,28 +38,20 @@ static mut NEXT_CPU: usize = 1;
 static mut NEXT_APP: usize = 4;
 static mut REQUEST: Handoff = Handoff::Idle;
 static mut RESULT: [u32; 6] = [0; 6];
+static mut EXPECTED_TRAPS: u32 = 0;
 
-// A returned trap is already past its SVC. Consume it before the scheduler
-// can return this process to EL0, even when the POSIX server runs first.
-struct Returned {
-    slot: usize,
-    pid: u32,
-    slice: crate::handoff::Slice,
-}
-static mut RETURNED: Option<Returned> = None;
+use crate::handoff::{Returns, PEERS};
+static mut RETURNED: Returns = Returns::EMPTY;
 
-pub unsafe fn returned_pid(kernel: &crate::Kernel) -> Option<u32> {
-    let pending = &mut *(&raw mut RETURNED);
-    let r = pending.as_ref()?;
-    if kernel.owns_trap(r.pid, r.slot as u32) { return Some(r.pid); }
-    *pending = None;
-    None
+pub unsafe fn returned_owners(kernel: &crate::Kernel) -> [(u32, u32); PEERS] {
+    (&mut *(&raw mut RETURNED)).owners(kernel)
 }
 
 pub unsafe fn arm_process(count: usize, mode: BoardCall) -> bool {
-    if (&*(&raw const RETURNED)).is_some() { return false; }
+    if !(&*(&raw const RETURNED)).is_empty() { return false; }
     crate::handoff::stop_workers();
     RESULT = [0; 6];
+    EXPECTED_TRAPS = 0;
     REQUEST = if count == 8 { Handoff::Armed(mode) } else { Handoff::Idle };
     count == 8
 }
@@ -70,7 +62,7 @@ pub unsafe fn forked(parent: u32, slot: usize) {
 }
 
 pub unsafe fn replaced(slot: usize) {
-    if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) { RETURNED = None; }
+    let _ = (&mut *(&raw mut RETURNED)).remove(slot as u32);
     REQUEST = REQUEST.replaced(slot);
     if !matches!(REQUEST, Handoff::Family { .. }) { crate::handoff::stop_workers(); }
 }
@@ -78,25 +70,27 @@ pub unsafe fn replaced(slot: usize) {
 pub unsafe fn process_result() -> [u32; 6] {
     crate::handoff::stop_workers();
     REQUEST = Handoff::Idle;
+    if EXPECTED_TRAPS != 0 && RESULT[4] == 0 && RESULT[5] != EXPECTED_TRAPS { RESULT[4] = 19; }
     RESULT
 }
 
 pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::Slice> {
-    if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) {
-        let returned = (&mut *(&raw mut RETURNED)).take().unwrap();
-        if returned.pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
+    if let Some((pid, slice)) = (&mut *(&raw mut RETURNED)).remove(slot as u32) {
+        if pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
         if matches!(REQUEST, Handoff::Family { .. }) { RESULT[5] += 1; }
         else { RESULT[5] |= 2; }
-        return Some(returned.slice);
+        return Some(slice);
     }
     let request = REQUEST;
     if let Handoff::Family { leader, members } = request {
-        if (&*(&raw const RETURNED)).is_some() || RESULT[4] != 0 || RESULT[1] >= 64
+        if !(&*(&raw const RETURNED)).is_empty() || RESULT[4] != 0 || RESULT[1] >= 64
             || slot >= 32 || members & (1 << slot) == 0 { return None; }
-        let (pid, context) = (&*(&raw const crate::KERNEL)).ordinary_peer()?;
-        let peer = context.root as usize;
-        if peer >= 32 || members & (1 << peer) == 0 { return None; }
-        return match run_users(slot, *next, pid, context, leader) {
+        let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
+        let count = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch);
+        let width = batch[..count].iter().take_while(|(_, ctx)|
+            ctx.root < 32 && members & (1 << ctx.root) != 0).count();
+        if width < 2 { return None; }
+        return match run_users(slot, *next, &batch[1..width], leader) {
             Ok(slice) => Some(slice),
             Err(rc) => { RESULT[4] = rc; None }
         };
@@ -176,52 +170,65 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
     let peer = if slot == parent { child } else { parent };
     if context.root as usize != peer || context.pc as u64 != frame.pc
         || crate::TP[peer] != crate::TP[slot] { return Err(16); }
-    run_users(slot, frame, pid, context, parent)
+    run_users(slot, frame, &[(pid, context)], parent)
 }
 
-unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context, leader: usize)
+unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], leader: usize)
     -> Result<crate::handoff::Slice, u32>
 {
-    let peer = context.root as usize;
-    if peer >= crate::SLOTS || FRAMES[peer].pc != context.pc as u64 { return Err(16); }
-    let mut other = FRAMES[peer];
-    crate::apply_reply(&mut other, &context);
-    let first = tablet::memory::fork_slice(slot, frame, crate::TP[slot])?;
-    let second = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
     use crate::scheduler::CpuAffinity;
-    let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
-    let hard = primary | secondary;
-    let kernel = &*(&raw const crate::KERNEL);
-    let pids = [kernel.selected_pid(), pid];
-    let preferred = if peer == leader { [secondary, primary] }
-        else if slot == leader { [primary, secondary] }
-        else { pids.map(|id| kernel.worker_mask(id)) };
-    let cpus = CpuAffinity::pair(hard, preferred.map(|preferred| CpuAffinity { hard, preferred }))
-        .ok_or(16u32)?;
     let family = matches!(REQUEST, Handoff::Family { .. });
-    if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
-    let [a, b] = crate::handoff::run_group(cpus, [first, second], family)?;
-    for ((id, cpu), slice) in pids.into_iter().zip(cpus).zip([&a, &b]) {
-        (&mut *(&raw mut crate::KERNEL)).record_worker(id, cpu, slice.elapsed_us());
+    let count = peers.len() + 1;
+    let first = tablet::memory::fork_slice(slot, frame, crate::TP[slot])?;
+    let mut slices = [first; PEERS + 1];
+    let mut pids = [(&*(&raw const crate::KERNEL)).selected_pid(); PEERS + 1];
+    let mut roots = [slot; PEERS + 1];
+    for (i, &(pid, context)) in peers.iter().enumerate() {
+        let peer = context.root as usize;
+        if peer >= crate::SLOTS || FRAMES[peer].pc != context.pc as u64 { return Err(16); }
+        let mut other = FRAMES[peer];
+        crate::apply_reply(&mut other, &context);
+        slices[i + 1] = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
+        pids[i + 1] = pid;
+        roots[i + 1] = peer;
     }
-    // Once either context ran, both actual returns must be dispatched.
-    // Diagnostic mismatches below can never retry a pre-fork frame.
-    let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
-    let rc = if [a, b].iter().any(|r| r.esr != 0x56000000
+    let slices = &mut slices[..count];
+    let roots = &roots[..count];
+    let different = slices.iter().any(|s| s.frame.pc != frame.pc);
+    let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
+    let available = if family { 0xfe } else { primary | secondary };
+    let mut tasks = [CpuAffinity { hard: available, preferred: 0 }; PEERS + 1];
+    for (i, &root) in roots.iter().enumerate() {
+        if root == leader { tasks[i].hard = primary; }
+        else { tasks[i].preferred = (&*(&raw const crate::KERNEL)).worker_mask(pids[i]); }
+    }
+    let cpus = CpuAffinity::place::<{ PEERS + 1 }>(available, &tasks[..count]).ok_or(16u32)?;
+    if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
+    crate::handoff::run_batch(&cpus[..count], slices, family)?;
+
+    // All workers detached. Queue every peer before reporting diagnostics.
+    for (i, slice) in slices.iter().enumerate() {
+        (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());
+        if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
+    }
+    let rc = if slices.iter().zip(roots).any(|(r, &root)| r.esr != 0x56000000
         || !(0x42001004..=0x42200000).contains(&r.frame.pc)
-        || !tablet::memory::child_stack(r.frame.sp)) || a.tp != first.tp || b.tp != second.tp { 17 } else { 0 };
+        || !tablet::memory::child_stack(r.frame.sp) || r.tp != crate::TP[root]) { 17 } else { 0 };
+    let a = slices[0];
     if family {
-        RESULT[0] |= (1 << slot) | (1 << peer);
+        for &root in roots { RESULT[0] |= 1 << root; }
         RESULT[1] += 1;
-        RESULT[2] += u32::from(frame.pc != other.pc);
-        RESULT[3] += u32::from(slot != leader && peer != leader);
+        RESULT[2] += u32::from(different);
+        RESULT[3] += u32::from(!roots.contains(&leader));
         RESULT[4] = rc;
         RESULT[5] += 1;
+        EXPECTED_TRAPS += count as u32;
     } else {
+        let b = slices[1];
+        let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
         let (p, c) = if slot == leader { (a.frame.pc, b.frame.pc) } else { (b.frame.pc, a.frame.pc) };
         RESULT = [p as u32, c as u32, overlap.min(u32::MAX as u64) as u32, first.tp as u32, rc, 1];
     }
-    RETURNED = Some(Returned { slot: peer, pid, slice: b });
     Ok(a)
 }
 

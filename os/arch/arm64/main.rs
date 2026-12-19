@@ -157,9 +157,9 @@ unsafe fn transfer(op: scheduler::BufferOperation<'_>) -> Result<(), u32> {
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
 unsafe fn select(kernel: &mut Kernel) -> *mut Frame {
     #[cfg(feature = "tb128fu")]
-    let returned = monitor::returned_pid(kernel);
+    let returned = &monitor::returned_owners(kernel)[..];
     #[cfg(not(feature = "tb128fu"))]
-    let returned = None;
+    let returned = &[];
     let mut selected = kernel.select_for_dispatch(false, returned, |_, _, _| Err(14));
     while selected.is_null() && kernel.has_deadlines() {
         #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]

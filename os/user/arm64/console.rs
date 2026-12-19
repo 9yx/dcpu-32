@@ -345,7 +345,7 @@ extern "C" fn console_main() -> ! {
                     let (template, ok) = if command == b"slotrun" {
                         (b"M=00000000 N=00000000\nX=00000000 S=00000000\nRC=00000000 D=00000000".as_slice(),
                          words[0].count_ones() == 9 && words[1] > 1 && words[2] > 0 && words[3] > 0
-                         && words[4] == 0 && words[5] == words[1] * 2)
+                         && words[4] == 0 && words[5] > words[1] * 2 && words[5] <= words[1] * 7)
                     } else if command == b"forkrun" {
                         (b"P=00000000 C=00000000\nDT=00000000 T=00000000\nRC=00000000 D=00000000".as_slice(),
                          words[2] > 0 && words[3] as usize == loader::tls_address()

@@ -107,6 +107,38 @@ pub struct Slice {
     pub end: u64,
 }
 
+// CPU 0 takes the first trap directly. Other workers can be selected in
+// any order, including after a stop, signal or service round trip.
+pub const PEERS: usize = MAIL.len() - 1;
+pub struct Returns([Option<(u32, u32, Slice)>; PEERS]);
+
+impl Returns {
+    pub const EMPTY: Self = Self([None; PEERS]);
+
+    pub fn is_empty(&self) -> bool { self.0.iter().all(Option::is_none) }
+
+    pub fn insert(&mut self, pid: u32, root: u32, slice: Slice) {
+        assert!(self.0.iter().flatten().all(|&(p, r, _)| p != pid && r != root));
+        *self.0.iter_mut().find(|r| r.is_none()).unwrap() = Some((pid, root, slice));
+    }
+
+    pub fn owners(&mut self, kernel: &crate::Kernel) -> [(u32, u32); PEERS] {
+        self.0.each_mut().map(|entry| {
+            if let Some((pid, root, _)) = entry.as_ref() {
+                if kernel.owns_trap(*pid, *root) { return (*pid, *root); }
+                *entry = None;
+            }
+            (0, 0) // PID zero is never assigned.
+        })
+    }
+
+    pub fn remove(&mut self, root: u32) -> Option<(u32, Slice)> {
+        let entry = self.0.iter_mut().find(|e| matches!(e, Some((_, r, _)) if *r == root))?;
+        let (pid, _, slice) = entry.take()?;
+        Some((pid, slice))
+    }
+}
+
 impl Slice {
     // Convert both boundaries to preserve sub-microsecond rounding across
     // adjacent intervals. The worker watchdog bounds a slice to seconds.
@@ -363,26 +395,28 @@ unsafe fn start_worker(cpu: usize) -> bool {
 }
 
 unsafe fn dispatch_lanes<const N: usize>(
-    cpus: [usize; N], slices: [Slice; N], mode: u32,
+    cpus: [usize; N], mut slices: [Slice; N], mode: u32,
 ) -> Option<[Slice; N]> {
-    dispatch_with(cpus, slices, mode, |cpu| start_worker(cpu))
+    dispatch_with(&cpus, &mut slices, mode, |cpu| start_worker(cpu))?;
+    Some(slices)
 }
 
 // Publish all inputs before CPU_ON. Even on partial startup, join every
 // accepted lane before letting CPU 0 reuse any stack, root or mailbox.
-unsafe fn dispatch_with<const N: usize>(
-    cpus: [usize; N], mut slices: [Slice; N], mode: u32, mut launch: impl FnMut(usize) -> bool,
-) -> Option<[Slice; N]> {
-    if N == 0 || N > MAIL.len() { return None; }
+unsafe fn dispatch_with(
+    cpus: &[usize], slices: &mut [Slice], mode: u32, mut launch: impl FnMut(usize) -> bool,
+) -> Option<()> {
+    let count = cpus.len();
+    if count == 0 || count > MAIL.len() || slices.len() != count { return None; }
     let resident = mode == RESIDENT;
     let mut mask = 0;
-    for &cpu in &cpus {
+    for &cpu in cpus {
         if !(1..8).contains(&cpu) || mask & (1 << cpu) != 0 { return None; }
         mask |= 1 << cpu;
     }
     if !resident || PARKED != mask { stop_workers(); }
     let warm = workers_parked();
-    for &cpu in &cpus {
+    for &cpu in cpus {
         if psci::affinity(cpu) != i64::from(!warm) {
             if warm { failed(cpu, FINISHED); }
             return None;
@@ -393,24 +427,24 @@ unsafe fn dispatch_with<const N: usize>(
         slot.slice.get().cast::<Slice>().write(slices[lane]);
         if !warm { slot.stage.store(0, Ordering::Relaxed); }
     }
-    GATE.store(if N > 1 { HOLD } else { 0 }, Ordering::Relaxed);
+    GATE.store(if count > 1 { HOLD } else { 0 }, Ordering::Relaxed);
     ROUND_ACTIVE.store(mode, Ordering::Release);
     asm!("dsb sy");
     let mut started = 0;
     if warm {
         signal(mask, NEXT);
-        started = N;
+        started = count;
     } else {
-        for &cpu in &cpus {
+        for &cpu in cpus {
             if !launch(cpu) { break; }
             started += 1;
             if resident { PARKED |= 1 << cpu; }
         }
     }
     let start = crate::micros();
-    if N > 1 {
+    if count > 1 {
         // No process may run on a partial launch or a failed translation.
-        let mut ready = started == N;
+        let mut ready = started == count;
         for &cpu in &cpus[..started] {
             while ready {
                 match MAIL[cpu - 1].stage.load(Ordering::Acquire) {
@@ -437,14 +471,14 @@ unsafe fn dispatch_with<const N: usize>(
         slices[lane] = result;
     }
     ROUND_ACTIVE.store(0, Ordering::Release);
-    if started != N { stop_workers(); return None; }
-    Some(slices)
+    if started != count { stop_workers(); return None; }
+    Some(())
 }
 
 #[cfg(feature = "irq-test")]
-pub unsafe fn reject_last_launch<const N: usize>(cpus: [usize; N], inputs: [Slice; N]) -> bool {
+pub unsafe fn reject_last_launch<const N: usize>(cpus: [usize; N], mut inputs: [Slice; N]) -> bool {
     let mut started = 0;
-    let result = dispatch_with(cpus, inputs, RESIDENT, |cpu| {
+    let result = dispatch_with(&cpus, &mut inputs, RESIDENT, |cpu| {
         if started + 1 == N || !start_worker(cpu) { return false; }
         started += 1;
         true
@@ -453,21 +487,26 @@ pub unsafe fn reject_last_launch<const N: usize>(cpus: [usize; N], inputs: [Slic
 }
 
 pub unsafe fn run_group<const N: usize>(
-    cpus: [usize; N], inputs: [Slice; N], resident: bool,
+    cpus: [usize; N], mut inputs: [Slice; N], resident: bool,
 ) -> Result<[Slice; N], u32> {
+    run_batch(&cpus, &mut inputs, resident)?;
+    Ok(inputs)
+}
+
+pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) -> Result<(), u32> {
     const BASE: u64 = (1 << 48) - 1;
-    if !(2..=MAIL.len()).contains(&N) { return Err(1); }
+    if !(2..=MAIL.len()).contains(&inputs.len()) { return Err(1); }
     for (i, input) in inputs.iter().enumerate() {
         if inputs[..i].iter().any(|other| other.ttbr & BASE == input.ttbr & BASE) { return Err(1); }
     }
     if !cfg!(feature = "irq-test") && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
-    let results = dispatch_lanes(cpus, inputs, mode).ok_or(2u32)?;
-    if let Some(failed) = results.iter().find(|r| r.rc != 0) {
+    dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu)).ok_or(2u32)?;
+    if let Some(failed) = inputs.iter().find(|r| r.rc != 0) {
         stop_workers();
         return Err(10 + failed.rc);
     }
-    Ok(results)
+    Ok(())
 }
 
 /// The caller clears the two shared flags and owns both private marker

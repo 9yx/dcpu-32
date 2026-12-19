@@ -451,9 +451,9 @@ def check_core_probe(fd, command):
             r"\nRC=00000000 D=([0-9A-F]{8})", reply)
         if not match or run_line(fd, "status").strip() != "0":
             raise AssertionError((command, reply))
-        mask, pairs, different, siblings, dispatched = (int(word, 16) for word in match.groups())
-        if not (mask & 3 == 0 and mask.bit_count() == 9 and 2 <= pairs <= 64
-                and 0 < different <= pairs and 0 < siblings <= pairs and dispatched == 2 * pairs):
+        mask, rounds, different, siblings, dispatched = (int(word, 16) for word in match.groups())
+        if not (mask & 3 == 0 and mask.bit_count() == 9 and 2 <= rounds <= 64
+                and 0 < different <= rounds and 0 < siblings <= rounds and 2 * rounds < dispatched <= 7 * rounds):
             raise AssertionError((command, reply))
     elif command == "forkrun":
         match = re.fullmatch(

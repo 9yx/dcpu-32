@@ -508,19 +508,19 @@ impl Kernel {
     }
 
     pub fn selected(&mut self, write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
-        self.select_for_dispatch(false, None, write)
+        self.select_for_dispatch(false, &[], write)
     }
 
     /// A returned peer has already left userspace. Its adapter must consume
     /// that trap before the next user entry can deliver signals or cancellation.
-    /// Match the full PID so a replacement in the same slot cannot inherit it.
-    pub fn select_for_dispatch(&mut self, after_idle: bool, returned: Option<u32>,
+    /// Match both PID generation and root, even after a queue rotation.
+    pub fn select_for_dispatch(&mut self, after_idle: bool, returned: &[(u32, u32)],
         mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>,
     ) -> *mut Context {
         if after_idle { self.rotate(); }
         if self.tasks[self.current].runnable() && !self.eligible(self.current) {self.rotate();}
         while self.eligible(self.current) {
-            if returned == Some(self.selected_pid())
+            if returned.contains(&(self.selected_pid(), self.tasks[self.current].frame.root))
                 || (self.deliver_user_signal(&mut write) && self.prepare_async_cancellation()) {
                 return &mut self.tasks[self.current].frame;
             }

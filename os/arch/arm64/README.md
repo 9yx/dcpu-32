@@ -503,10 +503,14 @@ It extends `proctest slots` with eight calls to `sched_yield` per child
 before closing the writer. This keeps siblings runnable during later forks.
 Only the published leader and its direct children can participate.
 Exec, republication and slot reuse remove membership. CPU 0 checks
-the next eligible process in queue order and dispatches at most 64
-pairs to their next exception. A pending return blocks another pair.
-The scheduler matches its full PID and consumes the trap before preparing
-a signal handler. If that syscall blocks, a signal that arrived while its
+the eligible queue in order and dispatches at most 64 groups of two
+to seven tasks to their next exception. A service, nonmember, shared
+root or pending user action ends the prefix. CPU 0 takes the first
+trap directly and saves up to six peer returns. A pending return
+blocks another group. The scheduler matches both the full PID and
+the address-space root before deferring signal handling. Processes
+can resume in a different order if a peer is stopped. Replacing a
+root discards its pending return. If that syscall blocks, a signal that arrived while its
 result was queued can interrupt the wait.
 
 When the leader runs, it retains CPU 1. Siblings prefer their previous
@@ -515,12 +519,13 @@ CPU free when it has an equally good alternative. A new task starts
 without a placement hint, including after reuse of a process slot.
 
 Each worker records its counter interval around EL0 entry and return.
-CPU 0 charges both intervals to their respective processes at join, before
-handling either trap. Processing a queued return adds only kernel time.
+CPU 0 charges all intervals to their respective processes at join, before
+handling the first trap. Processing a queued return adds only kernel time.
 Waiting for the other CPU or the POSIX server adds no client user time.
 
-CPU 1 and CPU 4 stay online between these pairs. After saving the trap and
-TLS, each switches to an EL1-only identity map on reserved ASID 255,
+Workers stay online while the CPU mask is unchanged. Before changing
+the mask CPU 0 stops the previous group and waits for PSCI OFF.
+After saving the trap and TLS, each worker switches to an EL1-only identity map on reserved ASID 255,
 clears TPIDR_EL0 and invalidates the previous ASID locally. It checks
 that the former PC and stack are inaccessible to EL0 before reporting
 completion. Only then can CPU 0 reuse the process root. The next
@@ -528,14 +533,16 @@ assignment installs its TTBR0 and synchronizes instruction execution
 with ISB. CPU 0 synchronizes instruction caches across the inner-shareable
 domain when it publishes executable bytes. Cold startup still invalidates
 the local instruction cache. RC 18 means
-the parked pair was lost. Replacing the leader or collecting the result
-stops both workers and waits for PSCI OFF. The QEMU check swaps the two
+the parked group was lost. RC 19 means the delivered trap count differs
+from the sum of all group sizes. Replacing the leader or collecting the result
+stops all workers and waits for PSCI OFF. The QEMU check swaps the two
 roots at the same virtual stack address while both workers remain on.
 
-M is the participating slot mask, N the pair count, X counts pairs
-with distinct starting PCs, S counts pairs of siblings and D counts
-delivered exceptions. Success requires all nine participants, siblings,
-different PCs in at least one pair, two deliveries per pair, RC zero
+M is the participating slot mask, N the group count, X counts groups
+with distinct starting PCs, S counts groups containing only siblings
+and D counts delivered exceptions. Success requires all nine participants,
+a siblings-only group, different PCs in at least one group, D greater
+than twice N (at least one group wider than a pair), RC zero
 and a successful pipe, private memory and waitpid check in the application.
 
 ### Independent processes in QEMU
@@ -554,8 +561,8 @@ Two successful rounds keep the same workers online and migrate every
 task. CPU 0 accounts for all slices before delivering their sched_yield
 calls in queue order. Each secondary contributes two SVCs to the trace.
 The test checks the saved PC, TLS and private stack marker on each
-return. The Lenovo console still limits slotrun to two simultaneous
-tasks and one queued return.
+return. The same return buffer used by slotrun receives peers in reverse
+order. The test rejects a stale PID and checks each trap is consumed once.
 
 On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated
 processes chosen by the ordinary queue. The [test](user_round.rs)

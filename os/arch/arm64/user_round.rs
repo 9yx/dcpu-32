@@ -707,10 +707,24 @@ unsafe fn resident_group<const N: usize>() -> bool {
         }
         let Ok(results) = run_group(cpus, next, true) else { return false; };
         if !workers_parked() || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
-        for (i, result) in results.iter().enumerate() {
+        let mut pending = crate::handoff::Returns::EMPTY;
+        let (pid, ctx) = batch[1];
+        pending.insert(pid + dcpu32_os_abi::MAX_TASKS as u32, ctx.root, results[1]);
+        pending.owners(kernel);
+        if !pending.is_empty() { return false; }
+        for (i, result) in results.iter().enumerate().rev() {
             kernel.record_worker(batch[i].0, cpus[i], result.elapsed_us());
+            if i != 0 { pending.insert(batch[i].0, batch[i].1.root, *result); }
         }
-        for (i, result) in results.iter().enumerate() {
+        for i in 0..N {
+            let owners = pending.owners(kernel);
+            let Some(selected) = kernel.select_for_dispatch(false, &owners, |_, _, _| Err(14)).as_ref().copied()
+                else { return false; };
+            let result = if i == 0 { results[0] } else {
+                let Some((pid, slice)) = pending.remove(selected.root) else { return false; };
+                if pid != kernel.selected_pid() || pending.remove(selected.root).is_some() { return false; }
+                slice
+            };
             let expected = 100 * (i as u64 + 1) + pass;
             let (pid, ctx) = batch[i];
             if kernel.selected_pid() != pid || kernel.worker_mask(pid) != 1 << cpus[i]
@@ -723,6 +737,7 @@ unsafe fn resident_group<const N: usize>() -> bool {
             next[i].frame = result.frame;
             next[i].tp = result.tp;
         }
+        if !pending.is_empty() { return false; }
         cpus.rotate_left(1);
     }
     stop_workers();
