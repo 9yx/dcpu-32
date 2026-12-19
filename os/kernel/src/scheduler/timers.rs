@@ -548,7 +548,13 @@ mod tests {
         kernel.timer_call(2, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 41, 0]);
         let id = kernel.tasks[2].frame.regs[B];
         kernel.timer_call(2, TIMER_SET_RELATIVE, id, [100, 0, 0, 0]);
-        kernel.record_worker(kernel.selected_pid(), 1, 110);
+        let pid = kernel.selected_pid();
+        let (timer, mut run) = kernel.prepare_worker(pid, 0x3000).unwrap();
+        assert_eq!(timer.deadline(0), 100);
+        run.finish(40, false);
+        assert_eq!(run.resume(timer, 200).unwrap().deadline(200), 260);
+        run.finish(70, false);
+        kernel.commit_worker(pid, 0x3000, 1, run).unwrap();
         kernel.account_joined_trap(true);
         kernel.wait_for_pending_signal(2, bit, true, Ok(Some(0)));
         assert_eq!(kernel.tasks[2].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);

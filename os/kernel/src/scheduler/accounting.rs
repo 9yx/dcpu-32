@@ -99,10 +99,14 @@ impl Kernel {
 
     pub(super) fn charge_execution(&mut self, running: usize, thread: usize, service: bool,
                                     user_us: u32, defer_sporadic: bool) {
-        let bill = self.tasks[thread].leader_slot();
         let elapsed = u64::from(user_us);
         self.charge_slice(running, user_us);
         if !defer_sporadic { self.charge_sporadic(thread, elapsed); }
+        self.charge_totals(thread, service, elapsed);
+    }
+
+    pub(super) fn charge_totals(&mut self, thread: usize, service: bool, elapsed: u64) {
+        let bill = self.tasks[thread].leader_slot();
         self.groups.charge(self.tasks[bill].cgroup, elapsed);
         self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
         let times = &mut self.tasks[bill].cpu_times;
@@ -324,13 +328,18 @@ mod tests {
     #[test]
     fn joined_workers_charge_overlapping_intervals_before_either_trap() {
         let mut k = Kernel::new();
-        k.start(&[[0; 3]; 4], 0);
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
         k.current = 2;
         k.account_dispatch(100);
         // CPU 1 ran [110, 150), CPU 4 ran [120, 200). Both workers
         // detached before the coordinator saw the first trap at 300.
-        k.record_worker(3, 1, 150 - 110);
-        k.record_worker(4, 4, 200 - 120);
+        let (_, mut first) = k.prepare_worker(3, 2).unwrap();
+        let (_, mut second) = k.prepare_worker(4, 3).unwrap();
+        first.finish(150 - 110, false);
+        second.finish(200 - 120, false);
+        assert!(k.commit_worker(3, 2, 1, second).is_none());
+        k.commit_worker(4, 3, 4, second).unwrap();
+        k.commit_worker(3, 2, 1, first).unwrap();
         assert_eq!(k.tasks[2].thread_cpu_us, 40);
         assert_eq!(k.tasks[3].thread_cpu_us, 80);
         k.account_joined_trap(true);

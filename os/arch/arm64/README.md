@@ -394,10 +394,15 @@ job. It validates each mapping before EL0. CPU 0 temporarily switches to the
 queued address space, records a delayed trap and restores the first root,
 TLS and fault address. `smplocal` reports extra jobs completed by CPU 0
 (CPU0) and all CPUs (RUN), excluding the initial tasks.
-The atomic job masks live in cacheable kernel memory. Each job owns a
-separate trap frame until all workers have joined. CPU 0 still serializes
-system calls and accounts each slice on the CPU that actually ran it.
-Queues expire at the end of the round, so tasks cannot survive PID reuse.
+The atomic job masks live in cacheable kernel memory. Each timed application
+owns a trap frame and a private [WorkerRun](../../kernel/src/scheduler/round.rs).
+The executing CPU updates the demand estimate and consumed quantum on exit
+from EL0, before offering a frame for migration. Both intervals travel with
+the frame, excluding time spent waiting for a peer. Workers never borrow
+the task table. After the join CPU 0 checks the PID, root and dispatch
+generation, accepts each completed result once and adds the combined time
+to thread, process and group clocks. A replacement dispatch invalidates
+any uncommitted result of a cancelled launch.
 
 The scheduler places extra jobs on the lane with the least predicted CPU
 time, breaking ties by affinity. A new task starts at its nominal quantum.

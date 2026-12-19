@@ -319,10 +319,9 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     for (i, &root) in roots.iter().enumerate() {
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if leader.is_none() {
-            let kernel = &*(&raw const crate::KERNEL);
-            let timer = kernel.worker_timer(pids[i], root as u32).ok_or(16u32)?;
-            slices[i].job_ids = kernel.worker_job_ids(pids[i], root as u32);
-            slices[i].can_yield = kernel.worker_can_yield(pids[i], root as u32);
+            let kernel = &mut *(&raw mut crate::KERNEL);
+            let (timer, run) = kernel.prepare_worker(pids[i], root as u32).ok_or(16u32)?;
+            slices[i].run = Some(run);
             slices[i].preempt_after(timer);
         }
         if full { tasks[i].hard = if i == 0 { 1 } else { available & !1 }; }
@@ -384,21 +383,24 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             FULL[5] = FULL[5].wrapping_add(slice.queries);
             FULL[6] = FULL[6].wrapping_add(u32::from(slice.esr == u64::MAX));
         }
-        let elapsed = slice.elapsed_us();
         let cpu = slice.migrated_to.map_or(cpus[i], usize::from);
-        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-        if leader.is_none() {
-            RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
-            if let Some(first) = slice.before_yield_us {
-                let home = cpus[i];
-                RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
-                let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
-                *count = count.wrapping_add(1);
+        let kernel = &mut *(&raw mut crate::KERNEL);
+        if let Some(run) = slice.run {
+            let (before, elapsed) = kernel.commit_worker(pids[i], roots[i] as u32, cpu, run)
+                .expect("stale worker accounting");
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            {
+                RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
+                if let Some(first) = before {
+                    let home = cpus[i];
+                    RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
+                    let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
+                    *count = count.wrapping_add(1);
+                }
             }
+        } else {
+            kernel.record_worker(pids[i], cpu, slice.elapsed_us());
         }
-        (&mut *(&raw mut crate::KERNEL)).record_worker_slice(
-            pids[i], cpu, elapsed, slice.esr == u64::MAX, slice.before_yield_us,
-        );
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }
     let Some(leader) = leader else { return Ok(slices[0]); };

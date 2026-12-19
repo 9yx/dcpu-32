@@ -102,11 +102,9 @@ pub struct Slice {
     pub far: u64,
     pub local: bool,
     pub denials: u32,
-    pub job_ids: Option<[u32; 2]>,
+    pub run: Option<crate::scheduler::WorkerRun>,
     pub queries: u32,
-    pub before_yield_us: Option<u32>,
     pub migrated_to: Option<u8>,
-    pub can_yield: bool,
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
@@ -168,15 +166,13 @@ impl Slice {
     // The caller owns this frame, either initially or by exclusive claim.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     fn resume_yield(&mut self, ran_peer: bool) -> bool {
+        let Some(run) = &mut self.run else { return false; };
         if !dcpu32_arm64::paired::local_yield(
-            self.esr, self.frame.pc, self.frame.x[8], self.can_yield, ran_peer,
+            self.esr, self.frame.pc, self.frame.x[8], run.can_yield(), ran_peer,
         ) { return false; }
-        let used = self.elapsed_us();
-        let Some(rest) = self.timer.and_then(|t| t.after_yield(used, crate::micros())) else {
+        let Some(rest) = self.timer.and_then(|t| run.resume(t, crate::micros())) else {
             return false;
         };
-        self.before_yield_us = Some(used);
-        self.can_yield = false;
         self.frame.x[..5].fill(0);
         self.frame.x[8] = 0;
         self.preempt_after(rest);
@@ -187,7 +183,7 @@ impl Slice {
         Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None,
-            job_ids: None, queries: 0, before_yield_us: None, migrated_to: None, can_yield: false }
+            run: None, queries: 0, migrated_to: None }
     }
 }
 
@@ -348,7 +344,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                     // touch mail again until the next coordinator release.
                     let frame = &(*mail).frame;
                     if dcpu32_arm64::paired::yield_request(
-                        (*mail).esr, frame.pc, frame.x[8], (*mail).can_yield,
+                        (*mail).esr, frame.pc, frame.x[8], (*mail).run.as_ref().is_some_and(|r| r.can_yield()),
                     ) { YIELDED.offer(cpu); }
                     YIELDED.steal(cpu).and_then(|source| {
                         let other = MAIL[source - 1].slice.get().cast::<Slice>();
@@ -406,7 +402,8 @@ unsafe fn enter_slice(slice: &mut Slice) {
         if slice.frame.pstate & 0x80 == 0 {
             let frame = &mut slice.frame;
             if let Some(reply) = dcpu32_arm64::paired::local_reply(
-                slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1], slice.job_ids,
+                slice.esr, frame.pc, frame.x[8], frame.x[0], frame.x[1],
+                slice.run.as_ref().and_then(|run| run.job_ids()),
             ) {
                 match reply {
                     Ok(id) => {
@@ -441,6 +438,10 @@ unsafe fn timed_slice(slice: &mut Slice) {
     }
     #[cfg(any(feature = "irq-test", feature = "tablet-smp"))]
     { slice.frame.pstate |= 0x80; }
+    if let Some(run) = &mut slice.run {
+        let end = crate::ticks_to_micros(slice.end, hz);
+        run.finish(end.saturating_sub(now).min(u32::MAX as u64) as u32, slice.esr == u64::MAX);
+    }
 }
 
 unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,

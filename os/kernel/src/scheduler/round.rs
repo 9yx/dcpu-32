@@ -1,17 +1,82 @@
 //! Single-writer dispatch. The adapter runs a bounded slice per
 //! CPU and must join all CPUs before returning. Timed rounds can also return IRQs.
 //! No worker borrows the scheduler or owns a pointer into its task table.
-use super::{Context, Kernel};
+use super::{Context, DispatchTimer, Kernel, Scheduling};
+use dcpu32_os_abi::process::SCHED_OTHER;
+
+/// Private ordinary scheduling state. It travels with the architecture
+/// frame and contains no references into the coordinator's task table.
+#[derive(Clone, Copy)]
+pub struct WorkerRun {
+    epoch: u64,
+    pid: u32,
+    root: u32,
+    period: u32,
+    used: u32,
+    demand: crate::smp::Demand,
+    first: Option<u32>,
+    last: Option<u32>,
+    ids: Option<[u32; 2]>,
+    allow_yield: bool,
+}
+
+impl WorkerRun {
+    pub fn job_ids(&self) -> Option<[u32; 2]> { self.ids }
+    pub fn can_yield(&self) -> bool { self.allow_yield && self.first.is_none() }
+
+    /// Close the interval on the executing CPU before offering the frame.
+    pub fn finish(&mut self, elapsed: u32, interrupted: bool) {
+        assert!(self.last.is_none());
+        if interrupted { self.allow_yield = false; }
+        self.demand.observe(elapsed, interrupted, self.period);
+        Scheduling::charge_interval(&mut self.used, elapsed, self.period);
+        self.last = Some(elapsed);
+    }
+
+    pub fn resume(&mut self, timer: DispatchTimer, now: u64) -> Option<DispatchTimer> {
+        if !self.can_yield() { return None; }
+        let rest = timer.after_yield(self.last?, now)?;
+        self.first = self.last.take();
+        self.used = 0;
+        Some(rest)
+    }
+}
 
 impl Kernel {
-    /// Do not let the first CPU to drain the queue advance the same
-    /// spinning thread on every round. A different syscall or preemption
-    /// ends a sequence of voluntary yields.
-    pub fn worker_can_yield(&self, pid: u32, root: u32) -> bool {
-        let Some(slot) = super::task_slot(pid) else { return false; };
-        let task = &self.tasks[slot];
-        self.owns_trap(pid, root) && !self.is_service(slot) && task.filter.is_none()
-            && !task.yielded_locally
+    /// Issue a fresh epoch even when a previous launch was cancelled.
+    /// A spinning thread gets one extra turn per sequence of yields.
+    pub fn prepare_worker(&mut self, pid: u32, root: u32) -> Option<(DispatchTimer, WorkerRun)> {
+        let timer = self.worker_timer(pid, root)?;
+        let ids = self.worker_job_ids(pid, root);
+        let task = &mut self.tasks[super::task_slot(pid)?];
+        if task.scheduling.policy != SCHED_OTHER { return None; }
+        task.worker_epoch = task.worker_epoch.wrapping_add(1);
+        Some((timer, WorkerRun {
+            epoch: task.worker_epoch, pid, root, period: timer.weight(),
+            used: task.scheduling.slice_used, demand: task.demand, first: None, last: None,
+            ids, allow_yield: ids.is_some() && !task.yielded_locally,
+        }))
+    }
+
+    /// Apply only the latest finished dispatch once. The caller has joined
+    /// all CPUs, so aggregate process and group clocks remain single-writer.
+    pub fn commit_worker(&mut self, pid: u32, root: u32, cpu: usize, run: WorkerRun)
+        -> Option<(Option<u32>, u32)>
+    {
+        let last = run.last?;
+        if (pid, root) != (run.pid, run.root) || cpu >= u32::BITS as usize || !self.owns_trap(pid, root) {
+            return None;
+        }
+        let slot = super::task_slot(pid)?;
+        let task = &mut self.tasks[slot];
+        if task.worker_epoch != run.epoch || task.scheduling.policy != SCHED_OTHER { return None; }
+        task.worker_epoch = task.worker_epoch.wrapping_add(1);
+        task.last_worker = Some(cpu as u8);
+        task.demand = run.demand;
+        task.scheduling.slice_used = run.used;
+        task.yielded_locally |= run.first.is_some();
+        self.charge_totals(slot, false, u64::from(last) + u64::from(run.first.unwrap_or(0)));
+        Some((run.first, last))
     }
 
     /// A placement hint for joined workers, never a constraint. The task
@@ -26,24 +91,13 @@ impl Kernel {
     /// Charge a completed application slice before handling either trap.
     /// This also covers a peer killed before its queued trap is consumed.
     pub fn record_worker(&mut self, pid: u32, cpu: usize, user_us: u32) {
-        self.record_worker_slice(pid, cpu, user_us, false, None);
-    }
-
-    pub fn record_worker_slice(&mut self, pid: u32, cpu: usize, user_us: u32, interrupted: bool,
-                               before_yield_us: Option<u32>) {
         let Some(slot) = super::task_slot(pid) else { return; };
         if self.is_service(slot) { return; }
         let task = &mut self.tasks[slot];
         if task.pid == pid && task.thread_alive() && cpu < u32::BITS as usize {
             task.last_worker = Some(cpu as u8);
             let period = super::clock::quantum_us(task.nice);
-            if let Some(first) = before_yield_us {
-                task.yielded_locally = true;
-                task.demand.observe(first, false, period);
-                self.charge_execution(slot, slot, false, first, false);
-                self.tasks[slot].scheduling.end_ordinary_slice();
-            }
-            self.tasks[slot].demand.observe(user_us, interrupted, period);
+            task.demand.observe(user_us, false, period);
             self.charge_execution(slot, slot, false, user_us, false);
         }
     }
@@ -247,17 +301,21 @@ mod tests {
         let mut k = Kernel::new();
         k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
         k.current = 2;
-        assert!(k.worker_can_yield(3, 2));
-        k.record_worker_slice(3, 0, 1, false, Some(1));
+        let (timer, mut run) = k.prepare_worker(3, 2).unwrap();
+        assert!(run.can_yield());
+        run.finish(1, false);
+        run.resume(timer, 1).unwrap();
+        run.finish(1, false);
+        k.commit_worker(3, 2, 0, run).unwrap();
         let mut frame = k.tasks[2].frame;
         frame.regs[super::super::EX] = SCHED_YIELD;
         k.syscall_trap(frame, |_,_| unreachable!(), |_| unreachable!(), |_| unreachable!(), |_| unreachable!());
-        assert!(!k.worker_can_yield(3, 2));
+        assert!(!k.prepare_worker(3, 2).unwrap().1.can_yield());
         k.current = 2;
         k.interrupt_trap(frame);
-        assert!(k.worker_can_yield(3, 2));
+        assert!(k.prepare_worker(3, 2).unwrap().1.can_yield());
         k.tasks[2].filter = Some(0);
-        assert!(!k.worker_can_yield(3, 2));
+        assert!(!k.prepare_worker(3, 2).unwrap().1.can_yield());
     }
 
     #[test]
@@ -265,11 +323,39 @@ mod tests {
         let mut k = Kernel::new();
         k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
         k.current = 2;
-        k.record_worker_slice(3, 1, 2000, true, Some(3000));
+        let (timer, mut run) = k.prepare_worker(3, 2).unwrap();
+        run.finish(3000, false);
+        let rest = run.resume(timer, 4000).unwrap();
+        assert_eq!(rest.deadline(4000), 11000);
+        assert!(k.commit_worker(3, 2, 0, run).is_none());
+        run.finish(2000, true);
+        assert_eq!(run.used, 2000);
+        assert!(run.resume(rest, 7000).is_none());
+        assert_eq!(k.tasks[2].thread_cpu_us, 0);
+        assert_eq!(k.commit_worker(3, 2, 1, run), Some((Some(3000), 2000)));
         assert_eq!(k.tasks[2].thread_cpu_us, 5000);
         assert_eq!(k.worker_timer(3, 2).unwrap().deadline(0), 8000);
-        k.record_worker_slice(3 + dcpu32_os_abi::MAX_TASKS as u32, 1, 4, true, Some(7));
+        assert!(k.commit_worker(3, 2, 1, run).is_none());
+        assert!(k.commit_worker(3 + dcpu32_os_abi::MAX_TASKS as u32, 2, 1, run).is_none());
         assert_eq!(k.tasks[2].thread_cpu_us, 5000);
+    }
+
+    #[test]
+    fn cancelled_dispatch_cannot_replace_the_latest_worker_state() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0]], 0);
+        k.current = 2;
+        let (_, mut stale) = k.prepare_worker(3, 2).unwrap();
+        stale.finish(500, true);
+        let (_, mut active) = k.prepare_worker(3, 2).unwrap();
+        assert!(k.commit_worker(3, 2, 1, stale).is_none());
+        assert!(k.commit_worker(3, 2, 1, active).is_none());
+        active.finish(0, false);
+        assert!(k.commit_worker(3, 1, 1, active).is_none());
+        assert_eq!(k.commit_worker(3, 2, 4, active), Some((None, 0)));
+        assert!(k.commit_worker(3, 2, 1, active).is_none());
+        assert_eq!(k.tasks[2].thread_cpu_us, 0);
+        assert_eq!(k.worker_mask(3), 1 << 4);
     }
 
     #[test]

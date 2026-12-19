@@ -21,6 +21,7 @@ use dcpu32_os_abi::{
 
 mod accounting;
 mod round;
+pub use round::WorkerRun;
 pub use crate::smp::CpuAffinity;
 mod timing;
 mod profile;
@@ -180,6 +181,7 @@ enum JoinStatus {
 #[derive(Clone, Copy)]
 struct Task {
     last_worker: Option<u8>,
+    worker_epoch: u64,
     yielded_locally: bool,
     demand: crate::smp::Demand,
     cgroup: u8,
@@ -224,6 +226,7 @@ struct Task {
 impl Task {
     const EMPTY: Self = Self {
         last_worker: None,
+        worker_epoch: 0,
         yielded_locally: false,
         demand: crate::smp::Demand::EMPTY,
         cgroup: 0,
@@ -1161,6 +1164,7 @@ impl Kernel {
         }
         self.tasks[slot] = Task {
             last_worker: None,
+            worker_epoch: 0,
             yielded_locally: false,
             demand: crate::smp::Demand::EMPTY,
             user_namespace,

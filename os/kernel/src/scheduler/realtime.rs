@@ -11,11 +11,19 @@ pub(super) struct Scheduling {
     pub policy: i32,
     pub priority: u8,
     order: i64,
-    slice_used: u32,
+    pub(super) slice_used: u32,
     sporadic: Option<(u8, SporadicBudget)>,
 }
 
 impl Scheduling {
+    /// Return true when the current dispatch interval is exhausted.
+    pub(super) fn charge_interval(used: &mut u32, elapsed: u32, interval: u32) -> bool {
+        *used = used.saturating_add(elapsed);
+        if *used < interval { return false; }
+        *used = 0;
+        true
+    }
+
     pub const NORMAL: Self = Self { policy: SCHED_OTHER, priority: 0, order: 0, slice_used: 0, sporadic: None };
 
     pub fn new(policy: i32, priority: i32) -> Option<Self> {
@@ -369,12 +377,10 @@ impl Kernel {
         let task = &mut self.tasks[slot];
         let scheduling = &mut task.scheduling;
         if matches!(scheduling.policy, SCHED_RR | SCHED_OTHER) {
-            scheduling.slice_used = scheduling.slice_used.saturating_add(elapsed);
-            if scheduling.slice_used >= scheduling.interval(task.nice) {
-                scheduling.slice_used = 0;
-                if scheduling.policy == SCHED_RR {
-                    self.realtime_tail(slot);
-                }
+            let interval = scheduling.interval(task.nice);
+            if Scheduling::charge_interval(&mut scheduling.slice_used, elapsed, interval)
+                && scheduling.policy == SCHED_RR {
+                self.realtime_tail(slot);
             }
         }
     }
