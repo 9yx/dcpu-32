@@ -77,10 +77,22 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
     if matches!(&*(&raw const RETURNED), Some(r) if r.slot == slot) {
         let returned = (&mut *(&raw mut RETURNED)).take().unwrap();
         if returned.pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
-        RESULT[5] |= 2;
+        if matches!(REQUEST, Handoff::Family { .. }) { RESULT[5] += 1; }
+        else { RESULT[5] |= 2; }
         return Some(returned.slice);
     }
     let request = REQUEST;
+    if let Handoff::Family { leader, members } = request {
+        if (&*(&raw const RETURNED)).is_some() || RESULT[4] != 0 || RESULT[1] >= 64
+            || slot >= 32 || members & (1 << slot) == 0 { return None; }
+        let (pid, context) = (&*(&raw const crate::KERNEL)).ordinary_peer()?;
+        let peer = context.root as usize;
+        if peer >= 32 || members & (1 << peer) == 0 { return None; }
+        return match run_users(slot, *next, pid, context, leader) {
+            Ok(slice) => Some(slice),
+            Err(rc) => { RESULT[4] = rc; None }
+        };
+    }
     if let Handoff::Pair(parent, child, mode) = request {
         if mode == BoardCall::ArmForkRun {
             if slot != parent && slot != child { return None; }
@@ -153,22 +165,39 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
     let (pid, context) = (&*(&raw const crate::KERNEL)).fork_peer(parent, child).ok_or(15u32)?;
     let peer = if slot == parent { child } else { parent };
     if context.root as usize != peer || context.pc as u64 != frame.pc
-        || FRAMES[peer].pc != frame.pc || crate::TP[peer] != crate::TP[slot] { return Err(16); }
+        || crate::TP[peer] != crate::TP[slot] { return Err(16); }
+    run_users(slot, frame, pid, context, parent)
+}
+
+unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context, leader: usize)
+    -> Result<crate::handoff::Slice, u32>
+{
+    let peer = context.root as usize;
+    if peer >= crate::SLOTS || FRAMES[peer].pc != context.pc as u64 { return Err(16); }
     let mut other = FRAMES[peer];
     crate::apply_reply(&mut other, &context);
     let first = tablet::memory::fork_slice(slot, frame, crate::TP[slot])?;
     let second = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
     let mut cpus = tablet::FORK_CPUS;
-    if slot == child { cpus.swap(0, 1); }
+    if peer == leader { cpus.swap(0, 1); }
     let [a, b] = crate::handoff::run_pair(cpus, [first, second])?;
     // Once either context ran, both actual returns must be dispatched.
     // Diagnostic mismatches below can never retry a pre-fork frame.
     let overlap = a.end.min(b.end).saturating_sub(a.start.max(b.start));
     let rc = if [a, b].iter().any(|r| r.esr != 0x56000000
         || !(0x42001004..=0x42200000).contains(&r.frame.pc)
-        || !tablet::memory::child_stack(r.frame.sp) || r.tp != first.tp) { 17 } else { 0 };
-    let (p, c) = if slot == parent { (a.frame.pc, b.frame.pc) } else { (b.frame.pc, a.frame.pc) };
-    RESULT = [p as u32, c as u32, overlap.min(u32::MAX as u64) as u32, first.tp as u32, rc, 1];
+        || !tablet::memory::child_stack(r.frame.sp)) || a.tp != first.tp || b.tp != second.tp { 17 } else { 0 };
+    if matches!(REQUEST, Handoff::Family { .. }) {
+        RESULT[0] |= (1 << slot) | (1 << peer);
+        RESULT[1] += 1;
+        RESULT[2] += u32::from(frame.pc != other.pc);
+        RESULT[3] += u32::from(slot != leader && peer != leader);
+        RESULT[4] = rc;
+        RESULT[5] += 1;
+    } else {
+        let (p, c) = if slot == leader { (a.frame.pc, b.frame.pc) } else { (b.frame.pc, a.frame.pc) };
+        RESULT = [p as u32, c as u32, overlap.min(u32::MAX as u64) as u32, first.tp as u32, rc, 1];
+    }
     RETURNED = Some(Returned { slot: peer, pid, slice: b });
     Ok(a)
 }

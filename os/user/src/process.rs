@@ -275,7 +275,7 @@ pub(crate) fn set_scheduling_with(
 }
 
 /// Give the next runnable task a turn without arming a timer.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn sched_yield() -> Result<(), u32> {
     let reply = crate::transport::invoke(dcpu32_os_abi::process::SCHED_YIELD, 0, [0; 4]);
     match (reply.status, reply.words[0]) {

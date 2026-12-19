@@ -12,10 +12,20 @@ impl Kernel {
             || ![parent, child].contains(&self.current) { return None; }
         let p = &self.tasks[parent];
         let c = &self.tasks[child];
-        if c.parent != p.pid || p.frame.root == c.frame.root || p.frame.pc != c.frame.pc {
-            return None;
-        }
-        for slot in [parent, child] {
+        if c.parent != p.pid || p.frame.pc != c.frame.pc { return None; }
+        let peer = self.ordinary_peer()?;
+        let expected = if self.current == parent { c.pid } else { p.pid };
+        (peer.0 == expected).then_some(peer)
+    }
+
+    /// Preview the next ordinary process without changing queue position.
+    /// CPU 0 must join both workers before mutating the scheduler.
+    pub fn ordinary_peer(&self) -> Option<(u32, Context)> {
+        if self.current >= self.slot_end || self.realtime_candidates() != 0
+            || self.has_sporadic() || self.groups.timed() { return None; }
+        let peer = self.next_ordinary()?;
+        if self.tasks[self.current].frame.root == self.tasks[peer].frame.root { return None; }
+        for slot in [self.current, peer] {
             let t = &self.tasks[slot];
             if self.is_service(slot) || !self.eligible(slot) || t.process_id != t.pid
                 || t.signals.deliverable() != 0 || t.cancellation.async_requested()
@@ -23,11 +33,6 @@ impl Kernel {
                     other != slot && task.alive() && task.frame.root == t.frame.root)
             { return None; }
         }
-        // Preview the same queue as rotate() without changing priority,
-        // service admission or budgets. Those policies stay serial.
-        let peer = if self.current == parent { child } else { parent };
-        if self.realtime_candidates() != 0 || self.has_sporadic() || self.groups.timed()
-            || self.next_ordinary() != Some(peer) { return None; }
         Some((self.tasks[peer].pid, self.tasks[peer].frame))
     }
 
@@ -80,6 +85,27 @@ impl Kernel {
 mod tests {
     use super::*;
     fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }
+
+    #[test]
+    fn independent_peer_preserves_order_and_rejects_shared_roots() {
+        let mut k = Kernel::new();
+        assert!(k.ordinary_peer().is_none());
+        k.start(&[[1, 10, 0], [2, 20, 0], [3, 30, 0], [4, 40, 0]], 0);
+        assert!(k.ordinary_peer().is_none()); // service next
+        k.current = 2;
+        assert!(k.fork_peer(2, 3).is_none());
+        let (pid, next) = k.ordinary_peer().unwrap();
+        assert_eq!((k.current, pid, next.pc, next.root), (2, 4, 40, 4));
+        k.tasks[0].frame.root = 4;
+        assert!(k.ordinary_peer().is_none());
+        k.tasks[0].frame.root = 3;
+        assert!(k.ordinary_peer().is_none());
+        k.tasks[0].frame.root = 1;
+        k.tasks[3].stopped = true;
+        assert_eq!(k.ordinary_peer().unwrap().1.pc, 10);
+        k.rotate();
+        assert_eq!(k.current, 0);
+    }
 
     #[test]
     fn exclusive_roots_and_fair_resume() {

@@ -24,6 +24,34 @@ static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"
     .section .fixture, "ax"
+    .global sum_client
+sum_client:
+    add x19, x0, x1
+    bl 9f
+    svc #0
+    .global sum_end
+sum_end:
+    brk #0
+    .global product_client
+product_client:
+    mul x19, x0, x1
+    bl 9f
+    svc #0
+    .global product_end
+product_end:
+    brk #0
+9:  str x19, [sp]
+    stlr x19, [x2]
+    mov x5, #0x1000000
+8:  ldar x6, [x3]
+    cmp x6, x4
+    b.eq 7f
+    subs x5, x5, #1
+    b.ne 8b
+    svc #8
+7:  ldr x0, [sp]
+    ret
+
     .global round_client
 round_client:
     mov x0, #0
@@ -116,6 +144,63 @@ pub unsafe fn enter(cpu: usize) -> bool {
     esr == (0x15 << 26 | 1 << 25 | 7)
 }
 
+// Independent boot tasks, with neither a common fork site nor a parent
+// relationship. The real scheduler chooses the peer before CPU_ON.
+unsafe fn independent(cpus: [usize; 2]) -> bool {
+    use super::handoff::{run_pair, Mapping, Slice};
+    extern "C" { fn sum_client(); fn product_client(); fn sum_end(); fn product_end(); }
+    let kernel = &mut *(&raw mut KERNEL);
+    let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
+    let entries = [sum_client as *const () as u32, product_client as *const () as u32];
+    let ends = [sum_end as *const () as u64, product_end as *const () as u64];
+    kernel.start(&[[0, 0, 0], [1, 0, 0], [2, entries[0], SHARED as u32],
+                  [3, entries[1], SHARED as u32]], 0);
+    for _ in 0..2 {
+        let Some(task) = selected(kernel) else { return false; };
+        kernel.interrupt_trap(task);
+    }
+    let Some(first) = selected(kernel) else { return false; };
+    let Some((pid, second)) = kernel.ordinary_peer() else { return false; };
+    if first.root != 2 || second.root != 3 || pid != 4 { return false; }
+    let expected = [12, 35];
+    let inputs = core::array::from_fn(|i| {
+        let ctx = [first, second][i];
+        let root = ctx.root as usize;
+        prepare(cpus[i], root);
+        ARRIVED.0[i].store(0, Ordering::Release);
+        STACKS[root].0[MARKER] = 0;
+        let mut frame = BLANK;
+        frame.pc = ctx.pc.into();
+        frame.sp = ctx.regs[15].into();
+        frame.x[..5].copy_from_slice(&[5, 7, (SHARED + i * 8) as u64,
+            (SHARED + (1 - i) * 8) as u64, expected[1 - i]]);
+        let mapping = Mapping {
+            text: (frame.pc as usize, frame.pc as usize),
+            stack: (frame.sp as usize, &raw const STACKS[root].0[MARKER] as usize),
+        };
+        Slice::new(frame, ctx.regs[13].into(), &raw const TREES[cpus[i]] as u64, Some(mapping))
+    });
+    let Ok(results) = run_pair(cpus, inputs) else { return false; };
+    for (i, result) in results.iter().enumerate() {
+        let Some(mut ctx) = selected(kernel) else { return false; };
+        if ctx.root != 2 + i as u32 || ctx.pc != entries[i]
+            || result.esr != 0x56000000 || result.frame.pc != ends[i]
+            || result.frame.x[0] != expected[i] || result.frame.x[6] != expected[1 - i]
+            || STACKS[ctx.root as usize].0[MARKER] != expected[i] { return false; }
+        ctx.pc = result.frame.pc as u32;
+        ctx.regs[0] = result.frame.x[0] as u32;
+        kernel.interrupt_trap(ctx);
+    }
+    // Rotate back through both boot tasks and verify the saved contexts.
+    for slot in 0..4 {
+        let Some(ctx) = selected(kernel) else { return false; };
+        if ctx.root != slot as u32 || (slot >= 2 && (ctx.pc != ends[slot - 2] as u32
+            || ctx.regs[0] != expected[slot - 2] as u32)) { return false; }
+        kernel.interrupt_trap(ctx);
+    }
+    true
+}
+
 pub unsafe fn check(count: usize) -> bool {
     extern "C" { fn round_client(); }
     let pc = round_client as *const () as u32;
@@ -145,7 +230,8 @@ pub unsafe fn check(count: usize) -> bool {
             || super::handoff::pair(cpus, roots, sp, SHARED, [markers[0], markers[0].add(1)]) != 24
             || ARRIVED.0[0].load(Ordering::Acquire) != 0
             || super::handoff::pair(cpus, roots, sp, SHARED, markers) != 0
-            || markers.iter().any(|p| p.read_volatile() != 0x1234) { return false; }
+            || markers.iter().any(|p| p.read_volatile() != 0x1234)
+            || !independent(cpus) { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);

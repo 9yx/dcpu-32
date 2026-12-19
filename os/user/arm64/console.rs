@@ -152,6 +152,7 @@ extern "C" fn console_main() -> ! {
         assert_eq!(run(b"proctest orphan"), Some(0));
         assert_eq!(run(b"true"), Some(0));
         assert_eq!(run(b"proctest slots"), Some(0));
+        assert_eq!(run(b"proctest ready"), Some(0));
         assert_eq!(run(b"proctest"), Some(0));
         assert_eq!(run(b"env -i K=v /tmp/execprobe ok"), Some(35));
         assert_eq!(run(b"xargs /tmp/execprobe < /tmp/test"), Some(0));
@@ -275,9 +276,10 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
-            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" | b"forkrun" => {
+            b"cpuprobe" | b"childtest" | b"apptest" | b"migrtest" | b"pairtest" | b"forkrun" | b"slotrun" => {
                 let armed = match command {
                     b"childtest" => board_call!(ArmChildTest),
+                    b"slotrun" => board_call!(ArmSlotRun),
                     b"forkrun" => board_call!(ArmForkRun),
                     b"pairtest" => board_call!(ArmPairTest),
                     b"migrtest" => board_call!(ArmMigration),
@@ -288,10 +290,15 @@ extern "C" fn console_main() -> ! {
                     last_status = 1;
                     write(b"CPU unavailable");
                 } else {
-                    let result = apps.run(b"proctest", &env);
+                    let program: &[u8] = if command == b"slotrun" { b"proctest ready" } else { b"proctest" };
+                    let result = apps.run(program, &env);
                     let words = board_call!(ProcessResult);
                     let mut out = [0; debug::LINE_BYTES];
-                    let (template, ok) = if command == b"forkrun" {
+                    let (template, ok) = if command == b"slotrun" {
+                        (b"M=00000000 N=00000000\nX=00000000 S=00000000\nRC=00000000 D=00000000".as_slice(),
+                         words[0].count_ones() == 9 && words[1] > 1 && words[2] > 0 && words[3] > 0
+                         && words[4] == 0 && words[5] == words[1] * 2)
+                    } else if command == b"forkrun" {
                         (b"P=00000000 C=00000000\nDT=00000000 T=00000000\nRC=00000000 D=00000000".as_slice(),
                          words[2] > 0 && words[3] as usize == loader::tls_address()
                          && words[4] == 0 && words[5] == 3)

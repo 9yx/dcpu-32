@@ -1,7 +1,7 @@
 //! Admission for the two-service boot profile (console, POSIX, then apps).
 //! Keep native-width arguments until admission so truncation cannot grant access.
 use dcpu32_os_abi::{
-    process::{READ_ARGUMENTS, SNAPSHOT},
+    process::{READ_ARGUMENTS, SCHED_YIELD, SNAPSHOT},
     signal::{KILL, KILL_GROUP_OTHERS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGWAIT_INFO},
     CLOCK_SLEEP_US, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETSID, NICE_ADJUST,
     PRIO_ADJUST, PRIO_GET, PRIO_SET, PROCESS_USAGE, RECEIVE_EVENT, SETPGID, WAITPID,
@@ -24,7 +24,7 @@ pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> A
         (0 | 1, _) => InvalidBootCall,
         (_, 0 | 1 | WAITPID | GETPGID | GETSID | SIGACTION | SIGMASK | SIGPENDING | SIGRAISE
             | CLOCK_SLEEP_US | SIGWAIT_INFO | PROCESS_USAGE | PRIO_GET | PRIO_SET | NICE_ADJUST
-            | PRIO_ADJUST | SNAPSHOT | READ_ARGUMENTS) => Dispatch,
+            | PRIO_ADJUST | SNAPSHOT | READ_ARGUMENTS | SCHED_YIELD) => Dispatch,
         // An app may create its own job, never move either boot task.
         (_, SETPGID) if a == 0 && b == 0 => Dispatch,
         (_, KILL | KILL_GROUP_OTHERS) if a == 0 && application_group => Dispatch,
@@ -45,7 +45,7 @@ mod tests {
                 let allowed = match slot {
                     0 => matches!(op, 1 | 6),
                     1 => matches!(op, 2 | 3 | 5 | 7..=9),
-                    _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 59 | 64..=68 | 70),
+                    _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 59 | 64..=68 | 70 | 102),
                 };
                 assert_eq!(admit(slot, op, 0, 0, false) == Dispatch, allowed, "{slot}/{op}");
             }

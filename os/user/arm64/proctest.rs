@@ -18,8 +18,8 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(error) => error as i32,
         };
     }
-    if mode == Some(b"slots") {
-        return capacity().err().unwrap_or(0) as i32;
+    if mode == Some(b"slots") || mode == Some(b"ready") {
+        return capacity(mode == Some(b"ready")).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"ipc") {
         return ipc_objects().err().unwrap_or(0) as i32;
@@ -204,7 +204,7 @@ fn timer() -> Result<(), u32> {
 
 // Keep every child live until fork reports exhaustion. The last writer
 // belongs to the parent, so closing it releases all readers together.
-fn capacity() -> Result<(), u32> {
+fn capacity(ready: bool) -> Result<(), u32> {
     let (reader, writer) = os::pipe()?;
     let mut children = [0; 8];
     let mut count = 0;
@@ -213,7 +213,10 @@ fn capacity() -> Result<(), u32> {
             Ok(0) => {
                 let tag = count as u32 + 100;
                 unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
-                let ok = os::close(writer).is_ok()
+                // Keep earlier children runnable while later siblings fork.
+                // A failed yield still closes the writer and reports failure.
+                let yielded = !ready || (0..8).all(|_| os::process::sched_yield().is_ok());
+                let ok = os::close(writer).is_ok() && yielded
                     && os::read(reader, &mut [0]) == Ok(0)
                     && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
                 os::exit(if ok { tag as i32 } else { 1 });

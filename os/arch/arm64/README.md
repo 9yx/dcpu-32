@@ -163,6 +163,33 @@ affinity state. Other requests stall. Stage 0 precedes worker admission,
 ready and rejected, 3 means the result was published and 4 indicates a
 translation root mismatch. The report is best effort if USB is offline.
 
+### Multiple POSIX processes on Lenovo
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe slotrun`.
+The console runs the installed `proctest ready` with eight children.
+It extends `proctest slots` with eight calls to `sched_yield` per child
+before closing the writer. This keeps siblings runnable during later forks.
+Only the published leader and its direct children can participate.
+Exec, republication and slot reuse remove membership. CPU 0 checks
+the next eligible process in queue order and dispatches at most 64
+pairs to their next exception. A pending return blocks another pair.
+
+M is the participating slot mask, N the pair count, X counts pairs
+with distinct starting PCs, S counts pairs of siblings and D counts
+delivered exceptions. Success requires all nine participants, siblings,
+different PCs in at least one pair, two deliveries per pair, RC zero
+and a successful pipe, private memory and waitpid check in the application.
+
+### Independent processes in QEMU
+
+On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated
+processes chosen by the ordinary queue. The [test](user_round.rs)
+starts separate addition and multiplication routines on CPU 1 and the
+last CPU. They meet through a bounded shared-memory handshake and return
+12 and 35 via distinct SVC 0 sites. CPU 0 checks their private stacks
+and verifies the two saved contexts after a full queue rotation. This
+test uses cooperative yields and does not issue POSIX requests.
+
 ### Concurrent EL0 check after fork
 
 Run `python3 -B os/arch/arm64/check_apps.py --core-probe pairtest` with

@@ -360,7 +360,17 @@ def check_accounts(run):
 def check_core_probe(fd, command):
     before = status(fd)
     reply = run_line(fd, command).strip()
-    if command == "forkrun":
+    if command == "slotrun":
+        match = re.fullmatch(
+            r"M=([0-9A-F]{8}) N=([0-9A-F]{8})\nX=([0-9A-F]{8}) S=([0-9A-F]{8})"
+            r"\nRC=00000000 D=([0-9A-F]{8})", reply)
+        if not match or run_line(fd, "status").strip() != "0":
+            raise AssertionError((command, reply))
+        mask, pairs, different, siblings, dispatched = (int(word, 16) for word in match.groups())
+        if not (mask & 3 == 0 and mask.bit_count() == 9 and 2 <= pairs <= 64
+                and 0 < different <= pairs and 0 < siblings <= pairs and dispatched == 2 * pairs):
+            raise AssertionError((command, reply))
+    elif command == "forkrun":
         match = re.fullmatch(
             r"fork exec waitpid OK\nP=([0-9A-F]{8}) C=([0-9A-F]{8})"
             r"\nDT=([0-9A-F]{8}) T=([0-9A-F]{8})\nRC=00000000 D=00000003", reply)
@@ -641,7 +651,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun"], help="Only check the selected cold handoff phase on CPUs 1–7")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")
@@ -660,6 +670,7 @@ if __name__ == "__main__":
                 check_core_probe(device, "forkrun")
                 check_core_probe(device, "migrtest")
                 if i % 5 == 0:
+                    check_core_probe(device, "slotrun")
                     cpu = check_core_probe(device, "apptest")
                     if previous is not None and cpu != 4 + (previous + 1) % 4:
                         raise AssertionError((previous, cpu))

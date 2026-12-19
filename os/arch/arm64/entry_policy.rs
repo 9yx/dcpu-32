@@ -18,9 +18,9 @@ mod tests {
 
     #[test]
     fn board_calls_require_both_role_and_boot_code() {
-        for op in 0..=52 {
+        for op in 0..=53 {
             for root in [0, 1, 2, u32::MAX] {
-                let allowed = (root == 0 && (25..=51).contains(&op))
+                let allowed = (root == 0 && (25..=52).contains(&op))
                     || (root == 1 && (12..=24).contains(&op));
                 for pc in [0x40500000, 0x407fffff] {
                     assert_eq!(board_call(root, pc, op).map(|call| call as u64), allowed.then_some(op));
@@ -42,11 +42,14 @@ pub enum Handoff {
     Bound(usize, BoardCall),
     Ready(usize, BoardCall, u32),
     Pair(usize, usize, BoardCall),
+    Family { leader: usize, members: u32 },
 }
 
 impl Handoff {
     pub fn forked(self, parent: u32, slot: usize) -> Self {
         match self {
+            Self::Family { leader, members } if parent as usize == leader && slot != leader && (2..32).contains(&slot) =>
+                Self::Family { leader, members: members | (1 << slot) },
             Self::Armed(mode) if parent == 0 => Self::Bound(slot, mode),
             Self::Ready(id, mode @ (BoardCall::ArmPairTest | BoardCall::ArmForkRun), _) if id == parent as usize && id != slot =>
                 Self::Pair(id, slot, mode),
@@ -57,6 +60,9 @@ impl Handoff {
 
     pub fn replaced(self, slot: usize) -> Self {
         match self {
+            Self::Family { leader, .. } if slot == leader => Self::Idle,
+            Self::Family { leader, members } if slot < 32 =>
+                Self::Family { leader, members: members & !(1 << slot) },
             Self::Pair(a, b, _) if a == slot || b == slot => Self::Idle,
             Self::Ready(id, ..) if id == slot => Self::Idle,
             _ => self,
@@ -65,6 +71,9 @@ impl Handoff {
 
     pub fn published(self, slot: usize) -> Self {
         match self {
+            Self::Bound(id, BoardCall::ArmSlotRun) if id == slot && (2..32).contains(&id) =>
+                Self::Family { leader: id, members: 1 << id },
+            Self::Bound(id, BoardCall::ArmSlotRun) if id == slot => Self::Idle,
             Self::Bound(id, mode) if id == slot => Self::Ready(slot, mode, 0),
             _ => self.replaced(slot),
         }
@@ -108,6 +117,18 @@ fn handoff_follows_one_image_across_service_calls() {
     }
     assert_eq!(run, Idle);
     assert_eq!(Ready(2, BoardCall::ArmAppTest, 0).returned(true), Idle);
+}
+
+#[test]
+fn family_tracks_only_direct_children_of_the_published_image() {
+    use Handoff::*;
+    let leader = Armed(BoardCall::ArmSlotRun).forked(0, 2).published(2);
+    assert_eq!(leader, Family { leader: 2, members: 4 });
+    let family = leader.forked(2, 3).forked(2, 4);
+    assert_eq!(family, Family { leader: 2, members: 28 });
+    assert_eq!(family.forked(3, 5), family);
+    assert_eq!(family.published(3).forked(5, 4), leader);
+    assert_eq!(family.replaced(2), Idle);
 }
 
 #[test]
