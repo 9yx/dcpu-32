@@ -168,6 +168,12 @@ impl QueuePlan {
 /// All three grow monotonically until every participant has joined.
 pub struct YieldQueue(AtomicU32);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum YieldSource {
+    Peer(usize),
+    Job(usize),
+}
+
 impl YieldQueue {
     pub const EMPTY: Self = Self(AtomicU32::new(0));
 
@@ -184,12 +190,28 @@ impl YieldQueue {
     /// Reserve a detached peer for a sleeping worker in the current group.
     /// A finished worker might have rejected entry or still have a private
     /// frame. Require a published return before reusing its execution slot.
-    pub fn redispatch(&self, idle: u8) -> Option<(usize, usize)> {
+    pub fn redispatch(&self, idle: u8, first: u32, jobs: &Self,
+                      owner: impl Fn(usize) -> usize) -> Option<(usize, YieldSource)> {
         let eligible = idle & self.ready_returns() & !1;
         if eligible == 0 { return None; }
-        let target = eligible.trailing_zeros() as usize;
-        self.steal_except(1 | (1 << target)).map(|source| (target, source))
+        let first = first & 7;
+        let next = |mask: u8| ((mask.rotate_right(first).trailing_zeros() + first) & 7) as usize;
+        // Read job ownership only after acquiring its offer. A competing
+        // worker may win the claim but cannot change the original owner.
+        let mut pending = Self::available(jobs.0.load(Ordering::Acquire));
+        while pending != 0 {
+            let job = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let targets = eligible & !(1 << owner(job));
+            if targets != 0 && jobs.steal_except(!(1 << job)).is_some() {
+                return Some((next(targets), YieldSource::Job(job)));
+            }
+        }
+        let target = next(eligible);
+        self.steal_except(1 | (1 << target)).map(|source| (target, YieldSource::Peer(source)))
     }
+
+    fn available(state: u32) -> u8 { (state & !(state >> 8) & !(state >> 16)) as u8 }
 
     /// Only the final owner may publish, after its last frame access.
     /// A claim whose grant expired returns the unchanged yield trap.
@@ -212,7 +234,7 @@ impl YieldQueue {
     pub fn steal_except(&self, executed: u8) -> Option<usize> {
         let mut state = self.0.load(Ordering::Acquire);
         loop {
-            let ready = state & 0xff & !(state >> 8) & !(state >> 16) & !u32::from(executed);
+            let ready = Self::available(state) & !executed;
             if ready == 0 { return None; }
             let source = ready.trailing_zeros();
             let claim = 1 << (source + 8);
@@ -237,11 +259,13 @@ impl YieldQueue {
 #[test]
 fn redispatch_requires_retirement_and_competes_with_live_workers() {
     let queue = YieldQueue::EMPTY;
+    let jobs = YieldQueue::EMPTY;
+    let dispatch = |idle| queue.redispatch(idle, 0, &jobs, |_| unreachable!());
     queue.offer(3);
-    assert_eq!(queue.redispatch(0xfe), None);
+    assert_eq!(dispatch(0xfe), None);
     queue.publish_return(2);
-    assert_eq!(queue.redispatch(0xfa), None);
-    assert_eq!(queue.redispatch(0x04), Some((2, 3)));
+    assert_eq!(dispatch(0xfa), None);
+    assert_eq!(dispatch(0x04), Some((2, YieldSource::Peer(3))));
     assert_eq!(queue.steal(1), None);
     assert_eq!(queue.ready_returns(), 4);
     queue.publish_return(3);
@@ -251,12 +275,43 @@ fn redispatch_requires_retirement_and_competes_with_live_workers() {
         queue.offer(7);
         std::thread::scope(|s| {
             let worker = s.spawn(|| queue.steal(1));
-            let assigned = queue.redispatch(4);
+            let assigned = dispatch(4);
             assert!(matches!((assigned, worker.join().unwrap()),
-                (Some((2, 7)), None) | (None, Some(7))));
+                (Some((2, YieldSource::Peer(7))), None) | (None, Some(7))));
         });
         queue.publish_return(7);
         assert_eq!(queue.ready_returns(), 0x84);
+    }
+}
+
+#[test]
+fn rotate_over_every_idle_subset_excluding_original_job_cpu() {
+    let peers = YieldQueue::EMPTY;
+    for cpu in 1..8 { peers.publish_return(cpu); }
+    let jobs = YieldQueue::EMPTY;
+    for idle in 0..=u8::MAX {
+        for owner in 0..8 {
+            let allowed = idle & !1 & !(1 << owner);
+            let mut used = 0u8;
+            let mut first = 0;
+            for _ in 0..allowed.count_ones().max(1) {
+                jobs.clear();
+                jobs.offer(0);
+                let result = peers.redispatch(idle, first, &jobs, |_| owner);
+                if allowed == 0 {
+                    assert_eq!(result, None);
+                    assert_eq!(jobs.steal_except(0), Some(0));
+                } else {
+                    let (cpu, source) = result.unwrap();
+                    assert_eq!(source, YieldSource::Job(0));
+                    assert_eq!(jobs.steal_except(0), None);
+                    used |= 1 << cpu;
+                    first = cpu as u32 + 1;
+                }
+                jobs.publish_return(0);
+            }
+            assert_eq!(used, allowed);
+        }
     }
 }
 

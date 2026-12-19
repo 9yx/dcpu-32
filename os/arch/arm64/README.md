@@ -477,12 +477,18 @@ offered to other CPUs stays private until the claimant releases it or all
 workers join. `smpdetach` counts mailbox results copied while the source
 CPU still had not reported FINISHED, including the selected task when
 it ran remotely. Queue jobs and CPU 0's own frame have no worker mailbox.
-While another worker is outstanding, CPU 0 can wake a finished worker
-whose original frame has been released. It claims a late peer yield in
-the same queue used by active workers, adds the destination back to the
-pending mask and sends the source mailbox number via the existing worker
-command and SGI. The destination publishes the result and reports FINISHED
-again. `smpredis` counts resumed tasks by destination CPU within `smpsteal`.
+When CPU 0 ran the selected task it tries one claim before waking a
+sleeping worker. While another worker is outstanding, CPU 0 can wake a finished worker
+whose original frame has been released. It checks yielded queue jobs
+before peer mailboxes and excludes the CPU that ran the first interval.
+The search starts after the last destination, even across groups. CPU 0
+claims the frame in the same queue used by active workers, adds the
+destination back to the pending mask and sends the source kind and index
+via the worker command and SGI. The destination publishes the result and
+reports FINISHED again. `smpredis` counts resumed tasks by destination CPU
+within `smpsteal`. Its queue job subset, `smprejob`, also counts toward
+`smpextra`. Compare deltas for each CPU across repeated `proctest refill`
+runs with `python3 check_workers.py --seconds 60`.
 The original time grant and one-resume limit still apply. The coordinator
 joins every outstanding CPU before reusing roots or starting a new group.
 An expired claim publishes the original trap. `smpfinish` counts early

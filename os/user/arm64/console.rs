@@ -258,6 +258,14 @@ extern "C" fn console_main() -> ! {
                 assert_eq!(final_counts[0] != initial[0], before[4] != 0);
                 assert_eq!(final_counts[1], 2 * starts[2]);
             }
+            // Keep the queue populated across repeated yields. In short
+            // groups an active worker can take the last offer before CPU 0.
+            if before[4] != 0 {
+                for _ in 0..3 {
+                    assert_eq!(run(b"proctest refill"), Some(0));
+                    if board_call!(WorkerSteals)[0] != steals[0] { break; }
+                }
+            }
             assert_eq!(board_call!(WorkerSteals)[0] != steals[0], before[4] != 0);
         }
         assert_eq!(run(b"proctest timer"), Some(0));
@@ -492,7 +500,8 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
                 write(&out[..len]);
             }
-            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" | b"smpdetach" | b"smpredis" => {
+            b"smptime" | b"smpyield" | b"smpsteal" | b"smpextra" | b"smprepeat" | b"smpdetach"
+            | b"smpredis" | b"smprejob" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let words = match command {
                     b"smptime" => board_call!(WorkerRuntime),
@@ -501,6 +510,7 @@ extern "C" fn console_main() -> ! {
                     b"smprepeat" => board_call!(RepeatSteals),
                     b"smpdetach" => board_call!(DetachedFrames),
                     b"smpredis" => board_call!(Redispatched),
+                    b"smprejob" => board_call!(RedispatchedJobs),
                     _ => board_call!(WorkerSteals),
                 };
                 let len = debug::hex_reply(&mut out,

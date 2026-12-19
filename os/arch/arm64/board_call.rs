@@ -83,4 +83,5 @@ calls! {
     RepeatSteals = 73 => 0,
     DetachedFrames = 74 => 0,
     Redispatched = 75 => 0,
+    RedispatchedJobs = 76 => 0,
 }

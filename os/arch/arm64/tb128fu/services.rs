@@ -43,7 +43,10 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
         FullStats | WorkerRuntime | WorkerYields | WorkerSteals | BacklogSteals | RepeatSteals
-        | DetachedFrames | Redispatched => words(out, [0; 8]),
+        | DetachedFrames | Redispatched | RedispatchedJobs => words(out, [0; 8]),
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        RedispatchedJobs => words(out, crate::handoff::REDISPATCHED_JOBS.iter()
+            .map(|n| n.load(core::sync::atomic::Ordering::Relaxed))),
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         Redispatched => words(out, crate::handoff::REDISPATCHED.iter()
             .map(|n| n.load(core::sync::atomic::Ordering::Relaxed))),

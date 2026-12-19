@@ -219,6 +219,10 @@ const STOP: u32 = 9;
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 const RESUME_PEER: u32 = 16; // Low three bits name the claimed mailbox.
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+const RESUME_JOB: u32 = 24;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static REDISPATCHED_JOBS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub static REDISPATCHED: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 // CPU 0 owns this mask. Workers only consume commands from their own slots.
@@ -404,13 +408,19 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
                         NEXT => break 'idle,
                         STOP => break 'worker,
                         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-                        command if command & !7 == RESUME_PEER => {
+                        command if matches!(command & !7, RESUME_PEER | RESUME_JOB) => {
                             let source = (command & 7) as usize;
-                            let other = MAIL[source - 1].slice.get().cast::<Slice>();
+                            let job = command & !7 == RESUME_JOB;
+                            let (other, queue) = if job {
+                                (backlog::frame(source), &backlog::YIELDED_JOBS)
+                            } else {
+                                (MAIL[source - 1].slice.get().cast::<Slice>(), &YIELDED)
+                            };
                             if migrate_worker(cpu, slot, other) {
                                 REDISPATCHED[cpu].fetch_add(1, Ordering::Relaxed);
+                                if job { REDISPATCHED_JOBS[cpu].fetch_add(1, Ordering::Relaxed); }
                             }
-                            YIELDED.publish_return(source);
+                            queue.publish_return(source);
                             continue 'idle;
                         }
                         _ => asm!("wfe"),
@@ -751,13 +761,27 @@ unsafe fn dispatch_with(
             }
             pending &= !finished;
             if pending == 0 { break; }
+            if let Some(first) = selected.take() { returned(0, 0, first); }
+            // Prefer a running executor over sending an SGI for the last
+            // offer. CPU 0 may take one if it already ran the selected task.
+            if let Some(first) = local.as_deref() {
+                backlog::migrate_one(0, local_jobs, |other| backlog::run_local(first, &mut *other, true));
+            }
             // Reserve before waking. The worker must report a new FINISHED
             // before the coordinator may clear the queue or reuse its root.
-            if let Some((target, source)) = YIELDED.redispatch(mask as u8 & !pending) {
+            // Only CPU 0 advances the cursor, across group boundaries.
+            static mut FIRST: u32 = 1;
+            if let Some((target, source)) = YIELDED.redispatch(mask as u8 & !pending,
+                FIRST, &backlog::YIELDED_JOBS, backlog::owner) {
+                use dcpu32_microkernel::smp::YieldSource;
+                let command = match source {
+                    YieldSource::Peer(cpu) => RESUME_PEER | cpu as u32,
+                    YieldSource::Job(index) => RESUME_JOB | index as u32,
+                };
+                FIRST = target as u32 + 1;
                 pending |= 1 << target;
-                signal(&[target], RESUME_PEER | source as u32);
+                signal(&[target], command);
             }
-            if let Some(first) = selected.take() { returned(0, 0, first); }
             let ready = YIELDED.ready_returns() & !copied;
             if ready != 0 {
                 for (lane, &cpu) in cpus.iter().enumerate() {
@@ -772,11 +796,8 @@ unsafe fn dispatch_with(
                     }
                 }
             }
-            if let Some(first) = local.as_deref() {
+            if local.is_some() {
                 backlog::collect_returns(count + offset, &mut queued, returned);
-                // CPU 0 ran the selected task. Claim at most one detached
-                // peer before checking worker progress and the watchdog again.
-                backlog::migrate_one(0, local_jobs, |other| backlog::run_local(first, &mut *other, true));
             }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
@@ -858,10 +879,18 @@ mod backlog {
     use dcpu32_microkernel::smp::YieldQueue;
     pub(super) static YIELDED_JOBS: YieldQueue = YieldQueue::EMPTY;
 
+    pub(super) fn owner(index: usize) -> usize {
+        JOBS[index].cpu.load(Ordering::Acquire) as usize
+    }
+
+    pub(super) fn frame(index: usize) -> *mut Slice {
+        JOBS[index].slice.get().cast::<Slice>()
+    }
+
     // Job indices and mailbox CPU numbers are independent namespaces.
     // Skip every job run here and the worker's own first frame.
     pub(super) fn migrate_one(cpu: usize, ran: u8, mut run: impl FnMut(*mut Slice)) -> bool {
-        YIELDED_JOBS.run_one_except(ran, |i| run(JOBS[i].slice.get().cast::<Slice>()))
+        YIELDED_JOBS.run_one_except(ran, |i| run(frame(i)))
             || YIELDED.run_one_except(1 << cpu, |source| run(MAIL[source - 1].slice.get().cast::<Slice>()))
     }
 
@@ -953,7 +982,7 @@ mod backlog {
         READY.clear();
         result?;
         for (i, slice) in extra.iter_mut().enumerate() {
-            let cpu = JOBS[i].cpu.load(Ordering::Acquire) as usize;
+            let cpu = owner(i);
             assert!(cpus.contains(&cpu));
             let out = JOBS[i].slice.get().cast::<Slice>().read();
             if out.ttbr != slice.ttbr { failed(cpu, 4); }

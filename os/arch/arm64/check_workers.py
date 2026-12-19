@@ -216,6 +216,8 @@ def check(fd, seconds):
     # A worker may take the last job before CPU 0 polls. Check the
     # aggregate over multiple rounds, never demand a particular winner.
     initial = counters("smpextra", "01234567")
+    initial_jobs = counters("smprejob", "01234567")
+    initial_wakes = counters("smpredis", "01234567")
     local, total = pair("smplocal", "CPU0", "RUN")
     for _ in range(12):
         reply = run("proctest refill")
@@ -226,7 +228,12 @@ def check(fd, seconds):
     here, jobs = [(b - a) % (1 << 32) for a, b in zip((local, total), pair("smplocal", "CPU0", "RUN"))]
     if not 0 < moves[0] <= jobs - here or not any(moves[1:]) or sum(moves) > jobs:
         raise RuntimeError(f"backlog ownership: {moves=} {here=} {jobs=}")
-    print(f"refill {moves=} {here=} {jobs=}")
+    requeued = [(b - a) % (1 << 32) for a, b in zip(initial_jobs, counters("smprejob", "01234567"))]
+    wakes = [(b - a) % (1 << 32) for a, b in zip(initial_wakes, counters("smpredis", "01234567"))]
+    if (requeued[0] or not any(requeued) or
+            any(n > min(m, w) for n, m, w in zip(requeued, moves, wakes))):
+        raise RuntimeError(f"refill redispatch: {requeued=} {moves=} {wakes=}")
+    print(f"refill {moves=} {here=} {jobs=} {wakes=} {requeued=}")
 
 
 if __name__ == "__main__":
