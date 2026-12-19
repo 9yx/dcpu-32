@@ -1,4 +1,4 @@
-//! Single-core ARM64 integration of the kernel scheduler and synchronous IPC.
+//! Single-writer ARM64 integration of the kernel scheduler and synchronous IPC.
 #![no_std]
 #![no_main]
 
@@ -168,6 +168,14 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     frame
 }
 
+fn capture_context(context: &mut Context, saved: &Frame) {
+    context.pc = saved.pc as u32;
+    for i in 0..5 {
+        context.regs[i] = saved.x[i] as u32;
+    }
+    context.regs[11] = saved.x[8] as u32;
+}
+
 fn apply_reply(frame: &mut Frame, context: &Context) {
     for i in 0..5 {
         frame.x[i] = context.regs[i] as u64;
@@ -302,11 +310,7 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
-    context.pc = saved.pc as u32;
-    for i in 0..5 {
-        context.regs[i] = saved.x[i] as u32;
-    }
-    context.regs[11] = saved.x[8] as u32;
+    capture_context(&mut context, saved);
     kernel.account_trap(entered as u32, true);
     kernel.sample_clock(entered);
     kernel.syscall_trap(

@@ -180,6 +180,12 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             slot.stage.store(3, Ordering::Release);
             power_off();
         }
+        #[cfg(feature = "irq-test")]
+        let timer = if (*mail).frame.pstate & 0x80 == 0 {
+            let control: u64;
+            asm!("mrs {}, sctlr_el1", out(reg) control);
+            crate::gic::enable_timer(cpu).map(|sgi| (sgi, control))
+        } else { None };
         // Mail and the secondary stack remain identity mapped throughout.
         mmu::enable((*mail).ttbr as usize, cfg!(feature = "tb128fu"));
         asm!("msr cntkctl_el1, {}", "msr tpidr_el0, {}", "isb",
@@ -188,6 +194,8 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         if let Some(mapping) = (*mail).mapping {
             (*mail).rc = mapping.check();
         }
+        #[cfg(feature = "irq-test")]
+        if (*mail).frame.pstate & 0x80 == 0 && timer.is_none() { (*mail).rc = 18; }
         if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
             let state = if (*mail).rc == 0 { READY } else { REJECTED };
             slot.stage.store(state, Ordering::Release);
@@ -196,11 +204,24 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
         }
         if mode == ENTER && (*mail).rc == 0 {
             (*mail).start = ticks();
+            #[cfg(feature = "irq-test")]
+            if timer.is_some() {
+                asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                     in(reg) 625000u64, in(reg) 1u64);
+            }
             (*mail).esr = round_enter(&raw mut (*mail).frame);
             (*mail).end = ticks();
         }
         asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
              out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
+        #[cfg(feature = "irq-test")]
+        if let Some((sgi, control)) = timer {
+            // An SVC can win the race with the timer.
+            asm!("msr cntv_ctl_el0, xzr", "isb", "dsb sy", "msr sctlr_el1, {}", "isb",
+                 in(reg) control);
+            crate::gic::disable_timer(sgi);
+            (*mail).frame.pstate |= 0x80;
+        }
         slot.stage.store(3, Ordering::Release);
     }
     power_off();

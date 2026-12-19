@@ -3,6 +3,31 @@
 //! No worker borrows the scheduler or owns a pointer into its task table.
 use super::{Context, Kernel};
 
+/// CPU sets supplied by the dispatcher. Only the hard set is mandatory.
+#[derive(Clone, Copy)]
+pub struct CpuAffinity {
+    pub hard: u32,
+    pub preferred: u32,
+}
+
+impl CpuAffinity {
+    pub fn target(self, available: u32) -> Option<usize> {
+        let allowed = available & self.hard;
+        let preferred = allowed & self.preferred;
+        let mask = if preferred != 0 { preferred } else { allowed };
+        (mask != 0).then(|| mask.trailing_zeros() as usize)
+    }
+
+    /// Keep a pinned peer's only CPU free even if the first task prefers it.
+    pub fn pair(available: u32, [a, b]: [Self; 2]) -> Option<[usize; 2]> {
+        let peer = available & b.hard;
+        let reserved = if peer.is_power_of_two() { peer } else { 0 };
+        let first = a.target(available & !reserved)?;
+        let second = b.target(available & !(1 << first))?;
+        Some([first, second])
+    }
+}
+
 impl Kernel {
     /// Snapshot the other side of a committed fork before either process
     /// leaves the common return site. The owner joins both CPUs before
@@ -84,6 +109,30 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placement_obeys_hard_masks_and_never_double_books() {
+        for active in 0..8 {
+            for a in 0..8 {
+                for b in 0..8 {
+                    let tasks = [a, b].map(|hard| CpuAffinity { hard, preferred: 2 });
+                    let possible = (0..3).any(|i| active & a & (1 << i) != 0
+                        && active & b & !(1 << i) != 0);
+                    let pair = CpuAffinity::pair(active, tasks);
+                    assert_eq!(pair.is_some(), possible);
+                    if let Some([x, y]) = pair {
+                        assert_ne!(x, y);
+                        assert_ne!(active & a & (1 << x), 0);
+                        assert_ne!(active & b & (1 << y), 0);
+                    }
+                }
+            }
+        }
+        let task = CpuAffinity { hard: 6, preferred: 4 };
+        assert_eq!(task.target(7), Some(2));
+        assert_eq!(task.target(3), Some(1));
+        assert_eq!(task.target(1), None);
+    }
+
     fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }
 
     #[test]

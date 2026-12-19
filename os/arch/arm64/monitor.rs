@@ -178,8 +178,12 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     crate::apply_reply(&mut other, &context);
     let first = tablet::memory::fork_slice(slot, frame, crate::TP[slot])?;
     let second = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
-    let mut cpus = tablet::FORK_CPUS;
-    if peer == leader { cpus.swap(0, 1); }
+    use crate::scheduler::CpuAffinity;
+    let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
+    let hard = primary | secondary;
+    let preferred = if peer == leader { [secondary, primary] } else { [primary, secondary] };
+    let cpus = CpuAffinity::pair(hard, preferred.map(|preferred| CpuAffinity { hard, preferred }))
+        .ok_or(16u32)?;
     let [a, b] = crate::handoff::run_pair(cpus, [first, second])?;
     // Once either context ran, both actual returns must be dispatched.
     // Diagnostic mismatches below can never retry a pre-fork frame.

@@ -36,7 +36,16 @@ sum_end:
 product_client:
     mul x19, x0, x1
     bl 9f
-    svc #0
+    mov x9, #0x10000000
+    .global product_spin
+product_spin:
+    add x11, x11, #1
+    ldur x10, [sp, #-8]
+    cbnz x10, 8f
+    subs x9, x9, #1
+    b.ne product_spin
+    svc #8
+8:  svc #0
     .global product_end
 product_end:
     brk #0
@@ -125,9 +134,8 @@ unsafe fn prepare(cpu: usize, root: usize) {
 }
 
 pub unsafe fn enter(cpu: usize) -> bool {
-    extern "C" { fn round_client(); }
     let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
-    let timer = if (*lane).pc == round_client as *const () as u64 {
+    let timer = if (*lane).pstate & 0x80 == 0 {
         let Some(sgi) = crate::gic::enable_timer(cpu) else { return false; };
         Some(sgi)
     } else { None };
@@ -154,9 +162,11 @@ pub unsafe fn enter(cpu: usize) -> bool {
         true
     });
     let esr = if timer.is_some() {
-        (*lane).pstate &= !0x80;
+        // Force one pending IRQ at ERET. A saved entry PC is valid and
+        // must not implicitly arm another timer when this task migrates.
+        let delay = if cpu == 0 { 0u64 } else { 625000 };
         asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-             in(reg) 125000u64, in(reg) 1u64);
+             in(reg) delay, in(reg) 1u64);
         round_enter(lane)
     } else if denied { round_enter(lane) } else { 0 };
     asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
@@ -171,11 +181,23 @@ pub unsafe fn enter(cpu: usize) -> bool {
     esr == (0x15 << 26 | 1 << 25 | 7)
 }
 
+// These fixtures use the same register ABI as a normal sched_yield call.
+// No service, memory transfer or process creation is needed for this call.
+fn dispatch_yield(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &Frame) {
+    super::capture_context(&mut ctx, frame);
+    kernel.syscall_trap(ctx, |_, _| unreachable!(), |_| unreachable!(),
+                        |_| unreachable!(), |_| unreachable!());
+}
+
 // Independent boot tasks, with neither a common fork site nor a parent
 // relationship. The real scheduler chooses the peer before CPU_ON.
-unsafe fn independent(cpus: [usize; 2]) -> bool {
+unsafe fn independent(count: usize) -> bool {
+    use crate::scheduler::CpuAffinity;
+    let hard = (1u32 << count) - 2; // CPU 0 owns the queue
+    let tasks = [2, 1 << (count - 1)].map(|preferred| CpuAffinity { hard, preferred });
+    let Some(cpus) = CpuAffinity::pair(hard, tasks) else { return false; };
     use super::handoff::{run_pair, Mapping, Slice};
-    extern "C" { fn sum_client(); fn product_client(); fn sum_end(); fn product_end(); }
+    extern "C" { fn sum_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
     let kernel = &mut *(&raw mut KERNEL);
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
     let entries = [sum_client as *const () as u32, product_client as *const () as u32];
@@ -196,8 +218,11 @@ unsafe fn independent(cpus: [usize; 2]) -> bool {
         prepare(cpus[i], root);
         ARRIVED.0[i].store(0, Ordering::Release);
         STACKS[root].0[MARKER] = 0;
+        STACKS[root].0[MARKER - 1] = 0;
         let mut frame = BLANK;
+        frame.x[8] = dcpu32_os_abi::process::SCHED_YIELD.into();
         frame.pc = ctx.pc.into();
+        frame.pstate &= !0x80; // arm both timer slices for this pair
         frame.sp = ctx.regs[15].into();
         frame.x[..5].copy_from_slice(&[5, 7, (SHARED + i * 8) as u64,
             (SHARED + (1 - i) * 8) as u64, expected[1 - i]]);
@@ -211,18 +236,56 @@ unsafe fn independent(cpus: [usize; 2]) -> bool {
     for (i, result) in results.iter().enumerate() {
         let Some(mut ctx) = selected(kernel) else { return false; };
         if ctx.root != 2 + i as u32 || ctx.pc != entries[i]
-            || result.esr != 0x56000000 || result.frame.pc != ends[i]
             || result.frame.x[0] != expected[i] || result.frame.x[6] != expected[1 - i]
             || STACKS[ctx.root as usize].0[MARKER] != expected[i] { return false; }
-        ctx.pc = result.frame.pc as u32;
-        ctx.regs[0] = result.frame.x[0] as u32;
-        kernel.interrupt_trap(ctx);
+        if i == 0 {
+            if result.esr != 0x56000000 || result.frame.pc != ends[0] { return false; }
+            dispatch_yield(kernel, ctx, &result.frame);
+        } else {
+            let spin = product_spin as *const () as u64;
+            if result.esr != u64::MAX || !(spin..spin + 20).contains(&result.frame.pc)
+                || result.frame.x[11] == 0 || result.tp != inputs[i].tp { return false; }
+            super::capture_context(&mut ctx, &result.frame);
+            kernel.interrupt_trap(ctx);
+        }
     }
     // Rotate back through both boot tasks and verify the saved contexts.
     for slot in 0..4 {
         let Some(ctx) = selected(kernel) else { return false; };
+        if ctx.root != slot as u32 { return false; }
+        if slot == 2 && (ctx.pc != ends[0] as u32 || ctx.regs[0] != 0 || ctx.regs[11] != 0) {
+            return false;
+        }
+        if slot == 3 {
+            // Sum has already issued its SVC. Resume only the interrupted
+            // product after the scheduler has selected it again.
+            STACKS[slot].0[MARKER - 1] = 1;
+            let interrupted = results[1];
+            if ctx.pc as u64 != interrupted.frame.pc || ctx.regs[0] != expected[1] as u32
+                || ctx.regs[11] != dcpu32_os_abi::process::SCHED_YIELD { return false; }
+            let mut resume = interrupted.frame;
+            super::apply_reply(&mut resume, &ctx);
+            let pc = ctx.pc as usize;
+            let map = Mapping { text: (pc, pc),
+                stack: (ctx.regs[15] as usize, &raw const STACKS[slot].0[MARKER] as usize) };
+            // Both original CPUs are withdrawn for this dispatch.
+            let available = hard & !(tasks[0].preferred | tasks[1].preferred);
+            let Some(cpu) = tasks[1].target(available) else { return false; };
+            if cpu != 2 { return false; }
+            let Ok(done) = super::handoff::run(cpu, resume, interrupted.tp,
+                interrupted.ttbr, Some(map)) else { return false; };
+            if done.esr != 0x56000000 || done.frame.pc != ends[1] || done.frame.x[0] != expected[1]
+                || done.frame.x[11] < interrupted.frame.x[11] || done.tp != interrupted.tp
+                || done.frame.x[9].wrapping_add(done.frame.x[11]) != 0x10000001 { return false; }
+            dispatch_yield(kernel, ctx, &done.frame);
+        } else {
+            kernel.interrupt_trap(ctx);
+        }
+    }
+    for slot in 0..4 {
+        let Some(ctx) = selected(kernel) else { return false; };
         if ctx.root != slot as u32 || (slot >= 2 && (ctx.pc != ends[slot - 2] as u32
-            || ctx.regs[0] != expected[slot - 2] as u32)) { return false; }
+            || ctx.regs[0] != 0 || ctx.regs[11] != 0)) { return false; }
         kernel.interrupt_trap(ctx);
     }
     true
@@ -276,7 +339,7 @@ pub unsafe fn check(count: usize) -> bool {
             || ARRIVED.0[0].load(Ordering::Acquire) != 0
             || super::handoff::pair(cpus, roots, sp, SHARED, markers) != 0
             || markers.iter().any(|p| p.read_volatile() != 0x1234)
-            || !independent(cpus) { return false; }
+            || !independent(count) { return false; }
     }
     let kernel = &mut *(&raw mut KERNEL);
     kernel.start(&entries[..count], 0);
@@ -293,6 +356,7 @@ pub unsafe fn check(count: usize) -> bool {
                 let root = ctx.root as usize;
                 if root != (cpu + pass) % count { return false; }
                 let mut f = saved[root];
+                if pass == 0 { f.pstate &= !0x80; } else { f.pstate |= 0x80; }
                 f.pc = ctx.pc.into();
                 f.sp = ctx.regs[15].into();
                 TLS[cpu].store(ctx.regs[13].into(), Ordering::Relaxed);
@@ -317,9 +381,18 @@ pub unsafe fn check(count: usize) -> bool {
                 let tp = TLS[cpu].load(Ordering::Acquire);
                 if pass == 0 {
                     let spin = spin_begin as *const () as u64;
-                    if !(spin..spin_end as *const () as u64).contains(&f.pc) || f.pstate & 0x8f != 0
-                        || f.x[17] == 0 || f.x[19] != saved[root].x[19]
+                    if cpu == 0 && f.pc != u64::from(pc) { return false; }
+                    if !(u64::from(pc)..spin_end as *const () as u64).contains(&f.pc)
+                        || f.pc & 3 != 0 || f.pstate & 0x8f != 0
+                        || f.x[19] != saved[root].x[19]
                         || f.sp != ctx.regs[15] as u64 || tp != ctx.regs[13] as u64 { return false; }
+                    if f.pc < spin {
+                        if f.x[16] != 0 || f.x[17] != 0 { return false; }
+                    } else {
+                        // ADD has run but SUBS has not for offsets 4, 8, 12.
+                        let extra = u64::from(matches!(f.pc - spin, 4 | 8 | 12));
+                        if f.x[16].wrapping_add(f.x[17]) != 0x10000000 + extra { return false; }
+                    }
                     // Release this task only after every CPU has returned.
                     STACKS[root].0[MARKER - 1] = 1;
                     saved[root] = f;

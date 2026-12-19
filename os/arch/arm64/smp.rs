@@ -31,6 +31,15 @@ const ABORT: u64 = u64::MAX;
 #[link_section = ".cpu_mail"]
 static STATE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+// CPU 0 alone owns this prefix. A timeout does not release worker stacks.
+static mut OUTSTANDING: usize = 1;
+
+unsafe fn joined() -> bool {
+    (1..OUTSTANDING).all(|cpu| {
+        STATE[cpu].load(Acquire) >= DONE && psci::affinity(cpu) == 1
+    })
+}
+
 fn wait(mut ready: impl FnMut() -> bool) -> bool {
     let start = crate::micros();
     while !ready() {
@@ -96,7 +105,33 @@ unsafe fn start(cpu: usize, count: usize) -> bool {
 #[cfg(feature = "irq-test")]
 pub unsafe fn interrupted_start(count: usize) -> bool {
     if count < 3 { return true; }
-    dispatch(count, |cpu| cpu != count - 1 && start(cpu, count)) == [0, 0, 2]
+    // Model an accepted launch still pending after the previous timeout.
+    // Even a smaller next batch must not clear its slot.
+    STATE[1].store(READY, Release);
+    OUTSTANDING = 2;
+    if dispatch(1, |_| false) != [0, 0, 3] || STATE[1].load(Acquire) != READY {
+        crate::virt::stage(b"premature reuse");
+        return false;
+    }
+    STATE[1].store(ABORT, Release);
+    for _ in 0..32 {
+        let mut accepted = 1;
+        let result = dispatch(count, |cpu| {
+            if cpu == count - 1 || !start(cpu, count) { return false; }
+            accepted += 1;
+            true
+        });
+        if accepted != count - 1 { crate::virt::stage(b"early CPU_ON failure"); return false; }
+        if result != [0, 0, 2] {
+            crate::virt::stage(b"partial startup status");
+            return false;
+        }
+        if STATE[1..count - 1].iter().any(|slot| slot.load(Acquire) != ABORT) {
+            crate::virt::stage(b"missing worker completion");
+            return false;
+        }
+    }
+    true
 }
 
 unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32; 3] {
@@ -106,6 +141,7 @@ unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32;
         || (1..count).any(|cpu| psci::affinity(cpu) != 1) {
         return [0, 0, 1];
     }
+    if !joined() { return [0, 0, 3]; }
     for slot in &STATE { slot.store(0, Relaxed); }
     asm!("dsb sy");
     let mut started = 1;
@@ -115,9 +151,11 @@ unsafe fn dispatch(count: usize, mut launch: impl FnMut(usize) -> bool) -> [u32;
     }
     let mine = if started == count { run(0, count) } else { ABORT };
     STATE[0].store(mine, Release);
-    if !wait(|| (1..started).all(|cpu| psci::affinity(cpu) == 1)) {
-        return [0, 0, 3];
-    }
+    // OFF alone can still describe the interval before a worker checks in.
+    // Join every accepted CPU even when a later CPU_ON failed.
+    OUTSTANDING = started;
+    if !wait(|| joined()) { return [0, 0, 3]; }
+    OUTSTANDING = 1;
     if started != count { return [0, 0, 2]; }
     let mut mask = 0;
     let mut sum = 0u32;

@@ -104,15 +104,22 @@ check-volume:
 .PHONY: check-irq
 check-irq:
 	$(MAKE) build FEATURE=irq-test OUT=$(OUT)/irq
-	@set -e; for n in 1 4 8; do \
+	# QEMU can interleave lines from several CPUs. Count vector entries
+	# independently of the per-CPU exception headers.
+	@set -e; vectors=$$(nm $(OUT)/irq/$(TARGET)/release/arm64-virt | awk '$$3 == "vectors" {print "0x" $$1}'); \
+	test -n "$$vectors"; \
+	el0=$$(printf '0x%x' $$((vectors + 9 * 128))); el1=$$(printf '0x%x' $$((vectors + 5 * 128))); \
+	for n in 1 4 8; do \
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
+		extra=$$((n > 1)); \
+		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra))"; \
+		test "$$(grep -Fc "...to EL1 PC $$el1 " $(OUT)/irq/irq-$$n.log)" = "$$((3 * n + extra))"; \
 		for cpu in $$(seq 0 $$((n - 1))); do \
-			test "$$(grep -F -A1 "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log | grep -Fxc '...from EL0 to EL1')" = 1; \
-			expected=4; if test "$$cpu" = 1; then expected=5; fi; \
+			expected=$$((4 + (cpu == 1) + (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
-			expected=4; if test "$$cpu" = 0; then expected=7; elif test "$$cpu" = 1 || test "$$cpu" = $$((n - 1)); then expected=6; fi; \
+			expected=$$((4 + 3 * (cpu == 0) + 2 * (cpu == 1) + (cpu == 2) + (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 		done; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \

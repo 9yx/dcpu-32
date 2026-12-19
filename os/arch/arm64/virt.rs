@@ -2,6 +2,12 @@
 use super::fault;
 use core::arch::asm;
 
+#[cfg(feature = "irq-test")]
+pub(super) unsafe fn stage(name: &[u8]) {
+    for &byte in name { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
+    core::ptr::write_volatile(0x0900_0000 as *mut u32, 10);
+}
+
 pub(super) unsafe fn check_virt(dtb: usize) {
     if !(0x4000_0000..=0x47ff_ffd8).contains(&dtb) || dtb % 8 != 0 {
         fault();
@@ -14,20 +20,22 @@ pub(super) unsafe fn check_virt(dtb: usize) {
     #[cfg(feature = "irq-test")]
     {
         let Some(count) = super::irq::run(core::slice::from_raw_parts(dtb as *const u8, size)) else {
+            stage(b"timer");
             fault()
         };
         if !crate::smp::interrupted_start(count) { fault(); }
         for _ in 0..2 {
-            if crate::smp::test(count)[2] != 0 { fault(); }
+            if crate::smp::test(count)[2] != 0 { stage(b"batch"); fault(); }
             let ids = crate::psci::probe(count);
             let states = crate::psci::states(count);
             for cpu in 0..count {
                 if ids[cpu] != ids[0] || ids[cpu] >> 24 != 0x41 || states[cpu] != (cpu != 0) as u32 {
+                    stage(b"identity");
                     fault();
                 }
             }
         }
-        if !crate::user_round::check(count) { fault(); }
+        if !crate::user_round::check(count) { stage(b"user round"); fault(); }
         let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP EL0 x3 OK\n";
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }

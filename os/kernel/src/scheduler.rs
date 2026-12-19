@@ -21,6 +21,7 @@ use dcpu32_os_abi::{
 
 mod accounting;
 mod round;
+pub use round::CpuAffinity;
 mod timing;
 mod profile;
 mod cgroup;

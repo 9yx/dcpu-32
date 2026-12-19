@@ -11,14 +11,16 @@ CPUs with private stacks. Each CPU takes three EL1 timer interrupts and
 one interrupt while running a bounded EL0 loop without a syscall. The
 [vector](entry.S) saves the interrupted PC and status, with a separate
 IRQ result because ESR may describe an earlier synchronous exception.
+CPU 0 deliberately takes the IRQ at the first user instruction. Timer
+arming follows the dispatch, so returning to that PC cannot rearm it.
 CPU 0 releases the loops after joining all workers. The next round
 resumes each interrupted frame on the next assignment, checking progress
 and the loop counter invariant. With multiple CPUs each task changes CPU.
-The test counts IRQs and verifies their origin in QEMU traces for 1, 4
-and 8 CPUs. Each CPU runs three more [cooperative EL0 rounds](user_round.rs) and
+The test counts IRQs by CPU and vector across QEMU traces for 1, 4 and
+8 CPUs. Trace lines from different cores may interleave. Each CPU runs three more [cooperative EL0 rounds](user_round.rs) and
 issues one SVC per round. Each secondary also issues one SVC in an
-individual handoff test. On 4 and 8 CPUs the two paired workers issue
-two additional SVCs each. CPU 0 takes four more SVCs for the IPC test.
+individual handoff test. On 4 and 8 CPUs, CPU 1 issues two additional
+SVCs, the last CPU issues one and CPU 2 issues one after migration. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. The guest checks the resume PC, stack, registers and thread
@@ -148,7 +150,10 @@ and IPC remain on CPU 0. No user address or executable is accepted.
 checksum and `RC` is zero only after all secondaries power off and the sum
 matches a serial calculation. Codes 1–5 indicate failed admission, incomplete
 startup, shutdown timeout, incomplete work or a checksum mismatch. The QEMU
-IRQ check simulates a failed last launch on 4 and 8 CPUs before two full runs.
+IRQ check simulates a delayed completion and 32 failed last launches on
+4 and 8 CPUs before two full runs. CPU 0 keeps the previous batch's stacks
+and mailboxes reserved until every accepted CPU publishes a final result
+and PSCI reports it off. This includes workers from a timed-out batch.
 
 ### Isolating a cold CPU handoff
 
@@ -232,10 +237,18 @@ and a successful pipe, private memory and waitpid check in the application.
 On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated
 processes chosen by the ordinary queue. The [test](user_round.rs)
 starts separate addition and multiplication routines on CPU 1 and the
-last CPU. They meet through a bounded shared-memory handshake and return
-12 and 35 via distinct SVC 0 sites. CPU 0 checks their private stacks
-and verifies the two saved contexts after a full queue rotation. This
-test uses cooperative yields and does not issue POSIX requests.
+last CPU. Both enter with the timer armed and exchange 12 and 35
+through a bounded handshake. The addition task reaches its sched_yield
+SVC first. The timer interrupts the multiplication loop on the last CPU,
+adding one more EL0 IRQ there. CPU 0 dispatches the syscall, saves the
+interrupted frame and checks both after one queue rotation. Only the
+product resumes. The [scheduler](../../kernel/src/scheduler/round.rs)
+intersects the hard CPU mask with available CPUs and honors preferences
+when possible. With both original CPUs withdrawn, the product migrates
+to CPU 2. Its own sched_yield must complete once, with both
+replies visible on the next rotation. The kernel checks the private
+stacks, register values and TLS. Timer arming for these paired slices
+is compiled only into the IRQ test.
 
 ### Concurrent EL0 check after fork
 
