@@ -156,16 +156,18 @@ pub(crate) unsafe fn switch(ttbr: u64) {
 /// Check both access levels without touching the device. Only EL1 can
 /// translate the page and only the specified access window permits writes.
 pub(crate) unsafe fn check_device_page(addr: usize, writable: bool) {
+    assert!(device_access(addr, writable));
+}
+
+unsafe fn device_access(addr: usize, writable: bool) -> bool {
     let (read, write, user_write): (u64, u64, u64);
     asm!("at s1e1r, {va}", "isb", "mrs {r}, par_el1",
          "at s1e1w, {va}", "isb", "mrs {w}, par_el1",
          "at s1e0w, {va}", "isb", "mrs {u}, par_el1",
          va = in(reg) addr, r = out(reg) read, w = out(reg) write, u = out(reg) user_write);
     let mask = 0x0000_ffff_ffff_f001;
-    assert_eq!(read & mask, addr as u64);
-    if writable { assert_eq!(write & mask, addr as u64); }
-    else { assert!(write & 1 != 0); }
-    assert!(user_write & 1 != 0 && !user_readable(addr as u64));
+    let allowed = if writable { write & mask == addr as u64 } else { write & 1 != 0 };
+    read & mask == addr as u64 && allowed && user_write & 1 != 0 && !user_readable(addr as u64)
 }
 
 pub(crate) unsafe fn user_readable(va: u64) -> bool {
@@ -183,7 +185,7 @@ pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
 
 // Temporary GIC mappings share only the kernel half of the idle tree.
 // GICD and the boot redistributor fit in one 2 MiB region on both boards.
-#[cfg(feature = "irq-test")]
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub(crate) unsafe fn gic_root(tree: &mut Tables<3>, pages: [usize; 4], write: bool) -> u64 {
     tree.0[0][1] = IDLE.0[0][1];
     let mut next = 1;
@@ -196,10 +198,33 @@ pub(crate) unsafe fn gic_root(tree: &mut Tables<3>, pages: [usize; 4], write: bo
 
 /// Switch through a root with no low mappings before changing GIC rights.
 /// No other CPU walks these roots, and IRQs remain masked at each switch.
-#[cfg(feature = "irq-test")]
-pub(crate) unsafe fn switch_gic(root: u64) {
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+unsafe fn switch_gic(root: u64) {
     switch(&raw const IDLE as u64);
     switch(root);
+}
+
+/// Single boot CPU, fixed distributor and boot redistributor, no nested calls.
+/// The callback can only use kernel memory and these four device pages.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+pub(crate) unsafe fn with_gic_control(
+    pages: [usize; 4], run: impl FnOnce() -> [u32; 8],
+) -> [u32; 8] {
+    static mut CONTROL: Tables<3> = Tables::empty();
+    for addr in pages { check_device_page(addr, false); }
+    let tree = &mut *(&raw mut CONTROL);
+    if tree.0[0][1] == 0 { gic_root(tree, pages, true); }
+    let (saved, restored): (u64, u64);
+    asm!("mrs {}, ttbr0_el1", out(reg) saved);
+    switch_gic(tree.0.as_ptr() as u64);
+    let valid = pages.into_iter().enumerate().all(|(i, addr)| device_access(addr, i != 1))
+        && !user_readable(0x40500000);
+    let result = if valid { run() } else { [u32::MAX; 8] };
+    switch_gic(saved);
+    asm!("mrs {}, ttbr0_el1", out(reg) restored);
+    assert_eq!(restored, saved);
+    for addr in pages { check_device_page(addr, false); }
+    result
 }
 
 // Dedicated to the one-shot CPU 1 test. Only the fixture page is readable

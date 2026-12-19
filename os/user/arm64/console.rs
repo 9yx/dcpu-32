@@ -95,6 +95,7 @@ extern "C" fn console_main() -> ! {
         assert_eq!(board_call!(BootTimer), [u32::MAX; 8]);
         assert_eq!(board_call!(BootPpi), [u32::MAX; 8]);
         assert_eq!(board_call!(BootBorrow), [u32::MAX; 8]);
+        assert_eq!(board_call!(BootWindow), [u32::MAX; 8]);
         assert_eq!(board_call!(BootRoute), [u32::MAX; 8]);
         assert_eq!(board_call!(CoreTest), [u32::MAX; 8]);
         assert_eq!(board_call!(ChargerDiagnostic), [u32::MAX; 8]);
@@ -346,7 +347,7 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));
                 write(&out[..len]);
             }
-            b"bootroute" | b"bootborrow" | b"bootppi" | b"bootirq" | b"boottimer" | b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
+            b"bootwindow" | b"bootroute" | b"bootborrow" | b"bootppi" | b"bootirq" | b"boottimer" | b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = match command {
                     b"irqel0" => debug::hex_reply(&mut out,
@@ -362,9 +363,9 @@ extern "C" fn console_main() -> ! {
                             b"boottimer" => board_call!(BootTimer),
                             _ => board_call!(TimerTest),
                         }),
-                    b"bootroute" => debug::hex_reply(&mut out,
+                    b"bootwindow" | b"bootroute" => debug::hex_reply(&mut out,
                         b"B=00000000 D=00000000\nS=00000000 I=00000000\nC=00000000 P=00000000\nG=00000000 V=00000000",
-                        board_call!(BootRoute)),
+                        if command == b"bootwindow" { board_call!(BootWindow) } else { board_call!(BootRoute) }),
                     b"bootppi" => debug::hex_reply(&mut out,
                         b"P=00000000 E=00000000\nN=00000000 A=00000000\nC=00000000 G=00000000\nR=00000000 T=00000000",
                         board_call!(BootPpi)),

@@ -53,8 +53,9 @@ the distributor, redistributor and SGI/PPI control pages while keeping
 the identification page read-only. Each switch passes through the idle
 root with no GIC mappings and invalidates local translations. ARM address
 translation instructions check EL1 permissions and denial of EL0 reads
-and writes before, during and after each attempt. The physical Lenovo
-build only maps the diagnostic pages read-only and checks them at boot.
+and writes before, during and after each attempt. The Lenovo
+boot and service roots keep the diagnostic pages read-only. Only the
+explicit `bootwindow` check enters the temporary control root on Lenovo.
 
 Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
 applications on a single QEMU CPU. This uses the tablet user environment,
@@ -176,6 +177,14 @@ two identical readings on Lenovo with distributor forwarding disabled.
 On TB128FU the measured values were B=1, D=0, S=1, I=3C0, C=440,
 P=F0, G=0 and V=1 before and after the mixed CPU workload. Enabling
 affinity routing here would persist until reset. The probe leaves it off.
+
+Run `python3 -B os/arch/arm64/check_apps.py --core-probe bootwindow`
+to compare two temporary CPU 0 mapping switches with ordinary `bootroute`
+readings before and after. On an idle TB128FU with B=1, D=G=0 and the
+redistributor awake, the kernel checks access with AT instructions,
+reads the interface in isolation, then restores TTBR0 including the ASID.
+The console page must disappear from EL0 during the switch and be readable
+again on return. IRQs stay masked. No GIC register is written.
 
 Use `python3 -B os/arch/arm64/usb_debug.py run bootppi` to inspect the
 awake CPU 0 redistributor without acknowledging any interrupt. P is

@@ -319,6 +319,28 @@ pub unsafe fn boot_probe(probe: BootProbe) -> [u32; 8] {
     }
 }
 
+/// Exercise the boot CPU translation switch without writing any GIC register.
+#[cfg(feature = "tb128fu")]
+pub unsafe fn boot_window() -> [u32; 8] {
+    use core::sync::atomic::Ordering;
+    const FAILED: [u32; 8] = [u32::MAX; 8];
+    let route = || boot_probe(BootProbe::Route);
+    let before = route();
+    if before[0] != 1 || before[1] != 0 || before[6] != 0
+        || crate::handoff::ROUND_ACTIVE.load(Ordering::Acquire) != 0
+        || !crate::mmu::user_readable(0x40500000) {
+        return FAILED;
+    }
+    let Some(r) = redistributor(0) else { return FAILED; };
+    if read(r, 0x14) & 6 != 0 { return FAILED; }
+    let d = BOARD.gic().0;
+    let inside = crate::mmu::with_gic_control([d, d + 0xf000, r, r + 0x10000], route);
+    if inside != before || route() != before || !crate::mmu::user_readable(0x40500000) {
+        return FAILED;
+    }
+    before
+}
+
 /// Exclusive idle timer only. Test the condition while keeping its output masked.
 /// Never change distributor or redistributor state.
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]

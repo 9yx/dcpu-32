@@ -69,4 +69,5 @@ calls! {
     BootPpi = 59 => 0,
     BootBorrow = 60 => 0,
     BootRoute = 61 => 0,
+    BootWindow = 62 => 0,
 }
