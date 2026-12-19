@@ -202,6 +202,7 @@ extern "C" fn console_main() -> ! {
             let after = board_call!(WorkerPower);
             assert_eq!(after[5] != before[5], before[4] != 0);
             assert_eq!(after[6] != before[6], before[4] != 0);
+            assert_eq!(after[7] != before[7], before[4] != 0);
             let initial = board_call!(FullStats);
             assert_eq!(run(b"proctest denials"), Some(0));
             assert_eq!(run(b"proctest queries"), Some(0));
@@ -387,6 +388,14 @@ extern "C" fn console_main() -> ! {
                 let mut words = board_call!(WorkerPower);
                 words.copy_within(5..7, 0);
                 let len = debug::hex_reply(&mut out, b"RUN=00000000 CAP=00000000", words);
+                write(&out[..len]);
+            }
+            b"smplocal" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let mut words = board_call!(WorkerPower);
+                words[0] = words[7];
+                words[1] = words[5];
+                let len = debug::hex_reply(&mut out, b"CPU0=00000000 RUN=00000000", words);
                 write(&out[..len]);
             }
             b"smpqueue" => {

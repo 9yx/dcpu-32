@@ -59,6 +59,7 @@ def check(fd, seconds):
     start = time.monotonic()
     rounds = 0
     _, queued = pair("smpqueue", "MASK", "RUN")
+    initial_local, _ = pair("smplocal", "CPU0", "RUN")
     _, capped = pair("smpbudget", "RUN", "CAP")
     total_queued = 0
     totals = [0] * len(before)
@@ -102,7 +103,12 @@ def check(fd, seconds):
         before = after
         if rounds <= 2 or rounds % 25 == 0:
             print(f"{rounds=} {delta=} {transitions=} {sent=} {received=} {run('health')}", flush=True)
-    print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} {total_queued=} IRQs={totals[1:]}")
+    final_local, completed = pair("smplocal", "CPU0", "RUN")
+    cpu0_queued = (final_local - initial_local) % (1 << 32)
+    if completed != queued or not 0 < cpu0_queued <= total_queued:
+        raise RuntimeError(f"boot CPU queue: {cpu0_queued=} {total_queued=} {completed=} {queued=}")
+    print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
+          f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:
         initial = pair(command, label, "IRQ")
         reply = run(f"proctest {mode}")

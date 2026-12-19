@@ -316,7 +316,7 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             execute(slot, mail, mode, warm, #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer.is_some());
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
-                backlog::drain(cpu, slot);
+                backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
             }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
@@ -379,6 +379,23 @@ unsafe fn enter_slice(slice: &mut Slice) {
     }
 }
 
+#[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
+unsafe fn timed_slice(slice: &mut Slice) {
+    let hz: u64;
+    asm!("mrs {}, cntfrq_el0", out(reg) hz);
+    slice.start = ticks();
+    let now = crate::ticks_to_micros(slice.start, hz);
+    crate::preemption::arm_timer(slice.timer.take().unwrap().deadline(now));
+    enter_slice(slice);
+    slice.end = ticks();
+    // Only the first local trap on virt consumes the live fallback timer.
+    if !cfg!(feature = "virt-process") || !slice.local {
+        asm!("msr cntv_ctl_el0, xzr", "isb");
+    }
+    #[cfg(any(feature = "irq-test", feature = "tablet-smp"))]
+    { slice.frame.pstate |= 0x80; }
+}
+
 unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
                   #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))] timer_ready: bool) {
     #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
@@ -404,25 +421,15 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
         if GATE.load(Ordering::Acquire) != GO { (*mail).rc = 14; }
     }
     if mode == ENTER && (*mail).rc == 0 {
-        (*mail).start = ticks();
-        #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
-        if timed {
-            let hz: u64;
-            asm!("mrs {}, cntfrq_el0", out(reg) hz);
-            let dispatch_at = crate::ticks_to_micros((*mail).start, hz);
-            let timer = (*mail).timer.take().unwrap();
-            crate::preemption::arm_timer(timer.deadline(dispatch_at));
-        }
-        enter_slice(&mut *mail);
-        (*mail).end = ticks();
-        #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
-        if timed {
-            // An SVC can win the race with the timer. Cancel before parking.
-            asm!("msr cntv_ctl_el0, xzr", "isb");
-            // The IRQ fixture explicitly chooses which rounds to arm.
-            // A POSIX fast return keeps the local fallback timer live.
-            #[cfg(any(feature = "irq-test", feature = "tablet-smp"))]
-            { (*mail).frame.pstate |= 0x80; }
+        #[cfg(not(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp")))]
+        let timed = false;
+        if !timed {
+            (*mail).start = ticks();
+            enter_slice(&mut *mail);
+            (*mail).end = ticks();
+        } else {
+            #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
+            timed_slice(&mut *mail);
         }
     }
     asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
@@ -504,10 +511,10 @@ unsafe fn dispatch_with(
     cpus: &[usize], slices: &mut [Slice], mode: u32, mut launch: impl FnMut(usize) -> bool,
 ) -> Option<()> {
     // A full process batch keeps its first task on the current CPU.
-    // Only the remaining seven lanes use PSCI and mailboxes.
+    // Only remote lanes use PSCI and mailboxes.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     let (cpus, slices, local) = if cpus.first() == Some(&0) {
-        if mode != RESIDENT || cpus.len() != 8 || slices.len() != 8 { return None; }
+        if mode != RESIDENT || !(3..=8).contains(&cpus.len()) || slices.len() != cpus.len() { return None; }
         let (first, rest) = slices.split_first_mut()?;
         let root: u64;
         asm!("mrs {}, ttbr0_el1", out(reg) root);
@@ -576,23 +583,11 @@ unsafe fn dispatch_with(
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if ready {
             if let Some(first) = local {
-                // Keep the selected root active. ROUND_ACTIVE redirects the
-                // local exception here without re-entering the scheduler.
+                // ROUND_ACTIVE redirects the local exception here.
                 first.local = true;
-                first.start = ticks();
-                let hz: u64;
-                asm!("mrs {}, cntfrq_el0", out(reg) hz);
-                let now = crate::ticks_to_micros(first.start, hz);
-                crate::preemption::arm_timer(first.timer.take().unwrap().deadline(now));
-                enter_slice(first);
-                first.end = ticks();
+                timed_slice(first);
                 asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
-                // Virt keeps its normal fallback timer until trap_once.
-                #[cfg(feature = "tablet-smp")]
-                {
-                    asm!("msr cntv_ctl_el0, xzr", "isb");
-                    first.frame.pstate |= 0x80;
-                }
+                backlog::drain_local(first);
             }
         }
     }
@@ -654,12 +649,35 @@ mod backlog {
     } }; PEERS];
     static READY: RunQueues = RunQueues::EMPTY;
 
-    pub(super) unsafe fn drain(cpu: usize, slot: &Mailbox) {
+    pub(super) unsafe fn drain(cpu: usize, mut run: impl FnMut(&mut Slice)) {
         while let Some(index) = READY.take(cpu) {
             let job = &JOBS[index];
-            execute(slot, job.slice.get().cast(), ENTER, true, true);
+            run((*job.slice.get()).assume_init_mut());
             job.cpu.store(cpu as u32, Ordering::Release);
         }
+    }
+
+    // CPU 0 returns the first trap directly. Any additional traps are
+    // delayed peer returns, even when executed here. Restore the selected
+    // root and its architectural state before the coordinator runs again.
+    pub(super) unsafe fn drain_local(first: &Slice) {
+        drain(0, |slice| {
+            #[cfg(feature = "virt-process")]
+            let (ctl, compare) = crate::gic::timer_state();
+            mmu::activate_user(slice.ttbr);
+            slice.rc = slice.mapping.map_or(2, |mapping| mapping.check());
+            if slice.rc == 0 {
+                asm!("msr tpidr_el0, {}", "isb", in(reg) slice.tp);
+                timed_slice(slice);
+                asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) slice.tp, out(reg) slice.far);
+            }
+            mmu::activate_user(first.ttbr);
+            asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) first.tp, in(reg) first.far);
+            // An enabled compare can expire during the extra slice.
+            #[cfg(feature = "virt-process")]
+            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                 in(reg) compare, in(reg) ctl & 3);
+        });
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],
@@ -682,7 +700,7 @@ mod backlog {
                 || first.iter().chain(&extra[..i]).any(|other| other.ttbr << 16 == slice.ttbr << 16)
             { return Err(1); }
             JOBS[i].slice.get().cast::<Slice>().write(*slice);
-            JOBS[i].cpu.store(0, Ordering::Relaxed);
+            JOBS[i].cpu.store(u32::MAX, Ordering::Relaxed);
         }
         READY.publish(&plan);
         let result = run_batch(cpus, first, true);
@@ -690,7 +708,7 @@ mod backlog {
         result?;
         for (i, slice) in extra.iter_mut().enumerate() {
             let cpu = JOBS[i].cpu.load(Ordering::Acquire) as usize;
-            assert!(cpus.contains(&cpu) && cpu != 0);
+            assert!(cpus.contains(&cpu));
             let out = JOBS[i].slice.get().cast::<Slice>().read();
             if out.ttbr != slice.ttbr { failed(cpu, 4); }
             // A rejected mapping did not enter EL0. Leave that task ready

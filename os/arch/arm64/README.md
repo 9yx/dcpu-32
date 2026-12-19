@@ -380,8 +380,8 @@ saved frame and stops the timer before another task can run. With two to seven e
 processes, CPUs 1–7 execute timed application slices. With eight, CPU 0 also
 runs the selected application on its current translation root. It unmasks IRQs
 in the eight-way EL0 slice after the seven remote lanes have passed admission.
-The local trap returns to the coordinator, which joins the remote CPUs before
-changing scheduler state. Each secondary detaches from its process
+CPU 0 saves its first trap and checks the ready queues before joining the
+remote CPUs and changing scheduler state. Each secondary detaches from its process
 before waiting for the next batch. A smaller batch can reuse a subset of
 these workers. On return to the console the coordinator stops them one by
 one, retaining the distributor route across launches.
@@ -389,8 +389,11 @@ one, retaining the distributor route across launches.
 The scheduler can admit up to nine consecutive independent applications.
 When they outnumber execution lanes, CPU 0 places the excess in
 [per-CPU queues](../../kernel/src/smp.rs) before releasing the first lanes.
-After detaching its previous address space a worker takes the oldest local
-job or steals a peer's newest job. It validates each mapping before EL0.
+Each participating CPU takes the oldest local job or steals a peer's newest
+job. It validates each mapping before EL0. CPU 0 temporarily switches to the
+queued address space, records a delayed trap and restores the first root,
+TLS and fault address. `smplocal` reports extra jobs completed by CPU 0
+(CPU0) and all CPUs (RUN), excluding the initial tasks.
 The atomic job masks live in cacheable kernel memory. Each job owns a
 separate trap frame until all workers have joined. CPU 0 still serializes
 system calls and accounts each slice on the CPU that actually ran it.

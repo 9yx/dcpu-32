@@ -96,10 +96,10 @@ impl QueuePlan {
             total[cpu] = u64::from(timer.weight());
             period[cpu] = timer.weight();
         }
-        // CPU 0 joins and commits traps, so it cannot drain a worker queue.
+        // All participating lanes can drain work before joining.
         // Prefer locality only among equally loaded lanes.
         for (job, &preferred) in preferences.iter().enumerate() {
-            let cpu = cpus.iter().copied().filter(|&cpu| cpu != 0)
+            let cpu = cpus.iter().copied()
                 .min_by_key(|&cpu| (total[cpu], preferred & (1 << cpu) == 0)).unwrap();
             let weight = timers[cpus.len() + job].weight();
             assert!(weight != 0);
@@ -178,12 +178,12 @@ fn local_fifo_and_remote_tail_respect_the_dispatch_boundary() {
 #[test]
 fn concurrent_steals_assign_each_job_once() {
     let ready = RunQueues::EMPTY;
-    let start = std::sync::Barrier::new(7);
+    let start = std::sync::Barrier::new(8);
     for _ in 0..32 {
         ready.publish(&QueuePlan { masks: [0, u32::MAX, 0, 0, 0, 0, 0, 0], limited: 0 });
         let mut jobs = Vec::new();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (1..8).map(|cpu| scope.spawn({
+            let workers: Vec<_> = (0..8).map(|cpu| scope.spawn({
                 let (ready, start) = (&ready, &start);
                 move || {
                     start.wait();
@@ -195,6 +195,19 @@ fn concurrent_steals_assign_each_job_once() {
         jobs.sort_unstable();
         assert_eq!(jobs, (0..32).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn boot_lane_shares_its_budget_and_can_steal_after_its_own_queue() {
+    use crate::time::DispatchTimer;
+    let mut timers = [DispatchTimer::new(0, u32::MAX, 10_000); 5];
+    let plan = QueuePlan::balance(&[0,1,2], &[1,4], &mut timers);
+    assert_eq!(timers.map(|t| t.deadline(0)), [5000,10000,5000,5000,5000]);
+    let ready = RunQueues::EMPTY;
+    ready.publish(&plan);
+    assert_eq!(ready.take(0), Some(0));
+    assert_eq!(ready.take(0), Some(1));
+    assert_eq!(ready.take(2), None);
 }
 
 #[test]

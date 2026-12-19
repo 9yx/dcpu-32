@@ -53,7 +53,9 @@ static mut QUEUED: u32 = 0;
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 static mut LIMITED: u32 = 0;
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-pub unsafe fn queue_stats() -> [u32; 3] { [WORKERS, QUEUED, LIMITED] }
+static mut LOCAL_QUEUED: u32 = 0;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn queue_stats() -> [u32; 4] { [WORKERS, QUEUED, LIMITED, LOCAL_QUEUED] }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn set_workers(count: usize) {
@@ -295,7 +297,8 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let available = if family { 0xfe } else { primary | secondary };
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     let available = if leader.is_none() { WORKERS } else { available };
-    let full = leader.is_none() && available == 0xfe && count >= 8;
+    let workers = available.count_ones() as usize;
+    let full = leader.is_none() && workers >= 2 && count > workers;
     let available = if full { available | 1 } else { available };
     let mut tasks = [CpuAffinity { hard: available, preferred: 0 }; PEERS + 1];
     for (i, &root) in roots.iter().enumerate() {
@@ -324,6 +327,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             LIMITED = LIMITED.wrapping_add(limited);
             for &cpu in &cpus[lanes..count] {
                 if cpu != usize::MAX { QUEUED = QUEUED.wrapping_add(1); }
+                if cpu == 0 { LOCAL_QUEUED = LOCAL_QUEUED.wrapping_add(1); }
             }
         }
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
