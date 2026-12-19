@@ -184,7 +184,7 @@ unsafe fn counter() -> u64 {
     value
 }
 
-unsafe fn timer_state() -> (u64, u64) {
+pub(super) unsafe fn timer_state() -> (u64, u64) {
     let (control, compare);
     asm!("isb", "mrs {}, cntv_ctl_el0", "mrs {}, cntv_cval_el0", out(reg) control, out(reg) compare);
     (control, compare)

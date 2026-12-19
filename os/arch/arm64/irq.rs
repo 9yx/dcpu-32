@@ -132,11 +132,12 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
     Some(count)
 }
 
-// The real IPC client and server both start runnable. Neither issues a
-// syscall until two timer quanta each have passed on the boot CPU.
+// Both IPC tasks start runnable. After five quanta the server blocks
+// on a timed receive and the client continues computing until the IRQ.
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static mut TIMER: usize = 0;
-const QUANTA: u64 = 4;
+const QUANTA: u64 = 5;
+static RECEIVE_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) unsafe fn start_scheduler() {
     extern "C" { fn timed_client(); fn timed_server(); }
@@ -145,21 +146,40 @@ pub(super) unsafe fn start_scheduler() {
     crate::FRAMES[1].pc = timed_server as *const () as u64;
 }
 
-pub(super) unsafe fn dispatch(slot: usize, frame: &mut crate::Frame) {
+pub(super) unsafe fn dispatch(kernel: &crate::Kernel, slot: usize, frame: &mut crate::Frame) {
     let ticks = TICKS.load(Ordering::Relaxed);
-    if ticks < QUANTA {
-        assert_eq!(slot, ticks as usize % 2);
-        frame.pstate &= !0x80;
-        asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-             in(reg) 625000u64, in(reg) 1u64);
-    } else {
+    if ticks > QUANTA {
         frame.pstate |= 0x80;
+        return;
     }
+    if ticks == QUANTA && slot == 1 {
+        // Let the server submit its absolute wait before timing the client.
+        RECEIVE_AT.store(crate::micros() + 5_000, Ordering::Relaxed);
+        frame.pstate |= 0x80;
+        return;
+    }
+    let deadline = kernel.timer_deadline();
+    if ticks == QUANTA {
+        assert!(kernel.has_deadlines() && kernel.timer_delay() < kernel.dispatch_quantum());
+        assert_eq!(deadline, RECEIVE_AT.load(Ordering::Relaxed));
+    } else {
+        assert_eq!(slot, ticks as usize % 2);
+    }
+    let hz: u64;
+    asm!("mrs {}, cntfrq_el0", out(reg) hz);
+    let compare = dcpu32_arm64::compare_ticks(deadline, hz as u32);
+    frame.pstate &= !0x80;
+    asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+         in(reg) compare, in(reg) 1u64);
+    let (control, programmed) = crate::gic::timer_state();
+    assert_eq!(control & 3, 1);
+    assert_eq!(programmed, compare);
 }
 
 pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed);
-    assert!(ticks < QUANTA && slot == ticks as usize % 2);
+    assert!(ticks <= QUANTA);
+    assert_eq!(slot, if ticks == QUANTA { 0 } else { ticks as usize % 2 });
     // A first IRQ may be pending at ERET. By the second, each task must
     // have reached its loop with its own register marker and stack.
     if ticks >= 2 {
@@ -168,9 +188,10 @@ pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
         assert_eq!(saved.x[8], marker);
         assert_eq!(saved.sp, crate::FRAMES[slot].sp);
     }
-    if ticks + 1 == QUANTA {
+    if ticks == QUANTA {
+        assert!(crate::micros() >= RECEIVE_AT.load(Ordering::Relaxed));
         disable_timer(TIMER);
-        crate::virt::stage(b"EL0 scheduler timer x4 OK");
+        crate::virt::stage(b"EL0 scheduler timer x5 + IPC deadline OK");
     }
 }
 
@@ -179,11 +200,30 @@ global_asm!(r#"
 .global timed_client, timed_server
 timed_client:
     mov x19, #0x41
+    mov x11, #{done}
     bl timed_wait
     b client
 timed_server:
     mov x19, #0x42
+    mov x11, #{quanta}
     bl timed_wait
+    ldr x9, ={deadline}
+    ldr x2, [x9]
+    lsr x3, x2, #32
+    mov x0, #0
+    mov x1, #{interest}
+    mov x4, #0
+    mov x8, #{receive}
+    svc #0
+    cbnz x8, 2f
+    cbnz x0, 2f
+    cbnz x1, 2f
+    cmp x2, #{event}
+    b.ne 2f
+    ldr x9, ={ticks}
+    ldr x10, [x9]
+    cmp x10, #{done}
+    b.ne 2f
     b server
 timed_wait:
     movk x19, #0xabcd, lsl #48
@@ -196,7 +236,7 @@ timed_wait:
     mov x8, x19
     ldr x9, ={ticks}
 1:  ldr x10, [x9]
-    cmp x10, #{quanta}
+    cmp x10, x11
     b.lo 1b
     mrs x10, tpidr_el0
     cmp x10, x19
@@ -211,4 +251,6 @@ timed_wait:
 2:  svc #2
 .ltorg
 .text
-"#, ticks = sym TICKS, quanta = const QUANTA);
+"#, ticks = sym TICKS, quanta = const QUANTA, done = const QUANTA + 1,
+    deadline = sym RECEIVE_AT, receive = const dcpu32_os_abi::RECEIVE_EVENT,
+    interest = const dcpu32_os_abi::RECEIVE_DEADLINE, event = const dcpu32_os_abi::EVENT_DEADLINE);

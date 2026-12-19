@@ -185,6 +185,12 @@ impl Kernel {
         self.group_quantum(limit)
     }
 
+    /// Absolute deadline in the board's raw microsecond clock. Anchor it to
+    /// the sample that determined the remaining waits, not a later MMIO read.
+    pub fn timer_deadline(&self) -> u64 {
+        self.clock_raw.wrapping_add(u64::from(self.timer_delay()))
+    }
+
     pub fn timer_delay(&self) -> u32 {
         let mut delay=u64::from(self.dispatch_quantum());
         if let Some(replenishment) = self.sporadic_delay() {

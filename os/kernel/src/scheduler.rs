@@ -3317,11 +3317,14 @@ mod tests {
         run(&mut kernel, CLIENT, CLOCK_SLEEP_US, 0, [10, 0, 0, 0]);
         run(&mut kernel, 2, CLOCK_SLEEP_US, 0, [20, 0, 0, 0]);
         assert_eq!(kernel.timer_delay(), 10);
+        assert_eq!(kernel.timer_deadline(), 4);
         kernel.sample_clock(3);
         assert_eq!(kernel.timer_delay(), 1);
+        assert_eq!(kernel.timer_deadline(), 4);
         assert!(!kernel.tasks[CLIENT].runnable());
         kernel.sample_clock(4);
         assert_eq!(kernel.timer_delay(), 10);
+        assert_eq!(kernel.timer_deadline(), 14);
         assert!(kernel.tasks[CLIENT].runnable());
         assert!(!kernel.tasks[2].runnable());
         kernel.sample_clock(14);

@@ -182,7 +182,7 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     if reply { apply_reply(frame, &context); }
     kernel.account_dispatch(micros() as u32);
     #[cfg(feature = "irq-test")]
-    irq::dispatch(slot, frame);
+    irq::dispatch(kernel, slot, frame);
     frame
 }
 

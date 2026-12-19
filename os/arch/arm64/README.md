@@ -28,15 +28,19 @@ three more [cooperative EL0 rounds](user_round.rs) and
 issues one SVC per round. Each secondary also issues one SVC in an
 individual handoff test. On 4 and 8 CPUs, CPU 1 issues three additional
 SVCs, the last CPU issues two and CPU 2 issues one after migration.
-CPU 1 also issues SVC 7 after resuming the isolated timer probe. Before the IPC test, CPU 0 takes four more timer IRQs through the normal
-[trap and dispatch path](main.rs). The client and server spin in EL0
-without making calls. Each timer expiry accounts the running task and
-calls the shared scheduler's interrupt_trap. The next dispatch arms a
-fresh quantum with interrupts masked in EL1. Each task resumes twice
-with its native registers and thread pointer intact, bypassing the
-32-bit IPC reply conversion. The timer then stops and the two tasks
-complete the IPC test with four SVCs. This bounded preemption check
-runs only in the QEMU irq-test build.
+CPU 1 also issues SVC 7 after resuming the isolated timer probe.
+
+In the QEMU irq-test build, CPU 0 then takes six timer IRQs through the
+normal [trap and dispatch path](main.rs). The IPC client and server
+compute for five alternating quanta. Each resumes with native registers
+and thread pointer intact, bypassing the 32-bit IPC reply conversion.
+The server submits a timed receive for 5 ms while the client keeps
+computing. The [scheduler](../../kernel/src/scheduler/clock.rs) reports
+the earlier of the client quantum and the receive deadline. The adapter
+rounds up to the first counter tick at or after that absolute deadline
+and verifies the compare register. The sixth IRQ wakes the server,
+which checks EVENT_DEADLINE before the ordinary four-SVC IPC exchange.
+This exercise leaves the tablet interrupt policy unchanged.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. On 4 and 8 CPUs a single [worker session](smp.rs)
