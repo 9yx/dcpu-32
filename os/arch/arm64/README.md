@@ -293,7 +293,7 @@ A second pair stays in EL0 for two timer expiries per task. CPU 0
 rotates the queue, reselects both tasks and swaps the worker assignments
 after each expiry round. Each task must make progress in both slices,
 read back its own TPIDR_EL0 and yield exactly once on the final masked
-resume. This adds four EL0 IRQs and two SVCs to the 4- and 8-CPU traces.
+resume before entering the IPC test. This adds four EL0 IRQs and two SVCs to the 4- and 8-CPU traces.
 The QEMU IRQ test keeps the second pair online between slices. Each
 worker configures its timer PPI before enabling translation, cancels
 the deadline before parking on the idle root, and masks the PPI at
@@ -301,6 +301,14 @@ shutdown. No GIC MMIO is needed in the process or idle mappings.
 The trace must show two consecutive IRQs followed by an SVC on each
 worker without an intervening PSCI call. The mixed pair still tests
 cold dispatch. Timed resident dispatch is unavailable on TB128FU.
+
+The same clients then call PID 2 with their saved results. An EL0
+server on CPU 2 receives PID 3 followed by PID 4. Before each reply it
+tries the other PID and checks for rejection. The scheduler must keep
+the request pending for the original caller. Both clients migrate,
+verify their private stack and the incremented reply (13 or 36), then
+yield. The trace counts four extra client SVCs and six server SVCs.
+This exercises the kernel register IPC contract without a filesystem.
 
 ### Concurrent EL0 check after fork
 

@@ -53,7 +53,46 @@ product_spin:
 8:  svc #0
     .global product_end
 product_end:
-    brk #0
+    // Both clients retain their private result across yield and IPC.
+    mov x0, #2
+    mov x1, x19
+    mov x8, #1
+    svc #0
+    .global pair_reply
+pair_reply:
+    cbnz x8, 5f
+    cmp x0, #2
+    b.ne 5f
+    ldr x9, [sp]
+    cmp x9, x19
+    b.ne 5f
+    add x9, x9, #1
+    cmp x1, x9
+    b.ne 5f
+    mov x8, #{yield_op}
+    svc #0
+    .global pair_done
+pair_done:
+5:  brk #0
+
+    .global pair_server
+pair_server:
+    mov x8, #2
+    svc #0
+    mov x20, x0
+    mov x21, x1
+    // Try the other PID first. A rejected reply must preserve ownership.
+    mov x0, #7
+    sub x0, x0, x20
+    mov x8, #3
+    svc #0
+    cmn w8, #1
+    b.ne 5b
+    mov x0, x20
+    add x1, x21, #1
+    mov x8, #3
+    svc #0
+    b pair_server
 9:  str x19, [sp]
     stlr x19, [x2]
     mov x5, #0x1000000
@@ -115,7 +154,7 @@ yield_return:
     b 4b
 3:  svc #8
     .text
-"#);
+"#, yield_op = const dcpu32_os_abi::process::SCHED_YIELD);
 
 pub fn active() -> bool {
     ROUND_ACTIVE.load(Ordering::Acquire) != 0
@@ -206,9 +245,8 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
     attached && detached && esr == (0x15 << 26 | 1 << 25 | 7)
 }
 
-// These fixtures use the same register ABI as a normal sched_yield call.
-// No service, memory transfer or process creation is needed for this call.
-fn dispatch_yield(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &Frame) {
+// Yield and register-only IPC require no memory or process creation ports.
+fn dispatch_svc(kernel: &mut super::Kernel, mut ctx: super::Context, frame: &Frame) {
     super::capture_context(&mut ctx, frame);
     kernel.syscall_trap(ctx, |_, _| unreachable!(), |_| unreachable!(),
                         |_| unreachable!(), |_| unreachable!());
@@ -222,14 +260,14 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     let tasks = [2, 1 << (count - 1)].map(|preferred| CpuAffinity { hard, preferred });
     let Some(mut cpus) = CpuAffinity::pair(hard, tasks) else { return false; };
     use super::handoff::{run_pair, Mapping, Slice};
-    extern "C" { fn sum_client(); fn sum_wait_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
+    extern "C" { fn pair_server(); fn sum_client(); fn sum_wait_client(); fn product_client(); fn product_spin(); fn sum_end(); fn product_end(); }
     let kernel = &mut *(&raw mut KERNEL);
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
     let sum = if both { sum_wait_client } else { sum_client };
     let entries = [sum as *const () as u32, product_client as *const () as u32];
     let end = product_end as *const () as u64;
     let ends = [if both { end } else { sum_end as *const () as u64 }, end];
-    kernel.start(&[[0, 0, 0], [1, 0, 0], [2, entries[0], SHARED as u32],
+    kernel.start(&[[0, 0, 0], [1, pair_server as *const () as u32, SHARED as u32], [2, entries[0], SHARED as u32],
                   [3, entries[1], SHARED as u32]], 0);
     for _ in 0..2 {
         let Some(task) = selected(kernel) else { return false; };
@@ -283,7 +321,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
                         || result.frame.x[9].wrapping_add(result.frame.x[11]) != 0x10000001)) {
                     return false;
                 }
-                dispatch_yield(kernel, ctx, &result.frame);
+                dispatch_svc(kernel, ctx, &result.frame);
             } else {
                 if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
                     || result.frame.x[11] <= inputs[i].frame.x[11] { return false; }
@@ -347,12 +385,12 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             if done.esr != 0x56000000 || done.frame.pc != ends[1] || done.frame.x[0] != expected[1]
                 || done.frame.x[11] < interrupted.frame.x[11] || done.tp != interrupted.tp
                 || done.frame.x[9].wrapping_add(done.frame.x[11]) != 0x10000001 { return false; }
-            dispatch_yield(kernel, ctx, &done.frame);
+            dispatch_svc(kernel, ctx, &done.frame);
         } else {
             kernel.interrupt_trap(ctx);
         }
     }
-    if both { return true; }
+    if both { return paired_ipc(kernel, cpus, inputs, expected); }
     for slot in 0..4 {
         let Some(ctx) = selected(kernel) else { return false; };
         if ctx.root != slot as u32 || (slot >= 2 && (ctx.pc != ends[slot - 2] as u32
@@ -360,6 +398,73 @@ unsafe fn independent(count: usize, both: bool) -> bool {
         kernel.interrupt_trap(ctx);
     }
     true
+}
+
+// Two preempted clients call one service. The owner joins both CPUs
+// before delivering either trap. Only the matching reply can wake a client.
+unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
+                    mut clients: [super::handoff::Slice; 2], expected: [u64; 2]) -> bool {
+    use super::handoff::{run, run_pair, Mapping};
+    extern "C" { fn pair_reply(); fn pair_done(); }
+    let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
+    let rotate = |k: &mut super::Kernel, root| {
+        let Some(ctx) = selected(k) else { return false; };
+        if ctx.root != root { return false; }
+        k.interrupt_trap(ctx);
+        true
+    };
+    if !rotate(kernel, 0) || !rotate(kernel, 1) { return false; }
+    prepare(2, 1);
+    let mut server = BLANK;
+    for reply in [false, true] {
+        let Some(first) = selected(kernel) else { return false; };
+        let Some((4, second)) = kernel.ordinary_peer() else { return false; };
+        for (i, ctx) in [first, second].iter().enumerate() {
+            if ctx.root != 2 + i as u32 || ctx.pc as u64 != clients[i].frame.pc { return false; }
+            super::apply_reply(&mut clients[i].frame, ctx);
+        }
+        cpus.swap(0, 1);
+        let Ok(results) = run_pair(cpus, clients, false) else { return false; };
+        for (i, result) in results.iter().enumerate() {
+            let Some(ctx) = selected(kernel) else { return false; };
+            let frame = &result.frame;
+            if ctx.root != 2 + i as u32 || result.esr != 0x56000000
+                || result.tp != clients[i].tp || frame.x[19] != expected[i] { return false; }
+            if reply {
+                if frame.pc != pair_done as *const () as u64
+                    || frame.x[8] != dcpu32_os_abi::process::SCHED_YIELD as u64 { return false; }
+            } else if frame.pc != pair_reply as *const () as u64 || frame.x[8] != 1
+                || frame.x[0] != 2 || frame.x[1] != expected[i] { return false; }
+            dispatch_svc(kernel, ctx, frame);
+        }
+        if reply { return true; }
+        clients = results;
+        // Only a successful reply puts PID 3 back in the rotation.
+        for (i, op, target) in [(0, 2, 0), (0, 3, 4), (0, 3, 3),
+                                (1, 2, 0), (1, 3, 3), (1, 3, 4)] {
+            if i == 1 && !rotate(kernel, 2) { return false; }
+            if !rotate(kernel, 0) { return false; }
+            let Some(ctx) = selected(kernel) else { return false; };
+            if ctx.root != 1 { return false; }
+            if server.pc == 0 {
+                server.pc = ctx.pc.into();
+                server.sp = ctx.regs[15].into();
+            }
+            if server.pc != ctx.pc as u64 { return false; }
+            super::apply_reply(&mut server, &ctx);
+            let pc = server.pc as usize;
+            let map = Mapping { text: (pc, pc),
+                stack: (server.sp as usize, &raw const STACKS[1].0[MARKER] as usize) };
+            let Ok(done) = run(2, server, ctx.regs[13].into(), &raw const TREES[2] as u64,
+                               Some(map)) else { return false; };
+            server = done.frame;
+            if done.esr != 0x56000000 || server.x[8] != op { return false; }
+            if op == 3 && (server.x[0] != target || server.x[20] != 3 + i as u64
+                || server.x[21] != expected[i]) { return false; }
+            dispatch_svc(kernel, ctx, &server);
+        }
+    }
+    false
 }
 
 pub unsafe fn check(count: usize) -> bool {

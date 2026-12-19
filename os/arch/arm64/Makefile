@@ -119,7 +119,7 @@ check-irq:
 			expected=$$((4 + extra + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
-			expected=$$((4 + 3 * (cpu == 0) + 5 * (cpu == 1) + (cpu == 2) + 3 * (extra && cpu == n - 1))); \
+			expected=$$((4 + 3 * (cpu == 0) + 7 * (cpu == 1) + 7 * (cpu == 2) + 5 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			if [ $$cpu = 1 ] || [ $$cpu = $$((n - 1)) -a $$n -gt 1 ]; then \
 				awk -v cpu=$$cpu '/Taking exception/ && $$NF == cpu { \
