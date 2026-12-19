@@ -11,7 +11,7 @@ pub(crate) const XN: u64 = PXN | UXN;
 pub(crate) const RAM: u64 = 0b11 << 8; // inner shareable, MAIR index 0
 #[cfg(feature = "tb128fu")]
 pub(crate) const UNCACHED: u64 = (0b10 << 8) | (1 << 2) | XN;
-#[cfg(feature = "tb128fu")]
+#[cfg(any(feature = "tb128fu", feature = "irq-test"))]
 pub(crate) const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 pub(crate) const AF: u64 = 1 << 10;
 pub(crate) const NG: u64 = 1 << 11;
@@ -76,6 +76,31 @@ impl<const N: usize> Tables<N> {
     }
 }
 
+/// Temporary identity mappings are entered with translation off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Translation {
+    control: u64,
+    tcr: u64,
+    mair: u64,
+    ttbr: u64,
+}
+
+impl Translation {
+    pub(crate) unsafe fn save() -> Self {
+        let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
+        asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
+             out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
+        assert_eq!(control & 1, 0);
+        Self { control, tcr, mair, ttbr }
+    }
+
+    pub(crate) unsafe fn restore(self) {
+        asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
+             "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
+             in(reg) self.control, in(reg) self.tcr, in(reg) self.mair, in(reg) self.ttbr);
+    }
+}
+
 /// The caller enters with translation off and identity-mapped EL1 code and stack.
 pub(crate) unsafe fn enable(root: usize, caches: bool) {
     // 4 KiB granule, 39-bit TTBR0, 32-bit physical addresses. Disable TTBR1.
@@ -128,6 +153,21 @@ pub(crate) unsafe fn switch(ttbr: u64) {
          "dsb ish", "ic iallu", "dsb ish", "isb", in(reg) ttbr);
 }
 
+/// Check both access levels without touching the device. Only EL1 can
+/// translate the page and only the specified access window permits writes.
+pub(crate) unsafe fn check_device_page(addr: usize, writable: bool) {
+    let (read, write, user_write): (u64, u64, u64);
+    asm!("at s1e1r, {va}", "isb", "mrs {r}, par_el1",
+         "at s1e1w, {va}", "isb", "mrs {w}, par_el1",
+         "at s1e0w, {va}", "isb", "mrs {u}, par_el1",
+         va = in(reg) addr, r = out(reg) read, w = out(reg) write, u = out(reg) user_write);
+    let mask = 0x0000_ffff_ffff_f001;
+    assert_eq!(read & mask, addr as u64);
+    if writable { assert_eq!(write & mask, addr as u64); }
+    else { assert!(write & 1 != 0); }
+    assert!(user_write & 1 != 0 && !user_readable(addr as u64));
+}
+
 pub(crate) unsafe fn user_readable(va: u64) -> bool {
     let par: u64;
     asm!("at s1e0r, {}", "isb", "mrs {}, par_el1", in(reg) va, out(reg) par);
@@ -139,6 +179,27 @@ pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
     switch(&raw const IDLE as u64);
     asm!("msr tpidr_el0, xzr", "isb");
     !user_readable(pc) && !user_readable(sp)
+}
+
+// Temporary GIC mappings share only the kernel half of the idle tree.
+// GICD and the boot redistributor fit in one 2 MiB region on both boards.
+#[cfg(feature = "irq-test")]
+pub(crate) unsafe fn gic_root(tree: &mut Tables<3>, pages: [usize; 4], write: bool) -> u64 {
+    tree.0[0][1] = IDLE.0[0][1];
+    let mut next = 1;
+    for (i, addr) in pages.into_iter().enumerate() {
+        let attr = if write && i != 1 { DEVICE } else { DEVICE | RO };
+        tree.map(&mut next, addr, addr + PAGE, attr);
+    }
+    tree.0.as_ptr() as u64
+}
+
+/// Switch through a root with no low mappings before changing GIC rights.
+/// No other CPU walks these roots, and IRQs remain masked at each switch.
+#[cfg(feature = "irq-test")]
+pub(crate) unsafe fn switch_gic(root: u64) {
+    switch(&raw const IDLE as u64);
+    switch(root);
 }
 
 // Dedicated to the one-shot CPU 1 test. Only the fixture page is readable

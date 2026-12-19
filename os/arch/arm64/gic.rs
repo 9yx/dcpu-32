@@ -474,9 +474,7 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     let entry = irq_loop as *const () as u64;
     let mut frame = crate::Frame { x: [0; 31], sp: 0, pc: entry, pstate: 0x340 };
     frame.x[10] = LIMIT;
-    let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
-    asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
-         out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
+    let translation = crate::mmu::Translation::save();
     crate::mmu::enable_irq_probe();
     let start = counter();
     asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
@@ -493,8 +491,6 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     let resumed = valid && crate::handoff::round_enter(&mut frame) == 0x56000007
         && frame.pc == irq_resumed as *const () as u64
         && frame.x[10].wrapping_add(frame.x[11]) == LIMIT + 1;
-    asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
-         "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
-         in(reg) control, in(reg) tcr, in(reg) mair, in(reg) ttbr);
+    translation.restore();
     (resumed, elapsed, pc as u32, progress as u32)
 }

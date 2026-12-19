@@ -154,12 +154,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources, gic: bool)
     if gic {
         // Check the installed translations without touching the controller.
         for addr in gic_pages() {
-            let (read, write): (u64, u64);
-            core::arch::asm!("at s1e1r, {va}", "isb", "mrs {r}, par_el1",
-                             "at s1e1w, {va}", "isb", "mrs {w}, par_el1",
-                             va = in(reg) addr, r = out(reg) read, w = out(reg) write);
-            assert_eq!(read & 0x0000_ffff_ffff_f001, addr as u64);
-            assert!(write & 1 != 0 && !user_readable(addr as u64));
+            check_device_page(addr, false);
         }
     }
 }

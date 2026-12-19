@@ -37,6 +37,16 @@ pending level, group, priority, vector base, interrupt masks and CPU
 interface, including a non-default EOI mode. The controller must return
 to its initial forwarding state before the scheduler takes ownership.
 
+Both attempts run with stage 1 translation enabled. The [MMU adapter](mmu.rs)
+shares the idle kernel mappings between two roots. The diagnostic root
+maps four GIC pages read-only. The control root permits EL1 writes to
+the distributor, redistributor and SGI/PPI control pages while keeping
+the identification page read-only. Each switch passes through the idle
+root with no GIC mappings and invalidates local translations. ARM address
+translation instructions check EL1 permissions and denial of EL0 reads
+and writes before, during and after each attempt. The physical Lenovo
+build only maps the diagnostic pages read-only and checks them at boot.
+
 Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
 applications on a single QEMU CPU. This uses the tablet user environment,
 the normal process page tables and a synthetic virt GICv3 device tree.

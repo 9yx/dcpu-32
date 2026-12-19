@@ -148,6 +148,7 @@ check-irq:
 		done; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
 		grep -Fx 'EL0 scheduler timer x5 + IPC deadline OK' $$log; \
+		grep -Fx 'Boot CPU GIC EL1 permissions restored' $$log; \
 		grep -Fx 'Boot CPU IRQ timeout + delivery restored' $$log; \
 		grep -Fx 'Masked boot timer deadline OK' $$log; \
 		grep -Fx 'Expired boot timer restored' $$log; \

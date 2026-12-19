@@ -142,6 +142,19 @@ unsafe fn boot_interface() -> [u64; 6] {
 }
 
 unsafe fn check_boot_irq() {
+    use crate::mmu::{self, Tables};
+    static mut DIAGNOSTIC: Tables<3> = Tables::empty();
+    static mut CONTROL: Tables<3> = Tables::empty();
+    let dist = BOARD.gic().0;
+    let r = crate::gic::redistributor(0).unwrap();
+    assert_eq!(r, BOARD.gic().1);
+    let pages = [dist, dist + 0xf000, r, r + 0x10000];
+    mmu::init_idle();
+    let diagnostic = mmu::gic_root(&mut *(&raw mut DIAGNOSTIC), pages, false);
+    let control = mmu::gic_root(&mut *(&raw mut CONTROL), pages, true);
+    let saved = mmu::Translation::save();
+    mmu::enable(diagnostic as usize, false);
+    for addr in pages { mmu::check_device_page(addr, false); }
     // Use non-default EOI mode and priority mask to expose missed restores.
     let original = boot_interface();
     asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
@@ -156,7 +169,13 @@ unsafe fn check_boot_irq() {
     assert_eq!(crate::gic::boot_irq_once(false), [u32::MAX; 8]);
     assert_eq!(crate::handoff::ROUND_ACTIVE.swap(0, Ordering::AcqRel), crate::gic::USER_IRQ_ONCE);
     for masked in [true, false] {
+        mmu::switch_gic(control);
+        for (i, addr) in pages.into_iter().enumerate() {
+            mmu::check_device_page(addr, i != 1);
+        }
         let result = crate::gic::boot_irq_once(masked);
+        mmu::switch_gic(diagnostic);
+        for addr in pages { mmu::check_device_page(addr, false); }
         assert_eq!(result[0], if masked { 5 } else { 0 });
         assert_eq!(result[3], if masked { u32::MAX } else { PPI });
         if masked {
@@ -172,6 +191,9 @@ unsafe fn check_boot_irq() {
     asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
          in(reg) original[1], in(reg) original[2]);
     assert_eq!(boot_interface(), original);
+    saved.restore();
+    assert_eq!(mmu::Translation::save(), saved);
+    crate::virt::stage(b"Boot CPU GIC EL1 permissions restored");
     crate::virt::stage(b"Boot CPU IRQ timeout + delivery restored");
 }
 
