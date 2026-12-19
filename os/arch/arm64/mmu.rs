@@ -170,10 +170,14 @@ unsafe fn device_access(addr: usize, writable: bool) -> bool {
     read & mask == addr as u64 && allowed && user_write & 1 != 0 && !user_readable(addr as u64)
 }
 
-pub(crate) unsafe fn user_readable(va: u64) -> bool {
+pub(crate) unsafe fn user_page(va: u64) -> Option<u64> {
     let par: u64;
     asm!("at s1e0r, {}", "isb", "mrs {}, par_el1", in(reg) va, out(reg) par);
-    par & 1 == 0
+    (par & 1 == 0).then_some(par & 0x0000_ffff_ffff_f000)
+}
+
+pub(crate) unsafe fn user_readable(va: u64) -> bool {
+    user_page(va).is_some()
 }
 
 /// Detach before publishing completion. No EL0 return is legal on this root.

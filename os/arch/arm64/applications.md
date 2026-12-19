@@ -85,11 +85,17 @@ accessible. CPU 0 checks the
 permissions at each range boundary and at the UFS register page when
 present, using AT S1E0R without touching the device.
 
-The POSIX server runs on CPU 0 with ASID 1 when serving a child. It
-uses a separate root with the same client data bank and no executable
-client code. CPU 0 invalidates that ASID before rebuilding the inactive
-root for a different client. Each slot retains its physical bank across
-reuse. Publication changes only the child's code permissions.
+The POSIX server runs on CPU 0. At boot, each available child slot gets
+a permanent service root with ASID `SLOTS + slot`, distinct from the
+application ASID `slot`. Both views use the same fixed data bank across
+slot reuse. The server cannot execute the client's code. Changing the IPC
+owner now selects a TTBR0 without rebuilding mappings or flushing the TLB.
+The application ASID still needs invalidation on reuse and publication.
+
+The linker reserves 216 KiB for nine service roots at the bottom of the
+EL1 stack area and enforces at least 5.75 MiB of stack. `make check-process`
+checks the staging page's physical address and EL0 code and table
+permissions after address-space switches.
 
 The two EL0 probes in `pairtest` exchange flags on a separate page.
 Only their child roots receive temporary access. CPU 0 revokes it on

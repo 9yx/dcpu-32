@@ -28,16 +28,20 @@ SECTIONS {
         snapshot_start = .;
         *(.snapshot)
         . = ALIGN(4096);
-        bss_end = .;
         . += 0x100000;
         client_sp = .;
         . += 0x200000;
         server_sp = .;
         . += 0x10000;
         monitor_sp = .;
-        . += 0x600000;
+        /* Keep all EL0 stack addresses fixed. Reserve the low end of the
+           privileged area for immutable per-bank service translations. */
+        *(.service_roots)
+        bss_end = .;
+        . = monitor_sp + 0x600000;
         kernel_sp = .;
     }
+    ASSERT(kernel_sp - bss_end >= 0x5c0000, "service roots encroach on EL1 stack")
     ASSERT(snapshot_start - shared_start <= 4096, "rendezvous exceeds one page")
     ASSERT(kernel_sp <= 0x41c00000, "kernel overlaps tablet FDT window")
     image_size = kernel_sp - _start;

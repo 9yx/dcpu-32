@@ -10,8 +10,8 @@ use super::process_tables::{self, CODE, Root};
 // In the EL1-only gap before the fixed EL0 fixture, outside process banks.
 #[link_section = ".process_roots"]
 static mut ROOTS: [Root; SLOTS - 2] = [const { Root::empty() }; SLOTS - 2];
-#[link_section = ".process_roots"]
-static mut SERVICE_ROOT: Root = Root::empty();
+#[link_section = ".service_roots"]
+static mut SERVICE_ROOTS: [Root; SLOTS - 2] = [const { Root::empty() }; SLOTS - 2];
 static mut TABLES: Tables<43> = Tables::empty();
 
 extern "C" {
@@ -142,6 +142,12 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources, gic: bool)
             assert_eq!(*block, 0);
             *block = addr as u64 | RAM | XN | AF | 1;
         }
+        // Build only after every identity alias is in the boot tree. The
+        // service sees a fixed bank per slot, never executable client code.
+        for slot in 2..PROCESS_END {
+            process_tables::build(&mut SERVICE_ROOTS[slot - 2], tables,
+                                  process_ram::bank(slot), regions(), false);
+        }
     }
     // All tasks use the same virtual layout. Published RX pages are added
     // separately as they start out kernel-only.
@@ -215,8 +221,8 @@ const MB: usize = 1 << 20;
 use dcpu32_arm64::exec_layout::EXEC as SCRATCH;
 static mut ACTIVE: usize = 0;
 static mut ACTIVE_ASID: u8 = 0;
-const SERVICE: u8 = 1;
-static mut SERVICE_OWNER: usize = 0;
+// Service ASIDs are disjoint from all application ASIDs, even on 8-bit CPUs.
+const _: () = assert!(2 * SLOTS <= 256);
 
 fn service_ranges() -> [(usize, usize); 5] {
     let top = &raw const crate::client_sp as usize;
@@ -275,23 +281,14 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
 
 pub unsafe fn activate(slot: usize, service: bool) {
     assert!(slot == 0 || (2..PROCESS_END).contains(&slot));
-    let asid = if service && slot != 0 { SERVICE } else { slot as u8 };
+    let asid = if service && slot != 0 { SLOTS + slot } else { slot } as u8;
     if ACTIVE == slot && ACTIVE_ASID == asid {
         return;
     }
     let root = if slot == 0 {
         &raw const TABLES as usize
     } else if service {
-        // CPU 0 is the only service CPU. A bank is fixed per slot even
-        // across reuse. The server never executes the client's code.
-        if SERVICE_OWNER != slot {
-            if ACTIVE_ASID == SERVICE { activate_user(&raw const TABLES as usize, 0); }
-            invalidate_user(SERVICE);
-            process_tables::build(&mut *(&raw mut SERVICE_ROOT), &*(&raw const TABLES),
-                                  process_ram::bank(slot), regions(), false);
-            SERVICE_OWNER = slot;
-        }
-        &raw const SERVICE_ROOT as usize
+        &raw const SERVICE_ROOTS[slot - 2] as usize
     } else {
         &raw const ROOTS[slot - 2] as usize
     };
@@ -302,6 +299,13 @@ pub unsafe fn activate(slot: usize, service: bool) {
         let active: u64;
         core::arch::asm!("mrs {}, ttbr0_el1", out(reg) active);
         assert_eq!(active, crate::mmu::ttbr(root, asid));
+        // Check the actual translation, including cached TLB entries, when
+        // switching IPC owners and when reusing an application slot.
+        assert_eq!(user_page(STAGING as u64), Some(physical(slot, STAGING, STAGING - CODE) as u64));
+        if slot != 0 {
+            assert_eq!(user_readable(CODE as u64), !service && PUBLISHED[slot]);
+            assert!(!user_readable(&raw const SERVICE_ROOTS as u64));
+        }
     }
     // Check permissions without issuing a transaction to the controller.
     if HAS_UFS {
