@@ -74,4 +74,5 @@ calls! {
     WorkerProbe = 64 => 0,
     WorkerStats = 65 => 0,
     WorkerPower = 66 => 0,
+    FullStats = 67 => 0,
 }

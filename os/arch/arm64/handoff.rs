@@ -100,6 +100,7 @@ pub struct Slice {
     pub tp: u64,
     pub esr: u64,
     pub far: u64,
+    pub local: bool,
     pub ttbr: u64,
     mapping: Option<Mapping>,
     rc: u32,
@@ -111,7 +112,7 @@ pub struct Slice {
 
 // CPU 0 takes the first trap directly. Other workers can be selected in
 // any order, including after a stop, signal or service round trip.
-pub const PEERS: usize = MAIL.len() - 1;
+pub const PEERS: usize = MAIL.len();
 pub struct Returns([Option<(u32, u32, Slice)>; PEERS]);
 
 impl Returns {
@@ -159,7 +160,7 @@ impl Slice {
     }
 
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
-        Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0,
+        Self { frame, tp, ttbr, mapping, local: false, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None }
     }
@@ -430,6 +431,18 @@ unsafe fn dispatch_lanes<const N: usize>(
 unsafe fn dispatch_with(
     cpus: &[usize], slices: &mut [Slice], mode: u32, mut launch: impl FnMut(usize) -> bool,
 ) -> Option<()> {
+    // A full process batch keeps its first task on the current CPU.
+    // Only the remaining seven lanes use PSCI and mailboxes.
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    let (cpus, slices, local) = if cpus.first() == Some(&0) {
+        if mode != RESIDENT || cpus.len() != 8 || slices.len() != 8 { return None; }
+        let (first, rest) = slices.split_first_mut()?;
+        let root: u64;
+        asm!("mrs {}, ttbr0_el1", out(reg) root);
+        if root != first.ttbr || first.timer.is_none() || first.frame.pstate & 0x80 != 0
+            || first.mapping?.check() != 0 { return None; }
+        (&cpus[1..], rest, Some(first))
+    } else { (cpus, slices, None) };
     let count = cpus.len();
     if count == 0 || count > MAIL.len() || slices.len() != count { return None; }
     let resident = mode == RESIDENT;
@@ -488,6 +501,28 @@ unsafe fn dispatch_with(
             }
         }
         GATE.store(if ready { GO } else { ABORT }, Ordering::Release);
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if ready {
+            if let Some(first) = local {
+                // Keep the selected root active. ROUND_ACTIVE redirects the
+                // local exception here without re-entering the scheduler.
+                first.local = true;
+                first.start = ticks();
+                let hz: u64;
+                asm!("mrs {}, cntfrq_el0", out(reg) hz);
+                let now = crate::ticks_to_micros(first.start, hz);
+                crate::preemption::arm_timer(first.timer.take().unwrap().deadline(now));
+                first.esr = round_enter(&raw mut first.frame);
+                first.end = ticks();
+                asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) first.tp, out(reg) first.far);
+                // Virt keeps its normal fallback timer until trap_once.
+                #[cfg(feature = "tablet-smp")]
+                {
+                    asm!("msr cntv_ctl_el0, xzr", "isb");
+                    first.frame.pstate |= 0x80;
+                }
+            }
+        }
     }
     for (lane, &cpu) in cpus[..started].iter().enumerate() {
         let slot = &MAIL[cpu - 1];
@@ -527,7 +562,7 @@ pub unsafe fn run_group<const N: usize>(
 
 pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) -> Result<(), u32> {
     const BASE: u64 = (1 << 48) - 1;
-    if !(2..=MAIL.len()).contains(&inputs.len()) { return Err(1); }
+    if !(2..=MAIL.len() + 1).contains(&inputs.len()) { return Err(1); }
     for (i, input) in inputs.iter().enumerate() {
         if inputs[..i].iter().any(|other| other.ttbr & BASE == input.ttbr & BASE) { return Err(1); }
     }

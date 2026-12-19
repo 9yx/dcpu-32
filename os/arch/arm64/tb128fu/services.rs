@@ -32,6 +32,10 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         WorkerPower => words(out, crate::handoff::POWER),
         #[cfg(not(feature = "tablet-smp"))]
         WorkerPower => words(out, [0; 2]),
+        #[cfg(feature = "tablet-smp")]
+        FullStats => words(out, crate::monitor::full_stats()),
+        #[cfg(not(feature = "tablet-smp"))]
+        FullStats => words(out, [0; 2]),
         IrqOnce => words(out, crate::handoff::irq_once(CPUS, false)),
         UserIrqOnce => words(out, crate::handoff::irq_once(CPUS, true)),
         BootWindow | BootOnce => words(out, if CPUS == 8 {

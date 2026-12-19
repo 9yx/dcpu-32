@@ -345,6 +345,11 @@ extern "C" fn console_main() -> ! {
                         || words[4] != 0 || result != Some(0));
                 }
             }
+            b"smpfull" => {
+                let mut out = [0; debug::LINE_BYTES];
+                let len = debug::hex_reply(&mut out, b"ALL=00000000 I0=00000000", board_call!(FullStats));
+                write(&out[..len]);
+            }
             b"smppower" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));

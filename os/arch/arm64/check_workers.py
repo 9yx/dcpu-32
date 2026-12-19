@@ -21,34 +21,37 @@ def check(fd, seconds):
             raise RuntimeError(f"{command}: {reply!r}")
         return [int(field[2:], 16) for field in fields]
 
-    def power():
-        reply = run("smppower")
-        match = re.fullmatch(r"ON=([0-9A-F]{8}) OFF=([0-9A-F]{8})", reply)
+    def pair(command, first, second):
+        reply = run(command)
+        match = re.fullmatch(first + r"=([0-9A-F]{8}) " + second + r"=([0-9A-F]{8})", reply)
         if not match:
-            raise RuntimeError(f"smppower: {reply!r}")
+            raise RuntimeError(f"{command}: {reply!r}")
         return [int(value, 16) for value in match.groups()]
+
+    def activity():
+        return pair("smpfull", "ALL", "I0") + counters("smpstat", "O1234567")[1:]
 
     state, _, build, _ = status(fd)
     if state:
         raise RuntimeError("Client stopped")
     print(f"build={build.hex()} {run('health')}", flush=True)
-    before = counters("smpstat", "O1234567")
-    previous = power()
+    before = activity()
+    previous = pair("smppower", "ON", "OFF")
     start = time.monotonic()
     rounds = 0
-    totals = [0] * 8
+    totals = [0] * len(before)
     while rounds < 2 or time.monotonic() - start < seconds:
         reply = run("proctest workers")
         code = run("status")
         if reply or code != "0":
             raise RuntimeError(f"proctest workers: {reply!r}, status={code}")
-        after = counters("smpstat", "O1234567")
+        after = activity()
         delta = [(b - a) % (1 << 32) for a, b in zip(before, after)]
         if not all(delta):
             raise RuntimeError(f"missing overlap or IRQs: {delta}")
         if counters("cores", "01234567") != [0] + [1] * 7:
             raise RuntimeError("Workers still online after foreground exit")
-        current_power = power()
+        current_power = pair("smppower", "ON", "OFF")
         transitions = [(b - a) % (1 << 32) for a, b in zip(previous, current_power)]
         if transitions != [7, 7]:
             raise RuntimeError(f"expected one start and stop per worker: {transitions}")

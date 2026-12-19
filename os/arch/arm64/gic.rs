@@ -625,7 +625,7 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     (resumed, elapsed, pc as u32, progress as u32)
 }
 
-/// Keep CPU 0 masked. Only secondary workers enable local delivery.
+/// CPU 0 unmasks delivery only inside a full timed EL0 round.
 #[cfg(feature = "tablet-smp")]
 pub(super) unsafe fn worker_route(start: bool) -> bool {
     static mut ACTIVE: Option<Route> = None;
@@ -642,7 +642,19 @@ pub(super) unsafe fn worker_route(start: bool) -> bool {
             let Some(route) = Route::prepare(&mut dist, Policy::UntilReset) else { return failed; };
             if spi_state(read(d, 4)) != [0, 0]
                 || !dcpu32_arm64::routing::worker_coordinator_idle(local_state(r + 0x10000))
-                || !route.enable(&mut dist) { return failed; }
+            { return failed; }
+            #[cfg(not(feature = "worker-probe"))]
+            {
+                // Claim the expired local level source while forwarding is quiet.
+                let Some(saved) = crate::boot_timer::claim() else { return failed; };
+                if enable_timer(0) != Some(saved.sgi) || !route.enable(&mut dist) {
+                    disable_timer(saved.sgi);
+                    assert!(saved.restore());
+                    return failed;
+                }
+            }
+            #[cfg(feature = "worker-probe")]
+            if !route.enable(&mut dist) { return failed; }
             *active = Some(route);
         } else if !active.take().is_some_and(|route| route.disable(&mut dist)) {
             return failed;

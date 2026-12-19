@@ -281,7 +281,7 @@ unsafe extern "C" fn boot(dtb: usize) -> *mut Frame {
 unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
     #[cfg(not(feature = "tb128fu"))]
     preemption::enter_kernel(esr == u64::MAX);
-    let next = trap_once(saved, esr, false);
+    let next = trap_once(saved, esr, false, false);
     #[cfg(feature = "tb128fu")]
     {
         let mut next = next;
@@ -292,7 +292,7 @@ unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
                              in(reg) slice.tp, in(reg) slice.far);
             let dst = &raw mut FRAMES[CURRENT.unwrap().root as usize];
             dst.write(slice.frame);
-            next = trap_once(dst, slice.esr, true);
+            next = trap_once(dst, slice.esr, true, slice.local);
         }
         return next;
     }
@@ -300,7 +300,7 @@ unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
     next
 }
 
-unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
+unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> *mut Frame {
     #[cfg(feature = "tb128fu")]
     if let Some(next) = monitor::handle(CURRENT.unwrap().root as u32, frame, esr) {
         return next;
@@ -336,7 +336,7 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
             assert!(slot >= 2);
             // The remote IRQ stopped its own timer. CPU 0 still owns
             // the local fallback timer armed when it selected this slot.
-            preemption::enter_kernel(!joined);
+            preemption::enter_kernel(!joined || _local);
         }
         #[cfg(feature = "tablet-smp")]
         assert!(joined && slot >= 2);
