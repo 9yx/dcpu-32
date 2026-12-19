@@ -111,3 +111,29 @@ pub(crate) unsafe fn detach(pc: u64, sp: u64) -> bool {
     asm!("msr tpidr_el0, xzr", "isb");
     !user_readable(pc) && !user_readable(sp)
 }
+
+// Dedicated to the one-shot CPU 1 test. Only the fixture page is readable
+// at EL0. The loop uses registers only, with no mapped user stack.
+#[link_section = ".process_roots"]
+static mut IRQ_PROBE: Tables<6> = Tables::empty();
+
+pub(crate) unsafe fn init_irq_probe() {
+    extern "C" {
+        static text_end: u8;
+        static cpu_mail_start: u8;
+        static shared_start: u8;
+    }
+    let tree = &mut *(&raw mut IRQ_PROBE);
+    let mut next = 1;
+    tree.map(&mut next, 0x40080000, &raw const text_end as usize, RAM | UXN | RO);
+    tree.map(&mut next, 0x404ff000, 0x40500000, RAM | USER | RO | PXN);
+    #[cfg(feature = "tb128fu")]
+    let attributes = UNCACHED;
+    #[cfg(not(feature = "tb128fu"))]
+    let attributes = RAM | XN;
+    tree.map(&mut next, &raw const cpu_mail_start as usize, &raw const shared_start as usize, attributes);
+}
+
+pub(crate) unsafe fn enable_irq_probe() {
+    enable(&raw const IRQ_PROBE as usize, cfg!(feature = "tb128fu"));
+}

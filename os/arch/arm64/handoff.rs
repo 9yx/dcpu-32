@@ -199,14 +199,14 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     let request = ROUND_ACTIVE.load(Ordering::Acquire);
     let resident = request == RESIDENT;
     let mode = if resident { ENTER } else { request };
-    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST | IRQ_ONCE) {
+    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST | IRQ_ONCE | USER_IRQ_ONCE) {
         slot.stage.store(1, Ordering::Release);
         let mail = slot.slice.get().cast::<Slice>();
-        // The cold CPU still has the MMU off. No GIC page is mapped
-        // into a running process and the diagnostic never enters EL0.
-        if matches!(mode, IRQ_INFO | TIMER_TEST | IRQ_ONCE) {
+        // GIC access is physical. The optional EL0 loop uses a private
+        // root with no GIC or process mappings.
+        if matches!(mode, IRQ_INFO | TIMER_TEST | IRQ_ONCE | USER_IRQ_ONCE) {
             let info = match mode {
-                IRQ_ONCE => crate::gic::irq_once(cpu),
+                IRQ_ONCE | USER_IRQ_ONCE => crate::gic::irq_once(cpu, mode == USER_IRQ_ONCE),
                 TIMER_TEST => crate::gic::timer_test(),
                 _ => crate::gic::snapshot(cpu),
             };
@@ -311,18 +311,24 @@ const IRQ_INFO: u32 = 3;
 const TIMER_TEST: u32 = 4;
 
 pub const IRQ_ONCE: u32 = 5;
+pub const USER_IRQ_ONCE: u32 = 7;
 
 pub unsafe fn irq_info(test_timer: bool) -> [u32; 8] {
     inspect(if test_timer { TIMER_TEST } else { IRQ_INFO })
 }
 
-pub unsafe fn irq_once(count: usize) -> [u32; 8] {
+pub unsafe fn irq_once(count: usize, user: bool) -> [u32; 8] {
     // Owned by CPU 0. Consume the request even if the worker fails to join.
-    static mut USED: bool = false;
-    if USED || !(2..=8).contains(&count) || psci::affinity(0) != 0
+    static mut USED: [bool; 2] = [false; 2];
+    if USED[user as usize] || !(2..=8).contains(&count) || psci::affinity(0) != 0
         || (1..count).any(|i| psci::affinity(i) != 1) { return [u32::MAX; 8]; }
-    USED = true;
-    inspect(IRQ_ONCE)
+    USED[user as usize] = true;
+    if user {
+        crate::mmu::init_irq_probe();
+        inspect(USER_IRQ_ONCE)
+    } else {
+        inspect(IRQ_ONCE)
+    }
 }
 
 unsafe fn inspect(mode: u32) -> [u32; 8] {

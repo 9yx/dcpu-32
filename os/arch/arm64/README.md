@@ -27,7 +27,8 @@ The test counts IRQs by CPU and vector across QEMU traces for 1, 4 and
 three more [cooperative EL0 rounds](user_round.rs) and
 issues one SVC per round. Each secondary also issues one SVC in an
 individual handoff test. On 4 and 8 CPUs, CPU 1 issues three additional
-SVCs, the last CPU issues two and CPU 2 issues one after migration. CPU 0 takes four more SVCs for the IPC test.
+SVCs, the last CPU issues two and CPU 2 issues one after migration.
+CPU 1 also issues SVC 7 after resuming the isolated timer probe. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. On 4 and 8 CPUs a single [worker session](smp.rs)
@@ -85,6 +86,17 @@ means no attempt was available. For the Lenovo profile success requires
 I=13, E=00080000, T=0 and A=10 in hex. This does not enable EL0 preemption
 on the tablet. QEMU verifies the single extra IRQ on CPU 1 and rejection
 of a second request.
+
+The separate `irqel0` diagnostic arms CPU 1's timer only for a bounded
+register loop on a read-only fixture page. The probe root maps no devices
+or user stack. A valid return must have a PC in that loop and consistent
+counters, then resume with IRQ masked and reach SVC 7. P replaces B with
+the saved PC, N replaces E with loop progress, and R=7 indicates an
+invalid interruption or resume. It shares the EL1 diagnostic's GIC
+preconditions and cleanup. On Lenovo either diagnostic leaves ARE set
+until reset, so run only one on a fresh boot. Neither is in the normal
+application dispatch or automatic USB checks. QEMU checks both paths
+and rejects a repeated request for each.
 
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.
@@ -241,6 +253,9 @@ Only the published leader and its direct children can participate.
 Exec, republication and slot reuse remove membership. CPU 0 checks
 the next eligible process in queue order and dispatches at most 64
 pairs to their next exception. A pending return blocks another pair.
+The scheduler matches its full PID and consumes the trap before preparing
+a signal handler. If that syscall blocks, a signal that arrived while its
+result was queued can interrupt the wait.
 
 CPU 1 and CPU 4 stay online between these pairs. After saving the trap and
 TLS, each switches to a shared EL1-only identity map, clears TPIDR_EL0 and

@@ -50,46 +50,26 @@ secondary:
 1:  wfe
     b 1b
 
-// An EL0 timer or reschedule IPI yields the interrupted PC, never the stale synchronous ESR.
-// Only a running test round can return to the saved EL1 stack.
-.global user_irq
-user_irq:
-    sub sp, sp, #272
-    stp x0, x1, [sp]
-    mrs x0, ICC_IAR1_EL1
-    cmp x0, #1020
-    b.hs 4f
-    cmp x0, #{ipi}
-    b.eq 6f
-    cmp x0, #{ppi}
-    b.ne 5f
-    msr cntv_ctl_el0, xzr
-    isb
+// The common EL0 vector has already saved x0 and x1 and acknowledged
+// the interrupt. Only the virt reschedule round accepts a non-timer ID.
+.global user_reschedule
+user_reschedule:
     msr ICC_EOIR1_EL1, x0
-    ldr x0, =ROUND_ACTIVE
-    ldar w0, [x0]
-    cbz w0, fault
-    mov x1, #-1
-    b save_el0
-6:  msr ICC_EOIR1_EL1, x0
+    cmp x0, #{ipi}
+    b.ne fault
     ldr x0, =ROUND_ACTIVE
     ldar w0, [x0]
     cmp w0, #{round}
     b.ne fault
     mov x1, #-2
     b save_el0
-5:  msr ICC_EOIR1_EL1, x0
-    b fault
-4:  ldp x0, x1, [sp]
-    add sp, sp, #272
-    eret
 .ltorg
 .section .bss
 .balign 64
 secondary_stacks:
     .skip 7 * 16384
 .text
-"#, ppi = const PPI, ipi = const RESCHEDULE, round = const crate::user_round::IPI_ROUND);
+"#, ipi = const RESCHEDULE, round = const crate::user_round::IPI_ROUND);
 
 unsafe fn timer_test(cpu: usize) -> bool {
     let Some(sgi) = enable_timer(cpu) else { return false; };
@@ -125,9 +105,12 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
     // Only the emulated board starts with an unconfigured distributor.
     if BOARD == Board::Virt {
         if count > 1 {
-            let first = crate::handoff::irq_once(count);
+            let first = crate::handoff::irq_once(count, false);
             if first[0] != 0 || first[3] != PPI || first[7] != ctl | 0x10
-                || crate::handoff::irq_once(count) != [u32::MAX; 8] { return None; }
+                || crate::handoff::irq_once(count, false) != [u32::MAX; 8] { return None; }
+            let probe = crate::handoff::irq_once(count, true);
+            if probe[0] != 0 || probe[3] != PPI || probe[7] != ctl | 0x10
+                || crate::handoff::irq_once(count, true) != [u32::MAX; 8] { return None; }
         }
         write(dist, 0, ctl | 0x12);
     } else if ctl & 0x12 != 0x12 { return None; }

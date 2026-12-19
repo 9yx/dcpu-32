@@ -113,13 +113,13 @@ check-irq:
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
 		extra=$$((n > 1)); \
-		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (n + 1)))"; \
+		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (n + 2)))"; \
 		test "$$(grep -Fc "...to EL1 PC $$el1 " $(OUT)/irq/irq-$$n.log)" = "$$((3 * n + extra))"; \
 		for cpu in $$(seq 0 $$((n - 1))); do \
-			expected=$$((4 + extra + (cpu == 1) + (extra && cpu == n - 1))); \
+			expected=$$((4 + extra + 2 * (cpu == 1) + (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
-			expected=$$((4 + 3 * (cpu == 0) + 3 * (cpu == 1) + (cpu == 2) + 2 * (extra && cpu == n - 1))); \
+			expected=$$((4 + 3 * (cpu == 0) + 4 * (cpu == 1) + (cpu == 2) + 2 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 		done; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \

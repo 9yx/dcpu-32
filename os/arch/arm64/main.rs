@@ -37,12 +37,10 @@ mod mmu;
 mod smp;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 extern "C" { fn local_irq(); }
-#[cfg(feature = "irq-test")]
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 extern "C" { fn user_irq(); }
-#[cfg(feature = "irq-test")]
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq, user_irq = sym user_irq);
-#[cfg(all(not(feature = "irq-test"), feature = "tb128fu"))]
-global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq, user_irq = sym fault);
 #[cfg(not(any(feature = "irq-test", feature = "tb128fu")))]
 global_asm!(include_str!("entry.S"), round = const 0, irq_handler = sym fault, user_irq = sym fault);
 const _: &str = include_str!("virt.ld");

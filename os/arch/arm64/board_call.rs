@@ -63,4 +63,5 @@ calls! {
     IrqInfo = 53 => 0,
     TimerTest = 54 => 0,
     IrqOnce = 55 => 0,
+    UserIrqOnce = 56 => 0,
 }

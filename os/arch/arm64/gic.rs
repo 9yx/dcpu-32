@@ -40,7 +40,57 @@ local_irq:
     msr spsr_el1, x1
     b 3b
     .ltorg
-"#, ppi = const PPI, once = const crate::handoff::IRQ_ONCE, test = const cfg!(feature = "irq-test") as usize);
+
+.global user_irq
+user_irq:
+    sub sp, sp, #272
+    stp x0, x1, [sp]
+    mrs x0, ICC_IAR1_EL1
+    cmp x0, #1020
+    b.hs 4f
+    cmp x0, #{ppi}
+    .if {test}
+    b.ne user_reschedule
+    .else
+    b.ne 5f
+    .endif
+    msr cntv_ctl_el0, xzr
+    isb
+    msr ICC_EOIR1_EL1, x0
+    ldr x1, =ROUND_ACTIVE
+    ldar w1, [x1]
+    cbz w1, fault
+    cmp w1, #{user_once}
+    .if {test}
+    b.ne 6f
+    .else
+    b.ne fault
+    .endif
+    ldr x1, =LAST_IRQ
+    str w0, [x1]
+6:  mov x1, #-1
+    b save_el0
+5:  msr ICC_EOIR1_EL1, x0
+    b fault
+4:  ldp x0, x1, [sp]
+    add sp, sp, #272
+    eret
+    .ltorg
+
+.section .fixture, "ax"
+.global irq_loop
+irq_loop:
+    add x11, x11, #1
+    cbnz x12, 7f
+    subs x10, x10, #1
+    b.ne irq_loop
+    svc #8
+7:  svc #7
+.global irq_resumed
+irq_resumed:
+    brk #0
+.text
+"#, user_once = const crate::handoff::USER_IRQ_ONCE, ppi = const PPI, once = const crate::handoff::IRQ_ONCE, test = const cfg!(feature = "irq-test") as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 
@@ -181,7 +231,7 @@ pub unsafe fn timer_test() -> [u32; 8] {
 /// One cold CPU, no other workers, EL1 interrupts masked on the boot CPU.
 /// ARE is a one-way transition. Disable forwarding after the experiment
 /// without ever writing ARE back to zero.
-pub unsafe fn irq_once(cpu: usize) -> [u32; 8] {
+pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     extern "C" { static vectors: u8; }
     let d = BOARD.gic().0;
@@ -226,18 +276,25 @@ pub unsafe fn irq_once(cpu: usize) -> [u32; 8] {
         result[2] = read(d, 0);
         if result[2] == routed | 2 {
             let ticks = u64::from(check[1]);
-            let start = counter();
-            asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", "msr daifclr, #2",
-                 in(reg) ticks, in(reg) 1u64);
-            while timer_state().0 & 1 != 0 && counter().wrapping_sub(start) < ticks * 50 {
-                core::hint::spin_loop();
-            }
-            asm!("msr daifset, #2", "isb");
-            let elapsed = counter().wrapping_sub(start);
+            let (valid, elapsed) = if user {
+                let (valid, elapsed, pc, progress) = user_timer(ticks);
+                result[1] = pc;
+                result[5] = progress;
+                (valid, elapsed)
+            } else {
+                let start = counter();
+                asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", "msr daifclr, #2",
+                     in(reg) ticks, in(reg) 1u64);
+                while timer_state().0 & 1 != 0 && counter().wrapping_sub(start) < ticks * 50 {
+                    core::hint::spin_loop();
+                }
+                asm!("msr daifset, #2", "isb");
+                (true, counter().wrapping_sub(start))
+            };
             result[3] = LAST_IRQ.load(Ordering::Acquire);
             result[4] = elapsed as u32;
             result[6] = timer_state().0 as u32 & 3;
-            result[0] = if result[3] == PPI && result[6] == 0
+            result[0] = if !valid { 7 } else if result[3] == PPI && result[6] == 0
                 && (ticks..ticks * 50).contains(&elapsed) { 0 } else { 5 };
         } else { result[0] = 4; }
     }
@@ -259,4 +316,37 @@ pub unsafe fn irq_once(cpu: usize) -> [u32; 8] {
         result[0] = 6;
     }
     result
+}
+
+/// Run a fixed bounded loop. A valid IRQ returns its original PC, then
+/// a masked resume must reach SVC 7 without losing either loop counter.
+unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
+    extern "C" { fn irq_loop(); fn irq_resumed(); }
+    const LIMIT: u64 = 0x1000000;
+    let entry = irq_loop as *const () as u64;
+    let mut frame = crate::Frame { x: [0; 31], sp: 0, pc: entry, pstate: 0x340 };
+    frame.x[10] = LIMIT;
+    let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
+    asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
+         out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
+    crate::mmu::enable_irq_probe();
+    let start = counter();
+    asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+         in(reg) ticks, in(reg) 1u64);
+    let irq = crate::handoff::round_enter(&mut frame);
+    let elapsed = counter().wrapping_sub(start);
+    let pc = frame.pc;
+    let progress = frame.x[11];
+    let valid = irq == u64::MAX && frame.pstate & 0x8f == 0
+        && (entry..entry + 16).contains(&pc) && pc & 3 == 0
+        && frame.x[10].wrapping_add(progress) == LIMIT + u64::from(matches!(pc - entry, 4 | 8));
+    frame.x[12] = 1;
+    frame.pstate |= 0x80;
+    let resumed = valid && crate::handoff::round_enter(&mut frame) == 0x56000007
+        && frame.pc == irq_resumed as *const () as u64
+        && frame.x[10].wrapping_add(frame.x[11]) == LIMIT + 1;
+    asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
+         "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
+         in(reg) control, in(reg) tcr, in(reg) mair, in(reg) ttbr);
+    (resumed, elapsed, pc as u32, progress as u32)
 }
