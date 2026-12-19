@@ -5,9 +5,12 @@
 #[cfg(all(feature = "irq-test", feature = "tb128fu"))]
 compile_error!("irq-test requires the QEMU virt interrupt controller");
 
+#[cfg(all(feature = "worker-probe", feature = "virt-process"))]
+compile_error!("Physical worker probe requires the Lenovo board profile");
+
 mod boot_timer;
 mod exec;
-#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process", feature = "worker-probe"))]
 mod preemption;
 
 use dcpu32_arm64::topology::Board;
@@ -88,7 +91,7 @@ impl Frame {
 const _: () = assert!(core::mem::offset_of!(Frame, fp) == 272 && size_of::<Frame>() == 800);
 
 // An IRQ resumes the native frame without an IPC reply.
-#[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
+#[cfg(any(not(feature = "tb128fu"), feature = "virt-process", feature = "worker-probe"))]
 static mut INTERRUPTED: [bool; SLOTS] = [false; SLOTS];
 static mut CURRENT: Option<Context> = None;
 static mut KERNEL: Kernel = Kernel::new();
@@ -108,7 +111,7 @@ unsafe fn duplicate(parent: u32, slot: usize) -> Result<u32, u32> {
     }
     #[cfg(feature = "tb128fu")]
     monitor::forked(parent, slot);
-    #[cfg(feature = "virt-process")]
+    #[cfg(any(feature = "virt-process", feature = "worker-probe"))]
     { INTERRUPTED[slot] = false; }
     FRAMES[slot] = FRAMES[parent as usize];
     TP[slot] = TP[parent as usize];
@@ -179,9 +182,9 @@ unsafe fn select(kernel: &mut Kernel) -> *mut Frame {
     CURRENT = Some(context);
     let frame = &mut FRAMES[context.root as usize];
     let slot = context.root as usize;
-    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
+    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process", feature = "worker-probe"))]
     let reply = !core::mem::take(&mut INTERRUPTED[slot]);
-    #[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
+    #[cfg(all(feature = "tb128fu", not(any(feature = "virt-process", feature = "worker-probe"))))]
     let reply = true;
     if reply && slot == 1 {
         use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU};
@@ -325,7 +328,7 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
         if joined { kernel.account_joined_trap(syscall); }
         else { kernel.account_trap(entered as u32, syscall); }
     };
-    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process"))]
+    #[cfg(any(not(feature = "tb128fu"), feature = "virt-process", feature = "worker-probe"))]
     if esr == u64::MAX {
         let slot = context.root as usize;
         #[cfg(feature = "virt-process")]
@@ -335,6 +338,8 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
             // the local fallback timer armed when it selected this slot.
             preemption::enter_kernel(!joined);
         }
+        #[cfg(feature = "worker-probe")]
+        assert!(joined && slot >= 2);
         context.pc = saved.pc as u32;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);
         INTERRUPTED[slot] = true;

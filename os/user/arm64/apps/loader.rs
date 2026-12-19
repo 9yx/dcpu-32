@@ -295,6 +295,20 @@ impl Loader {
         #[cfg(not(scripted_keys))]
         {
             let mut file = [0; 40];
+            #[cfg(worker_probe)]
+            if name == b"proctest" {
+                // Split the signed fixture across the free space on either side
+                // of the fixed console constants. Never move the DMA or FDT windows.
+                const PACKAGE: &[u8] = include_bytes!(concat!(env!("ARM64_PAIR"), "/bin/proctest"));
+                const SPLIT: usize = 100 * 1024;
+                #[link_section = ".worker_fixture"]
+                static HEAD: [u8; SPLIT] = *PACKAGE.split_at(SPLIT).0.first_chunk().unwrap();
+                static TAIL: [u8; PACKAGE.len() - SPLIT] = *PACKAGE.split_at(SPLIT).1.first_chunk().unwrap();
+                let bytes = buf.get_mut(..PACKAGE.len()).ok_or(os::EINVAL)?;
+                bytes[..SPLIT].copy_from_slice(&HEAD);
+                bytes[SPLIT..].copy_from_slice(&TAIL);
+                return check(bytes);
+            }
             let primary = directory(name);
             let dst = path(primary, name, &mut file);
             let dir = if matches!(os::lstat(dst), Err(os::ENOENT)) {

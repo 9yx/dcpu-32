@@ -45,12 +45,21 @@ static mut EXPECTED_TRAPS: u32 = 0;
 use crate::handoff::{Returns, PEERS};
 static mut RETURNED: Returns = Returns::EMPTY;
 
-#[cfg(feature = "virt-process")]
+#[cfg(any(feature = "virt-process", feature = "worker-probe"))]
 static mut WORKERS: u32 = 0;
 
-#[cfg(feature = "virt-process")]
+#[cfg(any(feature = "virt-process", feature = "worker-probe"))]
 pub unsafe fn set_workers(count: usize) {
     WORKERS = (1 << count) - 2;
+}
+
+#[cfg(feature = "worker-probe")]
+pub unsafe fn arm_workers() -> bool {
+    if !matches!(REQUEST, Handoff::Idle) || !(&*(&raw const RETURNED)).is_empty()
+        || !crate::gic::worker_route(true) { return false; }
+    RESULT = [0; 6];
+    set_workers(3); // CPU 0 stays cooperative. Only CPUs 1 and 2 run timed slices.
+    true
 }
 
 pub unsafe fn returned_owners(kernel: &crate::Kernel) -> [(u32, u32); PEERS] {
@@ -81,6 +90,13 @@ pub unsafe fn replaced(slot: usize) {
 
 pub unsafe fn process_result() -> [u32; 8] {
     crate::handoff::stop_workers();
+    #[cfg(feature = "worker-probe")]
+    if WORKERS != 0 {
+        WORKERS = 0;
+        RESULT[4] = u32::from(!crate::gic::worker_route(false));
+        let [a,b,c,d,e,f] = RESULT;
+        return [a,b,c,d,e,f,0,0];
+    }
     REQUEST = Handoff::Idle;
     if EXPECTED_TRAPS != 0 && RESULT[4] == 0 && RESULT[5] != EXPECTED_TRAPS { RESULT[4] = 19; }
     let [a, b, c, d, e, f] = RESULT;
@@ -91,11 +107,11 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
     if let Some((pid, slice)) = (&mut *(&raw mut RETURNED)).remove(slot as u32) {
         if pid != (&*(&raw const crate::KERNEL)).selected_pid() { fault(); }
         if matches!(REQUEST, Handoff::Family { .. }) { RESULT[5] += 1; }
-        else if !cfg!(feature = "virt-process") { RESULT[5] |= 2; }
+        else if !cfg!(any(feature = "virt-process", feature = "worker-probe")) { RESULT[5] |= 2; }
         return Some(slice);
     }
     let request = REQUEST;
-    #[cfg(feature = "virt-process")]
+    #[cfg(any(feature = "virt-process", feature = "worker-probe"))]
     if WORKERS != 0 && slot >= 2 && matches!(request, Handoff::Idle)
         && (*next).pc == u64::from(crate::CURRENT.unwrap().pc)
         && (&*(&raw const RETURNED)).is_empty() {
@@ -213,9 +229,9 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         let peer = context.root as usize;
         if peer >= crate::SLOTS || FRAMES[peer].pc != context.pc as u64 { return Err(16); }
         let mut other = FRAMES[peer];
-        #[cfg(feature = "virt-process")]
+        #[cfg(any(feature = "virt-process", feature = "worker-probe"))]
         let reply = !crate::INTERRUPTED[peer];
-        #[cfg(not(feature = "virt-process"))]
+        #[cfg(not(any(feature = "virt-process", feature = "worker-probe")))]
         let reply = true;
         if reply { crate::apply_reply(&mut other, &context); }
         slices[i + 1] = tablet::memory::fork_slice(peer, other, crate::TP[peer])?;
@@ -227,11 +243,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let different = slices.iter().any(|s| s.frame.pc != frame.pc);
     let [primary, secondary] = tablet::FORK_CPUS.map(|cpu| 1u32 << cpu);
     let available = if family { 0xfe } else { primary | secondary };
-    #[cfg(feature = "virt-process")]
+    #[cfg(any(feature = "virt-process", feature = "worker-probe"))]
     let available = if leader.is_none() { WORKERS } else { available };
     let mut tasks = [CpuAffinity { hard: available, preferred: 0 }; PEERS + 1];
     for (i, &root) in roots.iter().enumerate() {
-        #[cfg(feature = "virt-process")]
+        #[cfg(any(feature = "virt-process", feature = "worker-probe"))]
         if leader.is_none() {
             let timer = (&*(&raw const crate::KERNEL)).worker_timer(pids[i], root as u32).ok_or(16u32)?;
             slices[i].preempt_after(timer);
@@ -243,6 +259,18 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
     crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none())?;
 
+    #[cfg(feature = "worker-probe")]
+    if leader.is_none() {
+        RESULT[2] += 1;
+        if dcpu32_arm64::batch::peak_overlap(slices, |s| (s.start, s.end)) == 2 {
+            RESULT[3] += 1;
+        }
+        for (i, slice) in slices.iter().enumerate() {
+            if slice.esr == u64::MAX && (0x42001000..0x42200000).contains(&slice.frame.pc) {
+                RESULT[cpus[i] - 1] += 1;
+            }
+        }
+    }
     // All workers detached. Queue every peer before reporting diagnostics.
     for (i, slice) in slices.iter().enumerate() {
         (&mut *(&raw mut crate::KERNEL)).record_worker(pids[i], cpus[i], slice.elapsed_us());

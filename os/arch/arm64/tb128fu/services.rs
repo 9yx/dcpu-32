@@ -20,6 +20,10 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
+        #[cfg(feature = "worker-probe")]
+        WorkerProbe => out[0] = (CPUS == 8 && crate::monitor::arm_workers()) as u64,
+        #[cfg(not(feature = "worker-probe"))]
+        WorkerProbe => out[0] = 0,
         IrqOnce => words(out, crate::handoff::irq_once(CPUS, false)),
         UserIrqOnce => words(out, crate::handoff::irq_once(CPUS, true)),
         BootWindow | BootOnce => words(out, if CPUS == 8 {

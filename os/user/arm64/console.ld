@@ -2,6 +2,7 @@ ENTRY(user_entry)
 SECTIONS {
     . = 0x40500000;
     .text : { KEEP(*(.entry)) *(.text .text.*) }
+    .worker_fixture : { *(.worker_fixture) }
     /* Use the gap before DMA for immutable data, never for writable state. */
     .rodata 0x40760000 : { KEEP(*(.build_id)) *(.rodata .rodata.*) }
     .app_port : { *(.data.app_port) }

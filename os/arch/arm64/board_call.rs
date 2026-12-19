@@ -71,4 +71,5 @@ calls! {
     BootRoute = 61 => 0,
     BootWindow = 62 => 0,
     BootOnce = 63 => 0,
+    WorkerProbe = 64 => 0,
 }

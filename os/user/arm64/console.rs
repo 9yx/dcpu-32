@@ -328,6 +328,23 @@ extern "C" fn console_main() -> ! {
         };
         write(b"\n");
         match command {
+            #[cfg(worker_probe)]
+            b"smpirq" => {
+                if board_call!(WorkerProbe)[0] != 1 {
+                    last_status = 1;
+                    write(b"Worker probe unavailable");
+                } else {
+                    let result = apps.run(b"proctest preempt", &env);
+                    let mut words = board_call!(ProcessResult);
+                    words[5] = result.unwrap_or(-1) as u32;
+                    let mut out = [0; debug::LINE_BYTES];
+                    let len = debug::hex_reply(&mut out,
+                        b"I1=00000000 I2=00000000\nN=00000000 O=00000000\nR=00000000 E=00000000", words);
+                    write(&out[..len]);
+                    last_status = u64::from(words[0] == 0 || words[1] == 0 || words[3] == 0
+                        || words[4] != 0 || result != Some(0));
+                }
+            }
             b"slotstat" => {
                 if let Some(stats) = slot_stats {
                     let mut out = [0; debug::LINE_BYTES];

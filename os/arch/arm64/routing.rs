@@ -15,6 +15,12 @@ pub trait Distributor {
 
 pub struct Route(u32);
 
+/// After ARE becomes visible on TB128FU the inherited, masked CPU 0
+/// sources can be pending. Leave them pending and disabled throughout.
+pub fn worker_coordinator_idle([enabled, pending, active, config]: [u32; 4]) -> bool {
+    enabled == 0 && active == 0 && config == 0 && matches!(pending, 0 | 0x0828_0000)
+}
+
 impl Route {
     pub fn prepare(port: &mut impl Distributor, policy: Policy) -> Option<Self> {
         let initial = port.settled()?;
@@ -53,6 +59,18 @@ impl Route {
 mod tests {
     use super::*;
     use Policy::*;
+
+    #[test]
+    fn masked_lenovo_sources_do_not_require_acknowledgement() {
+        assert!(worker_coordinator_idle([0; 4]));
+        let masked = [0, 0x0828_0000, 0, 0];
+        assert!(worker_coordinator_idle(masked));
+        for i in 0..4 {
+            let mut changed = masked;
+            changed[i] |= 1;
+            assert!(!worker_coordinator_idle(changed));
+        }
+    }
 
     #[derive(Default)]
     struct Fake {

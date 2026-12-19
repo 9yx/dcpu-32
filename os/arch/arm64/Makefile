@@ -18,15 +18,21 @@ check: build
 	! grep -F 'GICv3 scheduler timer' $(OUT)/uart-gic2.log
 	grep -Fx 'GICv3 scheduler timer OK' $(OUT)/uart-gic3.log
 
+ifeq ($(WORKER_PROBE),1)
+TABLET_FEATURE := worker-probe
+CONSOLE_FLAGS := --cfg worker_probe
+else
+TABLET_FEATURE := tb128fu
+endif
 tablet: console
-	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=tb128fu OUT=$(OUT)/tablet
+	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=$(TABLET_FEATURE) OUT=$(OUT)/tablet
 	python3 pairing.py $(OUT) --check-image
 
 check-tablet: tablet
 	cargo test --locked --manifest-path ../../Cargo.toml -p dcpu32-khaje
 	rustc --test --edition 2021 ../../user/arm64/test_debug.rs -o $(OUT)/test-controls
 	$(OUT)/test-controls
-	$(MAKE) tablet OUT=$(OUT)/scripted CONSOLE_FLAGS="--cfg scripted_keys"
+	$(MAKE) tablet WORKER_PROBE=0 OUT=$(OUT)/scripted CONSOLE_FLAGS="--cfg scripted_keys"
 	python3 -B apps.py fixture $(OUT)/scripted
 	python3 check_tablet.py $(QEMU) $(OUT)/scripted/tablet/Image --scripted
 	python3 check_tablet.py $(QEMU) $(OUT)/tablet/Image

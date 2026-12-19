@@ -368,6 +368,33 @@ normal tablet image. A failed early boot can stop before USB is available.
 Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local
 `BOARD_DTB` to check the reference tree and corrupted variants offline.
 
+### TB128FU two-worker preemption experiment
+
+Back up the [sealed working build](../../../docs/alpha.md) before building.
+From this directory run `make apps COMMANDS=proctest` and then
+`make monitor WORKER_PROBE=1` in the same private build tree. This embeds
+the signed test program so the experiment leaves the installed utilities
+alone. Only this diagnostic console provides `smpirq`. The normal build
+keeps cooperative scheduling on the tablet.
+
+After updating the development tablet, use a fresh boot with all secondary
+CPUs offline. Run `python3 -B usb_debug.py run smpirq` once. The privileged
+console requests Group 1 delivery, runs `proctest preempt`, stops workers
+and disables forwarding. CPU 0 keeps IRQs masked. ARE stays set until reset.
+The test can hang if a worker fails. Keep fastboot recovery available.
+
+Expect positive hexadecimal application timer IRQ counts I1 and I2 on CPUs
+1 and 2, a positive batch count N and at least one overlapping batch O.
+R reports distributor cleanup and E reports the program exit status. Both
+must be zero. Check `cores`, `bootroute` and USB status afterwards, then
+restore the backed-up image. This checks two timed workers for one command.
+It does not establish sustained preemption across all cores.
+
+The first successful TB128FU run returned `I1=7 I2=7 N=8 O=8 R=0 E=0`.
+On this device enabling affinity routing exposed pending bits `0x08280000`
+on CPU 0 even with no enabled or active local sources. The probe leaves
+those bits alone and rejects other nonzero pending masks.
+
 After loading an ordinary tablet build, the authenticated USB console accepts
 
 ```sh

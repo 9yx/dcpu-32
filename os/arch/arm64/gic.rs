@@ -146,7 +146,7 @@ irq_resumed:
 "#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
     ipi = const cfg!(feature = "irq-test") as usize,
-    test = const cfg!(any(feature = "irq-test", feature = "virt-process")) as usize);
+    test = const cfg!(any(feature = "irq-test", feature = "virt-process", feature = "worker-probe")) as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 
@@ -613,4 +613,31 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
         && frame.x[10].wrapping_add(frame.x[11]) == LIMIT + 1;
     translation.restore();
     (resumed, elapsed, pc as u32, progress as u32)
+}
+
+/// Keep CPU 0 masked. Only the two secondary workers enable local delivery.
+#[cfg(feature = "worker-probe")]
+pub(super) unsafe fn worker_route(start: bool) -> bool {
+    static mut ACTIVE: Option<Route> = None;
+    let active = &mut *(&raw mut ACTIVE);
+    let (d, r, _) = BOARD.gic();
+    if start && (active.is_some() || crate::psci::states(8) != [0,1,1,1,1,1,1,1]
+        || boot_window(false)[0] != 1 || timer_state().0 != 5) { return false; }
+    let status = crate::mmu::with_gic_control([d, d + 0xf000, r, r + 0x10000], || {
+        let mut dist = GicDistributor;
+        let failed = [u32::MAX; 8];
+        if start {
+            if dist.settled() != Some(0) || read(d, 0xffe8) != 0x3b
+                || snapshot(0)[1] != 19_200_000 { return failed; }
+            let Some(route) = Route::prepare(&mut dist, Policy::UntilReset) else { return failed; };
+            if spi_state(read(d, 4)) != [0, 0]
+                || !dcpu32_arm64::routing::worker_coordinator_idle(local_state(r + 0x10000))
+                || !route.enable(&mut dist) { return failed; }
+            *active = Some(route);
+        } else if !active.take().is_some_and(|route| route.disable(&mut dist)) {
+            return failed;
+        }
+        [0; 8]
+    });
+    status == [0; 8]
 }
