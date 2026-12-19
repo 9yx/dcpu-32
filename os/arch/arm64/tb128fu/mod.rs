@@ -60,7 +60,7 @@ pub unsafe fn init(dtb: usize) -> u32 {
         crate::preemption::start();
     }
     let cpus = topology.filter(|&n| n == 8).unwrap_or(0);
-    memory::enable(devices, sensors);
+    memory::enable(devices, sensors, cpus == 8);
     services::init(devices, sensors, cpus);
     READY = true;
     for i in 0..WIDTH * HEIGHT {

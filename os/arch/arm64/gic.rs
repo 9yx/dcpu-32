@@ -1,4 +1,4 @@
-//! Physical GICv3 discovery on a topology-checked CPU before MMU enable.
+//! Physical GICv3 discovery on a topology-checked CPU.
 use crate::BOARD;
 
 // Mailbox selectors also used by the assembly vectors during cold probes.
@@ -205,7 +205,19 @@ pub(super) unsafe fn timer_state() -> (u64, u64) {
     (control, compare)
 }
 
-/// Cold CPU only. Test the timer condition while keeping its output masked.
+/// Boot CPU only, before enabling preemption. The board adapter must
+/// validate the topology and map the diagnostic registers first.
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+pub unsafe fn boot_probe(test: bool) -> [u32; 8] {
+    let (mpidr, daif): (u64, u64);
+    asm!("mrs {}, mpidr_el1", "mrs {}, daif", out(reg) mpidr, out(reg) daif);
+    if mpidr & 0xff00_ffffff != BOARD.affinity(0) || daif & (1 << 7) == 0 {
+        return [u32::MAX; 8];
+    }
+    if test { timer_test() } else { snapshot(0) }
+}
+
+/// Exclusive idle timer only. Test the condition while keeping its output masked.
 /// Never change distributor or redistributor state.
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn timer_test() -> [u32; 8] {

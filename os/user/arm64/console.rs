@@ -91,6 +91,8 @@ extern "C" fn console_main() -> ! {
     #[cfg(scripted_keys)]
     unsafe {
         assert_eq!(board_call!(CoreStates), [u32::MAX; 8]);
+        assert_eq!(board_call!(BootIrq), [u32::MAX; 8]);
+        assert_eq!(board_call!(BootTimer), [u32::MAX; 8]);
         assert_eq!(board_call!(CoreTest), [u32::MAX; 8]);
         assert_eq!(board_call!(ChargerDiagnostic), [u32::MAX; 8]);
         assert_eq!(board_call!(HealthDiagnostic), [u32::MAX; 8]);
@@ -341,7 +343,7 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));
                 write(&out[..len]);
             }
-            b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
+            b"bootirq" | b"boottimer" | b"irqel0" | b"irqonce" | b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = match command {
                     b"irqel0" => debug::hex_reply(&mut out,
@@ -350,12 +352,12 @@ extern "C" fn console_main() -> ! {
                     b"irqonce" => debug::hex_reply(&mut out,
                         b"R=00000000 B=00000000\nC=00000000 I=00000000\nD=00000000 E=00000000\nT=00000000 A=00000000",
                         board_call!(IrqOnce)),
-                    b"timertest" => debug::hex_reply(&mut out,
+                    b"timertest" | b"boottimer" => debug::hex_reply(&mut out,
                         b"R=00000000 N=00000000\nD=00000000 T=00000000\nP=00000000 Y=00000000\nE=00000000 A=00000000",
-                        board_call!(TimerTest)),
-                    b"irqinfo" => debug::hex_reply(&mut out,
+                        if command == b"boottimer" { board_call!(BootTimer) } else { board_call!(TimerTest) }),
+                    b"irqinfo" | b"bootirq" => debug::hex_reply(&mut out,
                         b"P=00000000 F=00000000\nD=00000000 A=00000000\nW=00000000 E=00000000\nT=00000000 G=00000000",
-                        board_call!(IrqInfo)),
+                        if command == b"bootirq" { board_call!(BootIrq) } else { board_call!(IrqInfo) }),
                     b"chgdiag" => debug::charger_reply(&mut out, board_call!(ChargerDiagnostic)),
                     b"mmutest" => debug::core_reply(&mut out, board_call!(MmuTest)),
                     b"el0test" => debug::core_reply(&mut out, board_call!(El0Test)),

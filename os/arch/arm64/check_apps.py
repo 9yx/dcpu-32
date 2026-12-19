@@ -359,17 +359,33 @@ def check_accounts(run):
 
 def check_core_probe(fd, command):
     before = status(fd)
-    if command == "timertest":
-        initial = run_line(fd, "irqinfo").strip()
-    reply = run_line(fd, command).strip()
-    if command == "timertest":
+    busy = command == "bootbusy"
+    snapshot = {"timertest": "irqinfo", "boottimer": "bootirq", "bootbusy": "bootirq"}.get(command)
+    if snapshot:
+        initial = run_line(fd, snapshot).strip()
+        affinity = int(snapshot == "irqinfo")
+        control = "5" if busy else "[02]"
+        if not re.fullmatch(
+                rf"P=00000013 F=0124F800\nD=[0-9A-F]{{8}} A={affinity:08X}"
+                r"\nW=[0-9A-F]{8} E=[0-9A-F]{8}" rf"\nT=0000000{control} G=0000000[1-9A-F]", initial):
+            raise AssertionError((snapshot, initial))
+    reply = run_line(fd, "boottimer" if busy else command).strip()
+    if busy:
+        # Boot firmware left CNTV enabled and expired. Require refusal,
+        # no programmed interval, no live SPIs and unchanged GIC state.
+        if (initial.split()[2:6] != ["D=00000000", "A=00000000", "W=00000000", "E=00000000"]
+                or reply != ("R=00000002 N=00000000\nD=00000000 T=00000000\n"
+                             "P=0000003B Y=007904F4\nE=00000000 A=00000000")
+                or run_line(fd, snapshot).strip() != initial):
+            raise AssertionError((command, initial, reply))
+    elif snapshot:
         match = re.fullmatch(
             r"R=00000000 N=([0-9A-F]{8})\nD=([0-9A-F]{8}) T=00000007"
             r"\nP=([0-9A-F]{8}) Y=([0-9A-F]{8})\nE=([0-9A-F]{8}) A=([0-9A-F]{8})", reply)
-        if not match or run_line(fd, "irqinfo").strip() != initial:
+        if not match or run_line(fd, snapshot).strip() != initial:
             raise AssertionError((command, initial, reply))
         ticks, elapsed, pidr, typer, enabled, active = (int(word, 16) for word in match.groups())
-        if not (initial.startswith("P=00000013 F=0124F800\n") and ticks == 19200
+        if not (ticks == 19200
                 and ticks <= elapsed < 20 * ticks and (pidr >> 4) & 15 in (3, 4)
                 and max(enabled, active) <= (typer & 31) * 32):
             raise AssertionError((command, initial, reply))
@@ -664,7 +680,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest", "boottimer", "bootbusy"], help="Check a cold handoff phase, an idle boot timer or refusal on an expired boot timer")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")

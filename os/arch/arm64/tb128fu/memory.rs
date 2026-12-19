@@ -23,7 +23,7 @@ extern "C" {
     static kernel_sp: u8;
 }
 
-pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
+pub unsafe fn enable(devices: u32, sensors: super::health::Resources, gic: bool) {
     init_idle();
     let tables = &mut *(&raw mut TABLES);
     let mut next = 1;
@@ -83,6 +83,17 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
             port(0x500000 + gpio * PAGE);
         }
     }
+    let gic_pages = || {
+        // Only GICD control/status and PIDR2, and the first RD and SGI page
+        // at each possible frame. Discovery may skip frames with VLPIs.
+        let (dist, base, span) = crate::BOARD.gic();
+        [dist, dist + 0xf000].into_iter().chain((base..base + span).step_by(0x10000))
+    };
+    if gic {
+        for addr in gic_pages() {
+            map(addr, addr + PAGE, DEVICE | RO);
+        }
+    }
     sensors.buses.pin_pages(sensors.routing, |addr| map(addr, addr + PAGE, DEVICE));
     sensors.buses.pages(|addr| map(addr, addr + PAGE, DEVICE));
     sensors.pages(|addr| map(addr, addr + PAGE, DEVICE | RO));
@@ -140,6 +151,17 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
         .filter(|&&e| e & (USER | AF | 3) == USER | AF | 3)
         .count() as u32;
     crate::mmu::enable(tables.0.as_ptr() as usize, true);
+    if gic {
+        // Check the installed translations without touching the controller.
+        for addr in gic_pages() {
+            let (read, write): (u64, u64);
+            core::arch::asm!("at s1e1r, {va}", "isb", "mrs {r}, par_el1",
+                             "at s1e1w, {va}", "isb", "mrs {w}, par_el1",
+                             va = in(reg) addr, r = out(reg) read, w = out(reg) write);
+            assert_eq!(read & 0x0000_ffff_ffff_f001, addr as u64);
+            assert!(write & 1 != 0 && !user_readable(addr as u64));
+        }
+    }
 }
 
 // Only the trusted console can request publication, between commands.

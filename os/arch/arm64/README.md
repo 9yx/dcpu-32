@@ -104,6 +104,20 @@ interrupts (E), virtual timer control (T) and GIC system register feature
 field (G), all in hex. E is FFFFFFFF when asleep or unavailable.
 An all-FFFFFFFF reply indicates unavailable topology or launch failure.
 
+Use `python3 -B os/arch/arm64/usb_debug.py run bootirq` for the same
+snapshot on CPU 0 under the MMU. The validated Lenovo topology permits
+EL1 read-only mappings of the diagnostic GIC pages. The kernel checks
+their translations and denies EL0 access. Both boot probes require
+masked IRQs on CPU 0. Run
+`python3 -B os/arch/arm64/check_apps.py --core-probe boottimer`
+to compare bootirq before and after a masked one-millisecond deadline.
+This leaves the GIC configuration unchanged and rejects an enabled timer.
+On TB128FU the observed CPU 0 state after boot was T=5 (enabled,
+unmasked output, deadline passed), D=W=E=0. In that state use
+`python3 -B os/arch/arm64/check_apps.py --core-probe bootbusy`.
+It requires refusal (R=2), no programmed interval, no enabled or active
+SPIs and identical snapshots. This does not demonstrate IRQ delivery.
+
 Use `python3 -B os/arch/arm64/check_apps.py --core-probe timertest` to
 check a one-millisecond deadline on CPU 1 with the timer output masked.
 The check compares irqinfo before and after the test. The timer must be

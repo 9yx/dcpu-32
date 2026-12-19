@@ -100,6 +100,9 @@ pub unsafe fn run(count: usize) -> Option<usize> {
     extern "C" { fn secondary(); }
     let (dist, _, _) = BOARD.gic();
     let ctl = read(dist, 0);
+    let initial = crate::gic::boot_probe(false);
+    if initial[0] != PPI || initial[3] != 0 || crate::gic::boot_probe(true)[0] != 0
+        || crate::gic::boot_probe(false) != initial { return None; }
     // Only the emulated board starts with an unconfigured distributor.
     if count > 1 {
         let first = crate::handoff::irq_once(count, false);
