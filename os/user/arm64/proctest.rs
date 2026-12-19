@@ -7,6 +7,9 @@ dcpu32_programs::entry!(run; allocator);
 static mut MARK: u32 = 41;
 fn run(start: &Startup<'_>) -> i32 {
     let mode = start.operands().next();
+    if mode == Some(b"faults") {
+        return faults().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"preempt") {
         return preempt().err().unwrap_or(0) as i32;
     }
@@ -243,6 +246,30 @@ fn preempt() -> Result<(), u32> {
     let other_start = u64::from_le_bytes(times[..8].try_into().unwrap());
     let other_end = u64::from_le_bytes(times[8..].try_into().unwrap());
     if start.max(other_start) >= end.min(other_end) { return Err(os::EAGAIN); }
+    Ok(())
+}
+
+// Exercise the real lower-EL vectors. Each child must die from the
+// expected signal and leave its parent able to fork and reap again.
+fn faults() -> Result<(), u32> {
+    use core::arch::asm;
+    use os::signal::{SIGBUS, SIGILL, SIGSEGV};
+    for (case, expected) in [SIGBUS, SIGBUS, SIGILL, SIGSEGV, SIGILL].into_iter().enumerate() {
+        let pid = os::fork()?;
+        if pid == 0 {
+            unsafe {
+                match case {
+                    0 => asm!("adr x9, .", "add x9, x9, #1", "br x9", out("x9") _),
+                    1 => asm!("add x9, sp, #1", "ldxr w10, [x9]", out("x9") _, out("x10") _),
+                    2 => asm!("udf #0"),
+                    3 => asm!("mov x9, xzr", "ldr x10, [x9]", out("x9") _, out("x10") _),
+                    _ => asm!("svc #0x7fff"),
+                }
+            }
+            os::exit(1);
+        }
+        if os::waitpid(pid, 0)? != (pid, expected) { return Err(100 + case as u32); }
+    }
     Ok(())
 }
 

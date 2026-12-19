@@ -9,6 +9,7 @@ pub mod exec_layout;
 pub mod paired;
 pub mod routing;
 pub mod topology;
+pub mod user_fault;
 
 /// Reversible probes cannot turn on affinity routing or the system
 /// register interface. Local interrupt and timer checks are separate.

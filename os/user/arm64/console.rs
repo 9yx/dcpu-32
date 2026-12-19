@@ -196,6 +196,7 @@ extern "C" fn console_main() -> ! {
         assert_eq!(run(b"proctest preempt"), Some(0));
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest cputimer"), Some(0));
+        assert_eq!(run(b"proctest faults"), Some(0));
         assert_eq!(run(b"proctest orphan"), Some(0));
         assert_eq!(run(b"true"), Some(0));
         assert_eq!(run(b"proctest slots"), Some(0));

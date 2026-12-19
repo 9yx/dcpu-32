@@ -345,32 +345,14 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
         return select(kernel);
     }
     if context.root >= 2 && (esr >> 26 != 0x15 || esr & 0xffff != 0) {
-        use scheduler::{FaultKind, UserFault};
-        let kind = match esr >> 26 {
-            0x20 | 0x24 if esr & 0x3c == 0xc => FaultKind::Protection,
-            0x20 | 0x24 => FaultKind::Unmapped,
-            0x21 | 0x26 => FaultKind::Misaligned,
-            _ => FaultKind::Illegal,
-        };
         let far: u64;
-        core::arch::asm!("mrs {}, far_el1",out(reg)far);
-        let address = if matches!(esr >> 26, 0x20 | 0x24) {
-            far
-        } else {
-            saved.pc
-        };
+        core::arch::asm!("mrs {}, far_el1", out(reg) far);
+        let fault = dcpu32_arm64::user_fault::decode(esr, saved.pc, saved.sp, far);
         context.pc = saved.pc as u32;
         #[cfg(feature = "virt-process")]
         preemption::enter_kernel(false);
         account(kernel, false);
-        kernel.fault_trap(
-            context,
-            UserFault {
-                kind,
-                address: address as u32,
-            },
-            |_, _, _| Err(14),
-        );
+        kernel.fault_trap(context, fault, |_, _, _| Err(14));
         kernel.account_kernel(entered as u32, micros());
         return select(kernel);
     }

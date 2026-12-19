@@ -125,6 +125,14 @@ builds the kernel posts expired CPU timers at the next trap, before
 processing a signal wait. SIGEV_THREAD requires a notification worker
 and remains unavailable on ARM64.
 
+A rebuilt `proctest faults` forks five children and checks their exit
+signals through `waitpid`. Misaligned PC and exclusive load each give
+SIGBUS, an undefined instruction and unsupported SVC give SIGILL, and
+a null load gives SIGSEGV. The [EL0 decoder](user_fault.rs) translates
+exception classes and abort status into the shared kernel fault kinds.
+The existing BRK child test still expects SIGILL. The console debugger
+handles its own breakpoints separately.
+
 Run `python3 -B usb_debug.py run proctest` with execprobe installed.
 The test exercises fork, shared offsets, pipe EOF, waitpid, child faults,
 failed exec and a successful exec with an empty argument and FD_CLOEXEC.
