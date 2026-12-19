@@ -340,13 +340,52 @@ unsafe fn masked_test(borrow: bool) -> [u32; 8] {
 /// without ever writing ARE back to zero.
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
+    if cpu != 1 { return [u32::MAX; 8]; }
+    run_once(cpu, user, false)
+}
+
+// The boot CPU keeps running after the probe. Require SRE and ARE to be
+// set already: neither is a reversible switch on all implementations.
+#[cfg(feature = "irq-test")]
+pub(super) unsafe fn boot_irq_once(mask_source: bool) -> [u32; 8] {
+    use core::sync::atomic::Ordering;
+    use crate::handoff::ROUND_ACTIVE;
+    let (sre, daif, mpidr): (u64, u64, u64);
+    asm!("mrs {}, ICC_SRE_EL1", "mrs {}, daif", "mrs {}, mpidr_el1",
+         out(reg) sre, out(reg) daif, out(reg) mpidr);
+    let Some(r) = redistributor(0) else { return [u32::MAX; 8]; };
+    if sre & 1 == 0 || daif & 0x80 == 0 || mpidr & 0xff00ffffff != BOARD.affinity(0)
+        || read(r, 0x14) & 6 != 0
+        || read(BOARD.gic().0, 0) & 0x80000017 != 0x10
+        || ROUND_ACTIVE.compare_exchange(0, IRQ_ONCE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return [u32::MAX; 8];
+    }
+    let previous = LAST_IRQ.load(Ordering::Acquire);
+    let (vbar, ctl, pmr, group): (u64, u64, u64, u64);
+    asm!("mrs {}, vbar_el1", "mrs {}, ICC_CTLR_EL1", "mrs {}, ICC_PMR_EL1",
+         "mrs {}, ICC_IGRPEN1_EL1", out(reg) vbar, out(reg) ctl, out(reg) pmr, out(reg) group);
+    let mut result = [u32::MAX; 8];
+    if let Some(saved) = crate::preemption::claim() {
+        result = run_once(0, false, mask_source);
+        asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb", "dsb sy",
+             "msr ICC_IGRPEN1_EL1, {}", "msr vbar_el1, {}", "isb",
+             in(reg) ctl, in(reg) pmr, in(reg) group, in(reg) vbar);
+        if !restore_timer(saved) { result[0] = 6; }
+    }
+    LAST_IRQ.store(previous, Ordering::Release);
+    ROUND_ACTIVE.store(0, Ordering::Release);
+    result
+}
+
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+unsafe fn run_once(cpu: usize, user: bool, mask_source: bool) -> [u32; 8] {
     use core::sync::atomic::Ordering;
     extern "C" { static vectors: u8; }
     let d = BOARD.gic().0;
     let info = snapshot(cpu);
     let ctl = info[2];
     let mut result = [1, ctl, ctl, u32::MAX, 0, 0, 0, ctl];
-    if cpu != 1 || ctl & 0x80000007 != 0 || info[3] != 1 || info[7] == 0
+    if ctl & 0x80000007 != 0 || info[3] != BOARD.affinity(cpu) as u32 || info[7] == 0
         || info[6] & 1 != 0 { return result; }
     let check = timer_test();
     if check[0] != 0 || check[6] != 0 || check[7] != 0 { return result; }
@@ -392,7 +431,7 @@ pub unsafe fn irq_once(cpu: usize, user: bool) -> [u32; 8] {
             } else {
                 let start = counter();
                 asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", "msr daifclr, #2",
-                     in(reg) ticks, in(reg) 1u64);
+                     in(reg) ticks, in(reg) if mask_source { 3u64 } else { 1u64 });
                 while timer_state().0 & 1 != 0 && counter().wrapping_sub(start) < ticks * 50 {
                     core::hint::spin_loop();
                 }

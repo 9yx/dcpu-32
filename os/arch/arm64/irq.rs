@@ -106,13 +106,15 @@ pub unsafe fn inherited_timer() {
          in(reg) future, in(reg) 1u64);
     assert!(crate::preemption::claim().is_none());
     assert_eq!(crate::gic::boot_probe(BootProbe::Borrow)[0], 2);
+    let sgi = crate::gic::wake_local(0).unwrap();
+    assert_eq!(crate::gic::boot_irq_once(false), [u32::MAX; 8]);
+    assert_eq!(crate::handoff::ROUND_ACTIVE.load(Ordering::Acquire), 0);
     assert_eq!(crate::gic::timer_state(), (1, future));
     asm!("msr cntv_ctl_el0, {}", "isb", "msr cntv_cval_el0, {}", "isb",
          in(reg) 3u64, in(reg) 1u64);
     assert!(crate::preemption::claim().is_none());
     assert_eq!(crate::gic::boot_probe(BootProbe::Borrow)[0], 2);
     assert_eq!(crate::gic::timer_state(), (7, 1));
-    let sgi = crate::gic::wake_local(0).unwrap();
     asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64);
     assert_eq!(crate::gic::timer_state(), (5, 1));
     assert!(wait(|| read(sgi, 0x200) & (1 << PPI) != 0));
@@ -126,6 +128,51 @@ pub unsafe fn inherited_timer() {
     crate::virt::stage(b"Masked boot timer deadline OK");
     assert_eq!(crate::gic::timer_state(), (5, 1));
     assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), before);
+    check_boot_irq();
+}
+
+// Include the CPU interface and vector base in the independent readback.
+// An expired firmware timer reasserts its level after the PPI is disabled.
+unsafe fn boot_interface() -> [u64; 6] {
+    let (vbar, ctl, pmr, group, daif, sre);
+    asm!("mrs {}, vbar_el1", "mrs {}, ICC_CTLR_EL1", "mrs {}, ICC_PMR_EL1",
+         "mrs {}, ICC_IGRPEN1_EL1", "mrs {}, daif", "mrs {}, ICC_SRE_EL1",
+         out(reg) vbar, out(reg) ctl, out(reg) pmr, out(reg) group, out(reg) daif, out(reg) sre);
+    [vbar, ctl, pmr, group, daif, sre]
+}
+
+unsafe fn check_boot_irq() {
+    // Use non-default EOI mode and priority mask to expose missed restores.
+    let original = boot_interface();
+    asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
+         in(reg) original[1] | 2, in(reg) 0x40u64);
+    let interface = boot_interface();
+    assert_eq!(interface[1] & 2, 2);
+    assert_eq!(interface[2], 0x40);
+    let before = crate::gic::boot_probe(BootProbe::Snapshot);
+    let local = crate::gic::boot_probe(BootProbe::Ppi);
+    let timer = crate::gic::timer_state();
+    crate::handoff::ROUND_ACTIVE.store(crate::gic::USER_IRQ_ONCE, Ordering::Release);
+    assert_eq!(crate::gic::boot_irq_once(false), [u32::MAX; 8]);
+    assert_eq!(crate::handoff::ROUND_ACTIVE.swap(0, Ordering::AcqRel), crate::gic::USER_IRQ_ONCE);
+    for masked in [true, false] {
+        let result = crate::gic::boot_irq_once(masked);
+        assert_eq!(result[0], if masked { 5 } else { 0 });
+        assert_eq!(result[3], if masked { u32::MAX } else { PPI });
+        if masked {
+            assert!(result[4] >= before[1] / 1000 * 50);
+            assert_eq!(result[6], 3);
+        }
+        assert_eq!(boot_interface(), interface);
+        assert_eq!(crate::gic::timer_state(), timer);
+        assert_eq!(crate::gic::boot_probe(BootProbe::Snapshot), before);
+        assert_eq!(crate::gic::boot_probe(BootProbe::Ppi), local);
+        assert_eq!(crate::handoff::ROUND_ACTIVE.load(Ordering::Acquire), 0);
+    }
+    asm!("msr ICC_CTLR_EL1, {}", "isb", "msr ICC_PMR_EL1, {}", "isb",
+         in(reg) original[1], in(reg) original[2]);
+    assert_eq!(boot_interface(), original);
+    crate::virt::stage(b"Boot CPU IRQ timeout + delivery restored");
 }
 
 pub unsafe fn run(count: usize) -> Option<usize> {

@@ -27,6 +27,16 @@ then starts with a pending, expired level like the enabled timer seen
 on Lenovo. It checks the original deadline and status after scheduling.
 The physical tablet image does not run this takeover sequence.
 
+Before starting secondary CPUs, the QEMU IRQ fixture exercises the
+[boot CPU interrupt path](gic.rs) with the redistributor already awake
+and affinity routing and the system register interface already enabled.
+It rejects a future deadline and a conflicting handoff. With a masked
+source it waits for a 50 ms timeout, then repeats with delivery enabled
+for one EL1 interrupt. After each attempt it checks the saved deadline,
+pending level, group, priority, vector base, interrupt masks and CPU
+interface, including a non-default EOI mode. The controller must return
+to its initial forwarding state before the scheduler takes ownership.
+
 Run `make -C os/arch/arm64 check-process` for preemption of signed ELF
 applications on a single QEMU CPU. This uses the tablet user environment,
 the normal process page tables and a synthetic virt GICv3 device tree.
@@ -86,8 +96,9 @@ without a dispatch quantum, then executes DSB and WFI with IRQs masked.
 It unmasks IRQs after waking and checks that the EL1 handler stopped
 the timer. The server receives EVENT_DEADLINE and completes the deferred
 reply before the ordinary four-SVC IPC exchange. The trace must include
-just two extra EL1 IRQs on CPU 0, one for an already pending timer at
-startup and one for the entire 25 ms wait. The tablet retains its masked
+three extra EL1 IRQs on CPU 0, one for the boot CPU delivery check,
+one for an already pending timer at startup and one for the entire
+25 ms wait. The tablet retains its masked
 interrupt policy and polling fallback.
 
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
