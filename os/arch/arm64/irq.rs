@@ -131,3 +131,84 @@ pub unsafe fn run(data: &[u8]) -> Option<usize> {
     }
     Some(count)
 }
+
+// The real IPC client and server both start runnable. Neither issues a
+// syscall until two timer quanta each have passed on the boot CPU.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static mut TIMER: usize = 0;
+const QUANTA: u64 = 4;
+
+pub(super) unsafe fn start_scheduler() {
+    extern "C" { fn timed_client(); fn timed_server(); }
+    TIMER = enable_timer(0).unwrap();
+    crate::FRAMES[0].pc = timed_client as *const () as u64;
+    crate::FRAMES[1].pc = timed_server as *const () as u64;
+}
+
+pub(super) unsafe fn dispatch(slot: usize, frame: &mut crate::Frame) {
+    let ticks = TICKS.load(Ordering::Relaxed);
+    if ticks < QUANTA {
+        assert_eq!(slot, ticks as usize % 2);
+        frame.pstate &= !0x80;
+        asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+             in(reg) 625000u64, in(reg) 1u64);
+    } else {
+        frame.pstate |= 0x80;
+    }
+}
+
+pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed);
+    assert!(ticks < QUANTA && slot == ticks as usize % 2);
+    // A first IRQ may be pending at ERET. By the second, each task must
+    // have reached its loop with its own register marker and stack.
+    if ticks >= 2 {
+        let marker = 0xabcd_0000_0000_0041 + slot as u64;
+        assert_eq!(saved.x[19], marker);
+        assert_eq!(saved.x[8], marker);
+        assert_eq!(saved.sp, crate::FRAMES[slot].sp);
+    }
+    if ticks + 1 == QUANTA {
+        disable_timer(TIMER);
+        crate::virt::stage(b"EL0 scheduler timer x4 OK");
+    }
+}
+
+global_asm!(r#"
+.section .fixture, "ax"
+.global timed_client, timed_server
+timed_client:
+    mov x19, #0x41
+    bl timed_wait
+    b client
+timed_server:
+    mov x19, #0x42
+    bl timed_wait
+    b server
+timed_wait:
+    movk x19, #0xabcd, lsl #48
+    msr tpidr_el0, x19
+    mov x0, x19
+    mov x1, x19
+    mov x2, x19
+    mov x3, x19
+    mov x4, x19
+    mov x8, x19
+    ldr x9, ={ticks}
+1:  ldr x10, [x9]
+    cmp x10, #{quanta}
+    b.lo 1b
+    mrs x10, tpidr_el0
+    cmp x10, x19
+    ccmp x0, x19, #0, eq
+    ccmp x1, x19, #0, eq
+    ccmp x2, x19, #0, eq
+    ccmp x3, x19, #0, eq
+    ccmp x4, x19, #0, eq
+    ccmp x8, x19, #0, eq
+    b.ne 2f
+    ret
+2:  svc #2
+.ltorg
+.text
+"#, ticks = sym TICKS, quanta = const QUANTA);

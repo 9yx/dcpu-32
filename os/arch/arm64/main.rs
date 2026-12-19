@@ -70,6 +70,9 @@ struct Frame {
 }
 const _: () = assert!(size_of::<Frame>() == 272);
 
+// An IRQ resumes the native frame without an IPC reply.
+#[cfg(feature = "irq-test")]
+static mut INTERRUPTED: [bool; SLOTS] = [false; SLOTS];
 static mut CURRENT: Option<Context> = None;
 static mut KERNEL: Kernel = Kernel::new();
 #[cfg(feature = "tb128fu")]
@@ -172,8 +175,14 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
         TP[slot] = 0;
     }
     core::arch::asm!("msr tpidr_el0, {}",in(reg) TP[slot]);
-    apply_reply(frame, &context);
+    #[cfg(feature = "irq-test")]
+    let reply = !core::mem::take(&mut INTERRUPTED[slot]);
+    #[cfg(not(feature = "irq-test"))]
+    let reply = true;
+    if reply { apply_reply(frame, &context); }
     kernel.account_dispatch(micros() as u32);
+    #[cfg(feature = "irq-test")]
+    irq::dispatch(slot, frame);
     frame
 }
 
@@ -213,6 +222,8 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
     FRAMES[1].pc = server as *const () as u64;
     FRAMES[0].sp = core::ptr::addr_of!(client_sp) as u64;
     FRAMES[1].sp = core::ptr::addr_of!(server_sp) as u64;
+    #[cfg(feature = "irq-test")]
+    irq::start_scheduler();
     kernel.start(
         &[0, 1].map(|i| [i as u32, FRAMES[i].pc as u32, FRAMES[i].sp as u32]),
         0,
@@ -273,6 +284,20 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         if joined { kernel.account_joined_trap(syscall); }
         else { kernel.account_trap(entered as u32, syscall); }
     };
+    #[cfg(feature = "irq-test")]
+    if esr == u64::MAX {
+        let slot = context.root as usize;
+        irq::tick(slot, saved);
+        context.pc = saved.pc as u32;
+        FRAMES[slot] = *saved;
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);
+        INTERRUPTED[slot] = true;
+        account(kernel, false);
+        kernel.sample_clock(entered);
+        kernel.interrupt_trap(context);
+        kernel.account_kernel(entered as u32, micros());
+        return select(kernel);
+    }
     if context.root >= 2 && (esr >> 26 != 0x15 || esr & 0xffff != 0) {
         use scheduler::{FaultKind, UserFault};
         let kind = match esr >> 26 {

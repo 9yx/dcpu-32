@@ -59,7 +59,11 @@ user_irq:
     msr ICC_EOIR1_EL1, x0
     ldr x1, =ROUND_ACTIVE
     ldar w1, [x1]
+    .if {test}
+    cbz w1, 6f // Boot CPU scheduler, outside worker rounds.
+    .else
     cbz w1, fault
+    .endif
     cmp w1, #{user_once}
     .if {test}
     b.ne 6f
