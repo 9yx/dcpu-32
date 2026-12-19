@@ -11,7 +11,7 @@ use super::process_tables::{self, CODE, Root};
 #[link_section = ".process_roots"]
 static mut ROOTS: [Root; SLOTS - 2] = [const { Root::empty() }; SLOTS - 2];
 #[link_section = ".process_roots"]
-static mut SERVICES: [Tables<1>; SLOTS - 2] = [const { Tables::empty() }; SLOTS - 2];
+static mut SERVICE_ROOT: Root = Root::empty();
 static mut TABLES: Tables<43> = Tables::empty();
 
 extern "C" {
@@ -38,7 +38,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     // enforce the page boundaries. USB and UFS use separate DMA pages.
     map(0x404ff000, 0x40760000, RAM | USER | RO | PXN);
     map(0x40760000, 0x40800000, RAM | USER | RO | XN);
-    map(0x40800000, 0x40804000, UNCACHED | USER);
+    map(0x40800000, 0x40804000, UNCACHED | USER | NG);
     map(0x40804000, end, RAM | USER | XN | NG);
     let mail = &raw const cpu_mail_start as usize;
     map(end, mail, RAM | XN);
@@ -48,7 +48,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
     map(
         super::BASE,
         super::BASE + super::WIDTH * super::HEIGHT * 4,
-        UNCACHED | USER,
+        UNCACHED | USER | NG,
     );
     if devices & (1 << 25) != 0 {
         map(CODE, 0x42200000, RAM | XN | NG);
@@ -149,7 +149,11 @@ static mut HAS_UFS: bool = false;
 static mut PORT_PAGES: u32 = 0;
 static mut USER_PAGES: u32 = 0;
 pub unsafe fn user_pages(slot: usize) -> u32 {
-    let pages = if slot >= 2 { USER_PAGES - PORT_PAGES } else { USER_PAGES };
+    let mut pages = USER_PAGES;
+    if slot >= 2 {
+        pages -= PORT_PAGES;
+        for (start, end) in service_ranges() { pages -= ((end - start) / PAGE) as u32; }
+    }
     pages + if PUBLISHED[slot] { 512 } else { 0 }
 }
 static mut AVAILABLE: bool = false;
@@ -169,7 +173,7 @@ pub unsafe fn publish(commit: bool) -> bool {
                 (physical(ACTIVE, CODE, 0) + i * PAGE) as u64 | attr | NG | AF | 3,
             );
         }
-        invalidate_views(ACTIVE);
+        invalidate_user(ACTIVE as u8);
     };
     protect(RAM | XN);
     core::ptr::copy_nonoverlapping(STAGING as *const u8, CODE as *mut u8, 0x200000);
@@ -194,12 +198,17 @@ const MB: usize = 1 << 20;
 use dcpu32_arm64::exec_layout::EXEC as SCRATCH;
 static mut ACTIVE: usize = 0;
 static mut ACTIVE_ASID: u8 = 0;
-const SERVICE: u8 = 0x80;
-const _: () = assert!(SLOTS <= SERVICE as usize);
+const SERVICE: u8 = 1;
+static mut SERVICE_OWNER: usize = 0;
 
-unsafe fn invalidate_views(slot: usize) {
-    invalidate_user(slot as u8);
-    if slot >= 2 { invalidate_user(slot as u8 | SERVICE); }
+fn service_ranges() -> [(usize, usize); 4] {
+    let top = &raw const crate::client_sp as usize;
+    [
+        (0x40800000, 0x40804000),
+        (&raw const shared_start as usize, top - MB),
+        (top, &raw const monitor_sp as usize),
+        (super::BASE, (super::BASE + super::WIDTH * super::HEIGHT * 4).next_multiple_of(PAGE)),
+    ]
 }
 static mut PUBLISHED: [bool; SLOTS] = [false; SLOTS];
 static mut PROCESS_END: usize = 2;
@@ -228,7 +237,7 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
         return Err(11);
     }
     // The slot is inactive. Workers detach before the owner can fork.
-    invalidate_views(child);
+    invalidate_user(child as u8);
     for (va, len, offset) in regions() {
         let target = physical(child, va, offset) as *mut u8;
         if va == SCRATCH {
@@ -238,22 +247,33 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
         }
     }
     if PUBLISHED[parent] { sync_code(process_ram::bank(child)); }
-    process_tables::build(&mut ROOTS[child - 2], &mut SERVICES[child - 2], &*(&raw const TABLES),
+    let root = &mut ROOTS[child - 2];
+    process_tables::build(root, &*(&raw const TABLES),
         process_ram::bank(child), regions(), PUBLISHED[parent]);
+    process_tables::restrict(root, service_ranges());
     PUBLISHED[child] = PUBLISHED[parent];
     Ok(())
 }
 
 pub unsafe fn activate(slot: usize, service: bool) {
     assert!(slot == 0 || (2..PROCESS_END).contains(&slot));
-    let asid = slot as u8 | if service && slot != 0 { SERVICE } else { 0 };
-    if ACTIVE_ASID == asid {
+    let asid = if service && slot != 0 { SERVICE } else { slot as u8 };
+    if ACTIVE == slot && ACTIVE_ASID == asid {
         return;
     }
     let root = if slot == 0 {
         &raw const TABLES as usize
     } else if service {
-        &raw const SERVICES[slot - 2] as usize
+        // CPU 0 is the only service CPU. A bank is fixed per slot even
+        // across reuse. The server never executes the client's code.
+        if SERVICE_OWNER != slot {
+            if ACTIVE_ASID == SERVICE { activate_user(&raw const TABLES as usize, 0); }
+            invalidate_user(SERVICE);
+            process_tables::build(&mut *(&raw mut SERVICE_ROOT), &*(&raw const TABLES),
+                                  process_ram::bank(slot), regions(), false);
+            SERVICE_OWNER = slot;
+        }
+        &raw const SERVICE_ROOT as usize
     } else {
         &raw const ROOTS[slot - 2] as usize
     };
@@ -262,6 +282,12 @@ pub unsafe fn activate(slot: usize, service: bool) {
     // Check permissions without issuing a transaction to the controller.
     if HAS_UFS {
         assert_eq!(user_readable(UFS as u64), slot == 0 || service);
+    }
+    for (start, end) in service_ranges() {
+        if start != end {
+            assert_eq!(user_readable(start as u64), slot == 0 || service);
+            assert_eq!(user_readable((end - 1) as u64), slot == 0 || service);
+        }
     }
     ACTIVE_ASID = asid;
     ACTIVE = slot;
@@ -323,7 +349,7 @@ pub unsafe fn probe_child(slot: usize, ttbr: u64) -> [u32; 3] {
 // saved POSIX frames untouched while running the bounded EL0 rendezvous.
 pub unsafe fn probe_pair(parent: usize, child: usize) -> u32 {
     use core::sync::atomic::{AtomicU64, Ordering};
-    #[link_section = ".snapshot"]
+    #[link_section = ".rendezvous"]
     static FLAGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let slots = [parent, child];
     if child != ACTIVE || parent == child || !slots.iter().all(|&id|
@@ -331,5 +357,17 @@ pub unsafe fn probe_pair(parent: usize, child: usize) -> u32 {
     let roots = slots.map(|id| crate::mmu::ttbr(&raw const ROOTS[id - 2] as usize, id as u8));
     let markers = slots.map(|id| (process_ram::bank(id) + (STAGING - CODE)) as *mut u64);
     for flag in &FLAGS { flag.store(0, Ordering::Release); }
-    crate::handoff::pair(super::FORK_CPUS, roots, STAGING, FLAGS.as_ptr() as usize, markers)
+    let flags = FLAGS.as_ptr() as usize;
+    let access = |grant| {
+        for slot in slots {
+            process_tables::rendezvous(&mut ROOTS[slot - 2], flags, grant);
+            invalidate_user(slot as u8);
+        }
+        assert_eq!(user_readable(flags as u64), grant);
+        assert!(!user_readable((flags + PAGE) as u64));
+    };
+    access(true);
+    let result = crate::handoff::pair(super::FORK_CPUS, roots, STAGING, flags, markers);
+    access(false);
+    result
 }

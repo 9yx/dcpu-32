@@ -23,6 +23,9 @@ SECTIONS {
         . += 7 * 4096;
         . = ALIGN(4096);
         shared_start = .;
+        *(.rendezvous)
+        . = ALIGN(4096);
+        snapshot_start = .;
         *(.snapshot)
         . = ALIGN(4096);
         bss_end = .;
@@ -35,6 +38,7 @@ SECTIONS {
         . += 0x600000;
         kernel_sp = .;
     }
+    ASSERT(snapshot_start - shared_start <= 4096, "rendezvous exceeds one page")
     ASSERT(kernel_sp <= 0x41c00000, "kernel overlaps tablet FDT window")
     image_size = kernel_sp - _start;
 }

@@ -39,9 +39,11 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
         boot.map(&mut next, va, va + len, RAM | NG | USER | XN);
     }
     boot.map(&mut next, 0x4804000, 0x4805000, NG | USER | XN);
-    let mut service = Tables::<1>::empty();
+    let mut service = Root::empty();
     let neighbor = 0x40803000;
-    boot.map(&mut next, neighbor, neighbor + PAGE, RAM | XN);
+    boot.map(&mut next, 0x40800000, neighbor + PAGE, RAM | XN | NG | USER);
+    boot.map(&mut next, 0x41480000, 0x41481000, RAM | XN | NG | USER);
+    boot.map(&mut next, 0x5c000000, 0x5c001000, RAM | XN | NG | USER);
     process_tables::check_private(&boot, ranges);
     code(&mut boot)[511] &= !NG;
     assert!(std::panic::catch_unwind(|| process_tables::check_private(&boot, ranges)).is_err());
@@ -53,14 +55,32 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
         assert_eq!(ttbr >> 48, slot as u64);
         assert_eq!(ttbr & 0x0000_ffff_ffff_ffff, 0x404a9000);
         for published in [true, false] {
-            build(&mut tree, &mut service, &boot, bank, ranges, published);
+            build(&mut tree, &boot, bank, ranges, published);
+            build(&mut service, &boot, bank, ranges, false);
+            process_tables::restrict(&mut tree, [(0x40800000, 0x40804000),
+                (0x41480000, 0x41481000), (0, 0), (0x5c000000, 0x5c001000)]);
             assert_eq!(service.0[0][0], boot.0[0][0]);
             assert_eq!(tree.0[0][0], boot.0[0][0] | (1 << 61));
-            assert_eq!(tree.0[0][1..], service.0[0][1..]);
+            for grant in [true, false] {
+                process_tables::rendezvous(&mut tree, 0x41480000, grant);
+                let stack = leaf(&tree, tree.0[1][(0x41480000 >> 21) & 511]);
+                assert_eq!(tree.0[stack][128] & USER != 0, grant);
+            }
+            let fb = (0x5c000000 >> 21) & 511;
+            assert_eq!(tree.0[1][fb], service.0[1][fb] | (1 << 61));
+            for va in [neighbor, 0x41480000, 0x40804000] {
+                let read = |root: &Root| {
+                    let table = leaf(root, root.0[1][(va >> 21) & 511]);
+                    root.0[table][(va >> 12) & 511]
+                };
+                assert_ne!(read(&service) & USER, 0);
+                assert_eq!(read(&tree) & USER != 0, va == 0x40804000);
+                assert_eq!(read(&tree) | USER, read(&service));
+            }
             let l2 = leaf(&tree, tree.0[0][1]);
             assert_eq!(l2, 1);
             let adjacent = leaf(&tree, tree.0[l2][(neighbor >> 21) & 511]);
-            assert_eq!(tree.0[adjacent][3], neighbor as u64 | RAM | XN | AF | 3);
+            assert_eq!(tree.0[adjacent][3], neighbor as u64 | RAM | XN | NG | AF | 3);
             for (start, len, offset) in ranges {
                 for delta in (0..len).step_by(PAGE) {
                     let va = start + delta;

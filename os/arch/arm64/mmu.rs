@@ -19,10 +19,12 @@ pub(crate) const NG: u64 = 1 << 11;
 // Stage-1 table descriptor APTable[0], with TCR_EL1.HPD0 clear.
 // Retain EL1 access to the low device subtree for kernel drivers.
 pub(crate) fn restrict_devices(l1: &mut [u64; 512]) {
-    if l1[0] != 0 {
-        assert_eq!(l1[0] & 3, 3);
-        l1[0] |= 1 << 61;
-    }
+    if l1[0] != 0 { restrict_table(&mut l1[0]); }
+}
+
+pub(crate) fn restrict_table(entry: &mut u64) {
+    assert_eq!(*entry & 3, 3);
+    *entry |= 1 << 61;
 }
 
 // TCR_EL1.AS=0. Only the low eight ASID bits are in use.
