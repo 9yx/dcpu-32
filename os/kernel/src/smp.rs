@@ -213,8 +213,34 @@ impl YieldQueue {
         }
     }
 
+    /// Each successful claim consumes one of at most eight offers per
+    /// round. Publish even an expired claim before looking for more work.
+    pub fn drain_except(&self, executed: u8, mut run: impl FnMut(usize)) {
+        while let Some(index) = self.steal_except(executed) {
+            run(index);
+            self.publish_return(index);
+        }
+    }
+
     /// Only between dispatches, after acquiring every completion.
     pub fn clear(&self) { self.0.store(0, Ordering::Release); }
+}
+
+#[test]
+fn draining_releases_each_claim_before_taking_the_next() {
+    let queue = YieldQueue::EMPTY;
+    for i in [0, 1, 3, 5, 7] { queue.offer(i); }
+    let mut done = 0u8;
+    queue.drain_except(0x09, |i| {
+        assert_eq!(queue.ready_returns(0), done);
+        assert_eq!(done & (1 << i), 0);
+        done |= 1 << i;
+        if i == 1 { queue.offer(6); }
+    });
+    assert_eq!(done, 0xe2);
+    assert_eq!(queue.ready_returns(0), done);
+    queue.drain_except(0, |i| assert!(i == 0 || i == 3));
+    assert_eq!(queue.ready_returns(0), 0xeb);
 }
 
 #[test]

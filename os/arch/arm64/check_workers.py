@@ -75,6 +75,7 @@ def check(fd, seconds):
     resumed = [0] * 8
     migrated = [0] * 8
     initial_extra = counters("smpextra", "01234567")
+    initial_repeats = counters("smprepeat", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
     initial_returns = pair("smpfinish", "EARLY", "ALL")
     initial_early = pair("smpearly", "MOVE", "QUEUE")
@@ -147,7 +148,9 @@ def check(fd, seconds):
                     zip(initial_returns, pair("smpfinish", "EARLY", "ALL"))]
     moved_early, queued_early = [(b - a) % (1 << 32) for a, b in
                                  zip(initial_early, pair("smpearly", "MOVE", "QUEUE"))]
-    if not 0 < early <= peers or not 0 <= early - queued_early <= independent * 7 <= peers:
+    # Gated batches can now return early too. Count all non-queue peers.
+    if (not 0 < early <= peers or not 0 <= early - queued_early <= peers - total_queued
+            or independent * 7 > peers - total_queued):
         raise RuntimeError(f"peer completion: {early=} {independent=} {peers=}")
     if (moved_early > min(early, sum(migrated)) or queued_early > total_queued
             or (seconds >= 60 and not (moved_early and queued_early))):
@@ -160,11 +163,15 @@ def check(fd, seconds):
     if not 0 < redirected <= total_queued:
         raise RuntimeError(f"load placement: {redirected=} {total_queued=}")
     backlog = [(b - a) % (1 << 32) for a, b in zip(initial_extra, counters("smpextra", "01234567"))]
+    repeats = [(b - a) % (1 << 32) for a, b in zip(initial_repeats, counters("smprepeat", "01234567"))]
+    if ((seconds >= 60 and not any(repeats))
+            or any(r > max(0, m - 1) for r, m in zip(repeats, migrated))):
+        raise RuntimeError(f"multiple steals: {repeats=} {migrated=}")
     # A short smoke test may miss this race. Require coverage in a full run.
     if ((seconds >= 60 and not any(backlog)) or sum(backlog) > total_queued
             or any(b > m for b, m in zip(backlog, migrated))):
         raise RuntimeError(f"backlog migration: {backlog=} {migrated=} {total_queued=}")
-    print(f"{runtime_us=} {redirected=} {resumed=} {migrated=} {backlog=}")
+    print(f"{runtime_us=} {redirected=} {resumed=} {migrated=} {backlog=} {repeats=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ"),

@@ -448,6 +448,11 @@ After running its first task a secondary can claim one other frame, validate
 the mapping and resume it. Additional queue jobs can also yield once
 their root has been detached, including jobs run by CPU 0. Workers try
 these offers before mailbox offers and skip every job they ran themselves.
+Each worker can take several distinct offers in a dispatch. It publishes
+the detached frame or the original expired trap before claiming another.
+Each offer can be claimed only once until all workers join, so draining
+terminates even when a resumed process yields again. `smprepeat` counts
+successful migrations beyond the first per destination CPU per dispatch.
 `smpextra` reports this subset of `smpsteal` by destination CPU. CPU 0
 retains its selected root and never offers its first frame or takes a yield.
 During independent launches and after GO in all-remote process batches,

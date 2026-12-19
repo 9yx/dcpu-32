@@ -95,6 +95,11 @@ static mut STEALS: [u32; 8] = [0; 8];
 pub unsafe fn worker_steals() -> [u32; 8] { STEALS }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut REPEAT_STEALS: [u32; 8] = [0; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn repeat_steals() -> [u32; 8] { REPEAT_STEALS }
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 static mut BACKLOG_STEALS: [u32; 8] = [0; 8];
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn backlog_steals() -> [u32; 8] { BACKLOG_STEALS }
@@ -461,7 +466,19 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         }
     }
     // Complete the remaining frames once, including any unclaimed offers.
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    let mut destinations = 0u8;
     for (i, slice) in slices.iter().enumerate() {
+        // Count actual extra migrations per destination, including early
+        // returns. Expired claims have no destination.
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        if let Some(cpu) = slice.migrated_to {
+            if destinations & (1 << cpu) != 0 {
+                let count = &mut REPEAT_STEALS[cpu as usize];
+                *count = count.wrapping_add(1);
+            }
+            destinations |= 1 << cpu;
+        }
         if cpus[i] == usize::MAX || retired & (1 << i) != 0 { continue; }
         finish_frame(i, cpus[i], slice, pids[i], roots[i] as u32, lanes);
     }

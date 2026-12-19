@@ -359,33 +359,28 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && (*mail).rc == 0 && GATE.load(Ordering::Acquire) == GO {
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
-                let mut claim = None;
-                let next = if (*mail).resume_yield(ran != 0) {
-                    Some(mail)
-                } else {
-                    // execute detached the root and saved TP/FAR. Do not
-                    // touch mail again until the next coordinator release.
-                    if (*mail).can_offer() { YIELDED.offer(cpu); }
-                    backlog::steal(ran).or_else(|| {
-                        YIELDED.steal(cpu).map(|source| {
-                            (&YIELDED, source, MAIL[source - 1].slice.get().cast::<Slice>())
-                        })
-                    }).and_then(|(queue, index, other)| {
-                        claim = Some((queue, index));
-                        // This CPU has run its first task. Check the
-                        // remaining grant at claim time, not publication.
-                        if !(*other).resume_yield(true) { return None; }
-                        (*other).migrated_to = Some(cpu as u8);
-                        Some(other)
-                    })
-                };
-                if let Some(next) = next {
+                let resume = |next: *mut Slice| {
                     execute(slot, next, ENTER, true, true);
                     // A failed remap cannot replay an already entered batch.
                     if (*next).rc != 0 { failed(cpu, (*next).rc); }
+                };
+                if (*mail).resume_yield(ran != 0) {
+                    resume(mail);
+                } else if (*mail).can_offer() {
+                    // No access to mail after this release until NEXT.
+                    YIELDED.offer(cpu);
                 }
-                // Includes an expired grant: the original SVC is still intact.
-                if let Some((queue, index)) = claim { queue.publish_return(index); }
+                let migrate = |other: *mut Slice| {
+                    // An expired grant returns the original SVC unchanged.
+                    if (*other).resume_yield(true) {
+                        (*other).migrated_to = Some(cpu as u8);
+                        resume(other);
+                    }
+                };
+                backlog::drain_yields(ran, migrate);
+                YIELDED.drain_except(1 << cpu, |source| {
+                    migrate(MAIL[source - 1].slice.get().cast::<Slice>());
+                });
             }
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
@@ -812,8 +807,8 @@ mod backlog {
     use dcpu32_microkernel::smp::YieldQueue;
     pub(super) static YIELDED_JOBS: YieldQueue = YieldQueue::EMPTY;
 
-    pub(super) fn steal(ran: u8) -> Option<(&'static YieldQueue, usize, *mut Slice)> {
-        YIELDED_JOBS.steal_except(ran).map(|i| (&YIELDED_JOBS, i, JOBS[i].slice.get().cast::<Slice>()))
+    pub(super) fn drain_yields(ran: u8, mut run: impl FnMut(*mut Slice)) {
+        YIELDED_JOBS.drain_except(ran, |i| run(JOBS[i].slice.get().cast::<Slice>()));
     }
 
     pub(super) unsafe fn collect_returns(base: usize, copied: &mut u8, returned: &mut ReturnFrame<'_>) {
