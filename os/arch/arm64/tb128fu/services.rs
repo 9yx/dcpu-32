@@ -37,7 +37,9 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(any(feature = "virt-process", feature = "tablet-smp")))]
-        FullStats | WorkerRuntime | WorkerYields => words(out, [0; 8]),
+        FullStats | WorkerRuntime | WorkerYields | WorkerSteals => words(out, [0; 8]),
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        WorkerSteals => words(out, crate::monitor::worker_steals()),
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         WorkerYields => words(out, crate::monitor::worker_yields()),
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]

@@ -50,6 +50,7 @@ def check(fd, seconds):
     initial = counter("smpsolo", "LOCAL")
     runtime = counters("smptime", "01234567")
     yields = counters("smpyield", "01234567")
+    steals = counters("smpsteal", "01234567")
     moved = counter("smpload", "MOVED")
     reply = run("proctest cputimer")
     code = run("status")
@@ -58,6 +59,7 @@ def check(fd, seconds):
         raise RuntimeError(f"proctest cputimer: {reply!r}, status={code}, IRQs={local}")
     if (activity() != before or counters("smptime", "01234567") != runtime
             or counters("smpyield", "01234567") != yields
+            or counters("smpsteal", "01234567") != steals
             or pair("smppower", "ON", "OFF") != previous
             or pair("smpipi", "TX", "RX") != wake):
         raise RuntimeError("Single-process test used workers")
@@ -71,6 +73,7 @@ def check(fd, seconds):
     totals = [0] * len(before)
     runtime_us = [0] * 8
     resumed = [0] * 8
+    migrated = [0] * 8
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -83,11 +86,16 @@ def check(fd, seconds):
             raise RuntimeError(f"{command}: {mask=} {extra=}")
         current_yields = counters("smpyield", "01234567")
         returns = [(b - a) % (1 << 32) for a, b in zip(yields, current_yields)]
+        current_steals = counters("smpsteal", "01234567")
+        moves = [(b - a) % (1 << 32) for a, b in zip(steals, current_steals)]
         # The nine participants yield repeatedly before computing. None
         # should keep winning the extra turn throughout that sequence.
-        if sum(returns) > min(9, extra) or (rounds % 2 and not any(returns)):
-            raise RuntimeError(f"{command}: {returns=} {extra=}")
+        if (sum(returns) > extra or sum(returns) + sum(moves) > 8 + rounds % 2
+                or moves[0] or not any(moves)):
+            raise RuntimeError(f"{command}: {returns=} {moves=} {extra=}")
         resumed = [a + b for a, b in zip(resumed, returns)]
+        migrated = [a + b for a, b in zip(migrated, moves)]
+        steals = current_steals
         yields = current_yields
         completed, limited = pair("smpbudget", "RUN", "CAP")
         if completed != current_queued or (extra and limited == capped):
@@ -132,7 +140,7 @@ def check(fd, seconds):
     redirected = (counter("smpload", "MOVED") - moved) % (1 << 32)
     if not 0 < redirected <= total_queued:
         raise RuntimeError(f"load placement: {redirected=} {total_queued=}")
-    print(f"{runtime_us=} {redirected=} {resumed=}")
+    print(f"{runtime_us=} {redirected=} {resumed=} {migrated=}")
     print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} "
           f"{total_queued=} {cpu0_queued=} IRQs={totals[1:]}")
     for mode, command, label in [("denials", "smpdeny", "DENY"), ("queries", "smpquery", "READ")]:

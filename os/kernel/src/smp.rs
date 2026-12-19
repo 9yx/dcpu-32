@@ -164,8 +164,79 @@ impl QueuePlan {
     }
 }
 
-/// Finite ready set for one dispatch. The coordinator publishes all jobs
-/// before releasing workers and refills only after every worker has joined.
+/// A lane may publish its detached first task during a dispatch. Low
+/// bits mark offers, high bits mark irrevocable claims. Both sets only
+/// grow until the coordinator joins every participant, including thieves.
+pub struct YieldQueue(AtomicU32);
+
+impl YieldQueue {
+    pub const EMPTY: Self = Self(AtomicU32::new(0));
+
+    pub fn offer(&self, cpu: usize) {
+        assert!(cpu < 8);
+        self.0.fetch_or(1 << cpu, Ordering::Release);
+    }
+
+    pub fn steal(&self, cpu: usize) -> Option<usize> {
+        assert!(cpu < 8);
+        let mut state = self.0.load(Ordering::Acquire);
+        loop {
+            let ready = state & 0xff & !(state >> 8) & !(1 << cpu);
+            if ready == 0 { return None; }
+            let source = ready.trailing_zeros();
+            let claim = 1 << (source + 8);
+            state = self.0.fetch_or(claim, Ordering::AcqRel);
+            if state & claim == 0 { return Some(source as usize); }
+        }
+    }
+
+    /// Only between dispatches, after acquiring every completion.
+    pub fn clear(&self) { self.0.store(0, Ordering::Release); }
+}
+
+#[test]
+fn yield_offers_are_single_use_and_never_return_to_the_source() {
+    let queue = YieldQueue::EMPTY;
+    queue.offer(3);
+    assert_eq!(queue.steal(3), None);
+    assert_eq!(queue.steal(1), Some(3));
+    queue.offer(3);
+    assert_eq!(queue.steal(2), None);
+    queue.offer(7);
+    queue.clear();
+    assert_eq!(queue.steal(1), None);
+    queue.offer(3);
+    assert_eq!(queue.steal(2), Some(3));
+}
+
+#[test]
+fn concurrent_yield_handoff_publishes_frames_to_one_thief_each() {
+    let queue = YieldQueue::EMPTY;
+    let frames = [const { AtomicU32::new(0) }; 8];
+    for generation in 1..=32 {
+        let mut claimed = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..8).map(|cpu| scope.spawn({
+                let (queue, frames) = (&queue, &frames);
+                move || {
+                    frames[cpu].store(generation, Ordering::Relaxed);
+                    queue.offer(cpu);
+                    let source = queue.steal(cpu)?;
+                    assert_ne!(source, cpu);
+                    assert_eq!(frames[source].load(Ordering::Relaxed), generation);
+                    Some(source)
+                }
+            })).collect();
+            for worker in workers { claimed.extend(worker.join().unwrap()); }
+        });
+        claimed.extend(std::iter::from_fn(|| queue.steal(0)));
+        claimed.sort_unstable();
+        assert_eq!(claimed, (1..8).collect::<Vec<_>>());
+        queue.clear();
+    }
+}
+
+/// Initial ready set for one dispatch, separate from yielded frames.
 /// Each bit names a disjoint job, never a reusable PID or a task pointer.
 pub struct RunQueues {
     queues: [AtomicU32; 8],

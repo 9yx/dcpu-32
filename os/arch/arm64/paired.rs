@@ -50,10 +50,13 @@ fn application_svc(esr: u64, pc: u64) -> bool {
     esr == 0x56000000 && (0x42001004..=0x42200000).contains(&pc)
 }
 
-/// The scheduler grants permission for one unfiltered yield. It can
-/// complete locally only after another task actually ran on this CPU.
+/// A detached task may be offered only for an unfiltered native yield.
+pub fn yield_request(esr: u64, pc: u64, call: u64, allowed: bool) -> bool {
+    allowed && application_svc(esr, pc) && call == u64::from(SCHED_YIELD)
+}
+
 pub fn local_yield(esr: u64, pc: u64, call: u64, allowed: bool, ran_peer: bool) -> bool {
-    ran_peer && allowed && application_svc(esr, pc) && call == u64::from(SCHED_YIELD)
+    ran_peer && yield_request(esr, pc, call, allowed)
 }
 
 #[test]

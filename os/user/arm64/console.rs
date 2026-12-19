@@ -200,8 +200,12 @@ extern "C" fn console_main() -> ! {
             let before = board_call!(WorkerPower);
             let runtime = board_call!(WorkerRuntime);
             let yields = board_call!(WorkerYields);
+            let steals = board_call!(WorkerSteals);
             assert_eq!(run(b"proctest queues"), Some(0));
-            assert_eq!(board_call!(WorkerYields) != yields, before[4] != 0);
+            let migrated = board_call!(WorkerSteals);
+            assert_eq!(migrated[0], steals[0]);
+            assert_eq!(migrated != steals, before[4] != 0);
+            if before[4] == 0 { assert_eq!(board_call!(WorkerYields), yields); }
             let after = board_call!(WorkerPower);
             let elapsed = board_call!(WorkerRuntime);
             for i in 0..8 {
@@ -425,10 +429,13 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"ON=00000000 OFF=00000000", board_call!(WorkerPower));
                 write(&out[..len]);
             }
-            b"smptime" | b"smpyield" => {
+            b"smptime" | b"smpyield" | b"smpsteal" => {
                 let mut out = [0; debug::LINE_BYTES];
-                let words = if command == b"smptime" { board_call!(WorkerRuntime) }
-                    else { board_call!(WorkerYields) };
+                let words = match command {
+                    b"smptime" => board_call!(WorkerRuntime),
+                    b"smpyield" => board_call!(WorkerYields),
+                    _ => board_call!(WorkerSteals),
+                };
                 let len = debug::hex_reply(&mut out,
                     b"0=00000000 1=00000000\n2=00000000 3=00000000\n4=00000000 5=00000000\n6=00000000 7=00000000",
                     words);

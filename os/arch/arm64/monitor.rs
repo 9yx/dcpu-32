@@ -89,6 +89,11 @@ static mut YIELDS: [u32; 8] = [0; 8];
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn worker_yields() -> [u32; 8] { YIELDS }
 
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static mut STEALS: [u32; 8] = [0; 8];
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn worker_steals() -> [u32; 8] { STEALS }
+
 #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
 pub unsafe fn local_irq(pc: u64) {
     if (0x42001000..0x42200000).contains(&pc) {
@@ -358,7 +363,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         }
         for (i, slice) in slices.iter().enumerate() {
             if slice.esr == u64::MAX && (0x42001000..0x42200000).contains(&slice.frame.pc) {
-                let cpu = cpus[i];
+                let cpu = slice.migrated_to.map_or(cpus[i], usize::from);
                 let counter = if cpu == 0 { &mut FULL[1] } else { &mut STATS[cpu] };
                 *counter = counter.wrapping_add(1);
                 #[cfg(feature = "worker-probe")]
@@ -380,15 +385,19 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             FULL[6] = FULL[6].wrapping_add(u32::from(slice.esr == u64::MAX));
         }
         let elapsed = slice.elapsed_us();
+        let cpu = slice.migrated_to.map_or(cpus[i], usize::from);
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if leader.is_none() {
-            let cpu = cpus[i];
-            let total = elapsed.wrapping_add(slice.before_yield_us.unwrap_or(0));
-            RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(total);
-            if slice.before_yield_us.is_some() { YIELDS[cpu] = YIELDS[cpu].wrapping_add(1); }
+            RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
+            if let Some(first) = slice.before_yield_us {
+                let home = cpus[i];
+                RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
+                let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
+                *count = count.wrapping_add(1);
+            }
         }
         (&mut *(&raw mut crate::KERNEL)).record_worker_slice(
-            pids[i], cpus[i], elapsed, slice.esr == u64::MAX, slice.before_yield_us,
+            pids[i], cpu, elapsed, slice.esr == u64::MAX, slice.before_yield_us,
         );
         if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
     }

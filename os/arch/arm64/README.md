@@ -427,14 +427,21 @@ that require scheduler state still return to the coordinator.
 64-bit alias of CALL. `smpdeny` counts local rejections (DENY) and slices
 that ended on a timer IRQ after one or more such rejections (IRQ).
 
-An unfiltered ordinary task that calls `sched_yield` can resume once on
-the same CPU before the join, after that CPU has successfully run another
-queued task. The first task remains private to its lane. The CPU subtracts
+An unfiltered ordinary task that calls `sched_yield` can resume once before
+the join. A CPU that ran a queued task can resume its own first task.
+Otherwise a secondary can offer its first task to other secondaries after
+detaching the root. The [yield queue](../../kernel/src/smp.rs) records
+offers and claims separately. Neither bit can be reused during a dispatch.
+After running its first task a secondary can claim one other frame, validate
+the mapping and resume it. CPU 0 retains its selected root and never trades
+frames. It waits for every worker before reading any mailbox. Unclaimed
+frames return to the scheduler with their original SVC intact. The CPU subtracts
 time already used from the original grant and retains the wall deadline.
 If either limit has expired, the coordinator handles the yield. Each
 execution interval is charged separately. The overlap diagnostic uses
 the last interval of a resumed task so time spent waiting never counts as
-execution. `smpyield` counts these local resumptions by CPU. Further yields
+execution. `smpyield` counts local resumptions and `smpsteal` counts
+migrated resumptions by destination CPU. Further yields
 return to the coordinator until a timer preemption or another centrally
 handled syscall ends the sequence. This prevents a spinning task on the
 fastest lane from repeatedly gaining an extra turn.

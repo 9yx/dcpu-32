@@ -105,6 +105,7 @@ pub struct Slice {
     pub job_ids: Option<[u32; 2]>,
     pub queries: u32,
     pub before_yield_us: Option<u32>,
+    pub migrated_to: Option<u8>,
     pub can_yield: bool,
     pub ttbr: u64,
     mapping: Option<Mapping>,
@@ -164,8 +165,7 @@ impl Slice {
         self.frame.pstate &= !0x80;
     }
 
-    // The first task remains exclusively owned by its lane. Requeue it
-    // behind the admitted backlog once, without republishing a live bit.
+    // The caller owns this frame, either initially or by exclusive claim.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     fn resume_yield(&mut self, ran_peer: bool) -> bool {
         if !dcpu32_arm64::paired::local_yield(
@@ -187,7 +187,7 @@ impl Slice {
         Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None,
-            job_ids: None, queries: 0, before_yield_us: None, can_yield: false }
+            job_ids: None, queries: 0, before_yield_us: None, migrated_to: None, can_yield: false }
     }
 }
 
@@ -250,8 +250,7 @@ unsafe fn ticks() -> u64 {
     count
 }
 
-// A CPU always owns the same aligned slot, including between separate
-// serial and group launches. No two CPUs publish into one cache line.
+// The stage belongs to the home CPU. Only the detached frame may migrate.
 #[repr(C, align(128))]
 struct Mailbox {
     stage: AtomicU32,
@@ -262,9 +261,13 @@ struct Mailbox {
     slice: core::cell::UnsafeCell<core::mem::MaybeUninit<Slice>>,
 }
 
-// CPU 0 publishes the slice before launch or NEXT. After FINISHED the
-// worker is detached and can only read its command until the next release.
+// CPU 0 publishes before launch or NEXT. A worker stops accessing its
+// frame at offer. Only a successful thief may then write it, and CPU 0
+// waits for ALL workers before reading any potentially migrated frame.
 unsafe impl Sync for Mailbox {}
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+static YIELDED: dcpu32_microkernel::smp::YieldQueue = dcpu32_microkernel::smp::YieldQueue::EMPTY;
 
 #[link_section = ".cpu_mail"]
 static MAIL: [Mailbox; 7] = [const { Mailbox {
@@ -338,11 +341,28 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
             if resident && timer.is_some() && GATE.load(Ordering::Acquire) == GO {
                 let ran = backlog::drain(cpu, |slice| execute(slot, slice, ENTER, true, true));
-                if (*mail).resume_yield(ran) {
-                    execute(slot, mail, ENTER, true, true);
-                    // The same root was validated before the yield. Never
-                    // allow failure after user entry to replay a batch.
-                    if (*mail).rc != 0 { failed(cpu, (*mail).rc); }
+                let next = if (*mail).resume_yield(ran) {
+                    Some(mail)
+                } else {
+                    // execute detached the root and saved TP/FAR. Do not
+                    // touch mail again until the next coordinator release.
+                    let frame = &(*mail).frame;
+                    if dcpu32_arm64::paired::yield_request(
+                        (*mail).esr, frame.pc, frame.x[8], (*mail).can_yield,
+                    ) { YIELDED.offer(cpu); }
+                    YIELDED.steal(cpu).and_then(|source| {
+                        let other = MAIL[source - 1].slice.get().cast::<Slice>();
+                        // This CPU has run its first task. Check the
+                        // remaining grant at claim time, not publication.
+                        if !(*other).resume_yield(true) { return None; }
+                        (*other).migrated_to = Some(cpu as u8);
+                        Some(other)
+                    })
+                };
+                if let Some(next) = next {
+                    execute(slot, next, ENTER, true, true);
+                    // A failed remap cannot replay an already entered batch.
+                    if (*next).rc != 0 { failed(cpu, (*next).rc); }
                 }
             }
             slot.stage.store(FINISHED, Ordering::Release);
@@ -622,7 +642,7 @@ unsafe fn dispatch_with(
             }
         }
     }
-    for (lane, &cpu) in cpus[..started].iter().enumerate() {
+    for &cpu in &cpus[..started] {
         let slot = &MAIL[cpu - 1];
         while slot.stage.load(Ordering::Acquire) != FINISHED || psci::affinity(cpu) != i64::from(!resident) {
             if slot.stage.load(Ordering::Acquire) == DETACH_FAILED { failed(cpu, DETACH_FAILED); }
@@ -631,7 +651,12 @@ unsafe fn dispatch_with(
             }
             core::hint::spin_loop();
         }
-        let result = slot.slice.get().cast::<Slice>().read();
+    }
+    // FINISHED retires a CPU, not necessarily its original frame.
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    YIELDED.clear();
+    for (lane, &cpu) in cpus[..started].iter().enumerate() {
+        let result = MAIL[cpu - 1].slice.get().cast::<Slice>().read();
         if result.ttbr != slices[lane].ttbr { failed(cpu, 4); }
         slices[lane] = result;
     }
