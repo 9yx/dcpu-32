@@ -60,4 +60,5 @@ calls! {
     ArmPairTest = 50 => 0,
     ArmForkRun = 51 => 0,
     ArmSlotRun = 52 => 0,
+    IrqInfo = 53 => 0,
 }

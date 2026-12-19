@@ -108,7 +108,8 @@ check-irq:
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
 		for cpu in $$(seq 0 $$((n - 1))); do \
-			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 3; \
+			test "$$(grep -F -A1 "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log | grep -Fxc '...from EL0 to EL1')" = 1; \
+			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 4; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
 			expected=4; if test "$$cpu" = 0; then expected=7; elif test "$$cpu" = 1 || test "$$cpu" = $$((n - 1)); then expected=6; fi; \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \

@@ -30,15 +30,17 @@ mod psci;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod handoff;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
+mod gic;
+#[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod mmu;
 #[cfg(any(feature = "irq-test", feature = "tb128fu"))]
 mod smp;
 #[cfg(feature = "irq-test")]
-extern "C" { fn local_irq(); }
+extern "C" { fn local_irq(); fn user_irq(); }
 #[cfg(feature = "irq-test")]
-global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq);
+global_asm!(include_str!("entry.S"), round = const 1, irq_handler = sym local_irq, user_irq = sym user_irq);
 #[cfg(not(feature = "irq-test"))]
-global_asm!(include_str!("entry.S"), round = const cfg!(feature = "tb128fu") as usize, irq_handler = sym fault);
+global_asm!(include_str!("entry.S"), round = const cfg!(feature = "tb128fu") as usize, irq_handler = sym fault, user_irq = sym fault);
 const _: &str = include_str!("virt.ld");
 
 #[cfg(feature = "tb128fu")]

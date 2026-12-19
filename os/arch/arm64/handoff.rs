@@ -163,9 +163,19 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
     let mode = ROUND_ACTIVE.load(Ordering::Acquire);
-    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE) {
+    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO) {
         slot.stage.store(1, Ordering::Release);
         let mail = slot.slice.get().cast::<Slice>();
+        // The cold CPU still has the MMU off. No GIC page is mapped
+        // into a running process and the diagnostic never enters EL0.
+        if mode == IRQ_INFO {
+            let info = crate::gic::snapshot(cpu);
+            for (dst, word) in (*mail).frame.x.iter_mut().zip(info) {
+                *dst = u64::from(word);
+            }
+            slot.stage.store(3, Ordering::Release);
+            power_off();
+        }
         // Mail and the secondary stack remain identity mapped throughout.
         mmu::enable((*mail).ttbr as usize, cfg!(feature = "tb128fu"));
         asm!("msr cntkctl_el1, {}", "msr tpidr_el0, {}", "isb",
@@ -189,8 +199,13 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
              out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
         slot.stage.store(3, Ordering::Release);
     }
+    power_off();
+}
+
+unsafe fn power_off() -> ! {
     asm!("dsb sy");
     psci::call(0x84000002, 0, 0, 0);
+    loop { asm!("wfe"); }
 }
 
 /// Failure before CPU_ON leaves the original context untouched. Once a CPU
@@ -204,6 +219,16 @@ pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64,
 
 const ENTER: u32 = 1;
 const TRANSLATE: u32 = 2;
+const IRQ_INFO: u32 = 3;
+
+pub unsafe fn irq_info() -> [u32; 8] {
+    let frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
+    let input = Slice::new(frame, 0, 0, None);
+    match dispatch_lanes([1], [input], IRQ_INFO) {
+        Some([out]) => core::array::from_fn(|i| out.frame.x[i] as u32),
+        None => [u32::MAX; 8],
+    }
+}
 
 // Publish both inputs before CPU_ON. Even on partial startup, join every
 // accepted lane before letting CPU 0 reuse any stack, root or mailbox.

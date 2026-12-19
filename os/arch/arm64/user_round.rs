@@ -55,6 +55,17 @@ product_end:
     .global round_client
 round_client:
     mov x0, #0
+    mov x16, #0x10000000
+    .global spin_begin
+spin_begin:
+    add x17, x17, #1
+    ldur x15, [sp, #-8]
+    cbnz x15, 4f
+    subs x16, x16, #1
+    b.ne spin_begin
+    .global spin_end
+spin_end:
+    svc #8
 4:  mrs x8, tpidr_el0
     sub x9, x8, x14
     msr tpidr_el0, x9
@@ -85,6 +96,8 @@ denied_write:
     add x19, x19, #3
     str x19, [sp]
     svc #7
+    .global yield_return
+yield_return:
     b 4b
 3:  svc #8
     .text
@@ -112,19 +125,24 @@ unsafe fn prepare(cpu: usize, root: usize) {
 }
 
 pub unsafe fn enter(cpu: usize) -> bool {
+    extern "C" { fn round_client(); }
+    let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
+    let timer = if (*lane).pc == round_client as *const () as u64 {
+        let Some(sgi) = crate::irq::enable_timer(cpu) else { return false; };
+        Some(sgi)
+    } else { None };
     let original: u64;
     let tp: u64;
     asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) original,
          in(reg) TLS[cpu].load(Ordering::Acquire));
     extern "C" { fn denied_read(); fn denied_write(); }
-    let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
     let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
     asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
          out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
     mmu::enable(&raw const TREES[cpu] as usize, false);
     // Resume only from the two deliberate L3 permission faults. Validate
     // both the faulting instruction and the actual address on each CPU.
-    let denied = [
+    let denied = timer.is_none() && [
         (denied_read as *const () as u64, (*lane).x[10], 0x9200000f),
         (denied_write as *const () as u64, (*lane).x[13], 0x9200004f),
     ].into_iter().all(|(pc, address, expected)| {
@@ -135,12 +153,21 @@ pub unsafe fn enter(cpu: usize) -> bool {
         (*lane).pc += 4;
         true
     });
-    let esr = if denied { round_enter(lane) } else { 0 };
+    let esr = if timer.is_some() {
+        (*lane).pstate &= !0x80;
+        asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+             in(reg) 125000u64, in(reg) 1u64);
+        round_enter(lane)
+    } else if denied { round_enter(lane) } else { 0 };
     asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
          "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
          in(reg) control, in(reg) tcr, in(reg) mair, in(reg) ttbr);
     asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) tp, in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
+    if let Some(sgi) = timer {
+        crate::irq::disable_timer(sgi);
+        return esr == u64::MAX;
+    }
     esr == (0x15 << 26 | 1 << 25 | 7)
 }
 
@@ -202,7 +229,7 @@ unsafe fn independent(cpus: [usize; 2]) -> bool {
 }
 
 pub unsafe fn check(count: usize) -> bool {
-    extern "C" { fn round_client(); }
+    extern "C" { fn round_client(); fn spin_begin(); fn spin_end(); fn yield_return(); }
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.
@@ -219,6 +246,20 @@ pub unsafe fn check(count: usize) -> bool {
             || translate(cpu, ttbr, good.text, good.stack) != 0
             || probe(cpu, ttbr, good, marker) != 0
             || marker.read_volatile() != 0x1234 { return false; }
+    }
+    if count > 1 {
+        let info = crate::handoff::irq_info();
+        if info[0] != 27 || info[1] == 0 || info[2] & 0x12 != 0x12
+            || info[3] != 1 || info[6] & 1 != 0 || info[7] == 0 {
+            for word in info {
+                for shift in (0..8).rev() {
+                    let nibble = (word >> (4 * shift)) & 15;
+                    core::ptr::write_volatile(0x0900_0000 as *mut u32, b"0123456789ABCDEF"[nibble as usize] as u32);
+                }
+                core::ptr::write_volatile(0x0900_0000 as *mut u32, 32);
+            }
+            return false;
+        }
     }
     if count >= 4 {
         let cpus = [1, count - 1];
@@ -239,8 +280,9 @@ pub unsafe fn check(count: usize) -> bool {
     for (i, f) in saved.iter_mut().enumerate() {
         f.x[19] = 100 * i as u64 + 1;
         STACKS[i].0[MARKER] = f.x[19];
+        STACKS[i].0[MARKER - 1] = 0;
     }
-    for pass in 0..3 {
+    for pass in 0..=3 {
         let n = kernel.cooperative_round::<8>(|_, _, _| Err(14), |contexts| {
             if contexts.len() != count { return false; }
             for (cpu, ctx) in contexts.iter().enumerate() {
@@ -269,11 +311,23 @@ pub unsafe fn check(count: usize) -> bool {
                 let f = LANES[cpu];
                 let root = ctx.root as usize;
                 let tp = TLS[cpu].load(Ordering::Acquire);
-                if f.x[0] != pass as u64 + 1 || f.x[19] != saved[root].x[19] + 3
+                if pass == 0 {
+                    let spin = spin_begin as *const () as u64;
+                    if !(spin..spin_end as *const () as u64).contains(&f.pc) || f.pstate & 0x8f != 0
+                        || f.x[17] == 0 || f.x[19] != saved[root].x[19]
+                        || f.sp != ctx.regs[15] as u64 || tp != ctx.regs[13] as u64 { return false; }
+                    // Release this task only after every CPU has returned.
+                    STACKS[root].0[MARKER - 1] = 1;
+                    saved[root] = f;
+                    ctx.pc = f.pc as u32;
+                    continue;
+                }
+                if f.x[0] != pass as u64 || f.x[19] != saved[root].x[19] + 3
                     || STACKS[root].0[MARKER] != f.x[19]
                     || f.sp != u64::from(ctx.regs[15]) || f.x[8] != u64::from(ctx.regs[13])
                     || tp != f.x[8] - (root as u64 + 1) * 16 || f.pstate & 15 != 0
-                    || f.pc <= pc as u64 || f.pc >= pc as u64 + 128 { return false; }
+                    || f.pc != yield_return as *const () as u64
+                    || f.x[17] < saved[root].x[17] || f.x[16].wrapping_add(f.x[17]) != 0x10000001 { return false; }
                 saved[root] = f;
                 ctx.pc = f.pc as u32;
                 ctx.regs[13] = tp as u32;

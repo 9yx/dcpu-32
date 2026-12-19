@@ -1,6 +1,7 @@
 //! Early per-CPU bring-up with the MMU off. No scheduler state is shared.
 //! A secondary must take three local timer IRQs before reporting success.
-use core::{arch::{asm, global_asm}, ptr::{read_volatile, write_volatile}};
+use core::{arch::{asm, global_asm}, ptr::write_volatile};
+use crate::gic::{read, PPI};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dcpu32_arm64::topology::{self, Board};
 
@@ -50,6 +51,30 @@ local_irq:
     orr x1, x1, #0x80
     msr spsr_el1, x1
     b 3b
+// EL0 timer yields the interrupted PC, never the stale synchronous ESR.
+// Only a running test round can return to the saved EL1 stack.
+.global user_irq
+user_irq:
+    sub sp, sp, #272
+    stp x0, x1, [sp]
+    mrs x0, ICC_IAR1_EL1
+    cmp x0, #1020
+    b.hs 4f
+    cmp x0, #{ppi}
+    b.ne 5f
+    msr cntv_ctl_el0, xzr
+    isb
+    msr ICC_EOIR1_EL1, x0
+    ldr x0, =ROUND_ACTIVE
+    ldar w0, [x0]
+    cbz w0, fault
+    mov x1, #-1
+    b save_el0
+5:  msr ICC_EOIR1_EL1, x0
+    b fault
+4:  ldp x0, x1, [sp]
+    add sp, sp, #272
+    eret
 .ltorg
 .section .bss
 .balign 64
@@ -58,11 +83,6 @@ secondary_stacks:
 .text
 "#, ppi = const PPI);
 
-const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
-
-unsafe fn read(base: usize, offset: usize) -> u32 {
-    read_volatile((base + offset) as *const u32)
-}
 unsafe fn write(base: usize, offset: usize, value: u32) {
     write_volatile((base + offset) as *mut u32, value)
 }
@@ -82,24 +102,17 @@ unsafe fn wait(mut ready: impl FnMut() -> bool) -> bool {
     true
 }
 
-unsafe fn timer_test(cpu: usize) -> bool {
+pub unsafe fn enable_timer(cpu: usize) -> Option<usize> {
     let mpidr: u64;
     asm!("mrs {}, mpidr_el1", out(reg) mpidr);
     let id = BOARD.affinity(cpu);
-    if mpidr & 0xff00ffffff != id { return false; }
-    let (_, base, span) = BOARD.gic();
-    let mut r = base;
-    loop {
-        if r + 0x20000 > base + span { return false; }
-        if read(r, 12) == id as u32 { break; }
-        if read(r, 8) & 16 != 0 { return false; }
-        r += 0x20000;
-    }
+    if mpidr & 0xff00ffffff != id { return None; }
+    let r = crate::gic::redistributor(cpu)?;
     write(r, 0x14, read(r, 0x14) & !2);
-    if !wait(|| read(r, 0x14) & 4 == 0) { return false; }
+    if !wait(|| read(r, 0x14) & 4 == 0) { return None; }
     let sgi = r + 0x10000;
     let bit = 1 << PPI;
-    if read(sgi, 0x100) != 0 { return false; }
+    if read(sgi, 0x100) != 0 { return None; }
     write(sgi, 0x80, read(sgi, 0x80) | bit);
     write_volatile((sgi + 0x400 + PPI as usize) as *mut u8, 0x80);
     write(sgi, 0x280, bit);
@@ -108,6 +121,17 @@ unsafe fn timer_test(cpu: usize) -> bool {
          "msr ICC_CTLR_EL1, xzr", "msr ICC_PMR_EL1, {pmr}",
          "msr ICC_IGRPEN1_EL1, {one}", "isb",
          one = in(reg) 1u64, pmr = in(reg) 0xffu64);
+    Some(sgi)
+}
+
+pub unsafe fn disable_timer(sgi: usize) {
+    asm!("msr cntv_ctl_el0, xzr", "isb");
+    write(sgi, 0x180, 1 << PPI);
+    asm!("msr ICC_IGRPEN1_EL1, xzr", "dsb sy", "isb");
+}
+
+unsafe fn timer_test(cpu: usize) -> bool {
+    let Some(sgi) = enable_timer(cpu) else { return false; };
     let mut ok = true;
     for _ in 0..3 {
         asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", "msr daifclr, #2",
@@ -120,8 +144,7 @@ unsafe fn timer_test(cpu: usize) -> bool {
         asm!("msr daifset, #2", "msr cntv_ctl_el0, xzr", "isb");
         if !ok { break; }
     }
-    write(sgi, 0x180, bit);
-    asm!("msr ICC_IGRPEN1_EL1, xzr", "dsb sy", "isb");
+    disable_timer(sgi);
     ok
 }
 

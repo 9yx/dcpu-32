@@ -75,7 +75,9 @@ vectors:
 .endr
     b sync_el0
     .balign 128
-.rept 7
+    b {user_irq}
+    .balign 128
+.rept 6
     b fault
     .balign 128
 .endr
@@ -84,6 +86,9 @@ vectors:
 sync_el0:
     sub sp, sp, #272
     stp x0, x1, [sp, #0]
+    mrs x1, esr_el1
+.global save_el0
+save_el0:
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
     stp x6, x7, [sp, #48]
@@ -101,10 +106,9 @@ sync_el0:
     mrs x0, sp_el0
     stp x30, x0, [sp, #240]
     mrs x0, elr_el1
-    mrs x1, spsr_el1
-    stp x0, x1, [sp, #256]
+    mrs x2, spsr_el1
+    stp x0, x2, [sp, #256]
     mov x0, sp
-    mrs x1, esr_el1
     .if {round}
     ldr x2, =ROUND_ACTIVE
     ldar w2, [x2]

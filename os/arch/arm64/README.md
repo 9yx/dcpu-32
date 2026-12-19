@@ -7,11 +7,18 @@
 From the repository root, `make -C os irq-check` builds an isolated image under
 `target/arm64/irq`. The [topology reader](topology.rs) checks PSCI, CPU affinities,
 GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other
-CPUs with private stacks. Each CPU takes three EL1 timer interrupts. The
-secondaries call CPU_OFF before the normal IPC test. The test counts IRQs in
-QEMU traces for 1, 4 and 8 CPUs. Each CPU also runs three [cooperative EL0 rounds](user_round.rs) and
+CPUs with private stacks. Each CPU takes three EL1 timer interrupts and
+one interrupt while running a bounded EL0 loop without a syscall. The
+[vector](entry.S) saves the interrupted PC and status, with a separate
+IRQ result because ESR may describe an earlier synchronous exception.
+CPU 0 releases the loops after joining all workers. The next round
+resumes each interrupted frame on the next assignment, checking progress
+and the loop counter invariant. With multiple CPUs each task changes CPU.
+The test counts IRQs and verifies their origin in QEMU traces for 1, 4
+and 8 CPUs. Each CPU runs three more [cooperative EL0 rounds](user_round.rs) and
 issues one SVC per round. Each secondary also issues one SVC in an
-individual handoff test. CPU 0 takes four more SVCs for the IPC test.
+individual handoff test. On 4 and 8 CPUs the two paired workers issue
+two additional SVCs each. CPU 0 takes four more SVCs for the IPC test.
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
 the first task. The guest checks the resume PC, stack, registers and thread
@@ -24,6 +31,16 @@ per CPU across three rounds. Only the rendezvous page is shared writable
 between these tasks. Ordinary builds omit this fixture. On the tablet the POSIX server
 and process scheduler still use CPU 0. [Process roots](applications.md)
 are switched on that CPU before returning to EL0.
+
+On a running TB128FU use `python3 -B os/arch/arm64/usb_debug.py run irqinfo`.
+After topology validation, CPU 1 reads its physical GICv3 registers and
+timer before enabling the MMU, then powers off. This command does not
+enable interrupts or write GIC registers. The [snapshot](gic.rs) shows
+the virtual timer PPI (P), counter frequency in Hz (F), distributor
+control (D), redistributor affinity (A), WAKER (W), enabled local
+interrupts (E), virtual timer control (T) and GIC system register feature
+field (G), all in hex. E is FFFFFFFF when asleep or unavailable.
+An all-FFFFFFFF reply indicates unavailable topology or launch failure.
 
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.
