@@ -75,12 +75,12 @@ static mut CALLER: u32 = 0;
 pub fn current_caller() -> u32 {
     unsafe { CALLER }
 }
-pub fn receive() -> (u32, Message) {
-    let (caller, words) = ipc(dcpu32_os_abi::RECEIVE_EVENT, 0, [0; 4]);
-    unsafe {
-        CALLER = caller;
-    }
-    (caller, words)
+/// The endpoint owns the staging pages. The process owns POSIX resources.
+pub fn receive() -> (u32, u32, Message) {
+    let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, 0, [0; 4]);
+    assert!(reply.status >= 0);
+    unsafe { CALLER = reply.endpoint; }
+    (reply.endpoint, reply.status as u32, reply.words)
 }
 pub fn fork_caller(caller: u32, launch: Message) -> Result<u32, u32> {
     if launch != [0; 4] {

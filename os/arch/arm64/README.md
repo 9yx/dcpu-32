@@ -121,15 +121,15 @@ In the QEMU irq-test build, CPU 0 then takes six timer IRQs through the
 normal [trap and dispatch path](main.rs). The IPC client and server
 compute for five alternating quanta. Each resumes with native registers
 and thread pointer intact, bypassing the 32-bit IPC reply conversion.
-The server submits a timed receive for 5 ms while the client keeps
+The server submits RECEIVE_EVENT for 5 ms while the client keeps
 computing. The [scheduler](../../kernel/src/scheduler/clock.rs) reports
 the earlier of the client quantum and the receive deadline. The adapter
 rounds up to the first counter tick at or after that absolute deadline
 and verifies the compare register. The sixth IRQ wakes the server,
 which checks EVENT_DEADLINE.
 
-Next the server defers a client reply and waits for 25 ms. Both tasks
-are blocked. The [idle path](irq.rs) programs the nearest deadline
+Next the server defers a client reply and uses RECEIVE_PROCESS_EVENT
+to wait for 25 ms. Both tasks are blocked. The [idle path](irq.rs) programs the nearest deadline
 without a dispatch quantum, then executes DSB and WFI with IRQs masked.
 It unmasks IRQs after waking and checks that the EL1 handler stopped
 the timer. The server receives EVENT_DEADLINE and completes the deferred
@@ -156,6 +156,15 @@ per CPU across three rounds. Only the rendezvous page is shared writable
 between these tasks. Ordinary builds omit this fixture. On the tablet the POSIX server
 and process scheduler still use CPU 0. [Process roots](applications.md)
 are switched on that CPU before returning to EL0.
+
+The [tablet server](../../user/arm64/posix.rs) receives the calling
+endpoint and process ID through the same RECEIVE_PROCESS_EVENT trap
+as the DCPU-32 POSIX server. Only the server can issue this receive.
+The endpoint selects the caller's IPC pages and reply destination.
+The process ID selects process resources in `request_for_process`.
+A timeout returns zero for both IDs. An explicit monotonic deadline
+of zero expires immediately even at boot. Omitting the deadline leaves
+the receive untimed.
 
 On a running TB128FU use `python3 -B os/arch/arm64/usb_debug.py run irqinfo`.
 After topology validation, CPU 1 reads its physical GICv3 registers and

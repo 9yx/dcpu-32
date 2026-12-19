@@ -175,7 +175,8 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let reply = !core::mem::take(&mut INTERRUPTED[slot]);
     #[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
     let reply = true;
-    if reply && slot == 1 && matches!(frame.x[8], 2 | 9) && context.regs[0] != 0 {
+    if reply && slot == 1 && context.regs[0] != 0
+        && u32::try_from(frame.x[8]).is_ok_and(dcpu32_arm64::paired::is_receive) {
         OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
     }
     #[cfg(feature = "tb128fu")]

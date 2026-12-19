@@ -35,7 +35,7 @@ pub(super) fn serve<const N: usize>(
         while let Some((pid, reply)) = server.next_pipe_reply() {
             ipc(3, pid, reply);
         }
-        let (caller, req) = request::receive();
+        let (caller, process, req) = request::receive();
         if caller == 0 {
             server.process_exited(req[0]);
             continue;
@@ -52,13 +52,13 @@ pub(super) fn serve<const N: usize>(
             ([0; N], 0)
         };
         let mut bytes = input[..len].iter().copied();
-        let Some(reply) = server.request(caller, req, &mut put, |_| Ok(bytes.next()))
+        let Some(reply) = server.request_for_process(caller, process, req, &mut put, |_| Ok(bytes.next()))
         else {
             assert!(request::defer(caller));
             continue;
         };
         server
-            .complete_shared_memory_reply(caller, caller, req, reply)
+            .complete_shared_memory_reply(caller, process, req, reply)
             .unwrap();
         ipc(3, caller, reply);
     }

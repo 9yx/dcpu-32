@@ -393,7 +393,7 @@ pub struct Kernel {
     priority_ceiling: priority_ceiling::PriorityCeilings,
     word_wait_order: word_wait::WaitOrder,
     // Zero is an untimed receive. Only active while the POSIX service waits for events.
-    event_deadline: u64,
+    event_deadline: Option<u64>,
     event_realtime_deadline: Option<u64>,
     event_deadline_first: bool,
     realtime: u64,
@@ -452,7 +452,7 @@ impl Kernel {
             realtime_queue: RealtimeQueue::EMPTY,
             priority_ceiling: priority_ceiling::PriorityCeilings::EMPTY,
             word_wait_order: word_wait::WaitOrder::EMPTY,
-            event_deadline: 0,
+            event_deadline: None,
             event_realtime_deadline: None,
             event_deadline_first: false,
             realtime: 0,
@@ -1379,8 +1379,8 @@ impl Kernel {
             }
         }
         let pid = self.tasks[server].pid;
-        let posix_deadline_due = posix_events && self.event_deadline != 0
-            && self.event_deadline <= self.clock_elapsed;
+        let posix_deadline_due = posix_events
+            && self.event_deadline.is_some_and(|deadline| deadline <= self.clock_elapsed);
         let backend_deadline_due = matches!(mode, Receive::Until(at) if at <= self.clock_elapsed);
         let realtime_due = posix_events
             && self.event_realtime_deadline.is_some_and(|deadline| deadline <= self.realtime);
@@ -2189,11 +2189,8 @@ impl Kernel {
                 {
                     return self.tasks[SERVER].error(EINVAL);
                 }
-                self.event_deadline = if interest & RECEIVE_DEADLINE != 0 {
-                    (u64::from(frame.regs[C]) | (u64::from(frame.regs[C + 1]) << 32)).max(1)
-                } else {
-                    0
-                };
+                self.event_deadline = (interest & RECEIVE_DEADLINE != 0)
+                    .then(|| u64::from(frame.regs[C]) | (u64::from(frame.regs[C + 1]) << 32));
                 self.event_deadline_first = interest & RECEIVE_DEADLINE_FIRST != 0;
                 self.event_realtime_deadline = (interest & RECEIVE_REALTIME_DEADLINE != 0)
                     .then(|| u64::from(frame.regs[Y]) | (u64::from(frame.regs[A]) << 32));
@@ -3258,7 +3255,7 @@ mod tests {
         let backend = network_slot(dcpu32_os_abi::BOOT_NETWORK).unwrap();
         kernel.sample_clock(10);
         kernel.exited[CLIENT] = 17;
-        kernel.event_deadline = 12;
+        kernel.event_deadline = Some(12);
         run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 30, 0, 0]);
         assert_eq!(kernel.tasks[backend].state, State::Receiving(Receive::Until(30)));
         assert_eq!(kernel.timer_delay(), 20);
@@ -3349,6 +3346,49 @@ mod tests {
         assert_eq!(k.current, SERVER);
         assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
         assert!(!k.tasks[CLIENT].runnable());
+    }
+
+    #[test]
+    fn timed_receive_variants_request_sampling_and_timer_rearm() {
+        use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
+        for op in [RECEIVE_EVENT, process_abi::RECEIVE_PROCESS_EVENT] {
+            for interest in [0, RECEIVE_UART, RECEIVE_DEADLINE, RECEIVE_REALTIME_DEADLINE,
+                             RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE] {
+                let mut frame = Context::EMPTY;
+                frame.complete(op, 0, [interest, 0, 0, 0]);
+                let timed = interest & (RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE) != 0;
+                assert_eq!((frame.clock_call(), frame.changes_timer()), (timed, timed),
+                    "op={op} interest={interest}");
+            }
+        }
+    }
+
+    #[test]
+    fn timed_receive_zero_at_boot_expires_without_a_tick() {
+        for op in [RECEIVE_EVENT, process_abi::RECEIVE_PROCESS_EVENT] {
+            let mut k = boot();
+            run(&mut k, SERVER, op, 0, [RECEIVE_DEADLINE, 0, 0, 0]);
+            assert!(k.tasks[SERVER].runnable());
+            assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+            assert!(!k.has_deadlines());
+            run(&mut k, SERVER, op, 0, [0; 4]);
+            assert!(!k.tasks[SERVER].runnable());
+            assert!(!k.has_deadlines());
+        }
+    }
+
+    #[test]
+    fn timed_receive_and_sleep_wake_in_the_same_idle_sample() {
+        let mut k = boot();
+        run(&mut k, CLIENT, dcpu32_os_abi::CLOCK_SLEEP_US, 0, [500, 0, 0, 0]);
+        run(&mut k, SERVER, process_abi::RECEIVE_PROCESS_EVENT, 0, [RECEIVE_DEADLINE, 500, 0, 0]);
+        assert_eq!(k.idle_deadline(), 500);
+        k.sample_clock(499);
+        assert!(k.selected(|_, _, _| Err(14)).is_null());
+        k.sample_clock(500);
+        assert!(k.tasks[CLIENT].runnable() && k.tasks[SERVER].runnable());
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+        assert!(!k.has_deadlines());
     }
 
     #[test]

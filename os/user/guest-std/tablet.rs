@@ -19,6 +19,12 @@ core::arch::global_asm!(
     "b .",
 );
 
+// Keep the console linker layout without embedding a USB pairing secret.
+// This QEMU fixture has no monitor or package loader.
+#[used]
+#[link_section = ".service_key"]
+static RESERVED: [u8; 32] = [0; 32];
+
 #[link_section = ".dma"]
 static mut OUTPUT: [u8; 4096] = [0; 4096];
 
@@ -47,11 +53,12 @@ extern "C" fn std_server() -> ! {
         .unwrap();
     let mut at = 0;
     loop {
-        let (pid, msg) = request::receive();
-        assert_eq!(pid, 1);
+        let (pid, process, msg) = request::receive();
+        assert_eq!((pid, process), (1, 1));
         let reply = server
-            .request(
+            .request_for_process(
                 pid,
+                process,
                 msg,
                 |byte| {
                     if at < 4096 {

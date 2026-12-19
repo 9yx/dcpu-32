@@ -416,9 +416,14 @@ timed_server:
     mov x19, #0x42
     mov x11, #{quanta}
     bl timed_wait
+    mov x8, #{receive}
     bl timed_receive
-    mov x8, #2
+    // A caller returns its process in x8 and endpoint in x0. The timed
+    // kernel events above and below return zero in both registers.
+    mov x8, #{receive_process}
     svc #0
+    cmp x8, #1
+    b.ne 2f
     cmp x0, #1
     b.ne 2f
     cmp x1, #17
@@ -427,6 +432,7 @@ timed_server:
     mov x8, #{defer}
     svc #0
     cbnz x8, 2f
+    mov x8, #{receive_process}
     bl timed_receive
     mov x0, #1
     mov x1, #18
@@ -441,7 +447,6 @@ timed_receive:
     mov x0, #0
     mov x1, #{interest}
     mov x4, #0
-    mov x8, #{receive}
     svc #0
     cbnz x8, 2f
     cbnz x0, 2f
@@ -482,4 +487,5 @@ timed_wait:
 "#, ticks = sym TICKS, quanta = const QUANTA, done = const QUANTA + 1,
     defer = const dcpu32_os_abi::DEFER_REPLY,
     deadline = sym RECEIVE_AT, receive = const dcpu32_os_abi::RECEIVE_EVENT,
+    receive_process = const dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT,
     interest = const dcpu32_os_abi::RECEIVE_DEADLINE, event = const dcpu32_os_abi::EVENT_DEADLINE);

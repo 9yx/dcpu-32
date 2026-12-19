@@ -32,7 +32,8 @@ impl Context {
     }
 
     fn timed_receive(&self) -> bool {
-        self.regs[EX] == RECEIVE_EVENT && self.regs[B] & (RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE) != 0
+        matches!(self.regs[EX], RECEIVE_EVENT | dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT)
+            && self.regs[B] & (RECEIVE_DEADLINE | RECEIVE_REALTIME_DEADLINE) != 0
     }
 
     fn timed_signal_wait(&self) -> bool {
@@ -66,7 +67,7 @@ impl Kernel {
     fn event_wait(&self) -> Option<Receive> {
         match self.tasks[SERVER].state {
             State::Receiving(mode @ Receive::Events { .. })
-                if self.event_deadline != 0 || self.event_realtime_deadline.is_some() => Some(mode),
+                if self.event_deadline.is_some() || self.event_realtime_deadline.is_some() => Some(mode),
             _ => None,
         }
     }
@@ -230,8 +231,7 @@ impl Kernel {
 
     fn event_delay(&self) -> Option<u64> {
         self.event_wait()?;
-        let monotonic = (self.event_deadline != 0)
-            .then(|| self.event_deadline.saturating_sub(self.clock_elapsed));
+        let monotonic = self.event_deadline.map(|deadline| deadline.saturating_sub(self.clock_elapsed));
         monotonic.into_iter()
             .chain(self.event_realtime_deadline.map(|deadline| deadline.saturating_sub(self.realtime)))
             .min()
