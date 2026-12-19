@@ -147,7 +147,11 @@ deadline stays anchored to the clock sample that established the wait,
 even when kernel work consumes the whole interval. The adapter
 rounds up to the first counter tick at or after that absolute deadline
 and verifies the compare register. The sixth IRQ wakes the server,
-which checks EVENT_DEADLINE.
+which checks EVENT_DEADLINE. When the interrupt arrives before the
+client exhausts its quantum, the test also checks that only the time
+actually run was deducted. Ordinary tasks retain this balance across
+preemption. A synchronous scheduler call ends their slice, and a fork
+starts the child with a fresh nice-adjusted interval.
 
 Next the server defers a client reply and uses RECEIVE_PROCESS_EVENT
 to wait for 25 ms. Both tasks are blocked. The [idle path](irq.rs) programs the nearest deadline

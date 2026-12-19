@@ -89,7 +89,7 @@ impl Kernel {
                                     user_us: u32, defer_sporadic: bool) {
         let bill = self.tasks[thread].leader_slot();
         let elapsed = u64::from(user_us);
-        self.charge_round_robin(running, user_us);
+        self.charge_slice(running, user_us);
         if !defer_sporadic { self.charge_sporadic(thread, elapsed); }
         self.groups.charge(self.tasks[bill].cgroup, elapsed);
         self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
@@ -107,6 +107,9 @@ impl Kernel {
         let defer_sporadic = syscall && self.tasks[thread].scheduling.has_active_sporadic_budget();
         if let Some(user_us) = elapsed {
             self.charge_execution(running, thread, client.is_some(), user_us, defer_sporadic);
+        }
+        if syscall {
+            self.tasks[running].scheduling.end_ordinary_slice();
         }
         let times = &self.tasks[bill].cpu_times;
         self.system_charge = if syscall {

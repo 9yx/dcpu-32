@@ -333,12 +333,12 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
             assert!(slot >= 2);
             preemption::enter_kernel(true);
         }
-        #[cfg(feature = "irq-test")]
-        irq::tick(slot, saved);
         context.pc = saved.pc as u32;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);
         INTERRUPTED[slot] = true;
         account(kernel, false);
+        #[cfg(feature = "irq-test")]
+        irq::tick(slot, saved, entered, kernel.dispatch_quantum());
         kernel.sample_clock(entered);
         kernel.interrupt_trap(context);
         kernel.account_kernel(entered as u32, micros());

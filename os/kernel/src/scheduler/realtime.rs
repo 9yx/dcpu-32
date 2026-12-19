@@ -11,12 +11,12 @@ pub(super) struct Scheduling {
     pub policy: i32,
     pub priority: u8,
     order: i64,
-    remaining: u32,
+    slice_used: u32,
     sporadic: Option<(u8, SporadicBudget)>,
 }
 
 impl Scheduling {
-    pub const NORMAL: Self = Self { policy: SCHED_OTHER, priority: 0, order: 0, remaining: RR_QUANTUM_US, sporadic: None };
+    pub const NORMAL: Self = Self { policy: SCHED_OTHER, priority: 0, order: 0, slice_used: 0, sporadic: None };
 
     pub fn new(policy: i32, priority: i32) -> Option<Self> {
         match (policy, priority) {
@@ -44,6 +44,14 @@ impl Scheduling {
         })
     }
 
+    // Ordinary synchronous calls voluntarily end a dispatch. RR retains
+    // its POSIX queue position and budget until yield, block or expiry.
+    pub fn end_ordinary_slice(&mut self) {
+        if self.policy == SCHED_OTHER {
+            self.slice_used = 0;
+        }
+    }
+
     pub fn assigned_priority(&self) -> u8 {
         match self.sporadic.as_ref() {
             Some((low, budget)) if budget.nominal_capacity() == 0 => *low,
@@ -68,7 +76,7 @@ impl Scheduling {
         if let Some((_, budget)) = self.sporadic.as_mut() {
             budget.reset();
         }
-        Self { order: 0, remaining: RR_QUANTUM_US, ..self }
+        Self { order: 0, slice_used: 0, ..self }
     }
 
     pub fn interval(&self, nice: i8) -> u32 {
@@ -80,8 +88,9 @@ impl Scheduling {
     }
 
     pub fn dispatch_limit(&self, nice: i8) -> u32 {
-        if self.policy == SCHED_RR {
-            return self.remaining;
+        if matches!(self.policy, SCHED_RR | SCHED_OTHER) {
+            // A nice change can shorten the interval while we are off CPU.
+            return self.interval(nice).saturating_sub(self.slice_used).max(1);
         }
         self.limit_to_sporadic_budget(super::clock::quantum_us(nice))
     }
@@ -318,7 +327,7 @@ impl Kernel {
             let activate = self.tasks[slot].scheduling.sporadic.is_some() && self.sporadic_execution_ready(slot);
             let scheduling = &mut self.tasks[slot].scheduling;
             scheduling.order = self.realtime_queue.tail;
-            scheduling.remaining = RR_QUANTUM_US;
+            scheduling.slice_used = 0;
             if activate {
                 if let Some((_, budget)) = scheduling.sporadic.as_mut() {
                     budget.activate(self.clock_elapsed);
@@ -356,12 +365,16 @@ impl Kernel {
         self.rotate();
     }
 
-    pub(super) fn charge_round_robin(&mut self, slot: usize, elapsed: u32) {
-        let scheduling = &mut self.tasks[slot].scheduling;
-        if scheduling.policy == SCHED_RR {
-            scheduling.remaining = scheduling.remaining.saturating_sub(elapsed);
-            if scheduling.remaining == 0 {
-                self.realtime_tail(slot);
+    pub(super) fn charge_slice(&mut self, slot: usize, elapsed: u32) {
+        let task = &mut self.tasks[slot];
+        let scheduling = &mut task.scheduling;
+        if matches!(scheduling.policy, SCHED_RR | SCHED_OTHER) {
+            scheduling.slice_used = scheduling.slice_used.saturating_add(elapsed);
+            if scheduling.slice_used >= scheduling.interval(task.nice) {
+                scheduling.slice_used = 0;
+                if scheduling.policy == SCHED_RR {
+                    self.realtime_tail(slot);
+                }
             }
         }
     }
@@ -483,6 +496,44 @@ mod tests {
         k.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 11).unwrap(), true);
         k.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 10).unwrap(), true);
         assert_eq!(k.realtime_next(), Some(CLIENT));
+    }
+
+    #[test]
+    fn ordinary_preemption_preserves_only_the_unspent_cpu_budget() {
+        let mut k = boot();
+        k.current = CLIENT;
+        k.tasks[CLIENT].nice = -5;
+        k.account_dispatch(100);
+        k.account_trap(8100, false);
+        k.interrupt_trap(k.tasks[CLIENT].frame);
+        assert_ne!(k.current, CLIENT);
+        assert_eq!(k.dispatch_quantum(), 10_000);
+        for _ in 0..k.slot_end {
+            if k.current == CLIENT { break; }
+            k.rotate();
+        }
+        assert_eq!(k.current, CLIENT);
+        assert_eq!(k.dispatch_quantum(), 4000);
+        assert_eq!(k.tasks[CLIENT].scheduling.inherited().dispatch_limit(-5), 12_000);
+
+        k.account_dispatch(20_000);
+        k.account_trap(21_000, false);
+        assert_eq!(k.dispatch_quantum(), 3000);
+        k.account_dispatch(30_000);
+        k.account_trap(33_005, false);
+        assert_eq!(k.dispatch_quantum(), 12_000);
+    }
+
+    #[test]
+    fn ordinary_syscall_ends_a_partial_slice() {
+        let mut k = boot();
+        k.current = CLIENT;
+        k.account_dispatch(0);
+        k.account_trap(7000, false);
+        assert_eq!(k.dispatch_quantum(), 3000);
+        k.account_dispatch(8000);
+        k.account_trap(8200, true);
+        assert_eq!(k.dispatch_quantum(), 10_000);
     }
 
     #[test]

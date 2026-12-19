@@ -342,6 +342,7 @@ pub unsafe fn run(count: usize) -> Option<dcpu32_arm64::routing::Route> {
 static TICKS: AtomicU64 = AtomicU64::new(0);
 const QUANTA: u64 = 5;
 static RECEIVE_AT: AtomicU64 = AtomicU64::new(0);
+static CLIENT_START: AtomicU64 = AtomicU64::new(0);
 
 pub(super) unsafe fn start_scheduler() {
     extern "C" { fn timed_client(); fn timed_server(); }
@@ -363,6 +364,7 @@ pub(super) unsafe fn check_dispatch(kernel: &crate::Kernel, slot: usize, dispatc
         return;
     }
     if ticks == QUANTA {
+        CLIENT_START.store(dispatch_at, Ordering::Relaxed);
         assert!(kernel.has_deadlines() && kernel.timer_delay() < kernel.dispatch_quantum());
         assert_eq!(kernel.timer_deadline(dispatch_at), RECEIVE_AT.load(Ordering::Relaxed));
     } else {
@@ -380,7 +382,7 @@ pub(super) unsafe fn finish_scheduler() {
     crate::virt::stage(b"EL1 idle WFI + deferred IPC OK");
 }
 
-pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
+pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame, entered: u64, budget: u32) {
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed);
     assert!(ticks <= QUANTA);
     assert_eq!(slot, if ticks == QUANTA { 0 } else { ticks as usize % 2 });
@@ -398,7 +400,11 @@ pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
         assert_eq!(saved.sp, expected_sp as u64);
     }
     if ticks == QUANTA {
-        assert!(crate::micros() >= RECEIVE_AT.load(Ordering::Relaxed));
+        assert!(entered >= RECEIVE_AT.load(Ordering::Relaxed));
+        let used = entered - CLIENT_START.load(Ordering::Relaxed);
+        // Host scheduling may delay the IRQ past the end of the slice.
+        assert_eq!(budget, if used < 10_000 { 10_000 - used as u32 } else { 10_000 });
+        if used < 10_000 { crate::virt::stage(b"EL0 partial quantum retained"); }
         crate::virt::stage(b"EL0 scheduler timer x5 + IPC deadline OK");
     }
 }
