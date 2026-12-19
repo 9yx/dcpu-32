@@ -192,7 +192,7 @@ one for an already pending timer at startup and one for the entire
 interrupt policy and polling fallback.
 
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
-address-space roots, joins all CPUs before accepting results and rotates
+address-space roots, joins all CPUs before dispatching again and rotates
 the first task. The same CPU placement rule handles tablet pairs and
 full QEMU rounds. It first finds distinct active CPUs that meet all hard
 masks, then honors preferences in queue order while preserving a complete
@@ -388,7 +388,7 @@ in those batches (SKIP). The QEMU `warm-reject-probe` changes the expected
 physical page on one remote lane once and verifies recovery through the
 same process suite.
 CPU 0 saves its first trap and checks the ready queues before joining the
-remote CPUs and changing scheduler state. Each secondary detaches from its process
+remote CPUs and handling traps. Each secondary detaches from its process
 before waiting for the next batch. A smaller batch can reuse a subset of
 these workers. On return to the console the coordinator stops them one by
 one, retaining the distributor route across launches.
@@ -406,7 +406,7 @@ owns a trap frame and a private [WorkerRun](../../kernel/src/scheduler/round.rs)
 The executing CPU updates the demand estimate and consumed quantum on exit
 from EL0, before offering a frame for migration. Both intervals travel with
 the frame, excluding time spent waiting for a peer. Workers never borrow
-the task table. After the join CPU 0 checks the PID, root and dispatch
+the task table. On each return CPU 0 checks the PID, root and dispatch
 generation, accepts each completed result once and adds the combined time
 to thread, process and group clocks. A replacement dispatch invalidates
 any uncommitted result of a cancelled launch.
@@ -450,7 +450,11 @@ their root has been detached, including jobs run by CPU 0. Workers try
 these offers before mailbox offers and skip every job they ran themselves.
 `smpextra` reports this subset of `smpsteal` by destination CPU. CPU 0
 retains its selected root and never offers its first frame or takes a yield.
-It waits for every worker before reading any mailbox. Unclaimed
+During independent launches CPU 0 can account and queue completed peers
+while waiting for other workers. It acquires each source's FINISHED signal
+before reading the offer mask. Any offered frame, even if still unclaimed,
+must wait for the full join. `smpfinish` counts early peer results (EARLY)
+and all timed peer results (ALL), excluding the selected task. Unclaimed
 frames return to the scheduler with their original SVC intact. The CPU subtracts
 time already used from the original grant and retains the wall deadline.
 If either limit has expired, the coordinator handles the yield. Each
@@ -463,7 +467,7 @@ handled syscall ends the sequence. This prevents a spinning task on the
 fastest lane from repeatedly gaining an extra turn.
 
 For each unfiltered application the coordinator also snapshots the group
-and session IDs as visible in its PID namespace. The task table stays frozen
+and session IDs as visible in its PID namespace. These identities stay frozen
 until all workers join. During this interval `getpgid(0)` and `getsid(0)`
 can use that snapshot on the executing CPU without renewing its deadline.
 Filtered calls and nonzero PIDs still go through the scheduler. `proctest

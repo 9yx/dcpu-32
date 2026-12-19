@@ -182,6 +182,13 @@ impl YieldQueue {
         self.steal_except(1 << cpu)
     }
 
+    /// The caller acquired each source's completion *before* this load.
+    /// No new offer from those sources is possible. Even an unclaimed
+    /// offer can still migrate, so exclude both claimed and pending offers.
+    pub fn private_returns(&self, finished: u8) -> u8 {
+        finished & !(self.0.load(Ordering::Acquire) as u8)
+    }
+
     /// Backlog indices name jobs, not CPUs. A lane can have executed
     /// several of them and must not reclaim any of its own yields.
     pub fn steal_except(&self, executed: u8) -> Option<usize> {
@@ -198,6 +205,20 @@ impl YieldQueue {
 
     /// Only between dispatches, after acquiring every completion.
     pub fn clear(&self) { self.0.store(0, Ordering::Release); }
+}
+
+#[test]
+fn early_returns_exclude_pending_and_claimed_yields_until_join() {
+    let queue = YieldQueue::EMPTY;
+    queue.offer(3);
+    queue.offer(7);
+    assert_eq!(queue.private_returns(0x0e), 0x06);
+    assert_eq!(queue.steal(1), Some(3));
+    assert_eq!(queue.private_returns(0x8e), 0x06);
+    assert_eq!(queue.steal(2), Some(7));
+    assert_eq!(queue.private_returns(0x88), 0);
+    queue.clear();
+    assert_eq!(queue.private_returns(0x88), 0x88);
 }
 
 #[test]

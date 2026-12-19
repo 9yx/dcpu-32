@@ -286,6 +286,47 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
     run_users(slot, frame, &[(pid, context)], Some(parent))
 }
 
+// CPU 0 is the sole writer, including when unrelated workers are running.
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub static mut FINISHES: [u32; 2] = [0; 2];
+
+unsafe fn finish_frame(i: usize, home: usize, slice: &crate::handoff::Slice,
+                       pid: u32, root: u32, lanes: usize) {
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if i != 0 && slice.run.is_some() { FINISHES[1] = FINISHES[1].wrapping_add(1); }
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if slice.denials != 0 {
+        FULL[3] = FULL[3].wrapping_add(slice.denials);
+        FULL[4] = FULL[4].wrapping_add(u32::from(slice.esr == u64::MAX));
+    }
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if slice.queries != 0 {
+        FULL[5] = FULL[5].wrapping_add(slice.queries);
+        FULL[6] = FULL[6].wrapping_add(u32::from(slice.esr == u64::MAX));
+    }
+    let cpu = slice.migrated_to.map_or(home, usize::from);
+    let kernel = &mut *(&raw mut crate::KERNEL);
+    if let Some(run) = slice.run {
+        let (before, elapsed) = kernel.commit_worker(pid, root, cpu, run)
+            .expect("stale worker accounting");
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        {
+            RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
+            if let Some(first) = before {
+                if i >= lanes && home != cpu {
+                    BACKLOG_STEALS[cpu] = BACKLOG_STEALS[cpu].wrapping_add(1);
+                }
+                RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
+                let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
+                *count = count.wrapping_add(1);
+            }
+        }
+    } else {
+        kernel.record_worker(pid, cpu, slice.elapsed_us());
+    }
+    if i != 0 { (&mut *(&raw mut RETURNED)).insert(pid, root, *slice); }
+}
+
 unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], leader: Option<usize>)
     -> Result<crate::handoff::Slice, u32>
 {
@@ -335,14 +376,21 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     let lanes = count.min(available.count_ones() as usize);
     let mut cpus = CpuAffinity::place::<{ PEERS + 1 }>(available, &tasks[..lanes]).ok_or(16u32)?;
     if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
+    let mut retired = 0u32;
+    let mut early = |i: usize, cpu: usize, slice: &crate::handoff::Slice| {
+        finish_frame(i, cpu, slice, pids[i], roots[i] as u32, lanes);
+        retired |= 1 << i;
+        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+        { FINISHES[0] = FINISHES[0].wrapping_add(1); }
+    };
     if lanes == count {
-        crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none())?;
+        crate::handoff::run_batch(&cpus[..count], slices, family || leader.is_none(), &mut early)?;
     } else {
         if leader.is_some() { return Err(16); }
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         {
             let hints = tasks.map(|task| task.preferred);
-            let plan = crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
+            let plan = crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count], &mut early)?;
             LIMITED = LIMITED.wrapping_add(plan.limited);
             FULL[7] = FULL[7].wrapping_add(plan.redirected);
             for &cpu in &cpus[lanes..count] {
@@ -379,41 +427,10 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
             }
         }
     }
-    // All workers detached. Queue every peer before reporting diagnostics.
+    // Complete the remaining frames once, including all possible migrations.
     for (i, slice) in slices.iter().enumerate() {
-        if cpus[i] == usize::MAX { continue; }
-        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-        if slice.denials != 0 {
-            FULL[3] = FULL[3].wrapping_add(slice.denials);
-            FULL[4] = FULL[4].wrapping_add(u32::from(slice.esr == u64::MAX));
-        }
-        #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-        if slice.queries != 0 {
-            FULL[5] = FULL[5].wrapping_add(slice.queries);
-            FULL[6] = FULL[6].wrapping_add(u32::from(slice.esr == u64::MAX));
-        }
-        let cpu = slice.migrated_to.map_or(cpus[i], usize::from);
-        let kernel = &mut *(&raw mut crate::KERNEL);
-        if let Some(run) = slice.run {
-            let (before, elapsed) = kernel.commit_worker(pids[i], roots[i] as u32, cpu, run)
-                .expect("stale worker accounting");
-            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-            {
-                RUNTIME_US[cpu] = RUNTIME_US[cpu].wrapping_add(elapsed);
-                if let Some(first) = before {
-                    let home = cpus[i];
-                    if i >= lanes && home != cpu {
-                        BACKLOG_STEALS[cpu] = BACKLOG_STEALS[cpu].wrapping_add(1);
-                    }
-                    RUNTIME_US[home] = RUNTIME_US[home].wrapping_add(first);
-                    let count = if home == cpu { &mut YIELDS[cpu] } else { &mut STEALS[cpu] };
-                    *count = count.wrapping_add(1);
-                }
-            }
-        } else {
-            kernel.record_worker(pids[i], cpu, slice.elapsed_us());
-        }
-        if i != 0 { (&mut *(&raw mut RETURNED)).insert(pids[i], roots[i] as u32, *slice); }
+        if cpus[i] == usize::MAX || retired & (1 << i) != 0 { continue; }
+        finish_frame(i, cpus[i], slice, pids[i], roots[i] as u32, lanes);
     }
     let Some(leader) = leader else { return Ok(slices[0]); };
     let rc = if slices.iter().zip(roots).any(|(r, &root)| r.esr != 0x56000000

@@ -570,14 +570,19 @@ unsafe fn start_worker(cpu: usize) -> bool {
 unsafe fn dispatch_lanes<const N: usize>(
     cpus: [usize; N], mut slices: [Slice; N], mode: u32,
 ) -> Option<[Slice; N]> {
-    dispatch_with(&cpus, &mut slices, mode, |cpu| start_worker(cpu))?;
+    dispatch_with(&cpus, &mut slices, mode, |cpu| start_worker(cpu), &mut |_, _, _| unreachable!())?;
     Some(slices)
 }
+
+// Index in the original batch, home CPU, immutable result. The receiver
+// may account and stage the trap, but may not dispatch or recycle roots.
+type ReturnFrame<'a> = dyn FnMut(usize, usize, &Slice) + 'a;
 
 // Publish all inputs before CPU_ON. Even on partial startup, join every
 // accepted lane before letting CPU 0 reuse any stack, root or mailbox.
 unsafe fn dispatch_with(
     cpus: &[usize], slices: &mut [Slice], mode: u32, mut launch: impl FnMut(usize) -> bool,
+    returned: &mut ReturnFrame<'_>,
 ) -> Option<bool> {
     // A full process batch keeps its first task on the current CPU.
     // Only remote lanes use PSCI and mailboxes.
@@ -685,6 +690,44 @@ unsafe fn dispatch_with(
             }
         }
     }
+    // Independent launches cannot roll back. While waiting for a slow
+    // lane, stage completed peers out of order. Acquire FINISHED before
+    // sampling offers, never the other way round.
+    let mut copied = 0u8;
+    #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+    if independent {
+        let mut pending = mask as u8;
+        loop {
+            let mut finished = 0u8;
+            for &cpu in cpus {
+                if pending & (1 << cpu) == 0 { continue; }
+                match MAIL[cpu - 1].stage.load(Ordering::Acquire) {
+                    FINISHED => finished |= 1 << cpu,
+                    DETACH_FAILED => failed(cpu, DETACH_FAILED),
+                    _ => {}
+                }
+            }
+            pending &= !finished;
+            if pending == 0 { break; }
+            if finished != 0 {
+                let ready = YIELDED.private_returns(finished);
+                for (lane, &cpu) in cpus.iter().enumerate() {
+                    if ready & (1 << cpu) == 0 { continue; }
+                    collect(cpu, &mut slices[lane]);
+                    copied |= 1 << cpu;
+                    if !slices[lane].rejected() {
+                        // Independent batches always have a local lane at 0.
+                        returned(lane + 1, cpu, &slices[lane]);
+                    }
+                }
+            }
+            if crate::micros().wrapping_sub(start) >= 2_000_000 {
+                let cpu = pending.trailing_zeros() as usize;
+                failed(cpu, MAIL[cpu - 1].stage.load(Ordering::Acquire));
+            }
+            core::hint::spin_loop();
+        }
+    }
     for &cpu in &cpus[..started] {
         let slot = &MAIL[cpu - 1];
         while slot.stage.load(Ordering::Acquire) != FINISHED || psci::affinity(cpu) != i64::from(!resident) {
@@ -702,13 +745,17 @@ unsafe fn dispatch_with(
         backlog::YIELDED_JOBS.clear();
     }
     for (lane, &cpu) in cpus[..started].iter().enumerate() {
-        let result = MAIL[cpu - 1].slice.get().cast::<Slice>().read();
-        if result.ttbr != slices[lane].ttbr { failed(cpu, 4); }
-        slices[lane] = result;
+        if copied & (1 << cpu) == 0 { collect(cpu, &mut slices[lane]); }
     }
     ROUND_ACTIVE.store(0, Ordering::Release);
     if started != count { stop_workers(); return None; }
     Some(independent)
+}
+
+unsafe fn collect(cpu: usize, dst: &mut Slice) {
+    let result = MAIL[cpu - 1].slice.get().cast::<Slice>().read();
+    if result.ttbr != dst.ttbr { failed(cpu, 4); }
+    *dst = result;
 }
 
 #[cfg(feature = "irq-test")]
@@ -718,14 +765,14 @@ pub unsafe fn reject_last_launch<const N: usize>(cpus: [usize; N], mut inputs: [
         if started + 1 == N || !start_worker(cpu) { return false; }
         started += 1;
         true
-    });
+    }, &mut |_, _, _| unreachable!());
     result.is_none() && started + 1 == N && !workers_parked()
 }
 
 pub unsafe fn run_group<const N: usize>(
     cpus: [usize; N], mut inputs: [Slice; N], resident: bool,
 ) -> Result<[Slice; N], u32> {
-    run_batch(&cpus, &mut inputs, resident)?;
+    run_batch(&cpus, &mut inputs, resident, &mut |_, _, _| {})?;
     Ok(inputs)
 }
 
@@ -797,7 +844,7 @@ mod backlog {
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],
-                             hints: &[u32], owners: &mut [usize]) -> Result<QueuePlan, u32> {
+                             hints: &[u32], owners: &mut [usize], returned: &mut ReturnFrame<'_>) -> Result<QueuePlan, u32> {
         let mask = cpus.iter().fold(0u8, |mask, &cpu| mask | (1 << cpu)) & !1;
         if extra.len() > JOBS.len() || extra.len() != hints.len() || owners.len() != extra.len()
             || mask.count_ones() < 2 { return Err(1); }
@@ -819,7 +866,7 @@ mod backlog {
             JOBS[i].cpu.store(u32::MAX, Ordering::Relaxed);
         }
         READY.publish(&plan);
-        let result = run_batch(cpus, first, true);
+        let result = run_batch(cpus, first, true, returned);
         READY.clear();
         result?;
         for (i, slice) in extra.iter_mut().enumerate() {
@@ -838,13 +885,14 @@ mod backlog {
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn run_queued(cpus: &mut [usize], inputs: &mut [Slice], lanes: usize,
-                         hints: &[u32]) -> Result<dcpu32_microkernel::smp::QueuePlan, u32> {
+                         hints: &[u32], returned: &mut ReturnFrame<'_>) -> Result<dcpu32_microkernel::smp::QueuePlan, u32> {
     let (active, owners) = cpus.split_at_mut(lanes);
     let (first, extra) = inputs.split_at_mut(lanes);
-    backlog::run(active, first, extra, hints, owners)
+    backlog::run(active, first, extra, hints, owners, returned)
 }
 
-pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) -> Result<(), u32> {
+pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool,
+                        returned: &mut ReturnFrame<'_>) -> Result<(), u32> {
     const BASE: u64 = (1 << 48) - 1;
     if !(2..=MAIL.len() + 1).contains(&inputs.len()) { return Err(1); }
     for (i, input) in inputs.iter().enumerate() {
@@ -852,7 +900,7 @@ pub unsafe fn run_batch(cpus: &[usize], inputs: &mut [Slice], resident: bool) ->
     }
     if !cfg!(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp")) && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
-    let independent = dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu)).ok_or(2u32)?;
+    let independent = dispatch_with(cpus, inputs, mode, |cpu| start_worker(cpu), returned).ok_or(2u32)?;
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
     if independent {
         STARTS[0] = STARTS[0].wrapping_add(1);

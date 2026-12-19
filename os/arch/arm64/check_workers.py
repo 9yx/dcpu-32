@@ -76,6 +76,7 @@ def check(fd, seconds):
     migrated = [0] * 8
     initial_extra = counters("smpextra", "01234567")
     initial_starts, skipped = pair("smpstart", "FAST", "SKIP")
+    initial_returns = pair("smpfinish", "EARLY", "ALL")
     while rounds < 2 or time.monotonic() - start < seconds:
         command = "proctest queues" if rounds % 2 else "proctest workers"
         reply = run(command)
@@ -141,6 +142,11 @@ def check(fd, seconds):
     if independent < rounds or rejected != skipped:
         raise RuntimeError(f"independent launch: {independent=} {rounds=} {skipped=} {rejected=}")
     print(f"{independent=} skipped=0")
+    early, peers = [(b - a) % (1 << 32) for a, b in
+                    zip(initial_returns, pair("smpfinish", "EARLY", "ALL"))]
+    if not 0 < early <= independent * 7 <= peers:
+        raise RuntimeError(f"peer completion: {early=} {independent=} {peers=}")
+    print(f"{early=} {peers=}")
     cpu0_queued = (final_local - initial_local) % (1 << 32)
     if completed != queued or not 0 < cpu0_queued <= total_queued:
         raise RuntimeError(f"boot CPU queue: {cpu0_queued=} {total_queued=} {completed=} {queued=}")

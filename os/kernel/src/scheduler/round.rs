@@ -1,5 +1,5 @@
-//! Single-writer dispatch. The adapter runs a bounded slice per
-//! CPU and must join all CPUs before returning. Timed rounds can also return IRQs.
+//! Single-writer dispatch. The coordinator can account for an exclusively
+//! returned frame before joining all CPUs. Dispatch and root reuse wait for join.
 //! No worker borrows the scheduler or owns a pointer into its task table.
 use super::{Context, DispatchTimer, Kernel, Scheduling};
 use dcpu32_os_abi::process::SCHED_OTHER;
@@ -81,8 +81,8 @@ impl Kernel {
         }))
     }
 
-    /// Apply only the latest finished dispatch once. The caller has joined
-    /// all CPUs, so aggregate process and group clocks remain single-writer.
+    /// Only the coordinator writes aggregate clocks. A completed frame
+    /// must no longer be executable or available to a thief.
     pub fn commit_worker(&mut self, pid: u32, root: u32, cpu: usize, run: WorkerRun)
         -> Option<(Option<u32>, u32)>
     {
