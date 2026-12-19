@@ -143,11 +143,11 @@ resumes each interrupted frame on the next assignment, checking progress
 and the loop counter invariant. With multiple CPUs each task changes CPU.
 The test counts IRQs by CPU and vector across QEMU traces for 1, 4 and
 8 CPUs. Trace lines from different cores may interleave. Each CPU runs
-three more [cooperative EL0 rounds](user_round.rs) and
-issues one SVC per round. Each secondary also issues one SVC in an
-individual handoff test. On 4 and 8 CPUs, CPU 1 issues three additional
-SVCs, the last CPU issues two and CPU 2 issues one after migration.
-CPU 1 also issues SVC 7 after resuming the isolated timer probe.
+five more [cooperative EL0 rounds](user_round.rs) and issues one SVC
+per round. Each secondary also issues one SVC in an individual handoff
+test. On 4 and 8 CPUs the trace counts the additional calls from paired
+workers, the isolated timer probe, code publication and migration
+separately for each CPU in [check-irq](Makefile).
 
 In the QEMU irq-test build, CPU 0 then takes six timer IRQs through the
 normal [trap and dispatch path](main.rs). The IPC client and server
@@ -180,8 +180,17 @@ interrupt policy and polling fallback.
 
 The [shared scheduler](../../kernel/src/scheduler/round.rs) assigns distinct
 address-space roots, joins all CPUs before accepting results and rotates
-the first task. On 4 and 8 CPUs a single [worker session](smp.rs)
-covers all five EL0 rounds. Secondaries wait in WFE between assignments.
+the first task. The same CPU placement rule handles tablet pairs and
+full QEMU rounds. It first finds distinct active CPUs that meet all hard
+masks, then honors preferences in queue order while preserving a complete
+assignment. An impossible request fails before dispatch. The fourth
+cooperative round pins the last task to CPU 0, forcing a chain of moves.
+The fifth uses each task's previous CPU as a preference even as queue
+order rotates. The scheduler collects results in the original task order.
+
+On 4 and 8 CPUs a single [worker session](smp.rs) covers the three
+interrupt rounds and five cooperative rounds. Secondaries wait in WFE
+between assignments.
 CPU 0 publishes a new generation and wakes them with SEV only after
 collecting the previous results. Each round checks that every secondary
 is still on. Normal exit and an injected early return both require
@@ -190,8 +199,8 @@ pointer across migrations. Each CPU installs its own [stage 1 translation tree](
 EL0. All tasks use the same virtual stack address. A distinct marker follows
 each task across CPUs. Every round checks that EL0 cannot read a stack via
 its kernel identity mapping or write to the read-only code page. The handler
-checks ESR, ELR and FAR before resuming. QEMU must report six data aborts
-per CPU across three rounds. Only the rendezvous page is shared writable
+checks ESR, ELR and FAR before resuming. QEMU must report ten data aborts
+per CPU across five rounds. Only the rendezvous page is shared writable
 between these tasks. Ordinary builds omit this fixture. On the tablet the POSIX server
 and process scheduler still use CPU 0. [Process roots](applications.md)
 are switched on that CPU before returning to EL0.

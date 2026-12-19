@@ -22,20 +22,59 @@ impl CpuAffinity {
         (mask != 0).then(|| mask.trailing_zeros() as usize)
     }
 
-    /// Keep a pinned peer's only CPU free even if the first task prefers it.
-    pub fn pair(available: u32, [a, b]: [Self; 2]) -> Option<[usize; 2]> {
-        let peer = available & b.hard;
-        let reserved = if peer.is_power_of_two() { peer } else { 0 };
-        let choices = a.effective(available & !reserved);
-        if choices == 0 { return None; }
-        // Within the first task's best tier, leave a unique preferred CPU
-        // for its peer. Equal, conflicting preferences favor queue order.
-        let local = peer & b.preferred;
-        let first = if local.is_power_of_two() && choices & !local != 0 {
-            choices & !local
-        } else { choices }.trailing_zeros() as usize;
-        let second = b.target(available & !(1 << first))?;
-        Some([first, second])
+    pub fn pair(available: u32, tasks: [Self; 2]) -> Option<[usize; 2]> {
+        Self::place(available, &tasks)
+    }
+
+    /// One CPU per task in queue order. N is the caller's lane capacity.
+    /// Only the first tasks.len() lanes are occupied. Never drop a task to
+    /// honor a preference, even if a chain of migrations is required.
+    pub fn place<const N: usize>(available: u32, tasks: &[Self]) -> Option<[usize; N]> {
+        if tasks.len() > N || tasks.len() > available.count_ones() as usize { return None; }
+        let mut allowed = [0; N];
+        let mut assigned = [0; N];
+        for (i, task) in tasks.iter().enumerate() {
+            allowed[i] = available & task.hard;
+            if !relocate(i, &allowed, &mut assigned) { return None; }
+        }
+        // Tighten masks in queue order. Earlier preferences remain fixed
+        // as sets, so later tasks can still move a peer within its set.
+        for (i, task) in tasks.iter().enumerate() {
+            let hard = allowed[i];
+            allowed[i] = task.effective(available);
+            if allowed[i] & assigned[i] == 0 && !relocate(i, &allowed, &mut assigned) {
+                allowed[i] = hard;
+            }
+        }
+        Some(assigned.map(|bit| bit.trailing_zeros() as usize))
+    }
+}
+
+/// Grow the set of reachable CPUs backwards from free CPUs. Every recorded
+/// move leads to an earlier layer, so a failed search changes no assignments
+/// and a successful path needs neither recursion nor a heap.
+fn relocate<const N: usize>(task: usize, allowed: &[u32; N], assigned: &mut [u32; N]) -> bool {
+    let mut reachable = !assigned.iter().fold(0, |mask, cpu| mask | cpu) | assigned[task];
+    let mut via = [0; N];
+    while allowed[task] & reachable == 0 {
+        let mut more = 0;
+        for (i, &cpu) in assigned.iter().enumerate() {
+            if cpu != 0 && cpu & reachable == 0 && allowed[i] & reachable != 0 {
+                via[i] = 1 << (allowed[i] & reachable).trailing_zeros();
+                more |= cpu;
+            }
+        }
+        if more == 0 { return false; }
+        reachable |= more;
+    }
+    let mut next = task;
+    let mut target = 1 << (allowed[task] & reachable).trailing_zeros();
+    loop {
+        let displaced = assigned.iter().position(|&bit| bit == target);
+        assigned[next] = target;
+        let Some(i) = displaced else { return true; };
+        next = i;
+        target = via[i];
     }
 }
 
@@ -150,6 +189,44 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placement_moves_a_chain_for_a_pinned_peer_and_rejects_partial_rounds() {
+        let mut tasks = core::array::from_fn::<_, 8, _>(|i| CpuAffinity { hard: 3 << i, preferred: 1 << i });
+        tasks[7].hard = 1;
+        assert_eq!(CpuAffinity::place(255, &tasks), Some([1, 2, 3, 4, 5, 6, 7, 0]));
+        assert_eq!(CpuAffinity::place::<7>(255, &tasks), None);
+        assert_eq!(CpuAffinity::place::<8>(127, &tasks), None);
+        tasks[5].hard = 1;
+        assert_eq!(CpuAffinity::place::<8>(255, &tasks), None);
+    }
+
+    #[test]
+    fn placement_matches_exhaustive_queue_order_on_three_cpus() {
+        let choices = [[0,1,2], [0,2,1], [1,0,2], [1,2,0], [2,0,1], [2,1,0]];
+        for hard in 0..512 {
+            for soft in 0..512 {
+                let tasks = [0, 3, 6].map(|shift| CpuAffinity {
+                    hard: (hard >> shift) & 7, preferred: (soft >> shift) & 7,
+                });
+                let score = |cpus: [usize; 3]| {
+                    let mut rank = 0;
+                    for (t, cpu) in tasks.iter().zip(cpus) {
+                        if t.hard & (1 << cpu) == 0 { return None; }
+                        rank = rank * 2 + i32::from(t.preferred & (1 << cpu) != 0);
+                    }
+                    Some(rank)
+                };
+                let expected = choices.iter().copied().filter_map(score).max();
+                let actual = CpuAffinity::place(7, &tasks);
+                assert_eq!(actual.is_some(), expected.is_some());
+                if let Some(cpus) = actual {
+                    assert!(choices.contains(&cpus));
+                    assert_eq!(score(cpus), expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn placement_obeys_hard_masks_and_never_double_books() {
         for active in 0..8 {

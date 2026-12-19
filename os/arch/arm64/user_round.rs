@@ -725,15 +725,35 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
         STACKS[i].0[MARKER - 1] = 0;
     }
     let extra = if count > 1 { 2 } else { 0 };
-    for pass in 0..=3 + extra {
+    let active = (1u32 << count) - 1;
+    let mut previous = [0u32; 8];
+    for pass in 0..=5 + extra {
         let ipi = pass < extra;
         let collision = ipi && pass == 1;
         let preempt = pass <= extra;
         let n = kernel.cooperative_round::<8>(|_, _, _| Err(14), |contexts| {
             if contexts.len() != count { return false; }
-            for (cpu, ctx) in contexts.iter().enumerate() {
+            use crate::scheduler::CpuAffinity;
+            let mut tasks = [CpuAffinity { hard: active, preferred: 0 }; 8];
+            for (lane, ctx) in contexts.iter().enumerate() {
                 let root = ctx.root as usize;
-                if root != (cpu + pass) % count { return false; }
+                if root != (lane + pass) % count { return false; }
+                if pass == extra + 4 {
+                    // The last lane needs CPU 0. Every earlier lane must
+                    // move one position to make room for its neighbor.
+                    tasks[lane].hard = if lane + 1 == count { 1 } else { 3 << lane };
+                } else if pass == extra + 5 {
+                    tasks[lane].preferred = previous[root];
+                }
+            }
+            let Some(cpus) = CpuAffinity::place::<8>(active, &tasks[..count]) else { return false; };
+            for (lane, ctx) in contexts.iter().enumerate() {
+                let root = ctx.root as usize;
+                let cpu = cpus[lane];
+                let expected = if pass == extra + 5 { previous[root] }
+                    else if pass == extra + 4 { 1 << ((lane + 1) % count) }
+                    else { 1 << lane };
+                if 1 << cpu != expected { return false; }
                 let mut f = saved[root];
                 if preempt { f.pstate &= !0x80; } else { f.pstate |= 0x80; }
                 f.pc = ctx.pc.into();
@@ -755,9 +775,11 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
             let result = dispatch();
             ROUND_ACTIVE.store(0, Ordering::Release);
             if !result { return false; }
-            for (cpu, ctx) in contexts.iter_mut().enumerate() {
+            for (lane, ctx) in contexts.iter_mut().enumerate() {
+                let cpu = cpus[lane];
                 let f = LANES[cpu];
                 let root = ctx.root as usize;
+                previous[root] = 1 << cpu;
                 let tp = TLS[cpu].load(Ordering::Acquire);
                 if preempt {
                     let spin = spin_begin as *const () as u64;

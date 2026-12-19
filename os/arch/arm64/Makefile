@@ -138,8 +138,8 @@ check-irq:
 		for cpu in $$(seq 0 $$((n - 1))); do \
 			expected=$$((4 + 2 * extra + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
-			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
-			expected=$$((4 + 17 * (cpu == 0) + 10 * (cpu == 1) + 7 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
+			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 10; \
+			expected=$$((6 + 17 * (cpu == 0) + 10 * (cpu == 1) + 7 * (cpu == 2) + 8 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			if [ $$cpu = 1 ] || [ $$cpu = $$((n - 1)) -a $$n -gt 1 ]; then \
 				awk -v cpu=$$cpu '/Taking exception/ && $$NF == cpu { \
@@ -152,7 +152,7 @@ check-irq:
 			grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; \
 			grep -Fx 'EL0 SGI and timer both pending, both priorities OK' $$log; \
 		fi; \
-		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
+		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x5 OK" $$log; \
 		grep -Fx 'EL0 scheduler timer x5 + IPC deadline OK' $$log; \
 		grep -Fx 'Cold boot CPU IRQ timeout + delivery + replay refusal OK' $$log; \
 		grep -Fx 'Pending reschedule SGI preserved' $$log; \

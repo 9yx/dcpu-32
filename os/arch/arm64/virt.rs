@@ -64,7 +64,7 @@ pub(super) unsafe fn check_virt(dtb: usize) {
             stage(b"EL0 reschedule SGI worker -> CPU 0 -> workers OK");
             stage(b"EL0 SGI and timer both pending, both priorities OK");
         }
-        let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP EL0 x3 OK\n";
+        let mut line = *b"GICv3 timer x3 CPU=0 PSCI SMP EL0 x5 OK\n";
         line[19] = b'0' + count as u8;
         for byte in line { core::ptr::write_volatile(0x0900_0000 as *mut u32, byte as u32); }
         route
