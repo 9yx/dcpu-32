@@ -11,23 +11,42 @@ use crate::psci::{self, BOARD};
 struct ResultSlot(AtomicU64);
 static RESULTS: [ResultSlot; 8] = [const { ResultSlot(AtomicU64::new(0)) }; 8];
 
-// QEMU virt has one affinity group with Aff0 equal to the CPU index.
-pub const RESCHEDULE: u32 = 1;
+const RESCHEDULE: u32 = 1;
 
-pub unsafe fn enable_reschedule(sgi: usize) {
+pub unsafe fn enable_reschedule(sgi: usize) -> Option<(u32, u8)> {
     let bit = 1 << RESCHEDULE;
-    write(sgi, 0x80, read(sgi, 0x80) | bit);
-    core::ptr::write_volatile((sgi + 0x400 + RESCHEDULE as usize) as *mut u8, 0x80);
-    write(sgi, 0x280, bit);
+    // Never discard a pending edge owned by an earlier user.
+    if (read(sgi, 0x100) | read(sgi, 0x200) | read(sgi, 0x300)) & bit != 0 { return None; }
+    let priority = (sgi + 0x400 + RESCHEDULE as usize) as *mut u8;
+    let group = read(sgi, 0x80);
+    let saved = (group & bit, core::ptr::read_volatile(priority));
+    write(sgi, 0x80, group | bit);
+    core::ptr::write_volatile(priority, 0x80);
     write(sgi, 0x100, bit);
     asm!("dsb sy", "isb");
+    Some(saved)
 }
 
-pub unsafe fn reschedule(active: u32) {
-    let targets = active & 0xfe; // exclude the coordinator and absent CPUs
-    if targets == 0 { return; }
-    asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb",
-         in(reg) (u64::from(RESCHEDULE) << 24) | u64::from(targets));
+pub unsafe fn restore_reschedule(sgi: usize, (group, priority): (u32, u8)) -> bool {
+    let bit = 1 << RESCHEDULE;
+    write(sgi, 0x180, bit);
+    asm!("dsb sy");
+    if !wait(|| read(sgi - 0x10000, 0) & 8 == 0
+        && (read(sgi, 0x100) | read(sgi, 0x200) | read(sgi, 0x300)) & bit == 0) {
+        return false;
+    }
+    let addr = (sgi + 0x400 + RESCHEDULE as usize) as *mut u8;
+    core::ptr::write_volatile(addr, priority);
+    write(sgi, 0x80, (read(sgi, 0x80) & !bit) | group);
+    asm!("dsb sy", "isb");
+    read(sgi, 0x80) & bit == group && core::ptr::read_volatile(addr) == priority
+}
+
+pub unsafe fn reschedule(sender: usize, active: u8, requested: u8) {
+    BOARD.reschedule_targets(sender, active, requested, |targets| {
+        asm!("dsb ishst", "msr ICC_SGI1R_EL1, {}", "isb",
+             in(reg) (u64::from(RESCHEDULE) << 24) | targets);
+    });
 }
 
 global_asm!(r#"
@@ -136,6 +155,18 @@ pub unsafe fn inherited_timer() {
     core::ptr::write_volatile((sgi + 0x400 + PPI as usize) as *mut u8, 0x60);
     asm!("dsb sy");
     check_timer_owner();
+    // Forwarding is off. Leave an inherited SGI pending until the
+    // simulated owner (this fixture) clears its own edge.
+    let bit = 1 << RESCHEDULE;
+    write(sgi, 0x200, bit);
+    asm!("dsb sy");
+    assert_eq!(read(sgi, 0x200), (1 << PPI) | bit);
+    assert!(enable_reschedule(sgi).is_none());
+    assert_eq!(read(sgi, 0x200), (1 << PPI) | bit);
+    write(sgi, 0x280, bit);
+    asm!("dsb sy");
+    check_timer_owner();
+    crate::virt::stage(b"Pending reschedule SGI preserved");
     // An inherited SPI must prevent takeover even with forwarding off.
     let d = BOARD.gic().0;
     for offset in [0x104, 0x304] {

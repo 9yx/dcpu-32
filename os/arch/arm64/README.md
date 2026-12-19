@@ -115,14 +115,19 @@ GICv3 ranges and the virtual timer PPI. [Early boot](irq.rs) starts the other
 CPUs with private stacks. Each CPU takes three EL1 timer interrupts and
 one timer interrupt while running a bounded EL0 loop without a syscall.
 On 4 and 8 CPUs, a preceding [reschedule round](user_round.rs) waits
-for each CPU to enable its local interrupt interface. CPU 0 sends SGI 1
-to the ready secondaries (mask 0x0e or 0xfe on the single virt cluster)
-and takes a local timer interrupt itself. Each secondary must return
-through the SGI vector path with its timer disarmed. The scheduler
+for each CPU to enable its local interrupt interface. After CPU 0's
+task signals entry from EL0, CPU 1 sends it SGI 1. CPU 0 waits for all
+workers to signal EL0 entry before sending SGI 1 back to them. Every
+CPU must return through the SGI vector with its local timer disarmed.
+Each CPU restores the original SGI group and priority after delivery.
+An existing pending SGI prevents takeover and stays pending.
+The [target calculation](topology.rs) excludes the sender and inactive
+CPUs and groups targets by affinity. The two Lenovo clusters are
+covered by host tests only. SGI delivery here is QEMU-only. The scheduler
 rotates the interrupted tasks before the timed round. The
 [vector](entry.S) saves the interrupted PC and status, with a separate
 IRQ result because ESR may describe an earlier synchronous exception.
-CPU 0 deliberately takes its IRQ at the entry PC of each slice. Timer
+In the timed round CPU 0 takes its IRQ at the entry PC of its slice. Timer
 arming follows the dispatch, so returning to that PC cannot rearm it.
 CPU 0 releases the loops after joining all workers. The next round
 resumes each interrupted frame on the next assignment, checking progress

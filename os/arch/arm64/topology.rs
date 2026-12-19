@@ -11,12 +11,43 @@ impl Board {
         }
     }
 
+    /// ICC_SGI1R targets for rescheduling. Both supported boards have
+    /// Aff3=Aff2=0 and contiguous clusters of fewer than 16 CPUs.
+    pub fn reschedule_targets(self, sender: usize, active: u8, requested: u8, mut send: impl FnMut(u64)) {
+        assert!(sender < 8 && active & (1 << sender) != 0);
+        let mut pending = requested & active & !(1 << sender);
+        while pending != 0 {
+            let cluster = self.affinity(pending.trailing_zeros() as usize) >> 8;
+            let mut list = 0u64;
+            while pending != 0 {
+                let affinity = self.affinity(pending.trailing_zeros() as usize);
+                if affinity >> 8 != cluster { break; }
+                list |= 1 << (affinity & 0xff);
+                pending &= pending - 1;
+            }
+            send((cluster << 16) | list);
+        }
+    }
+
     pub fn gic(self) -> (usize, usize, usize) {
         match self {
             Self::Virt => (0x08000000, 0x080a0000, 0xf60000),
             Self::Lenovo => (0x0f200000, 0x0f300000, 0x100000),
         }
     }
+}
+
+#[test]
+fn reschedule_only_active_remote_cpus_by_affinity() {
+    let mut writes = Vec::new();
+    Board::Virt.reschedule_targets(1, 0x0f, 0xf3, |v| writes.push(v));
+    assert_eq!(writes, [1]);
+    writes.clear();
+    Board::Lenovo.reschedule_targets(5, 0x7f, 0xff, |v| writes.push(v));
+    assert_eq!(writes, [0x0f, 0x10005]);
+    Board::Lenovo.reschedule_targets(4, 0xff, 0x90, |v| writes.push(v));
+    assert_eq!(writes[2..], [0x10008]);
+    Board::Virt.reschedule_targets(0, 1, 0xff, |_| panic!("self IPI"));
 }
 
 fn word(bytes: &[u8], offset: usize) -> Option<usize> {

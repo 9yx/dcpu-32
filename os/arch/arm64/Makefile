@@ -146,9 +146,11 @@ check-irq:
 				} END { exit found != 1 }' $(OUT)/irq/irq-$$n.log; \
 			fi; \
 		done; \
+		if [ $$n -gt 1 ]; then grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; fi; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
 		grep -Fx 'EL0 scheduler timer x5 + IPC deadline OK' $$log; \
 		grep -Fx 'Cold boot CPU IRQ timeout + delivery + replay refusal OK' $$log; \
+		grep -Fx 'Pending reschedule SGI preserved' $$log; \
 		grep -Fx 'Boot CPU refused enabled and active SPI' $$log; \
 		grep -Fx 'Modeled ARE=0 + CPU 0 timer x3 OK' $$log; \
 		grep -Fx 'Boot CPU GIC EL1 permissions restored' $$log; \

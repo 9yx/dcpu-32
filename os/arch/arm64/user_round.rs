@@ -134,6 +134,12 @@ pair_server:
     .global round_client
 round_client:
     mov x0, #0
+    // Prove the remote task has entered EL0 before requesting its CPU.
+    add x4, x2, x1, lsl #3
+    mov x5, #1
+    stlr x5, [x4]
+    .global entered_user
+entered_user:
     mov x16, #0x10000000
     .global spin_begin
 spin_begin:
@@ -209,20 +215,19 @@ pub const IPI_ROUND: u32 = 0x100;
 
 pub unsafe fn enter(cpu: usize, count: usize) -> bool {
     let ipi = ROUND_ACTIVE.load(Ordering::Acquire) == IPI_ROUND;
-    let receiver = ipi && cpu != 0;
     let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
     let timer = if (*lane).pstate & 0x80 == 0 {
         let Some(sgi) = crate::gic::enable_timer(cpu) else { return false; };
-        if ipi {
-            if receiver { crate::irq::enable_reschedule(sgi); }
-            if !crate::smp::interrupts_ready(cpu, count) {
-                if receiver { crate::gic::write(sgi, 0x180, 1 << crate::irq::RESCHEDULE); }
+        let saved = if ipi {
+            let state = crate::irq::enable_reschedule(sgi);
+            if state.is_none() || !crate::smp::interrupts_ready(cpu, count) {
+                if let Some(old) = state { crate::irq::restore_reschedule(sgi, old); }
                 crate::gic::disable_timer(sgi);
                 return false;
             }
-            if cpu == 0 { crate::irq::reschedule((1 << count) - 1); }
-        }
-        Some(sgi)
+            state
+        } else { None };
+        Some((sgi, saved))
     } else { None };
     let original: u64;
     let tp: u64;
@@ -245,9 +250,21 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
         (*lane).pc += 4;
         true
     });
-    let esr = if receiver {
-        // Only a remote SGI can return this slice. No local timer is armed.
-        round_enter(lane)
+    let mut ready = true;
+    let esr = if ipi {
+        // CPU 1 interrupts the coordinator, which then interrupts every
+        // worker. Even on a readiness timeout release peers before failing.
+        let active = ((1u16 << count) - 1) as u8;
+        if cpu == 1 {
+            ready = crate::gic::wait(|| ARRIVED.0[0].load(Ordering::Acquire) == 1);
+            crate::irq::reschedule(cpu, active, 1);
+        }
+        let result = round_enter(lane);
+        if cpu == 0 {
+            ready = crate::gic::wait(|| ARRIVED.0[1..count].iter().all(|v| v.load(Ordering::Acquire) == 1));
+            crate::irq::reschedule(cpu, active, active);
+        }
+        result
     } else if timer.is_some() {
         // Force one pending IRQ at ERET. A saved entry PC is valid and
         // must not implicitly arm another timer when this task migrates.
@@ -261,10 +278,10 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
     translation.restore();
     asm!("msr tpidr_el0, {}", in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
-    if let Some(sgi) = timer {
-        if receiver { crate::gic::write(sgi, 0x180, 1 << crate::irq::RESCHEDULE); }
+    if let Some((sgi, saved)) = timer {
+        if let Some(old) = saved { ready &= crate::irq::restore_reschedule(sgi, old); }
         crate::gic::disable_timer(sgi);
-        return attached && detached && esr == u64::MAX - u64::from(receiver);
+        return ready && attached && detached && esr == u64::MAX - u64::from(ipi);
     }
     attached && detached && esr == (0x15 << 26 | 1 << 25 | 7)
 }
@@ -628,7 +645,7 @@ pub unsafe fn check(count: usize) -> bool {
 
 unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
                  dispatch: &mut dyn FnMut() -> bool) -> bool {
-    extern "C" { fn spin_begin(); fn spin_end(); fn yield_return(); }
+    extern "C" { fn entered_user(); fn spin_begin(); fn spin_end(); fn yield_return(); }
     let mut saved = [BLANK; 8];
     for (i, f) in saved.iter_mut().enumerate() {
         f.x[19] = 100 * i as u64 + 1;
@@ -670,7 +687,8 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
                 let tp = TLS[cpu].load(Ordering::Acquire);
                 if preempt {
                     let spin = spin_begin as *const () as u64;
-                    if cpu == 0 && f.pc != u64::from(ctx.pc) { return false; }
+                    if ipi && f.pc < entered_user as *const () as u64 { return false; }
+                    if !ipi && cpu == 0 && f.pc != u64::from(ctx.pc) { return false; }
                     if !(u64::from(pc)..spin_end as *const () as u64).contains(&f.pc)
                         || f.pc & 3 != 0 || f.pstate & 0x8f != 0
                         || f.x[19] != saved[root].x[19]
