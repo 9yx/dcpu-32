@@ -190,6 +190,37 @@ impl Kernel {
         }
     }
 
+    /// Only clocks charged by this dispatch can advance. A pending
+    /// notification coalesces overruns at the next accounting boundary.
+    pub(super) fn cpu_timer_quantum(&self, thread: usize, limit: u32) -> u32 {
+        let task = &self.tasks[thread];
+        if !task.thread_alive() { return limit; }
+        let owner = task.leader_slot();
+        let process = &self.tasks[owner];
+        let mut left = process.cpu_times.limit_quantum(limit);
+        let mut armed = self.timers.cpu_armed & self.timers.owned[owner];
+        while armed != 0 {
+            let timer = self.timers.entries[armed.trailing_zeros() as usize];
+            armed &= armed - 1;
+            let used = match timer.clock {
+                Clock::Cpu => process.cpu_times.total_us(),
+                Clock::ThreadCpu(pid) if pid == task.pid => task.thread_cpu_us,
+                _ => continue,
+            };
+            if timer.notice == Notice::None || timer.thread_pending { continue; }
+            let remaining = timer.deadline.saturating_sub(used).max(1);
+            if remaining < u64::from(left) && !self.timer_signal_pending(owner, timer.id) {
+                left = remaining as u32;
+            }
+        }
+        left
+    }
+
+    fn timer_signal_pending(&self, owner: usize, id: u32) -> bool {
+        self.tasks[..self.slot_end].iter().any(|task|
+            task.process_id == self.tasks[owner].process_id && task.thread_alive() && task.signals.has_timer(id))
+    }
+
     fn timer_cpu_time(&self, timer: Timer) -> Option<u64> {
         match timer.clock {
             Clock::Cpu => Some(self.tasks[timer.owner].cpu_times.total_us()),
@@ -410,10 +441,11 @@ impl Kernel {
                     continue;
                 }
             };
-            if self.tasks[..self.slot_end].iter().any(|task| task.process_id == self.tasks[owner].process_id && task.thread_alive() && task.signals.has_timer(id)) {
+            if self.timer_signal_pending(owner, id) {
+                let timer = &mut self.timers.entries[index];
                 timer.pending_overruns = timer.pending_overruns.saturating_add(count);
             } else {
-                timer.pending_overruns = count - 1;
+                self.timers.entries[index].pending_overruns = count - 1;
                 let origin = SignalOrigin { code: SI_TIMER, pid: id, uid: 0, status: value as i32 };
                 let excluded = self.waits_expiring_before(unvisited, expiration);
                 self.queue_process_signal(owner, signal, excluded, origin).expect("validated timer signal");
@@ -507,6 +539,24 @@ mod tests {
     }
 
     #[test]
+    fn joined_cpu_expiration_is_visible_to_the_first_signal_wait() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0]], 0);
+        kernel.current = 2;
+        let bit = signal_bit(SIGRTMIN).unwrap();
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        kernel.timer_call(2, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 41, 0]);
+        let id = kernel.tasks[2].frame.regs[B];
+        kernel.timer_call(2, TIMER_SET_RELATIVE, id, [100, 0, 0, 0]);
+        kernel.record_worker(kernel.selected_pid(), 1, 110);
+        kernel.account_joined_trap(true);
+        kernel.wait_for_pending_signal(2, bit, true, Ok(Some(0)));
+        assert_eq!(kernel.tasks[2].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
+        kernel.account_kernel(200, 201);
+        assert!(!kernel.tasks[2].signals.has_timer(id));
+    }
+
+    #[test]
     fn thread_timer_counts_only_its_clock_and_notifies_the_process() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0]], dcpu32_os_abi::BOOT_ARCHIVE);
@@ -519,6 +569,7 @@ mod tests {
         kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [100, 0, 0, 0]);
 
         kernel.current = CLIENT;
+        assert_eq!(kernel.timer_delay(), 10_000);
         kernel.account_dispatch(0);
         kernel.account_trap(200, false);
         kernel.account_kernel(200, 200);
@@ -526,6 +577,7 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [100, 0, 0, 0]);
 
         kernel.current = worker;
+        assert_eq!(kernel.timer_delay(), 100);
         kernel.account_dispatch(200);
         kernel.account_trap(280, true);
         kernel.account_kernel(280, 300);
@@ -557,6 +609,8 @@ mod tests {
         kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [1000, 0, 1000, 0]);
         assert!(!kernel.has_deadlines());
         kernel.sample_clock(50_000);
+        assert_eq!(kernel.idle_deadline(), 50_000 + u64::from(u32::MAX));
+        assert_eq!(kernel.timer_deadline(60_000), 61_000);
         kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
 
@@ -572,11 +626,13 @@ mod tests {
         kernel.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
         kernel.reply_owner[SERVER] = Some(worker);
         kernel.current = ARCHIVE_SLOT;
+        assert_eq!(kernel.timer_delay(), 500);
         kernel.account_dispatch(50_500);
         kernel.account_trap(54_000, true);
         kernel.account_kernel(54_000, 55_000);
         kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [1000, 0, 1000, 0]);
+        assert_eq!(kernel.timer_delay(), 10_000); // A blocked signal is already queued.
         kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
         kernel.timer_call(worker, TIMER_GETOVERRUN, id, [0; 4]);

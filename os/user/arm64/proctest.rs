@@ -10,6 +10,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if mode == Some(b"preempt") {
         return preempt().err().unwrap_or(0) as i32;
     }
+    if mode == Some(b"cputimer") {
+        return cpu_timer().err().unwrap_or(0) as i32;
+    }
     if mode == Some(b"timer") {
         return timer().err().unwrap_or(0) as i32;
     }
@@ -240,6 +243,32 @@ fn preempt() -> Result<(), u32> {
     let other_start = u64::from_le_bytes(times[..8].try_into().unwrap());
     let other_end = u64::from_le_bytes(times[8..].try_into().unwrap());
     if start.max(other_start) >= end.min(other_end) { return Err(os::EAGAIN); }
+    Ok(())
+}
+
+fn cpu_timer() -> Result<(), u32> {
+    use os::signal::*;
+    use os::time::*;
+    let bit = signal_bit(SIGRTMIN).unwrap();
+    let old = sigprocmask(SIG_BLOCK, Some(bit))?;
+    for clock in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
+        let start = clock_gettime(clock)?;
+        let id = timer_create(clock, Some(TimerNotification::Signal { number: SIGRTMIN, value: 41 }))?;
+        let zero = Itimerspec::default();
+        let alarm = Itimerspec { it_value: Timespec::new(0, 3_000_000), ..zero };
+        if timer_settime(id, 0, alarm)? != zero { return Err(os::EIO); }
+        // The architectural counter needs no syscall during the busy slice.
+        let until = monotonic_micros()? + 6000;
+        while monotonic_micros()? < until { core::hint::spin_loop(); }
+        let info = sigtimedwait(bit, Timespec::new(0, 0))?;
+        let end = clock_gettime(clock)?;
+        let ns = (end.tv_sec - start.tv_sec) * 1_000_000_000 + i64::from(end.tv_nsec - start.tv_nsec);
+        if ns < 3_000_000 || info.si_code != SI_TIMER || unsafe { info.si_value.sival_int } != 41
+            || timer_getoverrun(id)? != 0 || timer_gettime(id)? != zero { return Err(os::EIO); }
+        timer_delete(id)?;
+        if timer_gettime(id) != Err(os::EINVAL) { return Err(os::EIO); }
+    }
+    sigprocmask(SIG_SETMASK, Some(old))?;
     Ok(())
 }
 

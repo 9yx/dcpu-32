@@ -30,7 +30,12 @@ pub fn clock_gettime(id: i32) -> Result<Timespec, u32> {
                 ((ticks % hz) * 1_000_000_000 / hz) as i32,
             ))
         }
-        _ => Err(EINVAL),
+        _ => {
+            let (target, kind) = cpu_clock_target(id).ok_or(EINVAL)?;
+            cpu_clock_micros(target, kind)
+                .map(|(micros, _)| sleep_call::from_micros(micros))
+                .map_err(clock_error)
+        }
     }
 }
 // The tablet only exposes read access to the PM6125 RTC.
@@ -43,7 +48,9 @@ pub fn last_realtime_change(
 }
 #[path = "../src/sleep_call.rs"]
 mod sleep_call;
-pub use sleep_call::Itimerspec;
+#[path = "../src/posix_timers.rs"]
+mod posix_timers;
+pub use posix_timers::*;
 pub(crate) use sleep_call::{realtime_sample, to_micros};
 
 pub fn monotonic_micros() -> Result<u64, u32> {

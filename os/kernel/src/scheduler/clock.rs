@@ -176,14 +176,9 @@ impl Kernel {
     pub fn dispatch_quantum(&self) -> u32 {
         let task = &self.tasks[self.current];
         let limit = task.scheduling.dispatch_limit(task.nice);
-        let limit = if self.has_sporadic() {
-            self.service_cpu_client(self.current).map_or(limit, |client| {
-                self.tasks[client].scheduling.limit_to_sporadic_budget(limit)
-            })
-        } else {
-            limit
-        };
-        self.group_quantum(limit)
+        let thread = self.service_cpu_client(self.current).unwrap_or(self.current);
+        let limit = self.tasks[thread].scheduling.limit_to_sporadic_budget(limit);
+        self.cpu_timer_quantum(thread, self.group_quantum(limit))
     }
 
     /// CPU budget starts at dispatch. Wall-clock waits still count from

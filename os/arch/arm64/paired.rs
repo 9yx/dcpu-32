@@ -3,6 +3,7 @@
 use dcpu32_os_abi::{
     process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU, READ_ARGUMENTS, RECEIVE_PROCESS_EVENT, SCHED_YIELD, SNAPSHOT},
     signal::{CANCEL_DEFERRED, KILL, KILL_GROUP_OTHERS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGWAIT_INFO},
+    PROCESS_CPU_CLOCK, TIMER_CREATE, TIMER_GETOVERRUN, SIGEV_THREAD,
     CLOCK_REALTIME_US, CLOCK_SLEEP_US, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETSID, NICE_ADJUST,
     PRIO_ADJUST, PRIO_GET, PRIO_SET, PROCESS_USAGE, RECEIVE_EVENT, SETPGID, WAITPID,
 };
@@ -29,6 +30,10 @@ pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> A
         (1, SCHEDULING_INFO) if a == u64::from(SCHED_DEFERRED_CPU) && b <= u32::MAX as u64 => Dispatch,
         (1, CLOCK_REALTIME_US | 3 | FORK_CALLER | EXEC_CALLER | DEFER_REPLY | CANCEL_DEFERRED) => Dispatch,
         (0 | 1, _) => InvalidBootCall,
+        // This profile has no SIGEV_THREAD notification worker.
+        (_, TIMER_CREATE..=TIMER_GETOVERRUN | PROCESS_CPU_CLOCK) if a > u32::MAX as u64 || b > u32::MAX as u64 => Deny(22),
+        (_, TIMER_CREATE) if b == u64::from(SIGEV_THREAD) => Deny(95),
+        (_, TIMER_CREATE..=TIMER_GETOVERRUN | PROCESS_CPU_CLOCK) => Dispatch,
         (_, 0 | 1 | WAITPID | GETPGID | GETSID | SIGACTION | SIGMASK | SIGPENDING | SIGRAISE
             | CLOCK_SLEEP_US | SIGWAIT_INFO | PROCESS_USAGE | PRIO_GET | PRIO_SET | NICE_ADJUST
             | PRIO_ADJUST | SNAPSHOT | READ_ARGUMENTS | SCHED_YIELD) => Dispatch,
@@ -52,11 +57,14 @@ mod tests {
                 let allowed = match slot {
                     0 => matches!(op, 1 | 6),
                     1 => matches!(op, 2 | 3 | 5 | 7..=9 | 28 | 35 | 95),
-                    _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 59 | 64..=68 | 70 | 102),
+                    _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 51..=56 | 59 | 64..=68 | 70 | 85 | 102),
                 };
                 assert_eq!(admit(slot, op, 0, 0, false) == Dispatch, allowed, "{slot}/{op}");
             }
         }
+        assert_eq!(admit(2, 51, 2, 2, false), Deny(95));
+        assert_eq!(admit(2, 52, 1 << 32, 0, false), Deny(22));
+        assert_eq!(admit(2, 85, 0, 1 << 32, false), Deny(22));
         assert_eq!(admit(1, 101, 7, 3, false), Dispatch);
         assert_eq!(admit(1, 101, 7, 1 << 32, false), InvalidBootCall);
         assert_eq!(admit(1, 101, 1 << 32 | 7, 3, false), InvalidBootCall);

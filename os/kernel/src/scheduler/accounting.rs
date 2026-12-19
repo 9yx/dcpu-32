@@ -38,6 +38,18 @@ impl CpuTimes {
         [self.minor_faults, self.child_minor_faults]
     }
 
+    pub(super) fn limit_quantum(&self, quantum: u32) -> u32 {
+        let seconds = if self.limit.warned { self.limit.hard } else { self.limit.soft };
+        if seconds == RLIM_INFINITY { return quantum; }
+        let deadline = u64::from(seconds) * 1_000_000;
+        // Already crossed limits are enforced at the trap boundary. Keep
+        // a service running long enough to finish a pending client reply.
+        match deadline.checked_sub(self.total_us()) {
+            Some(left) if left > 0 => left.min(u64::from(quantum)) as u32,
+            _ => quantum,
+        }
+    }
+
     pub(super) fn total_us(self) -> u64 {
         self.user.saturating_add(self.system)
     }
@@ -110,6 +122,11 @@ impl Kernel {
         }
         if syscall {
             self.tasks[running].scheduling.end_ordinary_slice();
+            // The first syscall after a cooperative slice can itself be
+            // sigtimedwait. Publish user-time expirations before it polls.
+            if self.timers.has_cpu_deadlines(bill) {
+                self.expire_cpu_timers(bill);
+            }
         }
         let times = &self.tasks[bill].cpu_times;
         self.system_charge = if syscall {
@@ -343,6 +360,7 @@ mod tests {
         kernel.current = ARCHIVE_SLOT;
         kernel.account_dispatch(0);
         kernel.account_trap(999_999, true);
+        assert_eq!(kernel.timer_delay(), 1);
         kernel.current = CLIENT;
         kernel.signal_call(SIGPENDING, 0, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 0);
@@ -350,6 +368,7 @@ mod tests {
         kernel.signal_call(SIGPENDING, 0, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], soft_bit);
 
+        assert_eq!(kernel.timer_delay(), 10_000);
         kernel.cpu_limit_call(CLIENT, CPU_LIMIT_SET, 0, 2);
         kernel.current = ARCHIVE_SLOT;
         kernel.account_dispatch(1_000_000);

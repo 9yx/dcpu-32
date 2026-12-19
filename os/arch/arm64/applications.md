@@ -115,6 +115,16 @@ The POSIX server checks permissions and the signed file before committing
 a new context. Library resolution runs at startup in that new context.
 Both /bin and /usr/bin command paths resolve to /data/bin.
 
+ARM64 and DCPU-32 share [POSIX timer and CPU clock calls](../../user/src/posix_timers.rs).
+A rebuilt `proctest cputimer` checks process and thread CPU clocks, a
+one-shot timer on each clock, signal payloads, overrun counts and deletion.
+The scheduler limits a preemptible dispatch to the earliest notification
+on a clock charged by that dispatch, including time billed through POSIX
+and its backend. CPU timers do not advance in idle. On cooperative Lenovo
+builds the kernel posts expired CPU timers at the next trap, before
+processing a signal wait. SIGEV_THREAD requires a notification worker
+and remains unavailable on ARM64.
+
 Run `python3 -B usb_debug.py run proctest` with execprobe installed.
 The test exercises fork, shared offsets, pipe EOF, waitpid, child faults,
 failed exec and a successful exec with an empty argument and FD_CLOEXEC.
