@@ -90,6 +90,20 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        use dcpu32_user::poll::{poll, PollFd, POLLIN, POLLHUP};
+        let (reader, writer) = dcpu32_user::pipe().unwrap();
+        let mut fds = [PollFd::new(reader, POLLIN), PollFd::new(-1, POLLIN)];
+        assert_eq!(poll(&mut fds, 0), Ok(0));
+        let before = dcpu32_user::time::monotonic_micros().unwrap();
+        assert_eq!(poll(&mut fds, 10), Ok(0));
+        assert!(dcpu32_user::time::monotonic_micros().unwrap() >= before + 10_000);
+        assert_eq!(dcpu32_user::write(writer, b"x"), Ok(1));
+        assert_eq!(poll(&mut fds, -1), Ok(1));
+        assert_eq!((fds[0].revents, fds[1].revents), (POLLIN, 0));
+        dcpu32_user::close(writer).unwrap();
+        assert_eq!(poll(&mut fds, 0), Ok(1));
+        assert_eq!(fds[0].revents, POLLIN | POLLHUP);
+        dcpu32_user::close(reader).unwrap();
         assert_eq!(board_call!(CoreStates), [u32::MAX; 8]);
         assert_eq!(board_call!(BootIrq), [u32::MAX; 8]);
         assert_eq!(board_call!(BootTimer), [u32::MAX; 8]);

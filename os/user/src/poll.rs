@@ -1,7 +1,9 @@
 //! POSIX I/O readiness and the client side of the readiness request.
 use crate::descriptors::OPEN_MAX;
 #[cfg(target_arch = "dcpu32")]
-use crate::{protocol::{CANCELLABLE_IO, POLL}, signal::SigSet, time::{self, Timespec}, transport, EINVAL, EOVERFLOW};
+use crate::{protocol::CANCELLABLE_IO, time::Timespec, EOVERFLOW};
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
+use crate::{protocol::POLL, signal::SigSet, time, transport, EINVAL};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::signal::RESTART_DEFERRED;
 
@@ -39,13 +41,14 @@ impl PollFd {
 }
 
 /// Wait up to timeout_ms milliseconds. Zero checks immediately; negative waits indefinitely.
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
+    #[cfg(target_arch = "dcpu32")]
     crate::pthread::cancellation::pthread_testcancel();
     poll_request(fds, timeout_ms)
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn poll_request(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, u32> {
     let duration = (timeout_ms >= 0).then(|| timeout_ms as u64 * 1000);
     wait(fds, duration, None, 0)
@@ -75,7 +78,7 @@ pub(crate) fn duration_micros(timeout: Option<Timespec>) -> Result<Option<u64>, 
     }
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub(crate) fn deadline(duration: Option<u64>) -> Result<u64, u32> {
     Ok(match duration {
         None => INFINITE,
@@ -84,7 +87,7 @@ pub(crate) fn deadline(duration: Option<u64>) -> Result<u64, u32> {
     })
 }
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 fn wait(
     fds: &mut [PollFd], duration: Option<u64>, mask: Option<SigSet>, flags: u32,
 ) -> Result<usize, u32> {
@@ -99,8 +102,14 @@ fn wait(
         entry[..4].copy_from_slice(&item.fd.to_le_bytes());
         entry[4..6].copy_from_slice(&item.events.to_le_bytes());
     }
-    let operation = POLL | flags | CANCELLABLE_IO;
+    #[cfg(target_arch = "aarch64")]
+    let count = {
+        if mask.is_some() || flags != 0 { return Err(crate::ENOSYS); }
+        transport::call_exchange_buffer(POLL, &mut wire[..length], length)?
+    };
+    #[cfg(target_arch = "dcpu32")]
     let count = loop {
+        let operation = POLL | flags | CANCELLABLE_IO;
         let request = &mut wire[..length];
         let result = match mask {
             Some(mask) => transport::masked_exchange(operation, request, length, mask),

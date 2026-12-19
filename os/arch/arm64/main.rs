@@ -175,9 +175,19 @@ unsafe fn select(kernel: &mut Kernel) -> *const Frame {
     let reply = !core::mem::take(&mut INTERRUPTED[slot]);
     #[cfg(all(feature = "tb128fu", not(feature = "virt-process")))]
     let reply = true;
-    if reply && slot == 1 && context.regs[0] != 0
-        && u32::try_from(frame.x[8]).is_ok_and(dcpu32_arm64::paired::is_receive) {
-        OWNER = dcpu32_os_abi::task_slot(context.regs[0]).unwrap();
+    if reply && slot == 1 {
+        use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU};
+        // Only a successful scheduler admission may switch staging pages.
+        // The saved frame still contains the original client argument.
+        let caller = match frame.x[8] as u32 {
+            op if dcpu32_arm64::paired::is_receive(op) => context.regs[0],
+            SCHEDULING_INFO if frame.x[0] == u64::from(SCHED_DEFERRED_CPU)
+                && context.regs[11] == 0 && context.regs[1] == 1 => frame.x[1] as u32,
+            _ => 0,
+        };
+        if caller != 0 {
+            OWNER = dcpu32_os_abi::task_slot(caller).unwrap();
+        }
     }
     #[cfg(feature = "tb128fu")]
     tablet::memory::activate(if slot == 1 { OWNER } else { slot }, slot == 1);

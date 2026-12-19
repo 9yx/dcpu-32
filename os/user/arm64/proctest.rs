@@ -114,11 +114,16 @@ fn exercise() -> Result<(), u32> {
     let (reader, writer) = os::pipe()?;
     let child = os::fork()?;
     if child == 0 {
-        let ok = os::close(reader).is_ok() && write_all(writer, b"p").is_ok();
+        let ok = os::close(reader).is_ok()
+            && os::poll::poll(&mut [], 10) == Ok(0)
+            && write_all(writer, b"p").is_ok();
         os::exit(if ok { 0 } else { 1 });
     }
     os::close(writer)?;
-    if os::read(reader, &mut byte)? != 1
+    let mut watch = [os::poll::PollFd::new(reader, os::poll::POLLIN)];
+    if os::poll::poll(&mut watch, 1000)? != 1
+        || watch[0].revents & os::poll::POLLIN == 0
+        || os::read(reader, &mut byte)? != 1
         || byte != *b"p"
         || os::read(reader, &mut byte)? != 0
         || os::waitpid(child, 0)? != (child, 0)

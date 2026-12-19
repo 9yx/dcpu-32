@@ -112,6 +112,13 @@ Both /bin and /usr/bin command paths resolve to /data/bin.
 Run `python3 -B usb_debug.py run proctest` with execprobe installed.
 The test exercises fork, shared offsets, pipe EOF, waitpid, child faults,
 failed exec and a successful exec with an empty argument and FD_CLOEXEC.
+With a matching rebuilt `proctest`, the parent polls a pipe while the child
+waits 10 ms in `poll(&mut [], 10)` before writing. Run `make check-process`
+here to exercise both clients in QEMU without installing any applications.
+The ARM64 adapter uses the shared poll wire format and waits for the earliest
+monotonic poll deadline in RECEIVE_PROCESS_EVENT. The server selects a
+deferred client's staging pages only after scheduler admission. On the
+tablet, idle deadline waits still spin with IRQs masked.
 Use `python3 -B usb_debug.py run 'env -i K=value env'` to try replacement
 with a different environment.
 

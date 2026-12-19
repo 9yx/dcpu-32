@@ -1,5 +1,11 @@
 //! Register IPC and bounded per-process staging for the tablet.
 pub(crate) use crate::posix_ipc::invoke;
+pub use dcpu32_os_abi::{EVENT_DEADLINE, EVENT_THREAD_EXIT, signal::EVENT_INTERRUPT};
+
+pub fn cancel_deferred(caller: u32) -> bool {
+    invoke(dcpu32_os_abi::signal::CANCEL_DEFERRED, caller, [0; 4]).status == 0
+}
+
 pub fn defer(caller: u32) -> bool {
     invoke(dcpu32_os_abi::DEFER_REPLY, caller, [0; 4]).status == 0
 }
@@ -77,11 +83,28 @@ pub fn current_caller() -> u32 {
 }
 /// The endpoint owns the staging pages. The process owns POSIX resources.
 pub fn receive() -> (u32, u32, Message) {
-    let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, 0, [0; 4]);
+    receive_until(None)
+}
+
+pub fn receive_until(deadline: Option<u64>) -> (u32, u32, Message) {
+    let interest = if deadline.is_some() { dcpu32_os_abi::RECEIVE_DEADLINE } else { 0 };
+    let us = deadline.unwrap_or(0);
+    let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, 0,
+        [interest, us as u32, (us >> 32) as u32, 0]);
     assert!(reply.status >= 0);
     unsafe { CALLER = reply.endpoint; }
     (reply.endpoint, reply.status as u32, reply.words)
 }
+pub fn select_deferred(caller: u32) -> bool {
+    use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU};
+    let reply = invoke(SCHEDULING_INFO, SCHED_DEFERRED_CPU, [caller, 0, 0, 0]);
+    if reply.status != 0 || reply.words[0] != 1 {
+        return false;
+    }
+    unsafe { CALLER = caller; }
+    true
+}
+
 pub fn fork_caller(caller: u32, launch: Message) -> Result<u32, u32> {
     if launch != [0; 4] {
         return Err(EINVAL);
@@ -241,6 +264,11 @@ pub(crate) fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Re
     use crate::protocol::{FSTAT, FSTATAT_FETCH, FSTATVFS, STATVFS_FETCH, STAT_FETCH};
     let expected = if output.is_empty() {
         0
+    } else if op == crate::protocol::POLL {
+        // The reply counts ready descriptors. All descriptors receive revents.
+        let entries = input.len().checked_sub(crate::poll::HEADER).ok_or(EIO)? / crate::poll::ENTRY;
+        if count > entries { return Err(EIO); }
+        (entries * 2).max(1)
     } else if op == crate::protocol::GETGROUPS {
         count.checked_mul(4).ok_or(EIO)?
     } else if matches!(

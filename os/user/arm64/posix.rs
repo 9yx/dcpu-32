@@ -35,9 +35,20 @@ pub(super) fn serve<const N: usize>(
         while let Some((pid, reply)) = server.next_pipe_reply() {
             ipc(3, pid, reply);
         }
-        let (caller, process, req) = request::receive();
+        while let Some((pid, reply)) = server.next_poll_reply(&mut put) {
+            ipc(3, pid, reply);
+        }
+        let (caller, process, req) = request::receive_until(server.poll_deadline());
         if caller == 0 {
-            server.process_exited(req[0]);
+            match req[1] {
+                request::EVENT_DEADLINE => (),
+                request::EVENT_INTERRUPT => {
+                    assert!(server.cancel_io(req[0]) && request::cancel_deferred(req[0]));
+                }
+                request::EVENT_THREAD_EXIT => server.thread_exited(req[0], req[2]),
+                0 => server.process_exited(req[0]),
+                _ => (),
+            }
             continue;
         }
         if req[0] == request::VERIFY_PACKAGE {

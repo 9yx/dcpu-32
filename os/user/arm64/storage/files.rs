@@ -105,6 +105,8 @@ pub static mut SERVER: Server = {
     .with_archive(unsafe { &mut *(&raw mut ROOT) })
     .with_buffer_copy(request::copy_output)
     .with_input_copy(request::copy_input)
+    .with_poll_clock(dcpu32_user::time::monotonic_micros)
+    .with_deferred_cpu_client(request::select_deferred)
     // Only volatile Sysmem pages are mapped. There are no dirty file-backed
     // leases on this machine. The server still syncs the 9P storage endpoint.
     .with_active_write_times(|_| Ok(0))
