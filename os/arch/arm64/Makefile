@@ -131,10 +131,10 @@ check-irq:
 		log=$(OUT)/irq/uart-$$n.log; \
 		timeout 15 $(QEMU) -machine virt,gic-version=3 -cpu cortex-a53 -smp $$n -m 128M -nodefaults -display none -serial stdio -semihosting-config enable=on,target=native -d int -D $(OUT)/irq/irq-$$n.log -kernel $(OUT)/irq/Image >$$log; \
 		extra=$$((n > 1)); \
-		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (n + 6) + 6))"; \
+		test "$$(grep -Fc "...to EL1 PC $$el0 " $(OUT)/irq/irq-$$n.log)" = "$$((n + extra * (2 * n + 6) + 6))"; \
 		test "$$(grep -Fc "...to EL1 PC $$el1 " $(OUT)/irq/irq-$$n.log)" = "$$((3 * n + extra + 7))"; \
 		for cpu in $$(seq 0 $$((n - 1))); do \
-			expected=$$((4 + extra + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
+			expected=$$((4 + 2 * extra + 13 * (cpu == 0) + 4 * (cpu == 1) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[IRQ] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
 			expected=$$((4 + 16 * (cpu == 0) + 8 * (cpu == 1) + 7 * (cpu == 2) + 6 * (extra && cpu == n - 1))); \
@@ -146,7 +146,10 @@ check-irq:
 				} END { exit found != 1 }' $(OUT)/irq/irq-$$n.log; \
 			fi; \
 		done; \
-		if [ $$n -gt 1 ]; then grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; fi; \
+		if [ $$n -gt 1 ]; then \
+			grep -Fx 'EL0 reschedule SGI worker -> CPU 0 -> workers OK' $$log; \
+			grep -Fx 'EL0 SGI and timer both pending, both priorities OK' $$log; \
+		fi; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
 		grep -Fx 'EL0 scheduler timer x5 + IPC deadline OK' $$log; \
 		grep -Fx 'Cold boot CPU IRQ timeout + delivery + replay refusal OK' $$log; \

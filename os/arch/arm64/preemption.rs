@@ -54,7 +54,7 @@ pub(super) unsafe fn enter_kernel(interrupted: bool) {
     }
 }
 
-unsafe fn arm_timer(deadline: u64) {
+pub(super) unsafe fn arm_timer(deadline: u64) {
     let hz: u64;
     asm!("mrs {}, cntfrq_el0", out(reg) hz);
     let compare = dcpu32_arm64::compare_ticks(deadline, hz as u32);

@@ -13,7 +13,7 @@ static RESULTS: [ResultSlot; 8] = [const { ResultSlot(AtomicU64::new(0)) }; 8];
 
 const RESCHEDULE: u32 = 1;
 
-pub unsafe fn enable_reschedule(sgi: usize) -> Option<(u32, u8)> {
+pub unsafe fn enable_reschedule(sgi: usize, priority_value: u8) -> Option<(u32, u8)> {
     let bit = 1 << RESCHEDULE;
     // Never discard a pending edge owned by an earlier user.
     if (read(sgi, 0x100) | read(sgi, 0x200) | read(sgi, 0x300)) & bit != 0 { return None; }
@@ -21,25 +21,40 @@ pub unsafe fn enable_reschedule(sgi: usize) -> Option<(u32, u8)> {
     let group = read(sgi, 0x80);
     let saved = (group & bit, core::ptr::read_volatile(priority));
     write(sgi, 0x80, group | bit);
-    core::ptr::write_volatile(priority, 0x80);
+    core::ptr::write_volatile(priority, priority_value);
     write(sgi, 0x100, bit);
     asm!("dsb sy", "isb");
     Some(saved)
 }
 
-pub unsafe fn restore_reschedule(sgi: usize, (group, priority): (u32, u8)) -> bool {
+// Called with IRQs masked and the redistributor still identity-addressable.
+// One edge per CPU, from its predecessor. Neither source can be taken
+// before ERET and the timer level remains asserted until stopped.
+pub unsafe fn pend_both(cpu: usize, count: usize, sgi: usize) -> bool {
+    reschedule(cpu, ((1u16 << count) - 1) as u8, 1 << ((cpu + 1) % count));
+    crate::preemption::arm_timer(0);
+    let both = (1 << RESCHEDULE) | (1 << PPI);
+    wait(|| read(sgi, 0x200) & both == both)
+}
+
+pub unsafe fn restore_reschedule(sgi: usize, (group, priority): (u32, u8), coalesce: bool) -> bool {
     let bit = 1 << RESCHEDULE;
     write(sgi, 0x180, bit);
+    // Only the timer-winning collision has one outstanding, owned edge.
+    // Its reschedule is already satisfied by this return to the scheduler.
+    let pending = read(sgi, 0x200) & bit != 0;
+    if coalesce && pending { write(sgi, 0x280, bit); }
     asm!("dsb sy");
     if !wait(|| read(sgi - 0x10000, 0) & 8 == 0
-        && (read(sgi, 0x100) | read(sgi, 0x200) | read(sgi, 0x300)) & bit == 0) {
+        && read(sgi, 0x100) & bit == 0
+        && (read(sgi, 0x200) | read(sgi, 0x300)) & (bit | (1 << PPI)) == 0) {
         return false;
     }
     let addr = (sgi + 0x400 + RESCHEDULE as usize) as *mut u8;
     core::ptr::write_volatile(addr, priority);
     write(sgi, 0x80, (read(sgi, 0x80) & !bit) | group);
     asm!("dsb sy", "isb");
-    read(sgi, 0x80) & bit == group && core::ptr::read_volatile(addr) == priority
+    pending == coalesce && read(sgi, 0x80) & bit == group && core::ptr::read_volatile(addr) == priority
 }
 
 pub unsafe fn reschedule(sender: usize, active: u8, requested: u8) {
@@ -73,13 +88,17 @@ secondary:
 // the interrupt. Only the virt reschedule round accepts a non-timer ID.
 .global user_reschedule
 user_reschedule:
+    // End the interrupted slice before EOI, just as on the timer path.
+    msr cntv_ctl_el0, xzr
+    isb
     msr ICC_EOIR1_EL1, x0
     cmp x0, #{ipi}
     b.ne fault
     ldr x0, =ROUND_ACTIVE
     ldar w0, [x0]
-    cmp w0, #{round}
-    b.ne fault
+    sub w0, w0, #{round}
+    cmp w0, #{last}
+    b.hi fault
     mov x1, #-2
     b save_el0
 .ltorg
@@ -88,7 +107,8 @@ user_reschedule:
 secondary_stacks:
     .skip 7 * 16384
 .text
-"#, ipi = const RESCHEDULE, round = const crate::user_round::IPI_ROUND);
+"#, ipi = const RESCHEDULE, round = const crate::user_round::IPI_ROUND,
+    last = const crate::user_round::IPI_COLLISION - crate::user_round::IPI_ROUND);
 
 unsafe fn timer_test(cpu: usize) -> bool {
     let Some(sgi) = enable_timer(cpu) else { return false; };
@@ -161,7 +181,7 @@ pub unsafe fn inherited_timer() {
     write(sgi, 0x200, bit);
     asm!("dsb sy");
     assert_eq!(read(sgi, 0x200), (1 << PPI) | bit);
-    assert!(enable_reschedule(sgi).is_none());
+    assert!(enable_reschedule(sgi, 0x80).is_none());
     assert_eq!(read(sgi, 0x200), (1 << PPI) | bit);
     write(sgi, 0x280, bit);
     asm!("dsb sy");

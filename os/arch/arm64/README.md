@@ -118,7 +118,16 @@ On 4 and 8 CPUs, a preceding [reschedule round](user_round.rs) waits
 for each CPU to enable its local interrupt interface. After CPU 0's
 task signals entry from EL0, CPU 1 sends it SGI 1. CPU 0 waits for all
 workers to signal EL0 entry before sending SGI 1 back to them. Every
-CPU must return through the SGI vector with its local timer disarmed.
+CPU starts a local one-shot timer and must return through the SGI
+vector with that timer already stopped.
+
+In a second round every CPU sends one SGI to its successor, wrapping
+back to CPU 0. With IRQs masked, each CPU verifies both its SGI and
+its expired timer are pending before ERET. SGI has higher priority on
+even CPUs and the timer on odd CPUs. Both must save the original PC
+and return only once. The timer winner consumes the known outstanding
+reschedule request, while the SGI winner stops the timer level before
+EOI. Both sources must be inactive and clear before migration.
 Each CPU restores the original SGI group and priority after delivery.
 An existing pending SGI prevents takeover and stays pending.
 The [target calculation](topology.rs) excludes the sender and inactive

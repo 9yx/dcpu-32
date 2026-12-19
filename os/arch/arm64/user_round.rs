@@ -212,19 +212,26 @@ unsafe fn prepare(cpu: usize, root: usize) -> usize {
 }
 
 pub const IPI_ROUND: u32 = 0x100;
+pub const IPI_COLLISION: u32 = IPI_ROUND + 1;
 
 pub unsafe fn enter(cpu: usize, count: usize) -> bool {
-    let ipi = ROUND_ACTIVE.load(Ordering::Acquire) == IPI_ROUND;
+    let mode = ROUND_ACTIVE.load(Ordering::Acquire);
+    let collision = mode == IPI_COLLISION;
+    let ipi = mode == IPI_ROUND || collision;
+    let timer_first = collision && cpu % 2 == 1;
+    let mut ready = true;
     let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
     let timer = if (*lane).pstate & 0x80 == 0 {
         let Some(sgi) = crate::gic::enable_timer(cpu) else { return false; };
         let saved = if ipi {
-            let state = crate::irq::enable_reschedule(sgi);
+            // The timer priority is 0x80. Exercise both arbitration orders.
+            let state = crate::irq::enable_reschedule(sgi, if timer_first { 0xc0 } else { 0x40 });
             if state.is_none() || !crate::smp::interrupts_ready(cpu, count) {
-                if let Some(old) = state { crate::irq::restore_reschedule(sgi, old); }
+                if let Some(old) = state { crate::irq::restore_reschedule(sgi, old, false); }
                 crate::gic::disable_timer(sgi);
                 return false;
             }
+            if collision { ready = crate::irq::pend_both(cpu, count, sgi); }
             state
         } else { None };
         Some((sgi, saved))
@@ -250,18 +257,22 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
         (*lane).pc += 4;
         true
     });
-    let mut ready = true;
     let esr = if ipi {
         // CPU 1 interrupts the coordinator, which then interrupts every
         // worker. Even on a readiness timeout release peers before failing.
         let active = ((1u16 << count) - 1) as u8;
-        if cpu == 1 {
-            ready = crate::gic::wait(|| ARRIVED.0[0].load(Ordering::Acquire) == 1);
-            crate::irq::reschedule(cpu, active, 1);
+        if !collision {
+            if cpu == 1 {
+                ready = crate::gic::wait(|| ARRIVED.0[0].load(Ordering::Acquire) == 1);
+                crate::irq::reschedule(cpu, active, 1);
+            }
+            // An SGI must cancel the running slice before we wait for peers.
+            crate::preemption::arm_timer(crate::micros() + 1_000_000);
         }
         let result = round_enter(lane);
-        if cpu == 0 {
-            ready = crate::gic::wait(|| ARRIVED.0[1..count].iter().all(|v| v.load(Ordering::Acquire) == 1));
+        ready &= crate::gic::timer_state().0 & 1 == 0;
+        if !collision && cpu == 0 {
+            ready &= crate::gic::wait(|| ARRIVED.0[1..count].iter().all(|v| v.load(Ordering::Acquire) == 1));
             crate::irq::reschedule(cpu, active, active);
         }
         result
@@ -279,9 +290,12 @@ pub unsafe fn enter(cpu: usize, count: usize) -> bool {
     asm!("msr tpidr_el0, {}", in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
     if let Some((sgi, saved)) = timer {
-        if let Some(old) = saved { ready &= crate::irq::restore_reschedule(sgi, old); }
+        if let Some(old) = saved {
+            let coalesce = collision && ready && esr == u64::MAX;
+            ready &= crate::irq::restore_reschedule(sgi, old, coalesce);
+        }
         crate::gic::disable_timer(sgi);
-        return ready && attached && detached && esr == u64::MAX - u64::from(ipi);
+        return ready && attached && detached && esr == u64::MAX - u64::from(ipi && !timer_first);
     }
     attached && detached && esr == (0x15 << 26 | 1 << 25 | 7)
 }
@@ -652,9 +666,10 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
         STACKS[i].0[MARKER] = f.x[19];
         STACKS[i].0[MARKER - 1] = 0;
     }
-    let extra = usize::from(count > 1);
+    let extra = if count > 1 { 2 } else { 0 };
     for pass in 0..=3 + extra {
-        let ipi = pass == 0 && extra != 0;
+        let ipi = pass < extra;
+        let collision = ipi && pass == 1;
         let preempt = pass <= extra;
         let n = kernel.cooperative_round::<8>(|_, _, _| Err(14), |contexts| {
             if contexts.len() != count { return false; }
@@ -677,7 +692,8 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
                 LANES[cpu] = f;
                 ARRIVED.0[cpu].store(0, Ordering::Relaxed);
             }
-            ROUND_ACTIVE.store(if ipi { IPI_ROUND } else { 1 }, Ordering::Release);
+            let mode = if collision { IPI_COLLISION } else if ipi { IPI_ROUND } else { 1 };
+            ROUND_ACTIVE.store(mode, Ordering::Release);
             let result = dispatch();
             ROUND_ACTIVE.store(0, Ordering::Release);
             if !result { return false; }
@@ -688,7 +704,7 @@ unsafe fn rounds(kernel: &mut super::Kernel, count: usize, pc: u32,
                 if preempt {
                     let spin = spin_begin as *const () as u64;
                     if ipi && f.pc < entered_user as *const () as u64 { return false; }
-                    if !ipi && cpu == 0 && f.pc != u64::from(ctx.pc) { return false; }
+                    if (collision || (!ipi && cpu == 0)) && f.pc != u64::from(ctx.pc) { return false; }
                     if !(u64::from(pc)..spin_end as *const () as u64).contains(&f.pc)
                         || f.pc & 3 != 0 || f.pstate & 0x8f != 0
                         || f.x[19] != saved[root].x[19]
