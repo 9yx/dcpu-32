@@ -76,6 +76,54 @@ fn relocate<const N: usize>(task: usize, allowed: &[u32; N], assigned: &mut [u32
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// Placement and CPU-time grants for ordinary jobs beyond the first wave.
+/// The dispatcher supplies one timer per job, first the running lanes in
+/// CPU assignment order and then the pending jobs in FIFO order.
+pub struct QueuePlan {
+    masks: [u32; 8],
+    pub limited: u32,
+}
+
+impl QueuePlan {
+    pub fn balance(cpus: &[usize], preferences: &[u32], timers: &mut [crate::time::DispatchTimer]) -> Self {
+        assert_eq!(timers.len(), cpus.len() + preferences.len());
+        assert!(preferences.len() <= 32);
+        let mut masks = [0u32; 8];
+        let mut total = [0u64; 8];
+        let mut period = [0u32; 8];
+        for (&cpu, timer) in cpus.iter().zip(timers.iter()) {
+            assert!(cpu < 8 && total[cpu] == 0 && timer.weight() != 0);
+            total[cpu] = u64::from(timer.weight());
+            period[cpu] = timer.weight();
+        }
+        // CPU 0 joins and commits traps, so it cannot drain a worker queue.
+        // Prefer locality only among equally loaded lanes.
+        for (job, &preferred) in preferences.iter().enumerate() {
+            let cpu = cpus.iter().copied().filter(|&cpu| cpu != 0)
+                .min_by_key(|&cpu| (total[cpu], preferred & (1 << cpu) == 0)).unwrap();
+            let weight = timers[cpus.len() + job].weight();
+            assert!(weight != 0);
+            masks[cpu] |= 1 << job;
+            total[cpu] += u64::from(weight);
+            period[cpu] = period[cpu].max(weight);
+        }
+        // One normal period per CPU, split by runnable weight. A task
+        // stolen after publication keeps its grant and original deadline.
+        let mut limited = 0;
+        for (lane, &cpu) in cpus.iter().enumerate() {
+            if masks[cpu] == 0 { continue; }
+            let jobs = (0..preferences.len()).filter(|&i| masks[cpu] & (1 << i) != 0)
+                .map(|i| cpus.len() + i);
+            for index in core::iter::once(lane).chain(jobs) {
+                let timer = &mut timers[index];
+                let share = u64::from(period[cpu]) * u64::from(timer.weight()) / total[cpu];
+                limited += u32::from(timer.limit(share.max(1) as u32));
+            }
+        }
+        Self { masks, limited }
+    }
+}
+
 /// Finite ready set for one dispatch. The coordinator publishes all jobs
 /// before releasing workers and refills only after every worker has joined.
 /// Each bit names a disjoint job, never a reusable PID or a task pointer.
@@ -86,21 +134,14 @@ pub struct RunQueues {
 impl RunQueues {
     pub const EMPTY: Self = Self { queues: [const { AtomicU32::new(0) }; 8] };
 
-    /// All jobs have the same hard mask. Keep the last CPU when possible,
-    /// balancing new jobs across the shortest queues.
-    pub fn publish(&self, active: u8, preferences: &[u32]) {
-        assert!(preferences.len() <= 32 && (active != 0 || preferences.is_empty()));
-        let mut masks = [0u32; 8];
-        for (job, &preferred) in preferences.iter().enumerate() {
-            let local = preferred & u32::from(active);
-            let allowed = if local != 0 { local } else { u32::from(active) };
-            let cpu = (0..8).filter(|i| allowed & (1 << i) != 0)
-                .min_by_key(|&i| masks[i].count_ones()).unwrap();
-            masks[cpu] |= 1 << job;
-        }
-        for (queue, mask) in self.queues.iter().zip(masks) {
+    pub fn publish(&self, plan: &QueuePlan) {
+        for (queue, mask) in self.queues.iter().zip(plan.masks) {
             queue.store(mask, Ordering::Release);
         }
+    }
+
+    pub fn clear(&self) {
+        for queue in &self.queues { queue.store(0, Ordering::Release); }
     }
 
     /// Take the oldest local job, then steal from the tail of a peer.
@@ -123,14 +164,14 @@ impl RunQueues {
 #[test]
 fn local_fifo_and_remote_tail_respect_the_dispatch_boundary() {
     let ready = RunQueues::EMPTY;
-    ready.publish(6, &[2, 2, 2, 8]);
+    ready.publish(&QueuePlan { masks: [0, 7, 8, 0, 0, 0, 0, 0], limited: 0 });
     assert_eq!(ready.take(1), Some(0));
     assert_eq!(ready.take(2), Some(3));
     assert_eq!(ready.take(2), Some(2));
     assert_eq!(ready.take(1), Some(1));
     assert_eq!(ready.take(2), None);
-    ready.publish(6, &[4]);
-    ready.publish(0, &[]);
+    ready.publish(&QueuePlan { masks: [0, 0, 1, 0, 0, 0, 0, 0], limited: 0 });
+    ready.clear();
     assert_eq!(ready.take(1), None);
 }
 
@@ -139,7 +180,7 @@ fn concurrent_steals_assign_each_job_once() {
     let ready = RunQueues::EMPTY;
     let start = std::sync::Barrier::new(7);
     for _ in 0..32 {
-        ready.publish(0xfe, &[2; 32]);
+        ready.publish(&QueuePlan { masks: [0, u32::MAX, 0, 0, 0, 0, 0, 0], limited: 0 });
         let mut jobs = Vec::new();
         std::thread::scope(|scope| {
             let workers: Vec<_> = (1..8).map(|cpu| scope.spawn({
@@ -154,4 +195,36 @@ fn concurrent_steals_assign_each_job_once() {
         jobs.sort_unstable();
         assert_eq!(jobs, (0..32).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn busy_lanes_share_time_and_idle_lanes_keep_their_grant() {
+    use crate::time::DispatchTimer;
+    let mut timers = [DispatchTimer::new(0, u32::MAX, 10_000); 9];
+    let plan = QueuePlan::balance(&[0,1,2,3,4,5,6,7], &[4], &mut timers);
+    assert_eq!(plan.masks[2], 1);
+    assert_eq!(plan.limited, 2);
+    assert_eq!(timers.map(|t| t.deadline(0)), [10000,10000,5000,10000,10000,10000,10000,10000,5000]);
+}
+
+#[test]
+fn weights_ignore_early_cpu_and_wall_alarms_and_respect_both_caps() {
+    use crate::time::DispatchTimer;
+    let mut timers = [
+        DispatchTimer::new(0, u32::MAX, 1_000).weighted(12_000),
+        DispatchTimer::new(0, u32::MAX, 8_000),
+        DispatchTimer::new(0, 200, 8_000),
+    ];
+    let plan = QueuePlan::balance(&[1], &[0,0], &mut timers);
+    assert_eq!(plan.limited, 2);
+    assert_eq!(timers.map(|t| t.deadline(100)), [1100, 3528, 200]);
+}
+
+#[test]
+fn contested_preference_cannot_pile_work_onto_one_cpu() {
+    use crate::time::DispatchTimer;
+    let mut timers = [DispatchTimer::new(0, u32::MAX, 10_000); 9];
+    let plan = QueuePlan::balance(&[1,2,3], &[2; 6], &mut timers);
+    assert_eq!(plan.masks.map(u32::count_ones), [0,2,2,2,0,0,0,0]);
+    assert_eq!(timers.map(|t| t.deadline(0)), [3333; 9]);
 }

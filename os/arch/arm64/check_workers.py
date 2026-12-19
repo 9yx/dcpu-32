@@ -59,6 +59,7 @@ def check(fd, seconds):
     start = time.monotonic()
     rounds = 0
     _, queued = pair("smpqueue", "MASK", "RUN")
+    _, capped = pair("smpbudget", "RUN", "CAP")
     total_queued = 0
     totals = [0] * len(before)
     while rounds < 2 or time.monotonic() - start < seconds:
@@ -71,6 +72,10 @@ def check(fd, seconds):
         extra = (current_queued - queued) % (1 << 32)
         if mask != 0xfe or (rounds % 2 and not extra):
             raise RuntimeError(f"{command}: {mask=} {extra=}")
+        completed, limited = pair("smpbudget", "RUN", "CAP")
+        if completed != current_queued or (extra and limited == capped):
+            raise RuntimeError(f"{command}: {completed=} {current_queued=} {limited=} {capped=}")
+        capped = limited
         queued = current_queued
         total_queued += extra
         after = activity()

@@ -33,7 +33,7 @@ pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
         #[cfg(feature = "virt-process")]
         WorkerPower => words(out, [0; 4].into_iter().chain(crate::monitor::queue_stats())),
         #[cfg(not(any(feature = "tablet-smp", feature = "virt-process")))]
-        WorkerPower => words(out, [0; 6]),
+        WorkerPower => words(out, [0; 7]),
         #[cfg(feature = "tablet-smp")]
         FullStats => words(out, crate::monitor::full_stats()),
         #[cfg(not(feature = "tablet-smp"))]

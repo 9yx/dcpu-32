@@ -396,6 +396,14 @@ separate trap frame until all workers have joined. CPU 0 still serializes
 system calls and accounts each slice on the CPU that actually ran it.
 Queues expire at the end of the round, so tasks cannot survive PID reuse.
 
+When multiple tasks share a worker, the scheduler divides the longest
+nominal quantum on that worker in proportion to each task's nice-derived
+quantum. Two default tasks receive at most 5 ms each. Remaining CPU budgets
+and wall deadlines can shorten either grant. A stolen task keeps its grant,
+so this bounds individual slices, not the total elapsed time of a round.
+`smpbudget` reports cumulative extra slices completed (RUN) and grants
+shortened by sharing (CAP). A task may yield before using its grant.
+
 On the normal tablet and QEMU process profiles, each resident worker
 tries to claim Group 1 SGI 1 before enabling translation. CPU 0 publishes
 the next command to its mailbox, then [targets that CPU](ipi.rs) using

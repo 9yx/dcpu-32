@@ -6,11 +6,25 @@ pub struct DispatchTimer {
     sample: u64,
     delay: u32,
     quantum: u32,
+    weight: u32,
 }
 
 impl DispatchTimer {
     pub(crate) fn new(sample: u64, delay: u32, quantum: u32) -> Self {
-        Self { sample, delay, quantum }
+        Self { sample, delay, quantum, weight: quantum }
+    }
+
+    // Nice determines weight. Used CPU time and alarms only cap the grant.
+    pub(crate) fn weighted(self, weight: u32) -> Self {
+        Self { weight, ..self }
+    }
+
+    pub(crate) fn weight(self) -> u32 { self.weight }
+
+    pub(crate) fn limit(&mut self, share: u32) -> bool {
+        let old = self.quantum;
+        self.quantum = old.min(share);
+        self.quantum < old
     }
 
     pub fn deadline(self, dispatch_at: u64) -> u64 {

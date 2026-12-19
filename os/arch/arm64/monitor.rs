@@ -51,7 +51,9 @@ static mut WORKERS: u32 = 0;
 static mut QUEUED: u32 = 0;
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-pub unsafe fn queue_stats() -> [u32; 2] { [WORKERS, QUEUED] }
+static mut LIMITED: u32 = 0;
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+pub unsafe fn queue_stats() -> [u32; 3] { [WORKERS, QUEUED, LIMITED] }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn set_workers(count: usize) {
@@ -316,7 +318,8 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         {
             let hints = tasks.map(|task| task.preferred);
-            crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
+            let limited = crate::handoff::run_queued(&mut cpus[..count], slices, lanes, &hints[lanes..count])?;
+            LIMITED = LIMITED.wrapping_add(limited);
             for &cpu in &cpus[lanes..count] {
                 if cpu != usize::MAX { QUEUED = QUEUED.wrapping_add(1); }
             }

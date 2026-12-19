@@ -196,7 +196,7 @@ impl Kernel {
         }
         let task = &self.tasks[slot];
         let limit = task.scheduling.dispatch_limit(task.nice);
-        Some(self.dispatch_timer(self.cpu_timer_quantum(slot, limit)))
+        Some(self.dispatch_timer(self.cpu_timer_quantum(slot, limit)).weighted(quantum_us(task.nice)))
     }
 
     /// CPU budget starts at dispatch. Wall-clock waits still count from

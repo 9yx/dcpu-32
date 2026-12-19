@@ -604,7 +604,7 @@ pub unsafe fn run_group<const N: usize>(
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 mod backlog {
     use super::*;
-    use dcpu32_microkernel::smp::RunQueues;
+    use dcpu32_microkernel::smp::{QueuePlan, RunQueues};
     use core::cell::UnsafeCell;
     use core::mem::MaybeUninit;
 
@@ -630,10 +630,20 @@ mod backlog {
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],
-                             hints: &[u32], owners: &mut [usize]) -> Result<(), u32> {
+                             hints: &[u32], owners: &mut [usize]) -> Result<u32, u32> {
         let mask = cpus.iter().fold(0u8, |mask, &cpu| mask | (1 << cpu)) & !1;
         if extra.len() > JOBS.len() || extra.len() != hints.len() || owners.len() != extra.len()
             || mask.count_ones() < 2 { return Err(1); }
+        let n = first.len() + extra.len();
+        if n > PEERS + 1 || first.len() != cpus.len() { return Err(1); }
+        let mut timers = [first[0].timer.ok_or(1u32)?; PEERS + 1];
+        for (dst, slice) in timers.iter_mut().zip(first.iter().chain(extra.iter())) {
+            *dst = slice.timer.ok_or(1u32)?;
+        }
+        let plan = QueuePlan::balance(cpus, hints, &mut timers[..n]);
+        for (slice, timer) in first.iter_mut().chain(extra.iter_mut()).zip(timers) {
+            slice.timer = Some(timer);
+        }
         for (i, slice) in extra.iter().enumerate() {
             if slice.timer.is_none() || slice.frame.pstate & 0x80 != 0
                 || first.iter().chain(&extra[..i]).any(|other| other.ttbr << 16 == slice.ttbr << 16)
@@ -641,9 +651,9 @@ mod backlog {
             JOBS[i].slice.get().cast::<Slice>().write(*slice);
             JOBS[i].cpu.store(0, Ordering::Relaxed);
         }
-        READY.publish(mask, hints);
+        READY.publish(&plan);
         let result = run_batch(cpus, first, true);
-        READY.publish(0, &[]);
+        READY.clear();
         result?;
         for (i, slice) in extra.iter_mut().enumerate() {
             let cpu = JOBS[i].cpu.load(Ordering::Acquire) as usize;
@@ -655,13 +665,13 @@ mod backlog {
             owners[i] = if out.rc == 0 { cpu } else { usize::MAX };
             *slice = out;
         }
-        Ok(())
+        Ok(plan.limited)
     }
 }
 
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
 pub unsafe fn run_queued(cpus: &mut [usize], inputs: &mut [Slice], lanes: usize,
-                         hints: &[u32]) -> Result<(), u32> {
+                         hints: &[u32]) -> Result<u32, u32> {
     let (active, owners) = cpus.split_at_mut(lanes);
     let (first, extra) = inputs.split_at_mut(lanes);
     backlog::run(active, first, extra, hints, owners)
