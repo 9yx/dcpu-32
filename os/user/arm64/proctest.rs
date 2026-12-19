@@ -27,8 +27,8 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(error) => error as i32,
         };
     }
-    if mode == Some(b"slots") || mode == Some(b"ready") {
-        return capacity(mode == Some(b"ready")).err().unwrap_or(0) as i32;
+    if let Some(mode @ (b"slots" | b"ready" | b"workers")) = mode {
+        return capacity(mode).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"ipc") {
         return ipc_objects().err().unwrap_or(0) as i32;
@@ -210,19 +210,15 @@ fn ipc_objects() -> Result<(), u32> {
     result
 }
 
-// Single-CPU proof of preemption. Neither task enters the kernel between
-// its two timestamps. CLOCK_MONOTONIC reads the architectural counter.
-fn preempt() -> Result<(), u32> {
+// No kernel entry between timestamps. CLOCK_MONOTONIC reads the
+// architectural counter, so only preemption can interrupt this loop.
+fn compute(tag: u32) -> Result<(u64, u64), u32> {
     use os::time::{clock_gettime, CLOCK_MONOTONIC};
     let now = || {
         let t = clock_gettime(CLOCK_MONOTONIC).unwrap();
         t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
     };
-    let (reader, writer) = os::pipe()?;
-    let child = os::fork()?;
-    let tag = if child == 0 { 42 } else { 43 };
     let local = tag;
-    unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
     let start = now();
     let end = loop {
         if unsafe { core::ptr::read_volatile(&raw const MARK) != core::ptr::read_volatile(&local) } {
@@ -231,6 +227,15 @@ fn preempt() -> Result<(), u32> {
         let current = now();
         if current - start >= 80_000_000 { break current; }
     };
+    Ok((start, end))
+}
+
+fn preempt() -> Result<(), u32> {
+    let (reader, writer) = os::pipe()?;
+    let child = os::fork()?;
+    let tag = if child == 0 { 42 } else { 43 };
+    unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
+    let (start, end) = compute(tag)?;
     if child == 0 {
         os::close(reader)?;
         write_all(writer, &start.to_le_bytes())?;
@@ -326,7 +331,7 @@ fn timer() -> Result<(), u32> {
 
 // Keep every child live until fork reports exhaustion. The last writer
 // belongs to the parent, so closing it releases all readers together.
-fn capacity(ready: bool) -> Result<(), u32> {
+fn capacity(mode: &[u8]) -> Result<(), u32> {
     let (reader, writer) = os::pipe()?;
     let mut children = [0; 8];
     let mut count = 0;
@@ -337,10 +342,18 @@ fn capacity(ready: bool) -> Result<(), u32> {
                 unsafe { core::ptr::write_volatile(&raw mut MARK, tag) };
                 // Keep earlier children runnable while later siblings fork.
                 // A failed yield still closes the writer and reports failure.
-                let yielded = !ready || (0..8).all(|_| os::process::sched_yield().is_ok());
+                let yielded = mode != b"ready" || (0..8).all(|_| os::process::sched_yield().is_ok());
                 let ok = os::close(writer).is_ok() && yielded
                     && os::read(reader, &mut [0]) == Ok(0)
                     && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
+                // Let peers finish their deferred pipe reads before competing
+                // for more runnable slots than there are secondary CPUs.
+                if ok && mode == b"workers" {
+                    // Each deferred read needs several server and client
+                    // turns. Allow a full queue rotation per sibling.
+                    for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
+                    compute(tag)?;
+                }
                 os::exit(if ok { tag as i32 } else { 1 });
             }
             Ok(pid) if count < children.len() => {

@@ -139,7 +139,9 @@ def check_panel(ram):
     ])[start_text:end_text]
     with ram.open("rb") as f:
         for state, wanted in states:
-            deadline = time.monotonic() + 4
+            # A traced SMP guest may take several host seconds to render
+            # one scripted step. Still require every reviewed frame in order.
+            deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 time.sleep(0.06)
                 f.seek(SPLASH + 1290 * 4800)
@@ -171,14 +173,16 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                    "-object", f"memory-backend-file,id=mem,size=512M,mem-path={ram},share=on",
                    "-m", "512M", "-nodefaults", "-display", "none", "-kernel", image, "-dtb", tree]
         if process:
-            trace = Path(image).parent / ("process-irq.log" if cpus == 1 else "process-smp.log")
+            trace = Path(image).parent / ("process-irq.log" if cpus == 1 else f"process-smp-{cpus}.log")
             command.extend(["-smp", str(cpus), "-d", "int", "-D", str(trace)])
         if scripted:
             package = Path(image).parents[1] / "apps.pkg"
             command.extend(["-device", f"loader,file={package},addr=0x42600000,force-raw=on"])
         with subprocess.Popen(command) as proc:
             try:
-                deadline = time.monotonic() + 6
+                # Process images run the signed ELF suite before the first
+                # scripted input. Keep the two framebuffer comparisons exact.
+                deadline = time.monotonic() + (20 if process else 6)
                 for second in ([0] if probe else [0, 1] if valid else [None]):
                     wanted = expected(scripted, second, board, probe=probe) if valid else bytes(0xf00000)
                     while time.monotonic() < deadline:
@@ -218,8 +222,8 @@ def run(qemu, image, tree, valid, el2=False, scripted=False, board=False, proces
                     hits[int(cpu)] += 1
             if cpus == 1 and hits[0] < 2:
                 raise RuntimeError(f"Expected timer preemption in application code, got {hits} IRQs")
-            if cpus > 1 and sum(n > 0 for n in hits[1:]) < 2:
-                raise RuntimeError(f"Expected application IRQs on two workers, got {hits}")
+            if cpus > 1 and not all(hits[1:]):
+                raise RuntimeError(f"Expected application IRQs on every worker, got {hits}")
             print(f"{cpus}-CPU fork overlap and private data verified with application IRQs {hits}")
 
 
@@ -229,16 +233,16 @@ if __name__ == "__main__":
         for name, source in [("valid", DTS), ("wrong", DTS.replace("0x5c000000", "0x5b000000"))]:
             tree = Path(work) / (name + ".dtb")
             diagnostic = references in (["--panic"], ["--fault"], ["--vector"], ["--irq-fault"])
-            cpus = 4 if references == ["--process-smp"] else 1
-            if diagnostic or references in (["--process"], ["--process-smp"]):
+            cpus = {("--process",): 1, ("--process-smp",): 4, ("--process-eight",): 8}.get(tuple(references))
+            if diagnostic or cpus:
                 nodes = [f'cpu@{cpu} {{ device_type = "cpu"; reg = <{cpu}>; enable-method = "psci"; }};'
-                         for cpu in range(cpus)]
+                         for cpu in range(cpus or 1)]
                 source = PROCESS_DTS.replace("@CPUS@", "\n".join(nodes))
             subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", tree], input=source.encode(), check=True)
             if diagnostic:
                 run(qemu, image, tree, True, probe=references[0])
                 sys.exit(0)
-            if references in (["--process"], ["--process-smp"]):
+            if cpus:
                 run(qemu, image, tree, True, scripted=True, process=True, cpus=cpus)
                 sys.exit(0)
             if references == ["--scripted"]:
