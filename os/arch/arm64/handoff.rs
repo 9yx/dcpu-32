@@ -163,13 +163,14 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
     let mode = ROUND_ACTIVE.load(Ordering::Acquire);
-    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO) {
+    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST) {
         slot.stage.store(1, Ordering::Release);
         let mail = slot.slice.get().cast::<Slice>();
         // The cold CPU still has the MMU off. No GIC page is mapped
         // into a running process and the diagnostic never enters EL0.
-        if mode == IRQ_INFO {
-            let info = crate::gic::snapshot(cpu);
+        if matches!(mode, IRQ_INFO | TIMER_TEST) {
+            let info = if mode == TIMER_TEST { crate::gic::timer_test() }
+                else { crate::gic::snapshot(cpu) };
             for (dst, word) in (*mail).frame.x.iter_mut().zip(info) {
                 *dst = u64::from(word);
             }
@@ -220,11 +221,13 @@ pub unsafe fn run(cpu: usize, frame: Frame, tp: u64, ttbr: u64,
 const ENTER: u32 = 1;
 const TRANSLATE: u32 = 2;
 const IRQ_INFO: u32 = 3;
+const TIMER_TEST: u32 = 4;
 
-pub unsafe fn irq_info() -> [u32; 8] {
+pub unsafe fn irq_info(test_timer: bool) -> [u32; 8] {
     let frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
     let input = Slice::new(frame, 0, 0, None);
-    match dispatch_lanes([1], [input], IRQ_INFO) {
+    let mode = if test_timer { TIMER_TEST } else { IRQ_INFO };
+    match dispatch_lanes([1], [input], mode) {
         Some([out]) => core::array::from_fn(|i| out.frame.x[i] as u32),
         None => [u32::MAX; 8],
     }

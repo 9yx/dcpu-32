@@ -248,7 +248,7 @@ pub unsafe fn check(count: usize) -> bool {
             || marker.read_volatile() != 0x1234 { return false; }
     }
     if count > 1 {
-        let info = crate::handoff::irq_info();
+        let info = crate::handoff::irq_info(false);
         if info[0] != 27 || info[1] == 0 || info[2] & 0x12 != 0x12
             || info[3] != 1 || info[6] & 1 != 0 || info[7] == 0 {
             for word in info {
@@ -260,6 +260,10 @@ pub unsafe fn check(count: usize) -> bool {
             }
             return false;
         }
+        let test = crate::handoff::irq_info(true);
+        if test[0] != 0 || test[1] == 0 || test[2] < test[1] || test[3] != 7
+            || test[4] >> 4 & 15 != 3 || test[5] == 0
+            || crate::handoff::irq_info(false) != info { return false; }
     }
     if count >= 4 {
         let cpus = [1, count - 1];

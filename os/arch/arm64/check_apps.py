@@ -359,8 +359,21 @@ def check_accounts(run):
 
 def check_core_probe(fd, command):
     before = status(fd)
+    if command == "timertest":
+        initial = run_line(fd, "irqinfo").strip()
     reply = run_line(fd, command).strip()
-    if command == "slotrun":
+    if command == "timertest":
+        match = re.fullmatch(
+            r"R=00000000 N=([0-9A-F]{8})\nD=([0-9A-F]{8}) T=00000007"
+            r"\nP=([0-9A-F]{8}) Y=([0-9A-F]{8})\nE=([0-9A-F]{8}) A=([0-9A-F]{8})", reply)
+        if not match or run_line(fd, "irqinfo").strip() != initial:
+            raise AssertionError((command, initial, reply))
+        ticks, elapsed, pidr, typer, enabled, active = (int(word, 16) for word in match.groups())
+        if not (initial.startswith("P=00000013 F=0124F800\n") and ticks == 19200
+                and ticks <= elapsed < 20 * ticks and (pidr >> 4) & 15 in (3, 4)
+                and max(enabled, active) <= (typer & 31) * 32):
+            raise AssertionError((command, initial, reply))
+    elif command == "slotrun":
         match = re.fullmatch(
             r"M=([0-9A-F]{8}) N=([0-9A-F]{8})\nX=([0-9A-F]{8}) S=([0-9A-F]{8})"
             r"\nRC=00000000 D=([0-9A-F]{8})", reply)
@@ -651,7 +664,7 @@ def check_console(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun"], help="Only check the selected cold handoff phase on CPUs 1–7")
+    parser.add_argument("--core-probe", choices=["mmutest", "el0test", "childtest", "apptest", "migrtest", "pairtest", "forkrun", "slotrun", "timertest"], help="Only check the selected cold handoff phase on CPUs 1–7")
     parser.add_argument("--mixed-cores", action="store_true", help="Exercise paired and serial EL0 transfers on the same boot")
     parser.add_argument("--cpuprobe", action="store_true", help="Only check POSIX handoff on the three boot-cluster secondaries")
     parser.add_argument("--replace-grep", action="store_true", help="Install a freshly built grep")

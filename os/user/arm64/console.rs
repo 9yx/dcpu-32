@@ -331,9 +331,12 @@ extern "C" fn console_main() -> ! {
                 let len = debug::hex_reply(&mut out, b"CPU=00000000\nSUM=00000000\nRC=00000000", board_call!(SmpTest));
                 write(&out[..len]);
             }
-            b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
+            b"timertest" | b"irqinfo" | b"cores" | b"coretest" | b"mmutest" | b"el0test" | b"chgdiag" => {
                 let mut out = [0; debug::LINE_BYTES];
                 let len = match command {
+                    b"timertest" => debug::hex_reply(&mut out,
+                        b"R=00000000 N=00000000\nD=00000000 T=00000000\nP=00000000 Y=00000000\nE=00000000 A=00000000",
+                        board_call!(TimerTest)),
                     b"irqinfo" => debug::hex_reply(&mut out,
                         b"P=00000000 F=00000000\nD=00000000 A=00000000\nW=00000000 E=00000000\nT=00000000 G=00000000",
                         board_call!(IrqInfo)),

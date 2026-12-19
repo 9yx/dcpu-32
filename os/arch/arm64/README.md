@@ -42,6 +42,16 @@ interrupts (E), virtual timer control (T) and GIC system register feature
 field (G), all in hex. E is FFFFFFFF when asleep or unavailable.
 An all-FFFFFFFF reply indicates unavailable topology or launch failure.
 
+Use `python3 -B os/arch/arm64/check_apps.py --core-probe timertest` to
+check a one-millisecond deadline on CPU 1 with the timer output masked.
+The check compares irqinfo before and after the test. The timer must be
+idle. The worker restores its old deadline and control before CPU_OFF.
+N and D are requested and elapsed ticks, T is the masked timer status
+(7 on expiry), P and Y are GICD_PIDR2 and GICD_TYPER, E and A count
+visible enabled and active standard SPIs. No interrupt is delivered by
+this test. R is zero for success, 1 for an unknown controller, 2 for an
+unavailable timer, 3 for a missed deadline and 4 for a restore failure.
+
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.
 Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local
