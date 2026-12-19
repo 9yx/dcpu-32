@@ -121,6 +121,12 @@ check-irq:
 			test "$$(grep -Fc "[Data Abort] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = 6; \
 			expected=$$((4 + 3 * (cpu == 0) + 5 * (cpu == 1) + (cpu == 2) + 3 * (extra && cpu == n - 1))); \
 			test "$$(grep -Fc "[SVC] on CPU $$cpu" $(OUT)/irq/irq-$$n.log)" = "$$expected"; \
+			if [ $$cpu = 1 ] || [ $$cpu = $$((n - 1)) -a $$n -gt 1 ]; then \
+				awk -v cpu=$$cpu '/Taking exception/ && $$NF == cpu { \
+					if ($$4 == "[SVC]" && irqs == 2) found++; \
+					irqs = $$4 == "[IRQ]" ? irqs + 1 : 0 \
+				} END { exit found != 1 }' $(OUT)/irq/irq-$$n.log; \
+			fi; \
 		done; \
 		grep -Fx "GICv3 timer x3 CPU=$$n PSCI SMP EL0 x3 OK" $$log; \
 		grep -Fx 'ARM64 EL0 IPC 41 -> 42 OK' $$log; \

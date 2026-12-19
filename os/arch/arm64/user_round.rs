@@ -266,7 +266,9 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     // both have been preempted twice and selected again by the scheduler.
     let quanta = if both { 2 } else { 0 };
     for pass in 0..=quanta {
-        let Ok(results) = run_pair(cpus, inputs, false) else { return false; };
+        let Ok(results) = run_pair(cpus, inputs, both) else { return false; };
+        if both && (!super::handoff::pair_parked()
+            || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0)) { return false; }
         for (i, result) in results.iter().enumerate() {
             let Some(mut ctx) = selected(kernel) else { return false; };
             if ctx.root != 2 + i as u32 || ctx.pc as u64 != inputs[i].frame.pc
@@ -311,6 +313,10 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             }
         }
         cpus.swap(0, 1);
+    }
+    if both {
+        super::handoff::stop_pair();
+        if cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 1) { return false; }
     }
     // Rotate back through both boot tasks and verify the saved contexts.
     for slot in 0..4 {

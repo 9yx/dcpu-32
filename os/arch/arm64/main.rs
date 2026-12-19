@@ -2,6 +2,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "irq-test", feature = "tb128fu"))]
+compile_error!("irq-test requires the QEMU virt interrupt controller");
+
 mod exec;
 
 use dcpu32_microkernel::scheduler;

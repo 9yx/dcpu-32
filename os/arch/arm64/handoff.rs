@@ -216,31 +216,41 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
             slot.stage.store(3, Ordering::Release);
             power_off();
         }
+        // The redistributor is only accessible before translation is enabled
+        // and after it is torn down. Keep the PPI local to this worker lifetime.
+        #[cfg(feature = "irq-test")]
+        let timer = if resident || (*mail).frame.pstate & 0x80 == 0 {
+            let control: u64;
+            asm!("mrs {}, sctlr_el1", "msr cntv_ctl_el0, xzr", "isb", out(reg) control);
+            crate::gic::enable_timer(cpu).map(|sgi| (sgi, control))
+        } else { None };
         let mut warm = false;
-        loop {
-            execute(cpu, slot, mail, mode, warm);
+        'worker: loop {
+            execute(slot, mail, mode, warm, #[cfg(feature = "irq-test")] timer.is_some());
             slot.stage.store(FINISHED, Ordering::Release);
             if !resident { break; }
             loop {
                 match slot.stage.load(Ordering::Acquire) {
                     NEXT => break,
-                    STOP => power_off(),
+                    STOP => break 'worker,
                     _ => asm!("wfe"),
                 }
             }
             warm = true;
         }
+        #[cfg(feature = "irq-test")]
+        if let Some((sgi, control)) = timer {
+            asm!("dsb sy", "msr sctlr_el1, {}", "isb", in(reg) control);
+            crate::gic::disable_timer(sgi);
+        }
     }
     power_off();
 }
 
-unsafe fn execute(_cpu: usize, slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool) {
+unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
+                  #[cfg(feature = "irq-test")] timer_ready: bool) {
     #[cfg(feature = "irq-test")]
-    let timer = if (*mail).frame.pstate & 0x80 == 0 {
-        let control: u64;
-        asm!("mrs {}, sctlr_el1", out(reg) control);
-        crate::gic::enable_timer(_cpu).map(|sgi| (sgi, control))
-    } else { None };
+    let timed = (*mail).frame.pstate & 0x80 == 0;
     // Mail and the secondary stack remain identity mapped throughout.
     if warm {
         mmu::switch((*mail).ttbr);
@@ -254,7 +264,7 @@ unsafe fn execute(_cpu: usize, slot: &Mailbox, mail: *mut Slice, mode: u32, warm
         (*mail).rc = mapping.check();
     }
     #[cfg(feature = "irq-test")]
-    if (*mail).frame.pstate & 0x80 == 0 && timer.is_none() { (*mail).rc = 18; }
+    if timed && !timer_ready { (*mail).rc = 18; }
     if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
         let state = if (*mail).rc == 0 { READY } else { REJECTED };
         slot.stage.store(state, Ordering::Release);
@@ -264,12 +274,18 @@ unsafe fn execute(_cpu: usize, slot: &Mailbox, mail: *mut Slice, mode: u32, warm
     if mode == ENTER && (*mail).rc == 0 {
         (*mail).start = ticks();
         #[cfg(feature = "irq-test")]
-        if timer.is_some() {
+        if timed {
             asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
                  in(reg) 625000u64, in(reg) 1u64);
         }
         (*mail).esr = round_enter(&raw mut (*mail).frame);
         (*mail).end = ticks();
+        #[cfg(feature = "irq-test")]
+        if timed {
+            // An SVC can win the race with the timer. Cancel before parking.
+            asm!("msr cntv_ctl_el0, xzr", "isb");
+            (*mail).frame.pstate |= 0x80;
+        }
     }
     asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", "mrs {}, ttbr0_el1",
          out(reg) (*mail).tp, out(reg) (*mail).far, out(reg) (*mail).ttbr);
@@ -278,14 +294,6 @@ unsafe fn execute(_cpu: usize, slot: &Mailbox, mail: *mut Slice, mode: u32, warm
     if !mmu::detach((*mail).frame.pc, (*mail).frame.sp) {
         slot.stage.store(DETACH_FAILED, Ordering::Release);
         power_off();
-    }
-    #[cfg(feature = "irq-test")]
-    if let Some((sgi, control)) = timer {
-        // An SVC can win the race with the timer.
-        asm!("msr cntv_ctl_el0, xzr", "isb", "dsb sy", "msr sctlr_el1, {}", "isb",
-             in(reg) control);
-        crate::gic::disable_timer(sgi);
-        (*mail).frame.pstate |= 0x80;
     }
 }
 
@@ -418,7 +426,7 @@ unsafe fn dispatch_lanes<const N: usize>(
 pub unsafe fn run_pair(cpus: [usize; 2], inputs: [Slice; 2], resident: bool) -> Result<[Slice; 2], u32> {
     const BASE: u64 = (1 << 48) - 1;
     if inputs[0].ttbr & BASE == inputs[1].ttbr & BASE { return Err(1); }
-    if resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
+    if !cfg!(feature = "irq-test") && resident && inputs.iter().any(|s| s.frame.pstate & 0x80 == 0) { return Err(1); }
     let mode = if resident { RESIDENT } else { ENTER };
     let results = dispatch_lanes(cpus, inputs, mode).ok_or(2u32)?;
     if let Some(failed) = results.iter().find(|r| r.rc != 0) {

@@ -294,7 +294,13 @@ rotates the queue, reselects both tasks and swaps the worker assignments
 after each expiry round. Each task must make progress in both slices,
 read back its own TPIDR_EL0 and yield exactly once on the final masked
 resume. This adds four EL0 IRQs and two SVCs to the 4- and 8-CPU traces.
-These timed pairs use cold workers in the QEMU IRQ test only.
+The QEMU IRQ test keeps the second pair online between slices. Each
+worker configures its timer PPI before enabling translation, cancels
+the deadline before parking on the idle root, and masks the PPI at
+shutdown. No GIC MMIO is needed in the process or idle mappings.
+The trace must show two consecutive IRQs followed by an SVC on each
+worker without an intervening PSCI call. The mixed pair still tests
+cold dispatch. Timed resident dispatch is unavailable on TB128FU.
 
 ### Concurrent EL0 check after fork
 
