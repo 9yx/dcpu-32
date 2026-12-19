@@ -141,7 +141,10 @@ compute for five alternating quanta. Each resumes with native registers
 and thread pointer intact, bypassing the 32-bit IPC reply conversion.
 The server submits RECEIVE_EVENT for 5 ms while the client keeps
 computing. The [scheduler](../../kernel/src/scheduler/clock.rs) reports
-the earlier of the client quantum and the receive deadline. The adapter
+the earlier of the client quantum and the receive deadline. The quantum
+starts at the same dispatch timestamp as CPU accounting. The receive
+deadline stays anchored to the clock sample that established the wait,
+even when kernel work consumes the whole interval. The adapter
 rounds up to the first counter tick at or after that absolute deadline
 and verifies the compare register. The sixth IRQ wakes the server,
 which checks EVENT_DEADLINE.

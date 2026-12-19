@@ -31,9 +31,9 @@ pub(super) unsafe fn stop() {
     }
 }
 
-pub(super) unsafe fn dispatch(kernel: &Kernel, frame: &mut Frame) {
+pub(super) unsafe fn dispatch(kernel: &Kernel, frame: &mut Frame, dispatch_at: u64) {
     if let Some(_) = TIMER {
-        arm_timer(kernel.timer_deadline());
+        arm_timer(kernel.timer_deadline(dispatch_at));
         frame.pstate &= !0x80;
     }
 }

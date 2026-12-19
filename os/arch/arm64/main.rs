@@ -212,14 +212,15 @@ unsafe fn select(kernel: &mut Kernel) -> *mut Frame {
     }
     core::arch::asm!("msr tpidr_el0, {}",in(reg) TP[slot]);
     if reply { apply_reply(frame, &context); }
-    kernel.account_dispatch(micros() as u32);
+    let dispatch_at = micros();
+    kernel.account_dispatch(dispatch_at as u32);
     #[cfg(feature = "irq-test")]
-    irq::check_dispatch(kernel, slot);
+    irq::check_dispatch(kernel, slot, dispatch_at);
     #[cfg(not(feature = "tb128fu"))]
-    preemption::dispatch(kernel, frame);
+    preemption::dispatch(kernel, frame, dispatch_at);
     // Keep the synchronous boot services and monitor cooperative.
     #[cfg(feature = "virt-process")]
-    if slot >= 2 { preemption::dispatch(kernel, frame); }
+    if slot >= 2 { preemption::dispatch(kernel, frame, dispatch_at); }
     frame
 }
 

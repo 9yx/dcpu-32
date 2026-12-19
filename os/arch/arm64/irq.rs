@@ -351,7 +351,7 @@ pub(super) unsafe fn start_scheduler() {
     crate::FRAMES[1].pc = timed_server as *const () as u64;
 }
 
-pub(super) unsafe fn check_dispatch(kernel: &crate::Kernel, slot: usize) {
+pub(super) unsafe fn check_dispatch(kernel: &crate::Kernel, slot: usize, dispatch_at: u64) {
     let ticks = TICKS.load(Ordering::Relaxed);
     if ticks > QUANTA {
         if slot == 1 { RECEIVE_AT.store(crate::micros() + 25_000, Ordering::Relaxed); }
@@ -364,9 +364,10 @@ pub(super) unsafe fn check_dispatch(kernel: &crate::Kernel, slot: usize) {
     }
     if ticks == QUANTA {
         assert!(kernel.has_deadlines() && kernel.timer_delay() < kernel.dispatch_quantum());
-        assert_eq!(kernel.timer_deadline(), RECEIVE_AT.load(Ordering::Relaxed));
+        assert_eq!(kernel.timer_deadline(dispatch_at), RECEIVE_AT.load(Ordering::Relaxed));
     } else {
         assert_eq!(slot, ticks as usize % 2);
+        assert_eq!(kernel.timer_deadline(dispatch_at), dispatch_at + u64::from(kernel.dispatch_quantum()));
     }
 }
 

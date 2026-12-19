@@ -3314,14 +3314,14 @@ mod tests {
         run(&mut kernel, CLIENT, CLOCK_SLEEP_US, 0, [10, 0, 0, 0]);
         run(&mut kernel, 2, CLOCK_SLEEP_US, 0, [20, 0, 0, 0]);
         assert_eq!(kernel.timer_delay(), 10);
-        assert_eq!(kernel.timer_deadline(), 4);
+        assert_eq!(kernel.timer_deadline(u64::MAX - 5), 4);
         kernel.sample_clock(3);
         assert_eq!(kernel.timer_delay(), 1);
-        assert_eq!(kernel.timer_deadline(), 4);
+        assert_eq!(kernel.timer_deadline(3), 4);
         assert!(!kernel.tasks[CLIENT].runnable());
         kernel.sample_clock(4);
         assert_eq!(kernel.timer_delay(), 10);
-        assert_eq!(kernel.timer_deadline(), 14);
+        assert_eq!(kernel.timer_deadline(4), 14);
         assert!(kernel.tasks[CLIENT].runnable());
         assert!(!kernel.tasks[2].runnable());
         kernel.sample_clock(14);
@@ -3330,11 +3330,29 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_latency_does_not_spend_the_next_quantum_or_postpone_ipc() {
+        let mut k = boot();
+        k.sample_clock(100);
+        assert_eq!(k.timer_deadline(20_100), 20_100 + u64::from(k.dispatch_quantum()));
+
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 25_100, 0, 0]);
+        assert_eq!(k.timer_deadline(20_100), 25_100);
+        assert_eq!(k.timer_deadline(30_100), 25_100);
+    }
+
+    #[test]
+    fn dispatch_latency_wraps_with_the_raw_clock() {
+        let mut k = boot();
+        k.sample_clock(u64::MAX - 5);
+        assert_eq!(k.timer_deadline(3), 3 + u64::from(k.dispatch_quantum()));
+    }
+
+    #[test]
     fn idle_skips_dispatch_quanta_and_tracks_the_earliest_wait() {
         let mut k = boot();
         k.sample_clock(100);
         run(&mut k, CLIENT, dcpu32_os_abi::CLOCK_SLEEP_US, 0, [40_000, 0, 0, 0]);
-        assert_eq!(k.timer_deadline(), 100 + u64::from(k.dispatch_quantum()));
+        assert_eq!(k.timer_deadline(100), 100 + u64::from(k.dispatch_quantum()));
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 25_100, 0, 0]);
         assert!(k.selected(|_, _, _| Err(14)).is_null());
         assert_eq!(k.idle_deadline(), 25_100);

@@ -186,10 +186,13 @@ impl Kernel {
         self.group_quantum(limit)
     }
 
-    /// Absolute deadline in the board's raw microsecond clock. Anchor it to
-    /// the sample that determined the remaining waits, not a later MMIO read.
-    pub fn timer_deadline(&self) -> u64 {
-        self.clock_raw.wrapping_add(u64::from(self.timer_delay()))
+    /// CPU budget starts at dispatch. Wall-clock waits still count from
+    /// the last sample, including time spent handling the previous trap.
+    pub fn timer_deadline(&self, dispatch_at: u64) -> u64 {
+        let latency = dispatch_at.wrapping_sub(self.clock_raw);
+        let budget = latency.saturating_add(u64::from(self.dispatch_quantum()));
+        let limit = budget.min(u64::from(u32::MAX)) as u32;
+        self.clock_raw.wrapping_add(u64::from(self.next_delay(limit)))
     }
 
     /// No running thread needs a quantum in idle. Bound the interval to
