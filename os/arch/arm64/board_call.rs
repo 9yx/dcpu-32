@@ -72,4 +72,6 @@ calls! {
     BootWindow = 62 => 0,
     BootOnce = 63 => 0,
     WorkerProbe = 64 => 0,
+    WorkerStats = 65 => 0,
+    WorkerPower = 66 => 0,
 }

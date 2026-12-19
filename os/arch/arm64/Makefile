@@ -22,7 +22,7 @@ ifeq ($(WORKER_PROBE),1)
 TABLET_FEATURE := worker-probe
 CONSOLE_FLAGS := --cfg worker_probe
 else
-TABLET_FEATURE := tb128fu
+TABLET_FEATURE := tablet-smp
 endif
 tablet: console
 	ARM64_USER=$(USER)/console.bin $(MAKE) build FEATURE=$(TABLET_FEATURE) OUT=$(OUT)/tablet

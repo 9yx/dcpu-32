@@ -146,7 +146,7 @@ irq_resumed:
 "#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
     ipi = const cfg!(feature = "irq-test") as usize,
-    test = const cfg!(any(feature = "irq-test", feature = "virt-process", feature = "worker-probe")) as usize);
+    test = const cfg!(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp")) as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 
@@ -206,6 +206,16 @@ pub unsafe fn disable_timer(sgi: usize) {
     asm!("msr cntv_ctl_el0, xzr", "isb");
     write(sgi, 0x180, 1 << PPI);
     asm!("msr ICC_IGRPEN1_EL1, xzr", "dsb sy", "isb");
+}
+
+#[cfg(feature = "tablet-smp")]
+pub(super) unsafe fn worker_timer_quiet(sgi: usize) -> bool {
+    let bit = 1 << PPI;
+    if !wait(|| read(sgi - 0x10000, 0) & 8 == 0
+        && (read(sgi, 0x100) | read(sgi, 0x300)) & bit == 0) { return false; }
+    write(sgi, 0x280, bit);
+    asm!("dsb sy");
+    wait(|| read(sgi, 0x200) & bit == 0)
 }
 
 pub unsafe fn redistributor(cpu: usize) -> Option<usize> {
@@ -615,8 +625,8 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     (resumed, elapsed, pc as u32, progress as u32)
 }
 
-/// Keep CPU 0 masked. Only the two secondary workers enable local delivery.
-#[cfg(feature = "worker-probe")]
+/// Keep CPU 0 masked. Only secondary workers enable local delivery.
+#[cfg(feature = "tablet-smp")]
 pub(super) unsafe fn worker_route(start: bool) -> bool {
     static mut ACTIVE: Option<Route> = None;
     let active = &mut *(&raw mut ACTIVE);

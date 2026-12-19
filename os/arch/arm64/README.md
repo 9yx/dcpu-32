@@ -368,14 +368,34 @@ normal tablet image. A failed early boot can stop before USB is available.
 Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local
 `BOARD_DTB` to check the reference tree and corrupted variants offline.
 
+### TB128FU application scheduling
+
+The standard `make monitor` build selects `tablet-smp`. After validating the
+eight-CPU topology, the first dispatch with at least two eligible applications
+attempts to enable Group 1 delivery. A rejected route leaves the system
+cooperative until reboot. CPU 0 keeps IRQs masked and owns scheduling, USB
+and synchronous services. A single runnable application still runs locally.
+CPUs 1–7 execute timed application slices. Each detaches from its process
+before waiting for the next batch. A smaller batch can reuse a subset of
+these workers. On return to the console the coordinator stops them one by
+one, retaining the distributor route across launches.
+
+Use the matching installed `proctest` with the `workers` operand. From this
+directory, `python3 -B check_workers.py --seconds 60` runs the workload over
+paired USB without flashing. Each invocation must return zero, overlap all
+seven workers, interrupt application code on every worker and finish with
+all seven CPUs offline. The `smpstat` command reports cumulative full-width
+overlaps (O) and per-worker IRQ counts. `smppower` reports cumulative
+resident worker starts and stops. All counters are hexadecimal.
+
 ### TB128FU two-worker preemption experiment
 
 Back up the [sealed working build](../../../docs/alpha.md) before building.
 From this directory run `make apps COMMANDS=proctest` and then
 `make monitor WORKER_PROBE=1` in the same private build tree. This embeds
 the signed test program so the experiment leaves the installed utilities
-alone. Only this diagnostic console provides `smpirq`. The normal build
-keeps cooperative scheduling on the tablet.
+alone. Only this diagnostic console provides `smpirq`. It disables automatic
+dispatch to the seven workers.
 
 After updating the development tablet, use a fresh boot with all secondary
 CPUs offline. Run `python3 -B usb_debug.py run smpirq` once. The privileged

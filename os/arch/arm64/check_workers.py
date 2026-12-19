@@ -1,0 +1,72 @@
+"""Exercise the installed POSIX scheduler on a paired TB128FU without flashing."""
+import argparse
+import contextlib
+import io
+import re
+import time
+
+from usb_debug import connect, run_line, status
+
+
+def check(fd, seconds):
+    def run(command):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return run_line(fd, command).strip()
+
+    def counters(command, labels):
+        reply = run(command)
+        fields = reply.split()
+        if len(fields) != 8 or any(not re.fullmatch(label + r"=[0-9A-F]{8}", field)
+                                   for label, field in zip(labels, fields)):
+            raise RuntimeError(f"{command}: {reply!r}")
+        return [int(field[2:], 16) for field in fields]
+
+    def power():
+        reply = run("smppower")
+        match = re.fullmatch(r"ON=([0-9A-F]{8}) OFF=([0-9A-F]{8})", reply)
+        if not match:
+            raise RuntimeError(f"smppower: {reply!r}")
+        return [int(value, 16) for value in match.groups()]
+
+    state, _, build, _ = status(fd)
+    if state:
+        raise RuntimeError("Client stopped")
+    print(f"build={build.hex()} {run('health')}", flush=True)
+    before = counters("smpstat", "O1234567")
+    previous = power()
+    start = time.monotonic()
+    rounds = 0
+    totals = [0] * 8
+    while rounds < 2 or time.monotonic() - start < seconds:
+        reply = run("proctest workers")
+        code = run("status")
+        if reply or code != "0":
+            raise RuntimeError(f"proctest workers: {reply!r}, status={code}")
+        after = counters("smpstat", "O1234567")
+        delta = [(b - a) % (1 << 32) for a, b in zip(before, after)]
+        if not all(delta):
+            raise RuntimeError(f"missing overlap or IRQs: {delta}")
+        if counters("cores", "01234567") != [0] + [1] * 7:
+            raise RuntimeError("Workers still online after foreground exit")
+        current_power = power()
+        transitions = [(b - a) % (1 << 32) for a, b in zip(previous, current_power)]
+        if transitions != [7, 7]:
+            raise RuntimeError(f"expected one start and stop per worker: {transitions}")
+        previous = current_power
+        state, _, current, _ = status(fd)
+        if state or current != build:
+            raise RuntimeError("USB monitor changed")
+        rounds += 1
+        totals = [a + b for a, b in zip(totals, delta)]
+        before = after
+        if rounds <= 2 or rounds % 25 == 0:
+            print(f"{rounds=} {delta=} {transitions=} {run('health')}", flush=True)
+    print(f"{rounds=} seconds={time.monotonic() - start:.1f} overlap={totals[0]} IRQs={totals[1:]}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=60)
+    args = parser.parse_args()
+    with connect() as device:
+        check(device, args.seconds)
