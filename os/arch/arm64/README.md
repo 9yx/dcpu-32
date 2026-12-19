@@ -52,6 +52,26 @@ visible enabled and active standard SPIs. No interrupt is delivered by
 this test. R is zero for success, 1 for an unknown controller, 2 for an
 unavailable timer, 3 for a missed deadline and 4 for a restore failure.
 
+The explicit `irqonce` console diagnostic changes global GIC routing
+until reset. It is never invoked by tablet startup or the mixed USB
+suite. CPU 0 consumes the single attempt for this boot before starting
+CPU 1. The [worker](gic.rs) checks the board identity, masked timer,
+idle local interrupts and visible SPI state. With forwarding disabled,
+it enables affinity routing, enables only the timer PPI locally, then
+allows Group 1 delivery during a bounded EL1 wait. It disables forwarding
+and leaves affinity routing set. Do not clear ARE with a reverse write.
+The local PPI configuration and timer are checked after restoration.
+
+The eight hex fields report R (result), B (initial distributor control),
+C (during delivery), I (acknowledged INTID), D (elapsed ticks), E (enabled
+local interrupt mask), T (timer control after delivery) and A (final
+distributor control). R codes 1–6 identify failed preconditions, routing,
+local setup, forwarding, delivery and cleanup. An all-FFFFFFFF reply
+means no attempt was available. For the Lenovo profile success requires
+I=13, E=00080000, T=0 and A=10 in hex. This does not enable EL0 preemption
+on the tablet. QEMU verifies the single extra IRQ on CPU 1 and rejection
+of a second request.
+
 The Lenovo IRQ test uses SMC and two clusters. Keep it separate from the
 normal tablet image. A failed early boot can stop before USB is available.
 Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local

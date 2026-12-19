@@ -128,7 +128,7 @@ pub unsafe fn enter(cpu: usize) -> bool {
     extern "C" { fn round_client(); }
     let lane = (&raw mut LANES).cast::<Frame>().add(cpu);
     let timer = if (*lane).pc == round_client as *const () as u64 {
-        let Some(sgi) = crate::irq::enable_timer(cpu) else { return false; };
+        let Some(sgi) = crate::gic::enable_timer(cpu) else { return false; };
         Some(sgi)
     } else { None };
     let original: u64;
@@ -165,7 +165,7 @@ pub unsafe fn enter(cpu: usize) -> bool {
     asm!("mrs {}, tpidr_el0", "msr tpidr_el0, {}", out(reg) tp, in(reg) original);
     TLS[cpu].store(tp, Ordering::Release);
     if let Some(sgi) = timer {
-        crate::irq::disable_timer(sgi);
+        crate::gic::disable_timer(sgi);
         return esr == u64::MAX;
     }
     esr == (0x15 << 26 | 1 << 25 | 7)

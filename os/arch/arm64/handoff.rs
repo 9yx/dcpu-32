@@ -163,14 +163,17 @@ unsafe extern "C" fn slice_worker(cpu: usize) {
     let here: u64;
     asm!("mrs {}, mpidr_el1", out(reg) here);
     let mode = ROUND_ACTIVE.load(Ordering::Acquire);
-    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST) {
+    if here & 0xff00ffffff == psci::BOARD.affinity(cpu) && matches!(mode, ENTER | TRANSLATE | IRQ_INFO | TIMER_TEST | IRQ_ONCE) {
         slot.stage.store(1, Ordering::Release);
         let mail = slot.slice.get().cast::<Slice>();
         // The cold CPU still has the MMU off. No GIC page is mapped
         // into a running process and the diagnostic never enters EL0.
-        if matches!(mode, IRQ_INFO | TIMER_TEST) {
-            let info = if mode == TIMER_TEST { crate::gic::timer_test() }
-                else { crate::gic::snapshot(cpu) };
+        if matches!(mode, IRQ_INFO | TIMER_TEST | IRQ_ONCE) {
+            let info = match mode {
+                IRQ_ONCE => crate::gic::irq_once(cpu),
+                TIMER_TEST => crate::gic::timer_test(),
+                _ => crate::gic::snapshot(cpu),
+            };
             for (dst, word) in (*mail).frame.x.iter_mut().zip(info) {
                 *dst = u64::from(word);
             }
@@ -223,10 +226,24 @@ const TRANSLATE: u32 = 2;
 const IRQ_INFO: u32 = 3;
 const TIMER_TEST: u32 = 4;
 
+pub const IRQ_ONCE: u32 = 5;
+
 pub unsafe fn irq_info(test_timer: bool) -> [u32; 8] {
+    inspect(if test_timer { TIMER_TEST } else { IRQ_INFO })
+}
+
+pub unsafe fn irq_once(count: usize) -> [u32; 8] {
+    // Owned by CPU 0. Consume the request even if the worker fails to join.
+    static mut USED: bool = false;
+    if USED || !(2..=8).contains(&count) || psci::affinity(0) != 0
+        || (1..count).any(|i| psci::affinity(i) != 1) { return [u32::MAX; 8]; }
+    USED = true;
+    inspect(IRQ_ONCE)
+}
+
+unsafe fn inspect(mode: u32) -> [u32; 8] {
     let frame = Frame { x: [0; 31], sp: 0, pc: 0, pstate: 0x3c0 };
     let input = Slice::new(frame, 0, 0, None);
-    let mode = if test_timer { TIMER_TEST } else { IRQ_INFO };
     match dispatch_lanes([1], [input], mode) {
         Some([out]) => core::array::from_fn(|i| out.frame.x[i] as u32),
         None => [u32::MAX; 8],

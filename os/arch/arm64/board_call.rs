@@ -62,4 +62,5 @@ calls! {
     ArmSlotRun = 52 => 0,
     IrqInfo = 53 => 0,
     TimerTest = 54 => 0,
+    IrqOnce = 55 => 0,
 }

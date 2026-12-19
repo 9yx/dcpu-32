@@ -1,12 +1,100 @@
 //! Physical GICv3 discovery on a topology-checked CPU before MMU enable.
 use crate::psci::BOARD;
-use core::{arch::asm, ptr::read_volatile};
+use core::{arch::{asm, global_asm}, ptr::{read_volatile, write_volatile}};
 use dcpu32_arm64::topology::Board;
+
+#[no_mangle]
+#[link_section = ".cpu_mail"]
+static LAST_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+global_asm!(r#"
+    .text
+// EL1h vector. Only the local virtual timer is enabled during this interval.
+// Stop the level source before EOI. Spurious IDs require no EOI.
+.global local_irq
+local_irq:
+    stp x0, x1, [sp, #-16]!
+    mrs x0, ICC_IAR1_EL1
+    ldr x1, =ROUND_ACTIVE
+    ldar w1, [x1]
+    cmp w1, #{once}
+    .if {test}
+    b.ne 1f
+    .else
+    b.ne fault
+    .endif
+    ldr x1, =LAST_IRQ
+    str w0, [x1]
+1:  cmp x0, #1020
+    b.hs 3f
+    cmp x0, #{ppi}
+    b.ne 2f
+    msr cntv_ctl_el0, xzr
+    isb
+    msr ICC_EOIR1_EL1, x0
+3:  ldp x0, x1, [sp], #16
+    eret
+2:  msr ICC_EOIR1_EL1, x0
+    mrs x1, spsr_el1
+    orr x1, x1, #0x80
+    msr spsr_el1, x1
+    b 3b
+    .ltorg
+"#, ppi = const PPI, once = const crate::handoff::IRQ_ONCE, test = const cfg!(feature = "irq-test") as usize);
 
 pub const PPI: u32 = if matches!(BOARD, Board::Virt) { 27 } else { 19 };
 
 pub unsafe fn read(base: usize, offset: usize) -> u32 {
     read_volatile((base + offset) as *const u32)
+}
+
+pub unsafe fn write(base: usize, offset: usize, value: u32) {
+    write_volatile((base + offset) as *mut u32, value)
+}
+pub unsafe fn wait(mut ready: impl FnMut() -> bool) -> bool {
+    let hz: u64;
+    asm!("mrs {}, cntfrq_el0", out(reg) hz);
+    let start = counter();
+    while !ready() {
+        if counter().wrapping_sub(start) >= hz { return false; }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+pub unsafe fn enable_timer(cpu: usize) -> Option<usize> {
+    let mpidr: u64;
+    asm!("mrs {}, mpidr_el1", out(reg) mpidr);
+    let id = BOARD.affinity(cpu);
+    if mpidr & 0xff00ffffff != id { return None; }
+    let r = redistributor(cpu)?;
+    write(r, 0x14, read(r, 0x14) & !2);
+    if !wait(|| read(r, 0x14) & 4 == 0) { return None; }
+    let sgi = r + 0x10000;
+    let bit = 1 << PPI;
+    if read(sgi, 0x100) != 0 { return None; }
+    let mut sre: u64;
+    asm!("mrs {}, ICC_SRE_EL1", out(reg) sre);
+    if sre & 1 == 0 {
+        asm!("msr ICC_SRE_EL1, {0}", "isb", "mrs {0}, ICC_SRE_EL1", inout(reg) sre | 1 => sre, options(nostack));
+        if sre & 1 == 0 { return None; }
+    }
+    write(sgi, 0x80, read(sgi, 0x80) | bit);
+    write_volatile((sgi + 0x400 + PPI as usize) as *mut u8, 0x80);
+    write(sgi, 0x280, bit);
+    write(sgi, 0x100, bit);
+    let control: u64;
+    asm!("mrs {}, ICC_CTLR_EL1", out(reg) control);
+    asm!("dsb sy", "msr ICC_CTLR_EL1, {ctl}", "isb", "msr ICC_PMR_EL1, {pmr}",
+         "msr ICC_IGRPEN1_EL1, {one}", "isb",
+         ctl = in(reg) control & !2, one = in(reg) 1u64, pmr = in(reg) 0xffu64);
+    Some(sgi)
+}
+
+pub unsafe fn disable_timer(sgi: usize) {
+    asm!("msr cntv_ctl_el0, xzr", "isb");
+    write(sgi, 0x180, 1 << PPI);
+    asm!("msr ICC_IGRPEN1_EL1, xzr", "dsb sy", "isb");
 }
 
 pub unsafe fn redistributor(cpu: usize) -> Option<usize> {
@@ -88,4 +176,87 @@ pub unsafe fn timer_test() -> [u32; 8] {
     out[2] = elapsed as u32;
     out[3] = state as u32;
     out
+}
+
+/// One cold CPU, no other workers, EL1 interrupts masked on the boot CPU.
+/// ARE is a one-way transition. Disable forwarding after the experiment
+/// without ever writing ARE back to zero.
+pub unsafe fn irq_once(cpu: usize) -> [u32; 8] {
+    use core::sync::atomic::Ordering;
+    extern "C" { static vectors: u8; }
+    let d = BOARD.gic().0;
+    let info = snapshot(cpu);
+    let ctl = info[2];
+    let mut result = [1, ctl, ctl, u32::MAX, 0, 0, 0, ctl];
+    if cpu != 1 || ctl & 0x80000007 != 0 || info[3] != 1 || info[7] == 0
+        || info[6] & 1 != 0 { return result; }
+    let check = timer_test();
+    if check[0] != 0 || check[6] != 0 || check[7] != 0 { return result; }
+    if BOARD == Board::Lenovo && (ctl != 0 || info[1] != 19_200_000
+        || info[4] != 0 || info[5] != 0 || check[4] != 0x3b || check[5] != 0x7904f4) {
+        return result;
+    }
+    let Some(r) = redistributor(cpu) else { return result; };
+    let sgi = r + 0x10000;
+    let bit = 1 << PPI;
+    let (old_ctl, old_cval) = timer_state();
+    asm!("msr vbar_el1, {}", "isb", in(reg) &raw const vectors);
+    LAST_IRQ.store(u32::MAX, Ordering::Release);
+    let routed = ctl | 0x10;
+    write(d, 0, routed);
+    asm!("dsb sy");
+    if !wait(|| read(d, 0) & 0x80000000 == 0) || read(d, 0) != routed {
+        result[0] = 2;
+        result[7] = read(d, 0);
+        return result;
+    }
+    let group = read(sgi, 0x80);
+    let priority = (sgi + 0x400 + PPI as usize) as *mut u8;
+    let saved_priority = read_volatile(priority);
+    result[0] = 3;
+    if read(sgi, 0x100) != 0 || (read(sgi, 0x200) | read(sgi, 0x300)) & bit != 0
+        || enable_timer(cpu).is_none() {
+        result[7] = read(d, 0);
+        return result;
+    }
+    result[5] = read(sgi, 0x100);
+    if result[5] == bit {
+        write(d, 0, routed | 2);
+        asm!("dsb sy", "isb");
+        result[2] = read(d, 0);
+        if result[2] == routed | 2 {
+            let ticks = u64::from(check[1]);
+            let start = counter();
+            asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb", "msr daifclr, #2",
+                 in(reg) ticks, in(reg) 1u64);
+            while timer_state().0 & 1 != 0 && counter().wrapping_sub(start) < ticks * 50 {
+                core::hint::spin_loop();
+            }
+            asm!("msr daifset, #2", "isb");
+            let elapsed = counter().wrapping_sub(start);
+            result[3] = LAST_IRQ.load(Ordering::Acquire);
+            result[4] = elapsed as u32;
+            result[6] = timer_state().0 as u32 & 3;
+            result[0] = if result[3] == PPI && result[6] == 0
+                && (ticks..ticks * 50).contains(&elapsed) { 0 } else { 5 };
+        } else { result[0] = 4; }
+    }
+    disable_timer(sgi);
+    write(d, 0, routed);
+    asm!("dsb sy");
+    let idle = wait(|| read(d, 0) & 0x80000000 == 0 && read(r, 0) & 8 == 0);
+    write(sgi, 0x280, bit);
+    write_volatile(priority, saved_priority);
+    write(sgi, 0x80, group);
+    asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "dsb sy", "isb",
+         in(reg) old_cval, in(reg) old_ctl & 3);
+    result[7] = read(d, 0);
+    let (ctl_after, cval_after) = timer_state();
+    if !idle || result[7] != routed || read(sgi, 0x100) != 0
+        || (read(sgi, 0x300) | read(sgi, 0x200)) & bit != 0
+        || read(sgi, 0x80) != group || read_volatile(priority) != saved_priority
+        || ctl_after & 3 != old_ctl & 3 || cval_after != old_cval {
+        result[0] = 6;
+    }
+    result
 }

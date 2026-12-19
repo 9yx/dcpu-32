@@ -20,6 +20,7 @@ fn optional<const N: usize>(dst: &mut [u64], values: Option<[u32; N]>) {
 
 pub(crate) unsafe fn dispatch(op: BoardCall, out: &mut [u64; 31]) {
     match op {
+        IrqOnce => words(out, crate::handoff::irq_once(CPUS)),
         IrqInfo | TimerTest => words(out, if CPUS == 8 {
             crate::handoff::irq_info(op == TimerTest)
         } else { [u32::MAX; 8] }),
