@@ -580,6 +580,14 @@ these rounds and two SVCs on each other secondary. The test also checks
 the private stack marker on each return. The same return buffer used by slotrun receives peers in reverse
 order. The test rejects a stale PID and checks each trap is consumed once.
 
+In QEMU the coordinator sends a one-use DispatchTimer for each unmasked
+worker. A missing budget aborts the whole group before user entry.
+The worker starts its CPU budget after the launch gate opens. The
+absolute deadline for pending waits still runs during startup. The
+earlier deadline goes through the boot CPU's compare-register helper.
+The mixed test models 3 ms of work on CPU 1, checks the remaining 7 ms
+on CPU 2 and rejects an early timer return. Tablet workers remain masked.
+
 On 4 and 8 CPUs, `make -C os irq-check` also exercises two unrelated
 processes chosen by the ordinary queue. The [test](user_round.rs)
 starts separate addition and multiplication routines on CPU 1 and the

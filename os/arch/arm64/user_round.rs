@@ -382,7 +382,6 @@ unsafe fn independent(count: usize, both: bool) -> bool {
         let mut frame = BLANK;
         frame.x[8] = dcpu32_os_abi::process::SCHED_YIELD.into();
         frame.pc = ctx.pc.into();
-        frame.pstate &= !0x80; // arm both timer slices for this pair
         frame.sp = ctx.regs[15].into();
         frame.x[..5].copy_from_slice(&[5, 7, (SHARED + i * 8) as u64,
             (SHARED + (1 - i) * 8) as u64, expected[1 - i]]);
@@ -400,6 +399,13 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     let mut spent = [0u64; 2];
     let quanta = if both { 2 } else { 0 };
     for pass in 0..=quanta {
+        if !both || pass < quanta {
+            let Some(batch) = kernel.ordinary_batch::<2>() else { return false; };
+            for (input, (pid, ctx)) in inputs.iter_mut().zip(batch) {
+                let Some(timer) = kernel.worker_timer(pid, ctx.root) else { return false; };
+                input.preempt_after(timer);
+            }
+        }
         let Ok(results) = run_group(cpus, inputs, both) else { return false; };
         if both && (!super::handoff::workers_parked()
             || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0)) { return false; }
@@ -445,7 +451,6 @@ unsafe fn independent(count: usize, both: bool) -> bool {
                 STACKS[ctx.root as usize].0[MARKER - 1] = 1;
             } else {
                 frame.x[12] = 0; // require a new EL0 TLS read on the other CPU
-                frame.pstate &= !0x80;
             }
         }
         cpus.swap(0, 1);
@@ -700,6 +705,13 @@ unsafe fn resident_group<const N: usize>() -> bool {
     bad[N - 1] = Slice::new(inputs[N - 1].frame, 0, inputs[N - 1].ttbr, Some(map));
     if !matches!(run_group(cpus, bad, true), Err(24)) || !offline() || !untouched() { return false; }
 
+    let mut unbudgeted = inputs;
+    unbudgeted[0].frame.pstate &= !0x80;
+    // A gate rejection reports the common group abort (10 + 14).
+    if !matches!(run_group(cpus, unbudgeted, true), Err(24)) || !offline() || !untouched() {
+        return false;
+    }
+
     let kernel = &mut *(&raw mut KERNEL);
     let entries: [_; 9] = core::array::from_fn(|i| [i as u32, entry as u32, sp as u32]);
     kernel.start(&entries[..N + 2], 0);
@@ -707,7 +719,6 @@ unsafe fn resident_group<const N: usize>() -> bool {
     // A queued peer consumes a quantum while all other lanes yield.
     STACKS[2].0[MARKER - 1] = 0;
     next[1].frame.x[21] = 1;
-    next[1].frame.pstate &= !0x80;
     for pass in 1..=2 {
         // Leave the two boot roles on CPU 0.
         for _ in 0..2 {
@@ -718,6 +729,15 @@ unsafe fn resident_group<const N: usize>() -> bool {
         for (i, (_, ctx)) in batch.iter().enumerate() {
             if ctx.root as usize != i + 2 || ctx.pc as u64 != next[i].frame.pc { return false; }
             if next[i].esr != u64::MAX { super::apply_reply(&mut next[i].frame, ctx); }
+        }
+        if pass == 1 {
+            let (pid, ctx) = batch[1];
+            // Model 3 ms already charged on another worker before migration.
+            kernel.record_worker(pid, 1, 3000);
+            let Some(timer) = kernel.worker_timer(pid, ctx.root) else { return false; };
+            let now = crate::micros();
+            if timer.deadline(now) != now + 7000 { return false; }
+            next[1].preempt_after(timer);
         }
         let Ok(results) = run_group(cpus, next, true) else { return false; };
         if !workers_parked() || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0) { return false; }
@@ -746,7 +766,8 @@ unsafe fn resident_group<const N: usize>() -> bool {
                 || markers[i].read_volatile() != expected { return false; }
             if i == 1 && pass == 1 {
                 let spin = product_spin as *const () as u64;
-                if result.esr != u64::MAX || !(spin..spin + 24).contains(&result.frame.pc)
+                if result.esr != u64::MAX || result.elapsed_us() < 7000
+                    || !(spin..spin + 24).contains(&result.frame.pc)
                     || result.frame.x[11] == 0 || result.frame.x[8] >> 48 != 0xabcd { return false; }
                 STACKS[2].0[MARKER - 1] = 1;
             } else {

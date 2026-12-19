@@ -17,6 +17,23 @@ pub(super) fn quantum_us(nice: i8) -> u32 {
     QUANTUM_US.wrapping_add_signed(-400 * i32::from(nice))
 }
 
+/// Immutable timing decision handed to a CPU before it starts running.
+/// CPU time starts at user dispatch, wall time at the last clock sample.
+#[derive(Clone, Copy)]
+pub struct DispatchTimer {
+    sample: u64,
+    delay: u32,
+    quantum: u32,
+}
+
+impl DispatchTimer {
+    pub fn deadline(self, dispatch_at: u64) -> u64 {
+        let latency = dispatch_at.wrapping_sub(self.sample);
+        let budget = latency.saturating_add(u64::from(self.quantum));
+        self.sample.wrapping_add(budget.min(u64::from(self.delay)))
+    }
+}
+
 impl Context {
     pub fn clock_call(&self) -> bool {
         matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
@@ -181,13 +198,27 @@ impl Kernel {
         self.cpu_timer_quantum(thread, self.group_quantum(limit))
     }
 
+    fn dispatch_timer(&self, quantum: u32) -> DispatchTimer {
+        DispatchTimer { sample: self.clock_raw, delay: self.next_delay(u32::MAX), quantum }
+    }
+
+    /// The coordinator has admitted an ordinary batch. Check ownership
+    /// again before exporting a budget, without switching the queue head.
+    pub fn worker_timer(&self, pid: u32, root: u32) -> Option<DispatchTimer> {
+        let slot = super::task_slot(pid)?;
+        if !self.owns_trap(pid, root) || self.is_service(slot) || !self.eligible(slot)
+            || self.groups.timed() || self.has_sporadic() || self.realtime_candidates() != 0 {
+            return None;
+        }
+        let task = &self.tasks[slot];
+        let limit = task.scheduling.dispatch_limit(task.nice);
+        Some(self.dispatch_timer(self.cpu_timer_quantum(slot, limit)))
+    }
+
     /// CPU budget starts at dispatch. Wall-clock waits still count from
     /// the last sample, including time spent handling the previous trap.
     pub fn timer_deadline(&self, dispatch_at: u64) -> u64 {
-        let latency = dispatch_at.wrapping_sub(self.clock_raw);
-        let budget = latency.saturating_add(u64::from(self.dispatch_quantum()));
-        let limit = budget.min(u64::from(u32::MAX)) as u32;
-        self.clock_raw.wrapping_add(u64::from(self.next_delay(limit)))
+        self.dispatch_timer(self.dispatch_quantum()).deadline(dispatch_at)
     }
 
     /// No running thread needs a quantum in idle. Bound the interval to

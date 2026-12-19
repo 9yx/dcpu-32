@@ -105,6 +105,8 @@ pub struct Slice {
     rc: u32,
     pub start: u64,
     pub end: u64,
+    #[cfg(feature = "irq-test")]
+    timer: Option<crate::scheduler::DispatchTimer>,
 }
 
 // CPU 0 takes the first trap directly. Other workers can be selected in
@@ -150,8 +152,16 @@ impl Slice {
         end.saturating_sub(start).min(u32::MAX as u64) as u32
     }
 
+    #[cfg(feature = "irq-test")]
+    pub fn preempt_after(&mut self, timer: crate::scheduler::DispatchTimer) {
+        self.timer = Some(timer);
+        self.frame.pstate &= !0x80;
+    }
+
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
-        Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0 }
+        Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0,
+            #[cfg(feature = "irq-test")]
+            timer: None }
     }
 }
 
@@ -305,7 +315,7 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
         (*mail).rc = mapping.check();
     }
     #[cfg(feature = "irq-test")]
-    if timed && !timer_ready { (*mail).rc = 18; }
+    if timed && (!timer_ready || (*mail).timer.is_none()) { (*mail).rc = 18; }
     if mode == ENTER && GATE.load(Ordering::Acquire) != 0 {
         let state = if (*mail).rc == 0 { READY } else { REJECTED };
         slot.stage.store(state, Ordering::Release);
@@ -316,8 +326,11 @@ unsafe fn execute(slot: &Mailbox, mail: *mut Slice, mode: u32, warm: bool,
         (*mail).start = ticks();
         #[cfg(feature = "irq-test")]
         if timed {
-            asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                 in(reg) 625000u64, in(reg) 1u64);
+            let hz: u64;
+            asm!("mrs {}, cntfrq_el0", out(reg) hz);
+            let dispatch_at = crate::ticks_to_micros((*mail).start, hz);
+            let timer = (*mail).timer.take().unwrap();
+            crate::preemption::arm_timer(timer.deadline(dispatch_at));
         }
         (*mail).esr = round_enter(&raw mut (*mail).frame);
         (*mail).end = ticks();

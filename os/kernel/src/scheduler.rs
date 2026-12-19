@@ -31,6 +31,7 @@ mod seccomp;
 mod seccomp_filter;
 mod seccomp_notify;
 mod clock;
+pub use clock::DispatchTimer;
 mod process;
 mod pid_namespace;
 mod user_namespace;

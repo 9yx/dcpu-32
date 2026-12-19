@@ -315,6 +315,28 @@ mod tests {
     fn deny(_: u32, _: u32, _: &[u8]) -> Result<(), u32> { Err(14) }
 
     #[test]
+    fn worker_timer_tracks_the_task_across_migration_and_respects_wall_time() {
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 2;
+        k.tasks[3].nice = -5;
+        let (pid, ctx) = k.ordinary_peer().unwrap();
+        k.record_worker(pid, 1, 8000);
+        assert_eq!(k.worker_timer(pid, ctx.root).unwrap().deadline(50000), 54000);
+        assert_eq!(k.timer_deadline(50000), 60000);
+        k.record_worker(pid, 3, 1000);
+        assert_eq!(k.worker_timer(pid, ctx.root).unwrap().deadline(70000), 73000);
+        assert_eq!(k.selected_pid(), 3);
+        assert!(k.worker_timer(pid, 2).is_none());
+        assert!(k.worker_timer(pid + dcpu32_os_abi::MAX_TASKS as u32, ctx.root).is_none());
+        k.alarming = 1 << 2;
+        k.alarm_time[2] = 71000;
+        let timer = k.worker_timer(pid, ctx.root).unwrap();
+        assert_eq!(timer.deadline(70000), 71000);
+        assert_eq!(timer.deadline(72000), 71000);
+    }
+
+    #[test]
     fn independent_peer_preserves_order_and_rejects_shared_roots() {
         let mut k = Kernel::new();
         assert!(k.ordinary_peer().is_none());
