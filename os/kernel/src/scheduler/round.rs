@@ -23,8 +23,12 @@ impl Kernel {
                     other != slot && task.alive() && task.frame.root == t.frame.root)
             { return None; }
         }
-        let peer = if self.current == parent { c } else { p };
-        Some((peer.pid, peer.frame))
+        // Preview the same queue as rotate() without changing priority,
+        // service admission or budgets. Those policies stay serial.
+        let peer = if self.current == parent { child } else { parent };
+        if self.realtime_candidates() != 0 || self.has_sporadic() || self.groups.timed()
+            || self.next_ordinary() != Some(peer) { return None; }
+        Some((self.tasks[peer].pid, self.tasks[peer].frame))
     }
 
     pub fn selected_pid(&self) -> u32 {

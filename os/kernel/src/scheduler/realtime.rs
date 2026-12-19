@@ -371,12 +371,16 @@ impl Kernel {
         (self.mutex_priority_floor(slot).max(inherited), core::cmp::Reverse(scheduling.order))
     }
 
+    pub(super) fn realtime_candidates(&self) -> TaskMask {
+        self.realtime_queue.tasks | self.priority_ceiling.active()
+    }
+
     pub(super) fn realtime_next(&mut self) -> Option<usize> {
         self.realtime_queue.broker_admission = None;
         if self.has_sporadic() {
             self.refresh_sporadic();
         }
-        let mut remaining = self.realtime_queue.tasks | self.priority_ceiling.active();
+        let mut remaining = self.realtime_candidates();
         if remaining == 0 {
             return None;
         }

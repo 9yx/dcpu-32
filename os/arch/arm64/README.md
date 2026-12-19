@@ -140,7 +140,9 @@ Run `python3 -B os/arch/arm64/check_apps.py --core-probe forkrun` with
 signed `proctest` and `execprobe` installed. Once the service commits
 the fork, the [scheduler](../../kernel/src/scheduler/round.rs) checks
 that both process leaders are ready at the same return site with separate
-roots. [CPU 0](monitor.rs) prepares the two different syscall replies.
+roots. The peer must be next in the ordinary run queue. Real-time
+scheduling and timed groups retain serial dispatch. [CPU 0](monitor.rs)
+prepares the two different syscall replies.
 CPUs 1 and 4 check their own translations and wait for a common release.
 A failed launch or translation aborts both before user execution.
 
@@ -178,7 +180,7 @@ application itself continues under the serial scheduler.
 PARENT and CHILD are distinct root slots, not PIDs. Expect RC zero,
 `fork exec waitpid OK` and status zero. RC 1–5 indicate invalid roots,
 launch failure, rendezvous failure, private data mismatch or TLS mismatch.
-Codes above 10 are translation errors plus 10. The IRQ test also checks
+RC 24 indicates a paired preflight abort. The IRQ test also checks
 that duplicate roots are rejected and both initial words are restored.
 
 Run `python3 -B os/arch/arm64/check_apps.py --mixed-cores` for the

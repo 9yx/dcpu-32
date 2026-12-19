@@ -573,14 +573,13 @@ impl Kernel {
     }
 
     fn rotate(&mut self) {
-        if let Some(slot) = self.realtime_next() {
-            self.current = slot;
-            return;
-        }
-        let after = self.current + 1..self.slot_end;
-        if let Some(slot) = after.chain(0..=self.current).find(|&slot| self.eligible(slot)) {
+        if let Some(slot) = self.realtime_next().or_else(|| self.next_ordinary()) {
             self.current = slot;
         }
+    }
+
+    fn next_ordinary(&self) -> Option<usize> {
+        (self.current + 1..self.slot_end).chain(0..=self.current).find(|&slot| self.eligible(slot))
     }
 
     pub fn can_wait(&self) -> bool {
@@ -4567,6 +4566,27 @@ mod tests {
     }
 
     #[test]
+    fn fork_peer_must_not_jump_a_ready_process() {
+        let mut k = Kernel::new();
+        k.start(&[[0x2000, 10, 0], [0x3000, 20, 0], [0x4000, 30, 0]], 0);
+        let (child, pid) = fork(&mut k, CLIENT);
+        k.current = CLIENT;
+        k.tasks[SERVER].stopped = true;
+        assert!(k.fork_peer(CLIENT, child).is_none());
+        assert_eq!(k.current, CLIENT);
+        k.rotate();
+        assert_eq!(k.current, 2);
+        k.current = CLIENT;
+        k.tasks[2].stopped = true;
+        assert_eq!(k.fork_peer(CLIENT, child).unwrap().0, pid);
+        k.set_scheduling(child, Scheduling::new(process_abi::SCHED_FIFO, 5).unwrap(), false);
+        assert!(k.fork_peer(CLIENT, child).is_none());
+        assert_eq!(k.current, CLIENT);
+        k.rotate();
+        assert_eq!(k.current, child);
+    }
+
+    #[test]
     fn fork_peer_requires_two_ready_independent_processes() {
         let mut k = boot();
         let (child, pid) = prepare(&mut k, CLIENT);
@@ -4575,6 +4595,8 @@ mod tests {
         let parent = k.selected_pid();
         run(&mut k, SERVER, 3, parent, [0, pid, 0, 0]);
         k.current = CLIENT;
+        assert!(k.fork_peer(CLIENT, child).is_none());
+        k.tasks[SERVER].stopped = true;
         assert_eq!(k.fork_peer(CLIENT, child).unwrap().0, pid);
         k.current = child;
         assert_eq!(k.fork_peer(CLIENT, child).unwrap().0, parent);
