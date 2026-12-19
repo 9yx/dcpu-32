@@ -371,13 +371,15 @@ Use `make -C os/arch/arm64 check-resources` with `fdtput` on PATH and a local
 ### TB128FU application scheduling
 
 The standard `make monitor` build selects `tablet-smp`. After validating the
-eight-CPU topology, the first dispatch with at least two eligible applications
+eight-CPU topology, the first ordinary application dispatch
 attempts to enable Group 1 delivery. A rejected route leaves the system
 cooperative until reboot. CPU 0 owns scheduling, USB and synchronous services.
-A single runnable application still runs locally. With two to seven eligible
+A single runnable application runs on CPU 0 with the scheduler timer armed.
+Fast SVC returns retain its original deadline. A scheduling trap masks the
+saved frame and stops the timer before another task can run. With two to seven eligible
 processes, CPUs 1–7 execute timed application slices. With eight, CPU 0 also
 runs the selected application on its current translation root. It unmasks IRQs
-only in that EL0 slice, after the seven remote lanes have passed admission.
+in the eight-way EL0 slice after the seven remote lanes have passed admission.
 The local trap returns to the coordinator, which joins the remote CPUs before
 changing scheduler state. Each secondary detaches from its process
 before waiting for the next batch. A smaller batch can reuse a subset of
@@ -386,11 +388,14 @@ one, retaining the distributor route across launches.
 
 Use the matching installed `proctest` with the `workers` operand. From this
 directory, `python3 -B check_workers.py --seconds 60` runs the workload over
-paired USB without flashing. Each invocation must return zero, overlap all
+paired USB without flashing. It first runs `proctest cputimer` alone and
+requires two or more application IRQs on CPU 0 without starting workers.
+Each subsequent `proctest workers` invocation must return zero, overlap all
 eight applications, interrupt application code on every CPU and finish with
 all seven secondary CPUs offline. The `smpstat` command reports batches with
 at least seven overlapping slices (O) and per-worker IRQ counts. `smpfull`
-reports eight-way overlap (ALL) and CPU 0 application timer IRQs (I0).
+reports eight-way overlap (ALL) and CPU 0 application timer IRQs in full
+batches (I0). `smpsolo` reports CPU 0 application IRQs outside batches (LOCAL).
 `smppower` reports cumulative
 resident worker starts and stops. All counters are hexadecimal.
 

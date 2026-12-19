@@ -625,7 +625,7 @@ unsafe fn user_timer(ticks: u64) -> (bool, u64, u32, u32) {
     (resumed, elapsed, pc as u32, progress as u32)
 }
 
-/// CPU 0 unmasks delivery only inside a full timed EL0 round.
+/// CPU 0 unmasks delivery only during timed EL0 execution.
 #[cfg(feature = "tablet-smp")]
 pub(super) unsafe fn worker_route(start: bool) -> bool {
     static mut ACTIVE: Option<Route> = None;
@@ -652,10 +652,13 @@ pub(super) unsafe fn worker_route(start: bool) -> bool {
                     assert!(saved.restore());
                     return failed;
                 }
+                crate::preemption::adopt(saved, route);
             }
             #[cfg(feature = "worker-probe")]
-            if !route.enable(&mut dist) { return failed; }
-            *active = Some(route);
+            {
+                if !route.enable(&mut dist) { return failed; }
+                *active = Some(route);
+            }
         } else if !active.take().is_some_and(|route| route.disable(&mut dist)) {
             return failed;
         }

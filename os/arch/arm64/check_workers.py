@@ -31,12 +31,29 @@ def check(fd, seconds):
     def activity():
         return pair("smpfull", "ALL", "I0") + counters("smpstat", "O1234567")[1:]
 
+    def local_irqs():
+        reply = run("smpsolo")
+        if not re.fullmatch(r"LOCAL=[0-9A-F]{8}", reply):
+            raise RuntimeError(f"smpsolo: {reply!r}")
+        return int(reply[6:], 16)
+
     state, _, build, _ = status(fd)
     if state:
         raise RuntimeError("Client stopped")
     print(f"build={build.hex()} {run('health')}", flush=True)
     before = activity()
     previous = pair("smppower", "ON", "OFF")
+    # Run before the first fork. A CPU timer can appear to work even on a
+    # cooperative kernel if its expiration is noticed at the next syscall.
+    initial = local_irqs()
+    reply = run("proctest cputimer")
+    code = run("status")
+    local = (local_irqs() - initial) % (1 << 32)
+    if reply or code != "0" or local < 2:
+        raise RuntimeError(f"proctest cputimer: {reply!r}, status={code}, IRQs={local}")
+    if activity() != before or pair("smppower", "ON", "OFF") != previous:
+        raise RuntimeError("Single-process test used workers")
+    print(f"CPU 0 local IRQs={local}", flush=True)
     start = time.monotonic()
     rounds = 0
     totals = [0] * len(before)

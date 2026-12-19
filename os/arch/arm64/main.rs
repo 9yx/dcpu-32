@@ -284,6 +284,10 @@ unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
     let next = trap_once(saved, esr, false, false);
     #[cfg(feature = "tb128fu")]
     {
+        // A fast local SVC returns the live frame with its original deadline.
+        // Its PC can match CURRENT again in a loop. Never start a batch here.
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        if (*next).pstate & 0x80 == 0 { return next; }
         let mut next = next;
         // The scheduler and its mutable borrow are finished before each
         // handoff. A returned exception is handled once, on the boot CPU.
@@ -294,6 +298,8 @@ unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
             dst.write(slice.frame);
             next = trap_once(dst, slice.esr, true, slice.local);
         }
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        monitor::dispatch_local(CURRENT.unwrap().root as usize, &mut *next);
         return next;
     }
     #[cfg(not(feature = "tb128fu"))]
@@ -305,6 +311,13 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
     if let Some(next) = monitor::handle(CURRENT.unwrap().root as u32, frame, esr) {
         return next;
     }
+    #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+    let end_local = || {
+        if !joined && (*frame).pstate & 0x80 == 0 {
+            preemption::enter_kernel(esr == u64::MAX);
+            (*frame).pstate |= 0x80;
+        }
+    };
     let saved = &*frame;
     let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
     let mut context = CURRENT.unwrap();
@@ -338,11 +351,18 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
             // the local fallback timer armed when it selected this slot.
             preemption::enter_kernel(!joined || _local);
         }
-        #[cfg(feature = "tablet-smp")]
+        #[cfg(feature = "worker-probe")]
         assert!(joined && slot >= 2);
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        if !joined {
+            assert!(slot >= 2 && saved.pstate & 0x80 == 0);
+            monitor::local_irq(saved.pc);
+        }
         context.pc = saved.pc as u32;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);
         INTERRUPTED[slot] = true;
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        end_local();
         account(kernel, false);
         #[cfg(feature = "irq-test")]
         irq::tick(slot, saved, entered, kernel.dispatch_quantum());
@@ -358,6 +378,8 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
         context.pc = saved.pc as u32;
         #[cfg(feature = "virt-process")]
         preemption::enter_kernel(false);
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        end_local();
         account(kernel, false);
         kernel.fault_trap(context, fault, |_, _, _| Err(14));
         kernel.account_kernel(entered as u32, micros());
@@ -398,6 +420,8 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
     // Fast SVCs returning directly to the same task retain its quantum.
     #[cfg(feature = "virt-process")]
     if context.root >= 2 { preemption::enter_kernel(false); }
+    #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+    end_local();
     account(kernel, true);
     kernel.sample_clock(entered);
     kernel.syscall_trap(

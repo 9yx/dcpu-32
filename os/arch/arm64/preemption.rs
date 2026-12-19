@@ -10,6 +10,12 @@ static mut TIMER: Option<(BootTimer, dcpu32_arm64::routing::Route)> = None;
 
 pub(super) unsafe fn start(saved: BootTimer, route: dcpu32_arm64::routing::Route) {
     assert_eq!(gic::enable_timer(0), Some(saved.sgi));
+    adopt(saved, route);
+}
+
+// Lenovo enables the PPI while the distributor is still quiet.
+pub(super) unsafe fn adopt(saved: BootTimer, route: dcpu32_arm64::routing::Route) {
+    assert!((&*(&raw const TIMER)).is_none());
     TIMER = Some((saved, route));
 }
 

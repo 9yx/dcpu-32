@@ -65,10 +65,24 @@ pub unsafe fn arm_workers() -> bool {
 #[cfg(feature = "tablet-smp")]
 static mut STATS: [u32; 8] = [0; 8];
 #[cfg(feature = "tablet-smp")]
-static mut FULL: [u32; 2] = [0; 2];
+static mut FULL: [u32; 3] = [0; 3];
 
 #[cfg(feature = "tablet-smp")]
-pub unsafe fn full_stats() -> [u32; 2] { FULL }
+pub unsafe fn full_stats() -> [u32; 3] { FULL }
+
+#[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+pub unsafe fn local_irq(pc: u64) {
+    if (0x42001000..0x42200000).contains(&pc) {
+        FULL[2] = FULL[2].wrapping_add(1);
+    }
+}
+
+#[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+pub unsafe fn dispatch_local(slot: usize, frame: &mut Frame) {
+    if slot >= 2 && matches!(REQUEST, Handoff::Idle) && frame.pstate & 0x80 != 0 {
+        crate::preemption::dispatch(&*(&raw const crate::KERNEL), frame, crate::micros());
+    }
+}
 
 #[cfg(feature = "tablet-smp")]
 pub unsafe fn worker_stats() -> [u32; 8] { STATS }
@@ -135,19 +149,19 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         let mut batch = [(0, crate::CURRENT.unwrap()); PEERS + 1];
         let limit = WORKERS.count_ones() as usize + usize::from(WORKERS == 0xfe);
         let width = (&*(&raw const crate::KERNEL)).ordinary_prefix(&mut batch[..limit]);
-        if width >= 2 {
-            #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
-            {
-                // ARE survives worker power-off. Never replay a partial transition.
-                static mut ROUTED: bool = false;
-                if !ROUTED {
-                    if !crate::gic::worker_route(true) {
-                        WORKERS = 0;
-                        return None;
-                    }
-                    ROUTED = true;
+        #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
+        {
+            // ARE survives worker power-off. Never replay a partial transition.
+            static mut ROUTED: bool = false;
+            if !ROUTED {
+                if !crate::gic::worker_route(true) {
+                    WORKERS = 0;
+                    return None;
                 }
+                ROUTED = true;
             }
+        }
+        if width >= 2 {
             // Mapping and admission failures occur before any user entry.
             // In that case the selected frame can still run locally.
             return run_users(slot, *next, &batch[1..width], None).ok();
