@@ -76,29 +76,45 @@ impl Kernel {
     }
 
     pub fn account_trap(&mut self, now: u32, syscall: bool) {
+        self.begin_trap(Some(now.wrapping_sub(self.dispatched_at)), syscall);
+    }
+
+    /// The coordinator already charged both workers when they joined.
+    /// Only kernel work starts here, even for a delayed peer return.
+    pub fn account_joined_trap(&mut self, syscall: bool) {
+        self.begin_trap(None, syscall);
+    }
+
+    pub(super) fn charge_execution(&mut self, running: usize, thread: usize, service: bool,
+                                    user_us: u32, defer_sporadic: bool) {
+        let bill = self.tasks[thread].leader_slot();
+        let elapsed = u64::from(user_us);
+        self.charge_round_robin(running, user_us);
+        if !defer_sporadic { self.charge_sporadic(thread, elapsed); }
+        self.groups.charge(self.tasks[bill].cgroup, elapsed);
+        self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
+        let times = &mut self.tasks[bill].cpu_times;
+        let charged = if service { &mut times.system } else { &mut times.user };
+        *charged = charged.saturating_add(elapsed);
+    }
+
+    fn begin_trap(&mut self, elapsed: Option<u32>, syscall: bool) {
         let running = self.current;
         // POSIX and its backend can both serve the same client.
         let client = self.service_cpu_client(running);
         let thread = client.unwrap_or(running);
         let bill = self.tasks[thread].leader_slot();
-        let user_us = now.wrapping_sub(self.dispatched_at);
-        self.charge_round_robin(running, user_us);
         let defer_sporadic = syscall && self.tasks[thread].scheduling.has_active_sporadic_budget();
-        if !defer_sporadic {
-            self.charge_sporadic(thread, u64::from(user_us));
+        if let Some(user_us) = elapsed {
+            self.charge_execution(running, thread, client.is_some(), user_us, defer_sporadic);
         }
-        self.groups.charge(self.tasks[bill].cgroup,u64::from(user_us));
-        let elapsed = u64::from(user_us);
-        self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);
-        let times = &mut self.tasks[bill].cpu_times;
-        let charged = if client.is_some() { &mut times.system } else { &mut times.user };
-        *charged = charged.saturating_add(elapsed);
+        let times = &self.tasks[bill].cpu_times;
         self.system_charge = if syscall {
             Some(SystemCharge::Process {
                 leader: bill,
                 thread,
                 charge_thread_clock: true,
-                sporadic_user_us: defer_sporadic.then_some(user_us),
+                sporadic_user_us: defer_sporadic.then_some(elapsed.unwrap_or(0)),
             })
         } else if times.limit.soft != RLIM_INFINITY || self.timers.has_cpu_deadlines(bill) {
             Some(SystemCharge::UserSlice(bill))
@@ -284,6 +300,30 @@ mod tests {
     use super::*;
     use super::super::{A, ARCHIVE_SLOT, B, CLIENT, SERVER};
     use dcpu32_os_abi::signal::{signal_bit, SIGMASK, SIGPENDING, SIG_BLOCK};
+
+    #[test]
+    fn joined_workers_charge_overlapping_intervals_before_either_trap() {
+        let mut k = Kernel::new();
+        k.start(&[[0; 3]; 4], 0);
+        k.current = 2;
+        k.account_dispatch(100);
+        // CPU 1 ran [110, 150), CPU 4 ran [120, 200). Both workers
+        // detached before the coordinator saw the first trap at 300.
+        k.record_worker(3, 1, 150 - 110);
+        k.record_worker(4, 4, 200 - 120);
+        assert_eq!(k.tasks[2].thread_cpu_us, 40);
+        assert_eq!(k.tasks[3].thread_cpu_us, 80);
+        k.account_joined_trap(true);
+        k.account_kernel(300, 307);
+        k.current = 3;
+        k.account_dispatch(500);
+        k.account_joined_trap(true);
+        k.account_kernel(510, 513);
+        for (slot, user, system) in [(2, 40, 7), (3, 80, 3)] {
+            assert_eq!(k.tasks[slot].cpu_times.counters(), [user, system, 0, 0]);
+            assert_eq!(k.tasks[slot].thread_cpu_us, user + system);
+        }
+    }
 
     #[test]
     fn limits_include_backend_cpu_and_changing_soft_limit_cannot_delay_hard_limit() {

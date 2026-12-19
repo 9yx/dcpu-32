@@ -103,6 +103,10 @@ fn micros() -> u64 {
     unsafe {
         core::arch::asm!("isb","mrs {}, cntvct_el0","mrs {}, cntfrq_el0",out(reg)ticks,out(reg)hz);
     }
+    ticks_to_micros(ticks, hz)
+}
+
+fn ticks_to_micros(ticks: u64, hz: u64) -> u64 {
     ticks / hz * 1_000_000 + ticks % hz * 1_000_000 / hz
 }
 
@@ -223,7 +227,7 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
 
 #[no_mangle]
 unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
-    let next = trap_once(saved, esr);
+    let next = trap_once(saved, esr, false);
     #[cfg(feature = "tb128fu")]
     {
         let mut next = next;
@@ -232,7 +236,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
         while let Some(slice) = monitor::resume(CURRENT.unwrap().root as usize, next) {
             core::arch::asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb",
                              in(reg) slice.tp, in(reg) slice.far);
-            next = trap_once(&slice.frame, slice.esr);
+            next = trap_once(&slice.frame, slice.esr, true);
         }
         return next;
     }
@@ -240,7 +244,7 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     next
 }
 
-unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
+unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
     #[cfg(feature = "tb128fu")]
     if let Some(frame) = monitor::handle(CURRENT.unwrap().root as u32, saved, esr) {
         return frame;
@@ -265,6 +269,10 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
         }
     }
     let entered = micros();
+    let account = |kernel: &mut Kernel, syscall| {
+        if joined { kernel.account_joined_trap(syscall); }
+        else { kernel.account_trap(entered as u32, syscall); }
+    };
     if context.root >= 2 && (esr >> 26 != 0x15 || esr & 0xffff != 0) {
         use scheduler::{FaultKind, UserFault};
         let kind = match esr >> 26 {
@@ -281,7 +289,7 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
             saved.pc
         };
         context.pc = saved.pc as u32;
-        kernel.account_trap(entered as u32, false);
+        account(kernel, false);
         kernel.fault_trap(
             context,
             UserFault {
@@ -323,7 +331,7 @@ unsafe fn trap_once(saved: &Frame, esr: u64) -> *const Frame {
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
     FRAMES[context.root as usize] = *saved;
-    kernel.account_trap(entered as u32, true);
+    account(kernel, true);
     kernel.sample_clock(entered);
     kernel.syscall_trap(
         context,

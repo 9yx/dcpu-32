@@ -148,6 +148,8 @@ pub unsafe fn resume(slot: usize, next: *const Frame) -> Option<crate::handoff::
         Ok(slice) => slice,
         Err(rc) => { RESULT[5] = rc; return None; }
     };
+    let kernel = &mut *(&raw mut crate::KERNEL);
+    kernel.record_worker(kernel.selected_pid(), cpu, slice.elapsed_us());
     let pc = slice.frame.pc;
     let rc = if (app || repeat) && !tablet::memory::child_stack(slice.frame.sp) { 11 }
         else if repeat && completed != 0 && slice.tp != tp { 12 }
@@ -202,8 +204,8 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     let family = matches!(REQUEST, Handoff::Family { .. });
     if family && RESULT[1] != 0 && !crate::handoff::pair_parked() { return Err(18); }
     let [a, b] = crate::handoff::run_pair(cpus, [first, second], family)?;
-    for (id, cpu) in pids.into_iter().zip(cpus) {
-        (&mut *(&raw mut crate::KERNEL)).record_worker(id, cpu);
+    for ((id, cpu), slice) in pids.into_iter().zip(cpus).zip([&a, &b]) {
+        (&mut *(&raw mut crate::KERNEL)).record_worker(id, cpu, slice.elapsed_us());
     }
     // Once either context ran, both actual returns must be dispatched.
     // Diagnostic mismatches below can never retry a pre-fork frame.

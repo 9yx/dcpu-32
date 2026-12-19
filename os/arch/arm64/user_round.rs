@@ -80,6 +80,13 @@ pair_reply:
     add x9, x9, #1
     cmp x1, x9
     b.ne 5f
+    mov x0, #0
+    mov x8, #{usage_op}
+    svc #0
+    .global pair_usage
+pair_usage:
+    cbnz x8, 5f
+    cbnz x2, 5f
     mov x8, #{yield_op}
     svc #0
     .global pair_done
@@ -165,7 +172,8 @@ yield_return:
     b 4b
 3:  svc #8
     .text
-"#, yield_op = const dcpu32_os_abi::process::SCHED_YIELD);
+"#, yield_op = const dcpu32_os_abi::process::SCHED_YIELD,
+    usage_op = const dcpu32_os_abi::PROCESS_USAGE);
 
 pub fn active() -> bool {
     ROUND_ACTIVE.load(Ordering::Acquire) != 0
@@ -314,11 +322,19 @@ unsafe fn independent(count: usize, both: bool) -> bool {
     let spin = product_spin as *const () as u64;
     // In the dual-expiry case neither task may issue a syscall until
     // both have been preempted twice and selected again by the scheduler.
+    let mut spent = [0u64; 2];
     let quanta = if both { 2 } else { 0 };
     for pass in 0..=quanta {
         let Ok(results) = run_pair(cpus, inputs, both) else { return false; };
         if both && (!super::handoff::pair_parked()
             || cpus.iter().any(|&cpu| crate::psci::affinity(cpu) != 0)) { return false; }
+        if both {
+            for (i, result) in results.iter().enumerate() {
+                let elapsed = result.elapsed_us();
+                kernel.record_worker(3 + i as u32, cpus[i], elapsed);
+                spent[i] += u64::from(elapsed);
+            }
+        }
         for (i, result) in results.iter().enumerate() {
             let Some(mut ctx) = selected(kernel) else { return false; };
             let high = if result.esr == u64::MAX { 0xabcd << 48 } else { 0 };
@@ -401,7 +417,7 @@ unsafe fn independent(count: usize, both: bool) -> bool {
             kernel.interrupt_trap(ctx);
         }
     }
-    if both { return paired_ipc(kernel, cpus, inputs, expected); }
+    if both { return paired_ipc(kernel, cpus, inputs, expected, spent); }
     for slot in 0..4 {
         let Some(ctx) = selected(kernel) else { return false; };
         if ctx.root != slot as u32 || (slot >= 2 && (ctx.pc != ends[slot - 2] as u32
@@ -414,9 +430,10 @@ unsafe fn independent(count: usize, both: bool) -> bool {
 // Two preempted clients call one service. The owner joins both CPUs
 // before delivering either trap. Only the matching reply can wake a client.
 unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
-                    mut clients: [super::handoff::Slice; 2], expected: [u64; 2]) -> bool {
+                    mut clients: [super::handoff::Slice; 2], expected: [u64; 2],
+                    mut spent: [u64; 2]) -> bool {
     use super::handoff::{run, run_pair, Mapping};
-    extern "C" { fn pair_reply(); fn pair_done(); }
+    extern "C" { fn pair_reply(); fn pair_usage(); fn pair_done(); }
     let selected = |k: &mut super::Kernel| k.selected(|_, _, _| Err(14)).as_ref().copied();
     let rotate = |k: &mut super::Kernel, root| {
         let Some(ctx) = selected(k) else { return false; };
@@ -427,7 +444,8 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
     if !rotate(kernel, 0) || !rotate(kernel, 1) { return false; }
     prepare(2, 1);
     let mut server = BLANK;
-    for reply in [false, true] {
+    for (phase, end) in [pair_reply as *const (), pair_usage as *const (), pair_done as *const ()]
+        .into_iter().enumerate() {
         let Some(first) = selected(kernel) else { return false; };
         let Some((4, second)) = kernel.ordinary_peer() else { return false; };
         for (i, ctx) in [first, second].iter().enumerate() {
@@ -435,7 +453,7 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
             super::apply_reply(&mut clients[i].frame, ctx);
         }
         let pids = [kernel.selected_pid(), 4];
-        if reply {
+        if phase != 0 {
             // After the IPC wait, prefer the CPU that issued each call.
             use crate::scheduler::CpuAffinity;
             let hard = (1 << cpus[0]) | (1 << cpus[1]);
@@ -447,23 +465,35 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
             cpus.swap(0, 1);
         }
         let Ok(results) = run_pair(cpus, clients, false) else { return false; };
-        for (pid, cpu) in pids.into_iter().zip(cpus) {
-            kernel.record_worker(pid, cpu);
+        for (i, slice) in results.iter().enumerate() {
+            let elapsed = slice.elapsed_us();
+            kernel.record_worker(pids[i], cpus[i], elapsed);
+            if phase < 2 { spent[i] += u64::from(elapsed); }
         }
         for (i, result) in results.iter().enumerate() {
             let Some(ctx) = selected(kernel) else { return false; };
             let frame = &result.frame;
             if ctx.root != 2 + i as u32 || result.esr != 0x56000000
                 || result.tp != clients[i].tp || frame.x[19] != expected[i] { return false; }
-            if reply {
-                if frame.pc != pair_done as *const () as u64
-                    || frame.x[8] != dcpu32_os_abi::process::SCHED_YIELD as u64 { return false; }
-            } else if frame.pc != pair_reply as *const () as u64 || frame.x[8] != 1
-                || frame.x[0] != 2 || frame.x[1] != expected[i] { return false; }
+            if frame.pc != end as u64 { return false; }
+            match phase {
+                0 if frame.x[8] == 1 && frame.x[0] == 2 && frame.x[1] == expected[i] => {}
+                1 if frame.x[8] == dcpu32_os_abi::PROCESS_USAGE as u64 => {}
+                2 if frame.x[8] == dcpu32_os_abi::process::SCHED_YIELD as u64
+                    && frame.x[1] == spent[i] && spent[i] >= 20_000 => {}
+                _ => return false,
+            }
+            let entered = crate::micros();
+            kernel.account_joined_trap(true);
             dispatch_svc(kernel, ctx, frame);
+            kernel.account_kernel(entered as u32, crate::micros());
         }
-        if reply { return true; }
+        if phase == 2 { return true; }
         clients = results;
+        if phase == 1 {
+            if !rotate(kernel, 0) || !rotate(kernel, 1) { return false; }
+            continue;
+        }
         // Only a successful reply puts PID 3 back in the rotation.
         for (i, op, target) in [(0, 2, 0), (0, 3, 4), (0, 3, 3),
                                 (1, 2, 0), (1, 3, 3), (1, 3, 4)] {

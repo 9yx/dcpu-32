@@ -109,6 +109,16 @@ pub struct Slice {
 }
 
 impl Slice {
+    // Convert both boundaries to preserve sub-microsecond rounding across
+    // adjacent intervals. The worker watchdog bounds a slice to seconds.
+    pub fn elapsed_us(&self) -> u32 {
+        let hz: u64;
+        unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz); }
+        let start = crate::ticks_to_micros(self.start, hz);
+        let end = crate::ticks_to_micros(self.end, hz);
+        end.saturating_sub(start).min(u32::MAX as u64) as u32
+    }
+
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
         Self { frame, tp, ttbr, mapping, rc: 0, esr: 0, far: 0, start: 0, end: 0 }
     }

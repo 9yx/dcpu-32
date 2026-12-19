@@ -49,11 +49,15 @@ impl Kernel {
         task.last_worker.map_or(0, |cpu| 1 << cpu)
     }
 
-    pub fn record_worker(&mut self, pid: u32, cpu: usize) {
+    /// Charge a completed application slice before handling either trap.
+    /// This also covers a peer killed before its queued trap is consumed.
+    pub fn record_worker(&mut self, pid: u32, cpu: usize, user_us: u32) {
         let Some(slot) = super::task_slot(pid) else { return; };
+        if self.is_service(slot) { return; }
         let task = &mut self.tasks[slot];
         if task.pid == pid && task.thread_alive() && cpu < u32::BITS as usize {
             task.last_worker = Some(cpu as u8);
+            self.charge_execution(slot, slot, false, user_us, false);
         }
     }
 
@@ -198,17 +202,19 @@ mod tests {
     fn worker_history_belongs_to_one_pid_generation() {
         let mut k = Kernel::new();
         k.start(&[[0; 3]; 3], 0);
-        k.record_worker(3, 31);
+        k.record_worker(3, 31, 1);
         assert_eq!(k.worker_mask(3), 1 << 31);
         let next = 3 + dcpu32_os_abi::MAX_TASKS as u32;
-        k.record_worker(next, 1);
-        k.record_worker(3, 32);
+        k.record_worker(next, 1, 50);
+        k.record_worker(3, 32, 50);
+        assert_eq!(k.tasks[2].thread_cpu_us, 1);
         assert_eq!(k.worker_mask(3), 1 << 31);
         assert_eq!(k.worker_mask(next), 0);
         k.tasks[2].release();
         k.tasks[2].pid = next;
         k.tasks[2].state = super::super::State::Ready;
-        k.record_worker(3, 1);
+        k.record_worker(3, 1, 50);
+        assert_eq!(k.tasks[2].thread_cpu_us, 0);
         assert_eq!(k.worker_mask(next), 0);
     }
 
