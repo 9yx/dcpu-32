@@ -94,8 +94,12 @@ shared libraries, process slot reuse and GPI.
 The kernel and applications still build with the soft-float ABI. Explicit
 FP and Advanced SIMD instructions in EL0 have per-task state. The common
 [exception entry](entry.S) saves Q0–Q31, FPCR and FPSR on every synchronous
-trap and user IRQ. The 800-byte [frame](main.rs) travels through the same
-worker mailbox as the integer state. Fork copies it and successful exec
+trap and user IRQ. Before entering EL0, restore leaves the destination on
+the privileged stack. The vector saves directly into that 800-byte
+[frame](main.rs), using just 32 stack bytes for the pointer and scratch
+registers. A spurious IRQ pops only the scratch pair. The USB monitor uses
+its own frame while the client is stopped. A secondary CPU writes into its
+private frame and the boot CPU imports the result after joining the worker. Fork copies it and successful exec
 starts with a clean register bank. The USB register snapshot remains the
 original 34 words. SVE and SME are outside this context format.
 

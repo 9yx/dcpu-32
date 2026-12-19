@@ -225,34 +225,32 @@ unsafe fn run_users(slot: usize, frame: Frame, pid: u32, context: crate::Context
     Ok(a)
 }
 
-pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame> {
+pub unsafe fn handle(root: u32, frame: *mut Frame, esr: u64) -> Option<*mut Frame> {
+    let saved = &mut *frame;
     let class = esr >> 26;
     let svc = class == 0x15;
     let op = esr & 0xffff;
     if svc && op == 7 && (root == 1 || matches!(STOP, Some(_))) {
         tablet::bootloader();
-        HANDLER = *saved;
-        return Some(&raw const HANDLER);
+        return Some(frame);
     }
     if svc {
         if let Some(call) = entry_policy::board_call(root, saved.pc, op) {
-            HANDLER = *saved;
-            tablet::board_call(call, &mut *(&raw mut HANDLER.x));
-            return Some(&raw const HANDLER);
+            tablet::board_call(call, &mut saved.x);
+            return Some(frame);
         }
     }
     if root == 1 && svc && op == 3 {
-        HANDLER = *saved;
-        HANDLER.x[0] = snapshot();
-        return Some(&raw const HANDLER);
+        saved.x[0] = snapshot();
+        return Some(frame);
     }
     if root != 1 && svc && op == 8 && entry_policy::boot_code(saved.pc) {
-        HANDLER = *saved;
-        HANDLER.x[0] = tablet::publish(saved.x[0] == 1) as u64;
-        if root >= 2 && saved.x[0] == 1 && HANDLER.x[0] == 1 {
+        let publish = saved.x[0] == 1;
+        saved.x[0] = tablet::publish(publish) as u64;
+        if root >= 2 && publish && saved.x[0] == 1 {
             REQUEST = REQUEST.published(root as usize);
         }
-        return Some(&raw const HANDLER);
+        return Some(frame);
     }
     if root != 0 {
         return None;
@@ -272,7 +270,7 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         } else {
             f.pstate = (f.pstate & !SS) | MASK_DEBUG;
         }
-        return Some(&raw const FRAMES[0]);
+        return Some(&raw mut FRAMES[0]);
     }
     if svc && op != 2 {
         // A step ending at an IPC boundary must not step the server.
@@ -288,7 +286,6 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
         stepping(false);
     }
     STOP = Some(class);
-    FRAMES[0] = *saved;
     let far: u64;
     asm!("mrs {}, far_el1",out(reg)far);
     HANDLER = Frame {
@@ -299,5 +296,5 @@ pub unsafe fn handle(root: u32, saved: &Frame, esr: u64) -> Option<*const Frame>
     HANDLER.x[0] = snapshot();
     HANDLER.x[1] = esr;
     HANDLER.x[2] = if matches!(class, 0x20 | 0x24) { far } else { 0 };
-    Some(&raw const HANDLER)
+    Some(&raw mut HANDLER)
 }

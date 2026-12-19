@@ -393,7 +393,8 @@ pub(super) unsafe fn tick(slot: usize, saved: &crate::Frame) {
         assert!(saved.fp.iter().all(|&q| q == (lane << 64 | lane)));
         assert_eq!(saved.fpcr, (marker & 3) << 22);
         assert_eq!(saved.fpsr, marker & 3);
-        assert_eq!(saved.sp, crate::FRAMES[slot].sp);
+        let expected_sp = if slot == 0 { &raw const crate::client_sp } else { &raw const crate::server_sp };
+        assert_eq!(saved.sp, expected_sp as u64);
     }
     if ticks == QUANTA {
         assert!(crate::micros() >= RECEIVE_AT.load(Ordering::Relaxed));

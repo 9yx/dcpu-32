@@ -48,7 +48,7 @@ pair_end:
     .global round_enter
 round_enter:
     sub sp, sp, #128
-    stp x0, x18, [sp]
+    str x18, [sp, #8]
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
     stp x23, x24, [sp, #48]
@@ -59,24 +59,19 @@ round_enter:
     str x1, [sp, #112]
     adr x1, vectors
     msr vbar_el1, x1
+    mov x1, #0x300000
+    msr cpacr_el1, x1
     isb
     b restore
 
     .global round_return
 round_return:
-    // x0 points at the frame saved by sync_el0. x1 is ESR_EL1.
-    ldr x2, [sp, #{frame_size}]
-    mov x3, #{frame_pairs}
-1:  ldp x4, x5, [x0], #16
-    stp x4, x5, [x2], #16
-    subs x3, x3, #1
-    b.ne 1b
-    add sp, sp, #{frame_size}
+    // save_el0 wrote the caller's frame in place. Return only the syndrome.
     mov x0, x1
     ldr x1, [sp, #112]
     msr vbar_el1, x1
     isb
-    ldp x1, x18, [sp]
+    ldr x18, [sp, #8]
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
@@ -97,7 +92,7 @@ slice_secondary:
 1:  wfe
     b 1b
     .ltorg
-"#, frame_size = const size_of::<Frame>(), frame_pairs = const size_of::<Frame>() / 16);
+"#);
 
 #[derive(Clone, Copy)]
 pub struct Slice {

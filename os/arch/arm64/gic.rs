@@ -90,8 +90,7 @@ local_irq:
 
 .global user_irq
 user_irq:
-    sub sp, sp, #{frame_size}
-    stp x0, x1, [sp]
+    stp x0, x1, [sp, #-16]!
     mrs x0, ICC_IAR1_EL1
     cmp x0, #1020
     b.hs 4f
@@ -125,8 +124,7 @@ user_irq:
     b save_el0
 5:  msr ICC_EOIR1_EL1, x0
     b fault
-4:  ldp x0, x1, [sp]
-    add sp, sp, #{frame_size}
+4:  ldp x0, x1, [sp], #16 // Spurious IRQ: preserve restore's return slot.
     eret
     .ltorg
 
@@ -145,7 +143,7 @@ irq_resumed:
     brk #0
 .text
     .endif
-"#, frame_size = const size_of::<crate::Frame>(), user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
+"#, user_once = const USER_IRQ_ONCE, ppi = const PPI, once = const IRQ_ONCE,
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
     ipi = const cfg!(feature = "irq-test") as usize,
     test = const cfg!(any(feature = "irq-test", feature = "virt-process")) as usize);

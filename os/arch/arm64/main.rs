@@ -48,7 +48,6 @@ mod mmu;
 mod smp;
 extern "C" { fn local_irq(); fn user_irq(); }
 global_asm!(include_str!("entry.S"),
-    frame_size = const size_of::<Frame>(),
     vectors_offset = const core::mem::offset_of!(Frame, fp),
     control_offset = const core::mem::offset_of!(Frame, fpcr),
     round = const cfg!(any(feature = "irq-test", feature = "tb128fu")) as usize,
@@ -156,7 +155,7 @@ unsafe fn transfer(op: scheduler::BufferOperation<'_>) -> Result<(), u32> {
 }
 
 // Only the five IPC arguments and status cross the 32-bit scheduler ABI.
-unsafe fn select(kernel: &mut Kernel) -> *const Frame {
+unsafe fn select(kernel: &mut Kernel) -> *mut Frame {
     #[cfg(feature = "tb128fu")]
     let returned = monitor::returned_pid(kernel);
     #[cfg(not(feature = "tb128fu"))]
@@ -248,7 +247,7 @@ fn apply_reply(frame: &mut Frame, context: &Context) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
+unsafe extern "C" fn boot(dtb: usize) -> *mut Frame {
     #[cfg(feature = "tb128fu")]
     {
         FRAMES[1].x[19] = tablet::init(dtb) as u64;
@@ -275,7 +274,7 @@ unsafe extern "C" fn boot(dtb: usize) -> *const Frame {
 }
 
 #[no_mangle]
-unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
+unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
     #[cfg(not(feature = "tb128fu"))]
     preemption::enter_kernel(esr == u64::MAX);
     let next = trap_once(saved, esr, false);
@@ -287,7 +286,9 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
         while let Some(slice) = monitor::resume(CURRENT.unwrap().root as usize, next) {
             core::arch::asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb",
                              in(reg) slice.tp, in(reg) slice.far);
-            next = trap_once(&slice.frame, slice.esr, true);
+            let dst = &raw mut FRAMES[CURRENT.unwrap().root as usize];
+            dst.write(slice.frame);
+            next = trap_once(dst, slice.esr, true);
         }
         return next;
     }
@@ -295,11 +296,12 @@ unsafe extern "C" fn trap(saved: &Frame, esr: u64) -> *const Frame {
     next
 }
 
-unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
+unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool) -> *mut Frame {
     #[cfg(feature = "tb128fu")]
-    if let Some(frame) = monitor::handle(CURRENT.unwrap().root as u32, saved, esr) {
-        return frame;
+    if let Some(next) = monitor::handle(CURRENT.unwrap().root as u32, frame, esr) {
+        return next;
     }
+    let saved = &*frame;
     let kernel = &mut *core::ptr::addr_of_mut!(KERNEL);
     let mut context = CURRENT.unwrap();
     #[cfg(feature = "tb128fu")]
@@ -309,14 +311,12 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
             if n <= dcpu32_os_abi::process::ARGUMENT_BYTES && private_output(addr, n) {
                 kernel.record_launch(core::slice::from_raw_parts(addr as *const u8, n));
             }
-            FRAMES[context.root as usize] = *saved;
-            return &raw const FRAMES[context.root as usize];
+            return frame;
         }
         if context.root == 1 && esr & 0xffff == 11 {
             kernel.sample_clock(micros());
             kernel.init_realtime(saved.x[0] * 1_000_000);
-            FRAMES[1] = *saved;
-            return &raw const FRAMES[1];
+            return frame;
         }
     }
     let entered = micros();
@@ -335,7 +335,6 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         #[cfg(feature = "irq-test")]
         irq::tick(slot, saved);
         context.pc = saved.pc as u32;
-        FRAMES[slot] = *saved;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) TP[slot]);
         INTERRUPTED[slot] = true;
         account(kernel, false);
@@ -388,8 +387,7 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         #[cfg(feature = "tb128fu")]
         {
             tablet::ipc_ok();
-            FRAMES[0] = *saved;
-            return &raw const FRAMES[0];
+            return frame;
         }
     }
     if esr & 0xffff != 0 {
@@ -400,15 +398,13 @@ unsafe fn trap_once(saved: &Frame, esr: u64, joined: bool) -> *const Frame {
         Admission::Dispatch => (),
         Admission::InvalidBootCall => fault(),
         Admission::Deny(errno) => {
-            let f = &mut FRAMES[context.root as usize];
-            *f = *saved;
+            let f = &mut *frame;
             f.x[8] = u32::MAX as u64;
             f.x[1] = errno as u64;
             return f;
         }
     }
     core::arch::asm!("mrs {}, tpidr_el0",out(reg) TP[context.root as usize]);
-    FRAMES[context.root as usize] = *saved;
     // Fast SVCs returning directly to the same task retain its quantum.
     #[cfg(feature = "virt-process")]
     if context.root >= 2 { preemption::enter_kernel(false); }
