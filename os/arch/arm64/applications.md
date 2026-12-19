@@ -60,7 +60,12 @@ At fork the [table builder](tb128fu/process_tables.rs) creates a private
 TTBR0 root for each child. Staging and exec scratch use 2 MiB blocks.
 Code, stack and data use 4 KiB pages so publication and partial ranges
 preserve their neighbors. The POSIX server selects the IPC owner's root.
-The adapter invalidates the local TLB on switches, including reused slots.
+CPU 0 switches TTBR0 with an eight-bit ASID per slot. The boot tree
+checks that all private pages are non-global. Fork invalidates the
+inactive child's ASID before reusing its root. Publication invalidates
+the current ASID on both permission changes. Both paths synchronize
+copied instructions before execution. Workers still flush locally on
+each switch because their idle root omits shared user mappings.
 
 Fork copies pages eagerly and returns EAGAIN when the slots are occupied.
 Execution is cooperative. Signed programs still share trusted service memory

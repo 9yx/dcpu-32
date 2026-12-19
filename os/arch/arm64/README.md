@@ -312,6 +312,12 @@ The trace must show two consecutive IRQs followed by an SVC on each
 worker without an intervening PSCI call. The mixed pair still tests
 cold dispatch. Timed resident dispatch is unavailable on TB128FU.
 
+On CPU 0 the IRQ check also switches between ASIDs 0 and 2 at one
+virtual stack address, then reuses ASID 2 for a third root. Seven EL0
+read-modify-write operations must leave the three backing words at
+4, 102 and 201. See [process mappings](applications.md) for the boot
+root checks and the separate worker invalidation rules.
+
 A timer return preserves the full AArch64 register frame. Only the PC
 is recorded in the scheduler on interruption. Both the single migrated
 loop and the paired loops check the upper bits of x0–x4 and x8 in EL0

@@ -5,7 +5,7 @@ use super::process_ram::{self, BANK, BASE_SLOTS};
 pub use super::process_ram::SLOTS;
 
 use crate::mmu::*;
-use super::process_tables::{self, CODE, NG, Root};
+use super::process_tables::{self, CODE, Root};
 
 // In the EL1-only gap before the fixed EL0 fixture, outside process banks.
 #[link_section = ".process_roots"]
@@ -113,6 +113,7 @@ pub unsafe fn enable(devices: u32, sensors: super::health::Resources) {
 
     if devices & (1 << 26) != 0 {
         map(SCRATCH, SCRATCH + 4 * MB, RAM | USER | XN | NG);
+        process_tables::check_private(tables, regions());
         let l2 = (tables.0[0][1] as usize - tables.0.as_ptr() as usize) / PAGE;
         PROCESS_END = if devices & process_ram::EXTENDED != 0 { SLOTS } else { BASE_SLOTS };
         for addr in (2..PROCESS_END).flat_map(|slot| {
@@ -157,20 +158,25 @@ pub unsafe fn publish(commit: bool) -> bool {
                 (physical(ACTIVE, CODE, 0) + i * PAGE) as u64 | attr | NG | AF | 3,
             );
         }
-        // Only permissions change, on the one online core.
-        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb");
+        invalidate_user(ACTIVE as u8);
     };
     protect(RAM | XN);
     core::ptr::copy_nonoverlapping(STAGING as *const u8, CODE as *mut u8, 0x200000);
-    let ctr: u64;
-    asm!("mrs {}, ctr_el0",out(reg)ctr);
-    for address in (CODE..CODE + 0x200000).step_by(4 << ((ctr >> 16) & 15)) {
-        asm!("dc cvau, {}",in(reg)address);
-    }
-    asm!("dsb ish", "ic iallu", "dsb ish", "isb");
+    sync_code(CODE);
     PUBLISHED[ACTIVE] = true;
     protect(RAM | RO | USER | PXN);
     true
+}
+
+// Only publication and fork write executable bytes. Clean through the
+// alias used for the copy, then discard stale instructions on CPU 0.
+unsafe fn sync_code(start: usize) {
+    let ctr: u64;
+    asm!("mrs {}, ctr_el0",out(reg)ctr);
+    for address in (start..start + 2 * MB).step_by(4 << ((ctr >> 16) & 15)) {
+        asm!("dc cvau, {}",in(reg)address);
+    }
+    asm!("dsb ish", "ic iallu", "dsb ish", "isb");
 }
 
 const MB: usize = 1 << 20;
@@ -202,6 +208,8 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
     if parent != ACTIVE || parent == child || !(2..PROCESS_END).contains(&child) {
         return Err(11);
     }
+    // The slot is inactive. Workers detach before the owner can fork.
+    invalidate_user(child as u8);
     for (va, len, offset) in regions() {
         let target = physical(child, va, offset) as *mut u8;
         if va == SCRATCH {
@@ -210,6 +218,7 @@ pub unsafe fn duplicate(parent: usize, child: usize) -> Result<(), u32> {
             core::ptr::copy_nonoverlapping(va as *const u8, target, len);
         }
     }
+    if PUBLISHED[parent] { sync_code(process_ram::bank(child)); }
     process_tables::build(&mut ROOTS[child - 2], &*(&raw const TABLES),
         process_ram::bank(child), regions(), PUBLISHED[parent]);
     PUBLISHED[child] = PUBLISHED[parent];
@@ -226,10 +235,8 @@ pub unsafe fn activate(slot: usize) {
         assert!((2..PROCESS_END).contains(&slot));
         &raw const ROOTS[slot - 2] as usize
     };
-    // Private mappings are non-global. Keep a distinct 8-bit ASID per slot,
-    // and invalidate locally even on slot reuse after exit or exec.
-    let ttbr = process_tables::ttbr(root, slot as u8);
-    crate::mmu::switch(ttbr);
+    // Only the non-global regions differ across these roots.
+    activate_user(root, slot as u8);
     ACTIVE = slot;
 }
 
@@ -239,7 +246,7 @@ const STAGING: usize = CODE + 4 * MB;
 // longer being copied. Never take the probe address from a user register.
 unsafe fn published_child(slot: usize, ttbr: u64) -> bool {
     slot == ACTIVE && (2..PROCESS_END).contains(&slot) && PUBLISHED[slot]
-        && ttbr == process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8)
+        && ttbr == crate::mmu::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8)
 }
 
 pub fn child_stack(sp: u64) -> bool {
@@ -264,7 +271,7 @@ pub unsafe fn fork_slice(slot: usize, frame: crate::Frame, tp: u64) -> Result<cr
     if !(2..PROCESS_END).contains(&slot) || !PUBLISHED[slot] { return Err(10); }
     if !(CODE + PAGE..CODE + 2 * MB).contains(&(frame.pc as usize))
         || frame.pc & 3 != 0 || frame.pstate & 15 != 0 { return Err(13); }
-    let ttbr = process_tables::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8);
+    let ttbr = crate::mmu::ttbr(&raw const ROOTS[slot - 2] as usize, slot as u8);
     let mapping = private_mapping(slot, frame.sp, frame.pc as usize)?;
     Ok(crate::handoff::Slice::new(frame, tp, ttbr, Some(mapping)))
 }
@@ -294,7 +301,7 @@ pub unsafe fn probe_pair(parent: usize, child: usize) -> u32 {
     let slots = [parent, child];
     if child != ACTIVE || parent == child || !slots.iter().all(|&id|
         (2..PROCESS_END).contains(&id) && PUBLISHED[id]) { return 1; }
-    let roots = slots.map(|id| process_tables::ttbr(&raw const ROOTS[id - 2] as usize, id as u8));
+    let roots = slots.map(|id| crate::mmu::ttbr(&raw const ROOTS[id - 2] as usize, id as u8));
     let markers = slots.map(|id| (process_ram::bank(id) + (STAGING - CODE)) as *mut u64);
     for flag in &FLAGS { flag.store(0, Ordering::Release); }
     crate::handoff::pair(super::FORK_CPUS, roots, STAGING, FLAGS.as_ptr() as usize, markers)

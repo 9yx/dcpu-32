@@ -14,6 +14,24 @@ pub(crate) const UNCACHED: u64 = (0b10 << 8) | (1 << 2) | XN;
 #[cfg(feature = "tb128fu")]
 pub(crate) const DEVICE: u64 = (0b10 << 8) | (2 << 2) | XN;
 pub(crate) const AF: u64 = 1 << 10;
+pub(crate) const NG: u64 = 1 << 11;
+
+// TCR_EL1.AS=0. Only the low eight ASID bits are in use.
+pub(crate) fn ttbr(root: usize, slot: u8) -> u64 {
+    root as u64 | (u64::from(slot) << 48)
+}
+
+/// For roots with identical global mappings and unique live ASIDs only.
+/// The caller invalidates an ASID before recycling its root.
+pub(crate) unsafe fn activate_user(root: usize, slot: u8) {
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) ttbr(root, slot));
+}
+
+/// Complete permission changes or retire an inactive slot before reuse.
+pub(crate) unsafe fn invalidate_user(slot: u8) {
+    asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb",
+         in(reg) u64::from(slot) << 48);
+}
 
 #[repr(align(4096))]
 pub(crate) struct Tables<const N: usize>(pub [[u64; 512]; N]);

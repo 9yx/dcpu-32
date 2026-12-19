@@ -24,6 +24,14 @@ static mut LANES: [Frame; 8] = [BLANK; 8];
 
 global_asm!(r#"
     .section .fixture, "ax"
+    .global asid_client
+asid_client:
+    ldr x0, [sp]
+    add x0, x0, #1
+    str x0, [sp]
+    svc #7
+    brk #0
+
     .global sum_client
 sum_client:
     add x19, x0, x1
@@ -192,7 +200,7 @@ unsafe fn prepare(cpu: usize, root: usize) {
     tables.map(&mut next, text, 0x404ff000, RAM | XN);
     tables.map(&mut next, 0x404ff000, 0x40500000, RAM | USER | RO | PXN);
     tables.map(&mut next, 0x40500000, end, RAM | XN);
-    tables.map_range(&mut next, STACK, SHARED, &raw const STACKS[root] as usize, RAM | USER | XN);
+    tables.map_range(&mut next, STACK, SHARED, &raw const STACKS[root] as usize, RAM | USER | XN | mmu::NG);
     tables.map_range(&mut next, SHARED, SHARED + PAGE, &raw const ARRIVED as usize, RAM | USER | XN);
 }
 
@@ -522,9 +530,43 @@ unsafe fn paired_ipc(kernel: &mut super::Kernel, mut cpus: [usize; 2],
     false
 }
 
+// Exercise CPU 0's tagged switch with live global EL1 mappings. The
+// third root reuses ASID 2 while ASID 0 must keep its own stack.
+unsafe fn check_asids() -> bool {
+    extern "C" { fn asid_client(); }
+    for i in 0..3 {
+        prepare(i, i);
+        STACKS[i].0[MARKER] = 100 * i as u64;
+    }
+    let (control, tcr, mair, ttbr): (u64, u64, u64, u64);
+    asm!("mrs {}, sctlr_el1", "mrs {}, tcr_el1", "mrs {}, mair_el1", "mrs {}, ttbr0_el1",
+         out(reg) control, out(reg) tcr, out(reg) mair, out(reg) ttbr);
+    ROUND_ACTIVE.store(1, Ordering::Release);
+    mmu::enable(&raw const TREES[0] as usize, false);
+    let mut ok = true;
+    for (root, asid, expected) in [(0, 0, 1), (1, 2, 101), (0, 0, 2),
+                                   (1, 2, 102), (0, 0, 3), (2, 2, 201), (0, 0, 4)] {
+        if root == 2 { mmu::invalidate_user(asid); }
+        mmu::activate_user(&raw const TREES[root] as usize, asid);
+        let mut frame = BLANK;
+        frame.pc = asid_client as *const () as u64;
+        frame.sp = (STACK + MARKER * 8) as u64;
+        if round_enter(&mut frame) != 0x56000007 || frame.x[0] != expected {
+            ok = false;
+            break;
+        }
+    }
+    asm!("dsb sy", "msr sctlr_el1, {}", "isb", "tlbi vmalle1", "dsb sy", "isb",
+         "msr tcr_el1, {}", "msr mair_el1, {}", "msr ttbr0_el1, {}", "isb",
+         in(reg) control, in(reg) tcr, in(reg) mair, in(reg) ttbr);
+    ROUND_ACTIVE.store(0, Ordering::Release);
+    ok && [0, 1, 2].map(|i| STACKS[i].0[MARKER]) == [4, 102, 201]
+}
+
 pub unsafe fn check(count: usize) -> bool {
     extern "C" { fn round_client(); }
     mmu::init_idle();
+    if !check_asids() { return false; }
     let pc = round_client as *const () as u32;
     let entries: [_; 8] = core::array::from_fn(|i| [i as u32, pc, SHARED as u32]);
     // Exercise the same cold handoff used after publication on Lenovo.

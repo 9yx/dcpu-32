@@ -27,8 +27,8 @@ mod process_tables;
 
 #[test]
 fn process_roots_keep_neighbors_and_reset_exec_permissions() {
-    use mmu::{Tables, PAGE, RAM, USER, RO, PXN, XN, AF};
-    use process_tables::{build, code, leaf, Root, CODE, NG};
+    use mmu::{Tables, PAGE, RAM, USER, RO, PXN, XN, AF, NG};
+    use process_tables::{build, code, leaf, Root, CODE};
     const MB: usize = 1 << 20;
     // Force the stack across an L2 boundary to exercise both partial leaves.
     let ranges = [(CODE, 6*MB, 0), (0x41380000, MB, 6*MB),
@@ -40,10 +40,14 @@ fn process_roots_keep_neighbors_and_reset_exec_permissions() {
     }
     let neighbor = 0x40803000;
     boot.map(&mut next, neighbor, neighbor + PAGE, RAM | XN);
+    process_tables::check_private(&boot, ranges);
+    code(&mut boot)[511] &= !NG;
+    assert!(std::panic::catch_unwind(|| process_tables::check_private(&boot, ranges)).is_err());
+    code(&mut boot)[511] |= NG;
     let mut tree = Root::empty();
     for slot in 2..process_ram::SLOTS {
         let bank = process_ram::bank(slot);
-        let ttbr = process_tables::ttbr(0x404a9000, slot as u8);
+        let ttbr = mmu::ttbr(0x404a9000, slot as u8);
         assert_eq!(ttbr >> 48, slot as u64);
         assert_eq!(ttbr & 0x0000_ffff_ffff_ffff, 0x404a9000);
         for published in [true, false] {

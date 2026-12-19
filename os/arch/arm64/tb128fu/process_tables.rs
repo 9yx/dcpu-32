@@ -1,16 +1,10 @@
 //! A child shares the boot tree except for the four private process ranges.
 //! Build in final storage before dispatch. All addresses below live in L1[1].
-use crate::mmu::{Tables, PAGE, RAM, USER, RO, PXN, XN, AF};
+use crate::mmu::{Tables, PAGE, RAM, USER, RO, PXN, XN, AF, NG};
 
 pub const CODE: usize = 0x42000000;
-pub const NG: u64 = 1 << 11;
 const BLOCK: usize = 2 << 20;
 pub type Root = Tables<6>;
-
-// TCR_EL1.AS=0. ASID uses TTBR0_EL1[55:48], with [63:56] reserved.
-pub fn ttbr(root: usize, slot: u8) -> u64 {
-    root as u64 | (u64::from(slot) << 48)
-}
 
 pub fn leaf<const N: usize>(tree: &Tables<N>, entry: u64) -> usize {
     assert_eq!(entry & 3, 3);
@@ -21,6 +15,19 @@ pub fn code<const N: usize>(tree: &mut Tables<N>) -> &mut [u64; 512] {
     let l2 = leaf(tree, tree.0[0][1]);
     let l3 = leaf(tree, tree.0[l2][(CODE >> 21) & 511]);
     &mut tree.0[l3]
+}
+
+// Every boot mapping replaced by build() must also be ASID-local.
+// A global boot translation could otherwise survive a switch to a child.
+pub fn check_private<const N: usize>(boot: &Tables<N>, regions: [(usize, usize, usize); 4]) {
+    let l2 = leaf(boot, boot.0[0][1]);
+    for (start, len, _) in regions {
+        for va in (start..start + len).step_by(PAGE) {
+            let l3 = leaf(boot, boot.0[l2][(va >> 21) & 511]);
+            let entry = boot.0[l3][(va >> 12) & 511];
+            assert_eq!(entry & (NG | 3), NG | 3);
+        }
+    }
 }
 
 pub fn build<const N: usize>(
