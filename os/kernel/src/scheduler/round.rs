@@ -61,6 +61,21 @@ impl WorkerRun {
 }
 
 impl Kernel {
+    /// Only the selected process may submit its register message before
+    /// join. Peer traps retain scheduler order. A timer or a filter can
+    /// change another task, so those calls must wait for all CPU charges.
+    pub fn can_submit_worker_call(&self, pid: u32, frame: &Context) -> bool {
+        use super::{A, EX, SERVER, SERVER_PID, State};
+        let task = &self.tasks[self.current];
+        frame.regs[EX] == 1 && frame.regs[A] == SERVER_PID
+            && task.pid == pid && task.process_id == pid && self.owns_trap(pid, frame.root)
+            && !self.is_service(self.current) && task.state == State::Ready
+            && task.filter.is_none() && self.continue_trap.is_none()
+            && task.signals.deliverable() == 0 && !task.cancellation.async_requested()
+            && !task.cpu_times.has_cpu_limit() && !self.timers.has_cpu_deadlines(self.current)
+            && !self.has_deadlines() && self.tasks[SERVER].state != State::Dead
+    }
+
     /// Issue a fresh epoch even when a previous launch was cancelled.
     /// A spinning thread gets one extra turn per sequence of yields.
     pub fn prepare_worker(&mut self, pid: u32, root: u32) -> Option<(DispatchTimer, WorkerRun)> {
@@ -339,6 +354,40 @@ mod tests {
         assert!(k.prepare_worker(3, 2).unwrap().1.can_yield());
         k.tasks[2].filter = Some(0);
         assert!(!k.prepare_worker(3, 2).unwrap().1.can_yield());
+    }
+
+    #[test]
+    fn early_call_preserves_fifo_and_excludes_side_effects() {
+        use super::super::{A, EX, SERVER, SERVER_PID, State};
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 2;
+        let mut f = k.tasks[2].frame;
+        f.regs[EX] = 1;
+        f.regs[A] = SERVER_PID;
+        assert!(k.can_submit_worker_call(3, &f));
+        assert!(!k.can_submit_worker_call(4, &f));
+        f.root = 3;
+        assert!(!k.can_submit_worker_call(3, &f));
+        f.root = 2;
+        f.regs[A] = 0;
+        assert!(!k.can_submit_worker_call(3, &f));
+        f.regs[A] = SERVER_PID;
+        f.regs[EX] = 0;
+        assert!(!k.can_submit_worker_call(3, &f));
+        f.regs[EX] = 1;
+        k.tasks[2].filter = Some(0);
+        assert!(!k.can_submit_worker_call(3, &f));
+        k.tasks[2].filter = None;
+        k.alarming = 1 << 3;
+        assert!(!k.can_submit_worker_call(3, &f));
+        k.alarming = 0;
+        k.call(SERVER, 3);
+        assert!(k.can_submit_worker_call(3, &f));
+        k.syscall_trap(f, |_,_| unreachable!(), |_| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        assert_eq!(k.calls.pending(), &[3, 2]);
+        assert!(matches!(k.tasks[2].state, State::Sending));
+        assert!(!k.can_submit_worker_call(3, &f));
     }
 
     #[test]

@@ -50,6 +50,20 @@ fn application_svc(esr: u64, pc: u64) -> bool {
     esr == 0x56000000 && (0x42001004..=0x42200000).contains(&pc)
 }
 
+pub fn register_call(esr: u64, pc: u64, call: u64, destination: u64) -> bool {
+    application_svc(esr, pc) && call == 1 && destination == u64::from(dcpu32_os_abi::SERVER_PID)
+}
+
+#[test]
+fn early_message_checks_native_destination_and_operation() {
+    let pid = u64::from(dcpu32_os_abi::SERVER_PID);
+    assert!(register_call(0x56000000, 0x42001004, 1, pid));
+    assert!(!register_call(0x56000000, 0x42001004, 1, pid | 1 << 32));
+    assert!(!register_call(0x56000000, 0x42001004, 1 << 32 | 1, pid));
+    assert!(!register_call(0x56000001, 0x42001004, 1, pid));
+    assert!(!register_call(0x56000000, 0x40500004, 1, pid));
+}
+
 /// A detached task may be offered only for an unfiltered native yield.
 pub fn yield_request(esr: u64, pc: u64, call: u64, allowed: bool) -> bool {
     allowed && application_svc(esr, pc) && call == u64::from(SCHED_YIELD)

@@ -288,7 +288,30 @@ unsafe fn fork_run(parent: usize, child: usize, slot: usize, frame: Frame)
 
 // CPU 0 is the sole writer, including when unrelated workers are running.
 #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-pub static mut FINISHES: [u32; 4] = [0; 4];
+pub static mut FINISHES: [u32; 5] = [0; 5];
+
+#[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+unsafe fn submit_local_call(pid: u32, slice: &crate::handoff::Slice, lanes: usize) -> bool {
+    let f = &slice.frame;
+    if !slice.local || !dcpu32_arm64::paired::register_call(slice.esr, f.pc, f.x[8], f.x[0]) {
+        return false;
+    }
+    let mut context = crate::CURRENT.unwrap();
+    let kernel = &*(&raw const crate::KERNEL);
+    if crate::capture_syscall(&mut context, f, kernel.in_application_group())
+        != dcpu32_arm64::paired::Admission::Dispatch || !kernel.can_submit_worker_call(pid, &context) {
+        return false;
+    }
+    finish_frame(0, 0, slice, pid, context.root, lanes);
+    let kernel = &mut *(&raw mut crate::KERNEL);
+    let entered = crate::micros();
+    #[cfg(feature = "virt-process")]
+    crate::preemption::enter_kernel(false);
+    kernel.account_joined_trap(true);
+    crate::submit_syscall(kernel, context, entered);
+    FINISHES[4] = FINISHES[4].wrapping_add(1);
+    true
+}
 
 unsafe fn finish_frame(i: usize, home: usize, slice: &crate::handoff::Slice,
                        pid: u32, root: u32, lanes: usize) {
@@ -378,6 +401,11 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
     if family && RESULT[1] != 0 && !crate::handoff::workers_parked() { return Err(18); }
     let mut retired = 0u32;
     let mut early = |i: usize, cpu: usize, slice: &crate::handoff::Slice| {
+        if i == 0 {
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            if submit_local_call(pids[0], slice, lanes) { retired |= 1; }
+            return;
+        }
         finish_frame(i, cpu, slice, pids[i], roots[i] as u32, lanes);
         retired |= 1 << i;
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
@@ -406,6 +434,7 @@ unsafe fn run_users(slot: usize, frame: Frame, peers: &[(u32, crate::Context)], 
         return Err(16);
     }
 
+    slices[0].submitted = retired & 1 != 0;
     // A warm independent launch can reject a remote mapping after other
     // tasks entered EL0. Leave that task ready, just like a rejected queue job.
     for (cpu, slice) in cpus[..lanes].iter_mut().zip(slices.iter()) {

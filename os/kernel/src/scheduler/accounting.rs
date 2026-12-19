@@ -53,6 +53,10 @@ impl CpuTimes {
     pub(super) fn total_us(self) -> u64 {
         self.user.saturating_add(self.system)
     }
+
+    pub(super) fn has_cpu_limit(&self) -> bool {
+        self.limit.soft != RLIM_INFINITY
+    }
 }
 
 #[derive(Clone, Copy)]

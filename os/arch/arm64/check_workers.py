@@ -179,6 +179,13 @@ def check(fd, seconds):
         if counters("cores", "01234567") != [0] + [1] * 7:
             raise RuntimeError(f"Workers still online after {mode} test")
         print(f"{mode} {calls=} {interrupted=}")
+    initial = counter("smpcall", "CALL")
+    reply = run("proctest calls")
+    code = run("status")
+    submitted = (counter("smpcall", "CALL") - initial) % (1 << 32)
+    if reply or code != "0" or not submitted or counters("cores", "01234567") != [0] + [1] * 7:
+        raise RuntimeError(f"proctest calls: {reply!r} {code=} {submitted=}")
+    print(f"IPC {submitted=}")
 
 
 if __name__ == "__main__":

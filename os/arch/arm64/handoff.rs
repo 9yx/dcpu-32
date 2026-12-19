@@ -101,6 +101,7 @@ pub struct Slice {
     pub esr: u64,
     pub far: u64,
     pub local: bool,
+    pub submitted: bool,
     pub denials: u32,
     pub run: Option<crate::scheduler::WorkerRun>,
     pub queries: u32,
@@ -189,7 +190,7 @@ impl Slice {
     }
 
     pub fn new(frame: Frame, tp: u64, ttbr: u64, mapping: Option<Mapping>) -> Self {
-        Self { frame, tp, ttbr, mapping, local: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
+        Self { frame, tp, ttbr, mapping, local: false, submitted: false, denials: 0, rc: 0, esr: 0, far: 0, start: 0, end: 0,
             #[cfg(any(feature = "irq-test", feature = "virt-process", feature = "tablet-smp"))]
             timer: None,
             run: None, queries: 0, migrated_to: None }
@@ -593,7 +594,7 @@ unsafe fn dispatch_with(
     // A full process batch keeps its first task on the current CPU.
     // Only remote lanes use PSCI and mailboxes.
     #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
-    let (cpus, slices, local) = if cpus.first() == Some(&0) {
+    let (cpus, slices, mut local) = if cpus.first() == Some(&0) {
         if mode != RESIDENT || !(3..=8).contains(&cpus.len()) || slices.len() != cpus.len() { return None; }
         let (first, rest) = slices.split_first_mut()?;
         let root: u64;
@@ -683,7 +684,7 @@ unsafe fn dispatch_with(
         }
         #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
         if ready {
-            if let Some(first) = local {
+            if let Some(first) = local.as_deref_mut() {
                 // ROUND_ACTIVE redirects the local exception here.
                 first.local = true;
                 timed_slice(first);
@@ -716,6 +717,7 @@ unsafe fn dispatch_with(
             }
             pending &= !finished;
             if pending == 0 { break; }
+            if let Some(first) = local.take() { returned(0, 0, first); }
             if finished != 0 {
                 let ready = YIELDED.ready_returns(finished) & !copied;
                 for (lane, &cpu) in cpus.iter().enumerate() {

@@ -30,7 +30,7 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(error) => error as i32,
         };
     }
-    if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues")) = mode {
+    if let Some(mode @ (b"slots" | b"ready" | b"workers" | b"queues" | b"calls")) = mode {
         return capacity(mode).err().unwrap_or(0) as i32;
     }
     if mode == Some(b"ipc") {
@@ -401,6 +401,20 @@ fn timer() -> Result<(), u32> {
     Ok(())
 }
 
+// Stagger register calls among CPU-bound siblings. Each reply must still
+// identify the original caller, even if a different peer finished first.
+fn call_rounds(tag: u32) -> Result<(), u32> {
+    let pid = os::getpid()?;
+    for round in 0..12 {
+        for _ in 0..4 { os::process::sched_yield()?; }
+        if (tag + round) % 3 == 0 {
+            let start = os::time::monotonic_micros()?;
+            while os::time::monotonic_micros()?.wrapping_sub(start) < 300 { core::hint::spin_loop(); }
+        } else if os::getpid()? != pid || pid == 0 { return Err(os::EIO); }
+    }
+    Ok(())
+}
+
 // Keep every child live until fork reports exhaustion. The last writer
 // belongs to the parent, so closing it releases all readers together.
 fn capacity(mode: &[u8]) -> Result<(), u32> {
@@ -420,11 +434,11 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
                     && unsafe { core::ptr::read_volatile(&raw const MARK) } == tag;
                 // Let peers finish their deferred pipe reads before competing
                 // for more runnable slots than there are secondary CPUs.
-                if ok && matches!(mode, b"workers" | b"queues") {
+                if ok && matches!(mode, b"workers" | b"queues" | b"calls") {
                     // Each deferred read needs several server and client
                     // turns. Allow a full queue rotation per sibling.
                     for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
-                    compute(tag)?;
+                    if mode == b"calls" { call_rounds(tag)?; } else { compute(tag)?; }
                 }
                 os::exit(if ok { tag as i32 } else { 1 });
             }
@@ -439,10 +453,10 @@ fn capacity(mode: &[u8]) -> Result<(), u32> {
     };
     os::close(reader)?;
     os::close(writer)?;
-    if mode == b"queues" {
+    if matches!(mode, b"queues" | b"calls") {
         // Keep the parent runnable with eight children, even on eight CPUs.
         for _ in 0..children.len() * children.len() { os::process::sched_yield()?; }
-        compute(41)?;
+        if mode == b"calls" { call_rounds(41)?; } else { compute(41)?; }
     }
     if let Some(pid) = full {
         os::waitpid(pid, 0)?;

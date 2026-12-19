@@ -303,6 +303,14 @@ unsafe extern "C" fn trap(saved: *mut Frame, esr: u64) -> *mut Frame {
                              in(reg) slice.tp, in(reg) slice.far);
             let dst = &raw mut FRAMES[CURRENT.unwrap().root as usize];
             dst.write(slice.frame);
+            #[cfg(any(feature = "virt-process", feature = "tablet-smp"))]
+            if slice.submitted {
+                // CPU 0 already executed this CALL exactly once. Only now,
+                // after join, may selection change roots or return to EL0.
+                TP[CURRENT.unwrap().root as usize] = slice.tp;
+                next = select(&mut *(&raw mut KERNEL));
+                continue;
+            }
             next = trap_once(dst, slice.esr, true, slice.local);
         }
         #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
@@ -429,6 +437,11 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
     #[cfg(all(feature = "tablet-smp", not(feature = "worker-probe")))]
     end_local();
     account(kernel, true);
+    submit_syscall(kernel, context, entered);
+    select(kernel)
+}
+
+unsafe fn submit_syscall(kernel: &mut Kernel, context: Context, entered: u64) {
     kernel.sample_clock(entered);
     kernel.syscall_trap(
         context,
@@ -438,7 +451,6 @@ unsafe fn trap_once(frame: *mut Frame, esr: u64, joined: bool, _local: bool) -> 
         |_| fault(),
     );
     kernel.account_kernel(entered as u32, micros());
-    select(kernel)
 }
 
 #[panic_handler]

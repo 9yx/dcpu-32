@@ -469,6 +469,15 @@ return to the coordinator until a timer preemption or another centrally
 handled syscall ends the sequence. This prevents a spinning task on the
 fastest lane from repeatedly gaining an extra turn.
 
+During an independent launch CPU 0 can also submit the selected process's
+register-only CALL to the POSIX server while a peer is still running.
+The scheduler checks ownership, pending work, filters and deadlines in
+`can_submit_worker_call`. The usual syscall handler delivers or queues the
+message in FIFO order. The saved frame records submission so the coordinator
+cannot replay the trap. Selecting the receiver and switching address spaces
+still wait for all workers to finish. Run `proctest calls` with nine
+processes and compare `smpcall` before and after to count early submissions.
+
 For each unfiltered application the coordinator also snapshots the group
 and session IDs as visible in its PID namespace. These identities stay frozen
 until all workers join. During this interval `getpgid(0)` and `getsid(0)`
