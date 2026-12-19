@@ -27,7 +27,7 @@ pub struct EpollEvent {
     pub events: u32,
     pub data: u64,
 }
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 mod client {
     use super::*;
     use crate::{
@@ -45,6 +45,7 @@ mod client {
     pub fn timerfd_create(clock: i32, flags: u32) -> Result<i32, u32> {
         simple([LINUX_TIMERFD, clock as u32, flags, 0])
     }
+    #[cfg(target_arch = "dcpu32")]
     pub fn signalfd(fd: i32, mask: u32, flags: u32) -> Result<i32, u32> {
         simple([LINUX_SIGNALFD, fd as u32, mask, flags])
     }
@@ -94,20 +95,29 @@ mod client {
         timer(fd, 0, None)
     }
     pub fn epoll_wait(ep: i32, events: &mut [EpollEvent], ms: i32) -> Result<usize, u32> {
-        epoll_pwait(ep, events, ms, None)
+        wait(ep, events, (ms >= 0).then(|| ms as u64 * 1000), None)
     }
 
+    #[cfg(target_arch = "dcpu32")]
     pub fn epoll_pwait(ep: i32, events: &mut [EpollEvent], ms: i32, mask: Option<SigSet>) -> Result<usize, u32> {
         let duration = (ms >= 0).then(|| ms as u64 * 1000);
         wait(ep, events, duration, mask)
     }
 
+    #[cfg(target_arch = "dcpu32")]
     pub fn epoll_pwait2(ep: i32, events: &mut [EpollEvent], timeout: Option<Timespec>, mask: Option<SigSet>) -> Result<usize, u32> {
         wait(ep, events, poll::duration_micros(timeout)?, mask)
     }
 
     fn wait(ep: i32, events: &mut [EpollEvent], duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
         let mut wire = [0; 12 * EPOLL_BATCH];
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        let count = {
+            if mask.is_some() { return Err(crate::ENOSYS); }
+            let (request, bytes) = wait_request(ep, events.len(), duration)?;
+            transport::transfer(POLL | POLL_EPOLL, 12, &request, &mut wire[..bytes as usize])?
+        };
+        #[cfg(target_arch = "dcpu32")]
         let count = unsafe { wait_raw(ep, wire.as_mut_ptr(), events.len(), duration, mask)? };
         for (event, entry) in events.iter_mut().zip(wire[..count * 12].chunks_exact(12)) {
             event.events = u32::from_le_bytes(entry[..4].try_into().unwrap());
@@ -116,10 +126,7 @@ mod client {
         Ok(count)
     }
 
-    /// The caller grants the broker write access to the packed epoll result array.
-    pub(crate) unsafe fn wait_raw(ep: i32, out: *mut u8, entries: usize, duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
-        use dcpu32_os_abi::signal::RESTART_DEFERRED;
-        crate::pthread::cancellation::pthread_testcancel();
+    fn wait_request(ep: i32, entries: usize, duration: Option<u64>) -> Result<([u8; 12], u32), u32> {
         if entries == 0 || entries > i32::MAX as usize / 12 {
             return Err(EINVAL);
         }
@@ -127,6 +134,15 @@ mod client {
         let mut request = [0; 12];
         request[..8].copy_from_slice(&poll::deadline(duration)?.to_le_bytes());
         request[8..].copy_from_slice(&ep.to_le_bytes());
+        Ok((request, bytes))
+    }
+
+    /// The caller grants the broker write access to the packed epoll result array.
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) unsafe fn wait_raw(ep: i32, out: *mut u8, entries: usize, duration: Option<u64>, mask: Option<SigSet>) -> Result<usize, u32> {
+        use dcpu32_os_abi::signal::RESTART_DEFERRED;
+        crate::pthread::cancellation::pthread_testcancel();
+        let (request, bytes) = wait_request(ep, entries, duration)?;
         let op = POLL | POLL_EPOLL | CANCELLABLE_IO;
         loop {
             match unsafe { transport::split_exchange(op, &request, out, bytes, mask) } {
@@ -137,5 +153,5 @@ mod client {
         }
     }
 }
-#[cfg(target_arch = "dcpu32")]
+#[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
 pub use client::*;

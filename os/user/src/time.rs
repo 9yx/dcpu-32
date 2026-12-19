@@ -33,12 +33,7 @@ pub struct SignalEvent {
     pub sigev_notify_attributes: *mut core::ffi::c_void,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Itimerspec {
-    pub it_interval: Timespec,
-    pub it_value: Timespec,
-}
+pub use sleep_call::Itimerspec;
 
 pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Result<TimerId, u32> {
     let words = match notification {
@@ -180,16 +175,7 @@ pub fn realtime_micros() -> Result<u64, u32> {
     clock_micros(CLOCK_REALTIME)
 }
 
-/// Read a coherent time and clock-step generation for absolute realtime timers.
-pub(crate) fn realtime_sample() -> Result<(u64, u64), u32> {
-    let reply = crate::transport::invoke(CLOCK_REALTIME_US, 0, [0; 4]);
-    let [lo, hi, epoch_lo, epoch_hi] = reply.words;
-    if reply.status == 0 {
-        Ok((words_to_micros(lo, hi), words_to_micros(epoch_lo, epoch_hi)))
-    } else {
-        Err(errno(lo))
-    }
-}
+pub(crate) use sleep_call::realtime_sample;
 
 fn clock_micros(clock: i32) -> Result<u64, u32> {
     if let Some((id, kind)) = cpu_clock_target(clock) {

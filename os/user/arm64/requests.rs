@@ -1,13 +1,15 @@
 //! Register IPC and bounded per-process staging for the tablet.
 pub(crate) use crate::posix_ipc::invoke;
-pub use dcpu32_os_abi::{EVENT_DEADLINE, EVENT_THREAD_EXIT, signal::EVENT_INTERRUPT};
+pub use dcpu32_os_abi::{EVENT_DEADLINE, EVENT_REALTIME_DEADLINE, EVENT_THREAD_EXIT, signal::EVENT_INTERRUPT};
 
 pub fn cancel_deferred(caller: u32) -> bool {
     invoke(dcpu32_os_abi::signal::CANCEL_DEFERRED, caller, [0; 4]).status == 0
 }
 
 pub fn defer(caller: u32) -> bool {
-    invoke(dcpu32_os_abi::DEFER_REPLY, caller, [0; 4]).status == 0
+    let ok = invoke(dcpu32_os_abi::DEFER_REPLY, caller, [0; 4]).status == 0;
+    if ok { unsafe { CALLER = 0; } }
+    ok
 }
 pub(crate) use crate::posix_ipc::{call, call_words};
 use crate::{
@@ -31,6 +33,7 @@ pub fn no_echo() -> Result<(), u32> {
 pub fn ipc(op: u32, peer: u32, words: Message) -> (u32, Message) {
     let reply = crate::posix_ipc::invoke(op, peer, words);
     assert_eq!(reply.status, 0);
+    if op == 3 { unsafe { CALLER = 0; } }
     (reply.endpoint, reply.words)
 }
 
@@ -67,8 +70,16 @@ pub fn copy_input(pid: u32, dst: &mut [u8]) -> Result<(), u32> {
 }
 
 pub fn copy_output(pid: u32, src: &[u8]) -> Result<(), u32> {
-    if pid != unsafe { CALLER } || src.len() > IO_BUFFER_MAX {
+    if pid == 0 || src.len() > IO_BUFFER_MAX {
         return Err(EINVAL);
+    }
+    // A deferred epoll or buffered read only selects a client once data is
+    // ready. Never copy or consume an event if the scheduler denies ownership.
+    match unsafe { CALLER } {
+        0 if !select_deferred(pid) => return Err(crate::EAGAIN),
+        0 => (),
+        active if active != pid => return Err(EINVAL),
+        _ => (),
     }
     unsafe {
         (&mut *(&raw mut OUTPUT))[..src.len()].copy_from_slice(src);
@@ -83,14 +94,14 @@ pub fn current_caller() -> u32 {
 }
 /// The endpoint owns the staging pages. The process owns POSIX resources.
 pub fn receive() -> (u32, u32, Message) {
-    receive_until(None)
+    receive_until(None, false, None)
 }
 
-pub fn receive_until(deadline: Option<u64>) -> (u32, u32, Message) {
-    let interest = if deadline.is_some() { dcpu32_os_abi::RECEIVE_DEADLINE } else { 0 };
-    let us = deadline.unwrap_or(0);
-    let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, 0,
-        [interest, us as u32, (us >> 32) as u32, 0]);
+pub fn receive_until(
+    deadline: Option<u64>, deadline_first: bool, realtime: Option<u64>,
+) -> (u32, u32, Message) {
+    let (endpoint, args) = crate::posix_ipc::receive_deadlines(0, deadline, deadline_first, realtime);
+    let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, endpoint, args);
     assert!(reply.status >= 0);
     unsafe { CALLER = reply.endpoint; }
     (reply.endpoint, reply.status as u32, reply.words)
@@ -264,6 +275,8 @@ pub(crate) fn transfer(op: u32, arg: u32, input: &[u8], output: &mut [u8]) -> Re
     use crate::protocol::{FSTAT, FSTATAT_FETCH, FSTATVFS, STATVFS_FETCH, STAT_FETCH};
     let expected = if output.is_empty() {
         0
+    } else if op == (crate::protocol::POLL | crate::protocol::POLL_EPOLL) {
+        count.checked_mul(12).ok_or(EIO)?
     } else if op == crate::protocol::POLL {
         // The reply counts ready descriptors. All descriptors receive revents.
         let entries = input.len().checked_sub(crate::poll::HEADER).ok_or(EIO)? / crate::poll::ENTRY;

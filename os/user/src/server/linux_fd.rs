@@ -58,7 +58,7 @@ impl LinuxFds {
     }
 }
 fn clock_sample(clock: i32, mono: fn() -> Result<u64, u32>) -> Result<(u64, u64), u32> {
-    #[cfg(target_arch = "dcpu32")]
+    #[cfg(any(target_arch = "dcpu32", all(target_arch = "aarch64", target_os = "none")))]
     if clock == 0 {
         return crate::time::realtime_sample();
     }

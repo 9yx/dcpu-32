@@ -43,7 +43,8 @@ pub fn last_realtime_change(
 }
 #[path = "../src/sleep_call.rs"]
 mod sleep_call;
-pub(crate) use sleep_call::to_micros;
+pub use sleep_call::Itimerspec;
+pub(crate) use sleep_call::{realtime_sample, to_micros};
 
 pub fn monotonic_micros() -> Result<u64, u32> {
     to_micros(clock_gettime(CLOCK_MONOTONIC)?, false)

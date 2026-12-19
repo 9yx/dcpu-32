@@ -31,17 +31,29 @@ pub(super) fn serve<const N: usize>(
     mut read_key: impl FnMut() -> ([u8; N], usize),
     mut put: impl FnMut(u8),
 ) -> ! {
+    let mut deadline_event = false;
     loop {
-        while let Some((pid, reply)) = server.next_pipe_reply() {
+        // VTIME can expire without another key. Only READ_KEY samples the board.
+        while let Some((pid, reply)) = server.next_terminal_reply(&mut put, || Ok(None)) {
+            ipc(3, pid, reply);
+        }
+        let next_pipe = if deadline_event { Server::next_pipe_deadline_reply } else { Server::next_pipe_reply };
+        while let Some((pid, reply)) = next_pipe(server) {
             ipc(3, pid, reply);
         }
         while let Some((pid, reply)) = server.next_poll_reply(&mut put) {
             ipc(3, pid, reply);
         }
-        let (caller, process, req) = request::receive_until(server.poll_deadline());
+        let deadline = server.io_deadline();
+        let mapping = server.is_mapping_write_deadline(deadline);
+        let (caller, process, req) = request::receive_until(
+            deadline, mapping || server.is_socket_io_deadline(deadline), server.realtime_io_deadline(),
+        );
+        deadline_event = caller == 0 && req[1] == request::EVENT_DEADLINE;
         if caller == 0 {
             match req[1] {
-                request::EVENT_DEADLINE => (),
+                request::EVENT_DEADLINE if mapping => server.flush_active_mapping_writes(),
+                request::EVENT_DEADLINE | request::EVENT_REALTIME_DEADLINE => (),
                 request::EVENT_INTERRUPT => {
                     assert!(server.cancel_io(req[0]) && request::cancel_deferred(req[0]));
                 }

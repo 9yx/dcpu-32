@@ -6,9 +6,9 @@ use dcpu32_os_abi::{
     COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, RECEIVE_EVENT, SERVER_PID,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_KEYBOARD, EVENT_TTY_RECHECK, EVENT_UART,
-    IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_KEYBOARD, RECEIVE_UART,
+    IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL, RECEIVE_KEYBOARD, RECEIVE_UART,
     TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
-    EVENT_REALTIME_DEADLINE, RECEIVE_REALTIME_DEADLINE,
+    EVENT_REALTIME_DEADLINE,
 };
 
 // User pointers used by memory operations stay with the kernel.
@@ -256,21 +256,7 @@ fn receive_event_identity(
     if process_identity {
         interest |= dcpu32_os_abi::RECEIVE_REALTIME_STEP;
     }
-    if deadline.is_some() {
-        interest |= RECEIVE_DEADLINE;
-        if deadline_first {
-            interest |= RECEIVE_DEADLINE_FIRST;
-        }
-    }
-    let deadline = deadline.unwrap_or(0);
-    if realtime.is_some() {
-        interest |= RECEIVE_REALTIME_DEADLINE;
-    }
-    let realtime = realtime.unwrap_or(0);
-    let args = [
-        interest, deadline as u32, (deadline >> 32) as u32, realtime as u32,
-    ];
-    let endpoint = (realtime >> 32) as u32;
+    let (endpoint, args) = crate::posix_ipc::receive_deadlines(interest, deadline, deadline_first, realtime);
     let reply = if process_identity {
         let reply = invoke(dcpu32_os_abi::process::RECEIVE_PROCESS_EVENT, endpoint, args);
         if reply.status == -1 && reply.words[0] == 0 {

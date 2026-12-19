@@ -90,6 +90,20 @@ extern "C" fn console_main() -> ! {
     let mut apps = loader::Loader::new();
     #[cfg(scripted_keys)]
     unsafe {
+        assert_eq!(event_test(), Ok(()));
+        {
+            use dcpu32_user::{self as os, termios::{ICANON, TCSANOW, VMIN, VTIME}};
+            let original = os::tcgetattr(0).unwrap();
+            let mut timed = original;
+            timed.c_lflag &= !ICANON;
+            timed.c_cc[VMIN] = 0;
+            timed.c_cc[VTIME] = 1;
+            os::tcsetattr(0, TCSANOW, &timed).unwrap();
+            let start = os::time::monotonic_micros().unwrap();
+            assert_eq!(os::read(0, &mut [0; 1]), Ok(0));
+            assert!(os::time::monotonic_micros().unwrap() >= start + 100_000);
+            os::tcsetattr(0, TCSANOW, &original).unwrap();
+        }
         use dcpu32_user::poll::{poll, PollFd, POLLIN, POLLHUP};
         let (reader, writer) = dcpu32_user::pipe().unwrap();
         let mut fds = [PollFd::new(reader, POLLIN), PollFd::new(-1, POLLIN)];
@@ -355,6 +369,20 @@ extern "C" fn console_main() -> ! {
                     let len = debug::hex_reply(&mut out, template, words);
                     write(&out[..len]);
                     last_status = u64::from(result != Some(0) || !ok);
+                }
+            }
+            b"eventtest" => {
+                match event_test() {
+                    Ok(()) => {
+                        write(b"eventfd timerfd epoll OK");
+                        last_status = 0;
+                    }
+                    Err(error) => {
+                        let mut out = [0; debug::LINE_BYTES];
+                        let len = debug::hex_reply(&mut out, b"ERR=00000000", [error]);
+                        write(&out[..len]);
+                        last_status = 1;
+                    }
                 }
             }
             b"smptest" => {
@@ -718,6 +746,82 @@ impl Screen {
             _ => (),
         }
     }
+}
+
+// Exercise the real service without installing an application or touching storage.
+fn event_test() -> Result<(), u32> {
+    use dcpu32_user::{self as os, linux_events::*, poll::{poll, PollFd, POLLIN}, time::*};
+    let mut fds = [-1; 4];
+    let result = (|| {
+        fds[0] = eventfd(0, os::O_NONBLOCK)?;
+        fds[1] = epoll_create1(0)?;
+        fds[2] = timerfd_create(CLOCK_MONOTONIC, os::O_NONBLOCK)?;
+        fds[3] = timerfd_create(CLOCK_REALTIME, os::O_NONBLOCK)?;
+        let [event, ep, timer, rtc] = fds;
+        let mut bytes = [0; 8];
+        if os::read(event, &mut bytes) != Err(os::EAGAIN)
+            || os::write(event, &7u64.to_le_bytes())? != 8
+            || os::read(event, &mut bytes)? != 8 || u64::from_le_bytes(bytes) != 7 {
+            return Err(os::EIO);
+        }
+        let tag = 0x1234_5678_89ab_cdef;
+        epoll_ctl(ep, EPOLL_CTL_ADD, timer, Some(EpollEvent {
+            events: EPOLLIN | EPOLLONESHOT, data: tag,
+        }))?;
+        let mut output = [EpollEvent::default(); 2];
+        let before = monotonic_micros()?;
+        timerfd_settime(timer, 0, Itimerspec {
+            it_value: Timespec::new(0, 20_000_000), ..Default::default()
+        })?;
+        if epoll_wait(ep, &mut output, 500)? != 1
+            || output[0] != (EpollEvent { events: EPOLLIN, data: tag })
+            || !(20_000..500_000).contains(&(monotonic_micros()? - before))
+            || epoll_wait(ep, &mut output, 0)? != 0
+            || os::read(timer, &mut bytes)? != 8 || u64::from_le_bytes(bytes) != 1
+            || timerfd_gettime(timer)? != Itimerspec::default() {
+            return Err(os::EIO);
+        }
+        // Disarming a pending timer must remove its wakeup from the wait set.
+        timerfd_settime(timer, 0, Itimerspec {
+            it_value: Timespec::new(0, 2_000_000), ..Default::default()
+        })?;
+        timerfd_settime(timer, 0, Itimerspec::default())?;
+        let mut canceled = [PollFd::new(timer, POLLIN)];
+        if poll(&mut canceled, 5)? != 0 || os::read(timer, &mut bytes) != Err(os::EAGAIN) {
+            return Err(os::EIO);
+        }
+        // QEMU has no PMIC. There we exercise an already expired absolute timer.
+        let target = match clock_gettime(CLOCK_REALTIME) {
+            Ok(now) => {
+                let ns = now.tv_nsec + 20_000_000;
+                Timespec::new(now.tv_sec + i64::from(ns / 1_000_000_000), ns % 1_000_000_000)
+            }
+            #[cfg(scripted_keys)]
+            Err(os::ENOSYS) => Timespec::new(0, 1000),
+            Err(e) => return Err(e),
+        };
+        timerfd_settime(rtc, TFD_TIMER_ABSTIME, Itimerspec { it_value: target, ..Default::default() })?;
+        let mut watch = [PollFd::new(rtc, POLLIN)];
+        let start = monotonic_micros()?;
+        if poll(&mut watch, 500)? != 1 || watch[0].revents != POLLIN
+            || monotonic_micros()? - start >= 500_000
+            || os::read(rtc, &mut bytes)? != 8 || u64::from_le_bytes(bytes) != 1 {
+            return Err(os::EIO);
+        }
+        #[cfg(not(scripted_keys))]
+        {
+            let after = clock_gettime(CLOCK_REALTIME)?;
+            if (after.tv_sec, after.tv_nsec) < (target.tv_sec, target.tv_nsec) {
+                return Err(os::EIO);
+            }
+        }
+        Ok(())
+    })();
+    let mut status = result;
+    for fd in fds.into_iter().rev().filter(|&fd| fd >= 0) {
+        status = status.and(os::close(fd));
+    }
+    status
 }
 
 // Synchronous service on a single core. Anchor the counter once before

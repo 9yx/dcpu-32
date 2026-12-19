@@ -1,5 +1,23 @@
 use crate::{stat::Timespec, EINTR, EINVAL, EOVERFLOW};
-use dcpu32_os_abi::CLOCK_SLEEP_US;
+use dcpu32_os_abi::{CLOCK_REALTIME_US, CLOCK_SLEEP_US};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Itimerspec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+/// Read a coherent time and clock-step generation for absolute realtime timers.
+pub(crate) fn realtime_sample() -> Result<(u64, u64), u32> {
+    let reply = crate::transport::invoke(CLOCK_REALTIME_US, 0, [0; 4]);
+    let [lo, hi, epoch_lo, epoch_hi] = reply.words;
+    if reply.status == 0 {
+        Ok((words_to_micros(lo, hi), words_to_micros(epoch_lo, epoch_hi)))
+    } else {
+        Err(errno(lo))
+    }
+}
 
 pub(super) fn errno(value: u32) -> u32 {
     if value == 0 { crate::EIO } else { value }

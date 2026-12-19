@@ -3,7 +3,7 @@
 use dcpu32_os_abi::{
     process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU, READ_ARGUMENTS, RECEIVE_PROCESS_EVENT, SCHED_YIELD, SNAPSHOT},
     signal::{CANCEL_DEFERRED, KILL, KILL_GROUP_OTHERS, SIGACTION, SIGMASK, SIGPENDING, SIGRAISE, SIGWAIT_INFO},
-    CLOCK_SLEEP_US, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETSID, NICE_ADJUST,
+    CLOCK_REALTIME_US, CLOCK_SLEEP_US, DEFER_REPLY, EXEC_CALLER, FORK_CALLER, GETPGID, GETSID, NICE_ADJUST,
     PRIO_ADJUST, PRIO_GET, PRIO_SET, PROCESS_USAGE, RECEIVE_EVENT, SETPGID, WAITPID,
 };
 
@@ -27,7 +27,7 @@ pub fn admit(slot: u32, call: u64, a: u64, b: u64, application_group: bool) -> A
         (0, 1 | WAITPID) => Dispatch,
         (1, op) if is_receive(op) => Dispatch,
         (1, SCHEDULING_INFO) if a == u64::from(SCHED_DEFERRED_CPU) && b <= u32::MAX as u64 => Dispatch,
-        (1, 3 | FORK_CALLER | EXEC_CALLER | DEFER_REPLY | CANCEL_DEFERRED) => Dispatch,
+        (1, CLOCK_REALTIME_US | 3 | FORK_CALLER | EXEC_CALLER | DEFER_REPLY | CANCEL_DEFERRED) => Dispatch,
         (0 | 1, _) => InvalidBootCall,
         (_, 0 | 1 | WAITPID | GETPGID | GETSID | SIGACTION | SIGMASK | SIGPENDING | SIGRAISE
             | CLOCK_SLEEP_US | SIGWAIT_INFO | PROCESS_USAGE | PRIO_GET | PRIO_SET | NICE_ADJUST
@@ -51,7 +51,7 @@ mod tests {
             for op in 0..=120 {
                 let allowed = match slot {
                     0 => matches!(op, 1 | 6),
-                    1 => matches!(op, 2 | 3 | 5 | 7..=9 | 28 | 95),
+                    1 => matches!(op, 2 | 3 | 5 | 7..=9 | 28 | 35 | 95),
                     _ => matches!(op, 0 | 1 | 6 | 14..=16 | 19..=22 | 26 | 34 | 49 | 59 | 64..=68 | 70 | 102),
                 };
                 assert_eq!(admit(slot, op, 0, 0, false) == Dispatch, allowed, "{slot}/{op}");

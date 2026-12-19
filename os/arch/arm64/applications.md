@@ -119,6 +119,15 @@ The ARM64 adapter uses the shared poll wire format and waits for the earliest
 monotonic poll deadline in RECEIVE_PROCESS_EVENT. The server selects a
 deferred client's staging pages only after scheduler admission. On the
 tablet, idle deadline waits still spin with IRQs masked.
+
+Run `python3 -B usb_debug.py run eventtest` on a paired tablet with a working
+RTC. This console command opens four temporary descriptors, checks eventfd
+read/write, a one-shot epoll watch, timer disarm and an absolute realtime
+poll, then closes the descriptors. It needs no package installation. The
+scripted QEMU profile uses an already expired absolute timer without a PMIC.
+The broker sends both clock deadlines through the same receive operation.
+A timer can wake a waiter before the enclosing poll timeout. Relative timers
+use the architectural counter even for a realtime descriptor.
 Use `python3 -B usb_debug.py run 'env -i K=value env'` to try replacement
 with a different environment.
 
