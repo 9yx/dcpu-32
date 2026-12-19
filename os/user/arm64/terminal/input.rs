@@ -66,7 +66,10 @@ pub(super) fn reader(board: u32) -> impl FnMut(&mut Screen) -> ([u8; debug::LINE
             let sec = {
                 // A slow frame must not skip the next scripted input or
                 // consume its observation interval while the app renders.
-                if now - *script_start.get_or_insert(now) >= hz {
+                // The first expected frame includes all scripted button
+                // actions. Give it a full second after the last sample.
+                if pmic.as_ref().is_some_and(Pmic::buttons_done)
+                    && now - *script_start.get_or_insert(now) >= hz {
                     script_second += 1;
                     script_start = Some(now);
                 }

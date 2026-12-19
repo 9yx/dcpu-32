@@ -222,7 +222,7 @@ extern "C" fn console_main() -> ! {
                 let moves = migrated[i].wrapping_sub(steals[i]);
                 assert!(drained[i].wrapping_sub(repeats[i]) <= moves.saturating_sub(1));
             }
-            assert_eq!(migrated[0], steals[0]);
+            assert_eq!(extra[0], backlog[0]);
             assert_eq!(migrated != steals, before[4] != 0);
             if before[4] == 0 { assert_eq!(board_call!(WorkerYields), yields); }
             let after = board_call!(WorkerPower);
@@ -252,6 +252,7 @@ extern "C" fn console_main() -> ! {
                 let delivered = board_call!(WorkerStarts)[7].wrapping_sub(calls);
                 assert_eq!(delivered != 0, before[4] != 0);
             }
+            assert_eq!(board_call!(WorkerSteals)[0] != steals[0], before[4] != 0);
         }
         assert_eq!(run(b"proctest timer"), Some(0));
         assert_eq!(run(b"proctest cputimer"), Some(0));

@@ -711,6 +711,7 @@ unsafe fn dispatch_with(
     if independent || (timed && local.is_none() && count > 1
         && GATE.load(Ordering::Acquire) == GO && slices.iter().all(|s| s.run.is_some())) {
         let offset = usize::from(local.is_some());
+        let mut selected = local.as_deref();
         let mut pending = mask as u8;
         let mut queued = 0u8;
         loop {
@@ -725,7 +726,7 @@ unsafe fn dispatch_with(
             }
             pending &= !finished;
             if pending == 0 { break; }
-            if let Some(first) = local.take() { returned(0, 0, first); }
+            if let Some(first) = selected.take() { returned(0, 0, first); }
             let ready = YIELDED.ready_returns() & !copied;
             if ready != 0 {
                 for (lane, &cpu) in cpus.iter().enumerate() {
@@ -740,7 +741,16 @@ unsafe fn dispatch_with(
                     }
                 }
             }
-            if offset != 0 { backlog::collect_returns(count + offset, &mut queued, returned); }
+            if let Some(first) = local.as_deref() {
+                backlog::collect_returns(count + offset, &mut queued, returned);
+                // CPU 0 ran the selected task. Claim at most one detached
+                // peer before checking worker progress and the watchdog again.
+                if let Some(source) = YIELDED.steal(0) {
+                    let other = (*MAIL[source - 1].slice.get()).assume_init_mut();
+                    backlog::run_local(first, other, true);
+                    YIELDED.publish_return(source);
+                }
+            }
             if crate::micros().wrapping_sub(start) >= 2_000_000 {
                 let cpu = pending.trailing_zeros() as usize;
                 failed(cpu, MAIL[cpu - 1].stage.load(Ordering::Acquire));
@@ -859,23 +869,29 @@ mod backlog {
     // delayed peer returns, even when executed here. Restore the selected
     // root and its architectural state before the coordinator runs again.
     pub(super) unsafe fn drain_local(first: &Slice) -> bool {
-        drain(0, |slice| {
-            #[cfg(feature = "virt-process")]
-            let (ctl, compare) = crate::gic::timer_state();
-            mmu::activate_user(slice.ttbr);
-            slice.rc = slice.mapping.map_or(2, |mapping| mapping.check());
-            if slice.rc == 0 {
-                asm!("msr tpidr_el0, {}", "isb", in(reg) slice.tp);
-                timed_slice(slice);
-                asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) slice.tp, out(reg) slice.far);
-            }
-            mmu::activate_user(first.ttbr);
-            asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) first.tp, in(reg) first.far);
-            // An enabled compare can expire during the extra slice.
-            #[cfg(feature = "virt-process")]
-            asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-                 in(reg) compare, in(reg) ctl & 3);
-        }) != 0
+        drain(0, |slice| run_local(first, slice, false)) != 0
+    }
+
+    pub(super) unsafe fn run_local(first: &Slice, slice: &mut Slice, resume: bool) {
+        #[cfg(feature = "virt-process")]
+        let (ctl, compare) = crate::gic::timer_state();
+        mmu::activate_user(slice.ttbr);
+        let rc = slice.mapping.map_or(2, |mapping| mapping.check());
+        // A queue job can be rejected before entry. A migrated task
+        // already ran, so a failed check must preserve its original SVC.
+        if !resume { slice.rc = rc; }
+        if rc == 0 && (!resume || slice.resume_yield(true)) {
+            if resume { slice.migrated_to = Some(0); }
+            asm!("msr tpidr_el0, {}", "isb", in(reg) slice.tp);
+            timed_slice(slice);
+            asm!("mrs {}, tpidr_el0", "mrs {}, far_el1", out(reg) slice.tp, out(reg) slice.far);
+        }
+        mmu::activate_user(first.ttbr);
+        asm!("msr tpidr_el0, {}", "msr far_el1, {}", "isb", in(reg) first.tp, in(reg) first.far);
+        // An enabled compare can expire during the extra slice.
+        #[cfg(feature = "virt-process")]
+        asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+             in(reg) compare, in(reg) ctl & 3);
     }
 
     pub(super) unsafe fn run(cpus: &[usize], first: &mut [Slice], extra: &mut [Slice],

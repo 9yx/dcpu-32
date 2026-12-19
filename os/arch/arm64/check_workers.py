@@ -97,7 +97,7 @@ def check(fd, seconds):
         # The nine participants yield repeatedly before computing. None
         # should keep winning the extra turn throughout that sequence.
         if (sum(returns) > extra or sum(returns) + sum(moves) > 8 + rounds % 2
-                or moves[0] or not any(moves)):
+                or not any(moves)):
             raise RuntimeError(f"{command}: {returns=} {moves=} {extra=}")
         resumed = [a + b for a, b in zip(resumed, returns)]
         migrated = [a + b for a, b in zip(migrated, moves)]
@@ -174,7 +174,8 @@ def check(fd, seconds):
             or any(r > max(0, m - 1) for r, m in zip(repeats, migrated))):
         raise RuntimeError(f"multiple steals: {repeats=} {migrated=}")
     # A short smoke test may miss this race. Require coverage in a full run.
-    if ((seconds >= 60 and not any(backlog)) or sum(backlog) > total_queued
+    if ((seconds >= 60 and not (any(backlog) and migrated[0] and any(migrated[1:])))
+            or backlog[0] or sum(backlog) > total_queued
             or any(b > m for b, m in zip(backlog, migrated))):
         raise RuntimeError(f"backlog migration: {backlog=} {migrated=} {total_queued=}")
     print(f"{runtime_us=} {redirected=} {resumed=} {migrated=} {backlog=} {repeats=}")

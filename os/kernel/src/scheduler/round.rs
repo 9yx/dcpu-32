@@ -391,6 +391,30 @@ mod tests {
     }
 
     #[test]
+    fn boot_cpu_claim_preserves_peer_identity_and_both_charges() {
+        let queue = crate::smp::YieldQueue::EMPTY;
+        let mut k = Kernel::new();
+        k.start(&[[0,0,0], [1,0,0], [2,0,0], [3,0,0]], 0);
+        k.current = 2;
+        let (timer, mut run) = k.prepare_worker(4, 3).unwrap();
+        run.finish(41, false);
+        queue.offer(7);
+        assert_eq!(queue.steal(0), Some(7));
+        assert_eq!(queue.steal(1), None);
+        assert_eq!(queue.ready_returns(), 0);
+        run.resume(timer, 100).unwrap();
+        run.finish(13, false);
+        queue.publish_return(7);
+        assert_eq!(queue.ready_returns(), 1 << 7);
+        assert_eq!(k.commit_worker(4, 3, 0, run), Some((Some(41), 13)));
+        assert_eq!(k.commit_worker(4, 3, 0, run), None);
+        assert_eq!(k.worker_mask(4), 1);
+        assert_eq!(k.tasks[3].thread_cpu_us, 54);
+        assert_eq!(k.tasks[2].thread_cpu_us, 0);
+        assert_eq!(k.selected_pid(), 3);
+    }
+
+    #[test]
     fn expired_claim_returns_only_the_original_interval_once() {
         let queue = crate::smp::YieldQueue::EMPTY;
         let mut k = Kernel::new();

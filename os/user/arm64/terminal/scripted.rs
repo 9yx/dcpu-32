@@ -19,17 +19,19 @@ pub fn command(second: u64) -> Option<&'static [u8]> {
 }
 pub struct Pmic(Cell<usize>);
 impl Pmic {
+    const BUTTONS: [u8; 14] = [0, 2, 0, 4, 0, 1, 0, 4, 0, 1, 0, 4, 0, 1];
+
+    pub fn buttons_done(&self) -> bool {
+        self.0.get() / 5 >= Self::BUTTONS.len()
+    }
+
     pub fn probe(_: u64) -> Option<Self> {
         Some(Self(Cell::new(0)))
     }
     pub fn keys(&self) -> Option<u8> {
         let step = self.0.get();
         self.0.set(step.saturating_add(1));
-        Some(
-            *[0, 2, 0, 4, 0, 1, 0, 4, 0, 1, 0, 4, 0, 1]
-                .get(step / 5)
-                .unwrap_or(&0),
-        )
+        Some(*Self::BUTTONS.get(step / 5).unwrap_or(&0))
     }
     pub fn rtc(&self) -> Option<u32> {
         Some(45296)
